@@ -14,3 +14,15 @@ serde_json.workspace = true
 bomcad-render.workspace = true
 bomcad-service.workspace = true
 bomcad-fit.workspace = true
+bomcad-io.workspace = true
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "std", "parking_lot"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl", "std", "parking_lot"] }
+
+[dev-dependencies]
+bomcad-scene.workspace = true
