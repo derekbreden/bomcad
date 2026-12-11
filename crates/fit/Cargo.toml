@@ -9,3 +9,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
+serde.workspace = true
+bomcad-scene.workspace = true
+bomcad-query.workspace = true
+bomcad-manifold.workspace = true
+parry3d-f64.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+bomcad-io.workspace = true

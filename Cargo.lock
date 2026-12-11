@@ -202,6 +202,9 @@ name = "bomcad-ffi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-io",
+ "bomcad-render",
+ "bomcad-scene",
  "bomcad-service",
  "serde_json",
 ]
@@ -340,8 +343,16 @@ name = "bomcad-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-io",
+ "bomcad-link",
+ "bomcad-project",
+ "bomcad-query",
+ "bomcad-render",
  "bomcad-scene",
+ "libc",
+ "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
