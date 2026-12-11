@@ -1,0 +1,41 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "data": {
+      "a": {
+        "id": "#2",
+        "name": "pump"
+      },
+      "b": {
+        "id": "#1",
+        "name": "bracket"
+      },
+      "gap": {
+        "clearance_mm": 0.20000076293944602,
+        "intersection_volume_mm3": 0.0,
+        "point_a": [
+          50.200000762939446,
+          40.60660171508789,
+          42.60660171508789
+        ],
+        "point_b": [
+          50.0,
+          40.60660171508789,
+          42.60660171508789
+        ],
+        "surface_distance_mm": 0.20000076293944602,
+        "surface_only": false,
+        "unknown": [],
+        "volume_error": null
+      }
+    },
+    "digest": "c01283164e1ee019630ae7d730218e36fd9a9a7322555e1235194f7f7ed2fb1c",
+    "format": "payload",
+    "frame": "world millimetres, +Z up",
+    "load_ms": 1.0,
+    "resident": false,
+    "scene": "/path/to/project/cad/pump-mount.mesh",
+    "units": "mm"
+  }
+}

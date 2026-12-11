@@ -1,0 +1,46 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "interference_mm3": 0.0,
+    "least": {
+      "at": [
+        50.200000762939446,
+        26.81245790455295,
+        23.28354797120133
+      ],
+      "mm": 0.20000076293944602,
+      "on_b": [
+        50.0,
+        26.812457904552954,
+        23.283547971201337
+      ]
+    },
+    "meant": [
+      0.05,
+      0.3
+    ],
+    "pull": [
+      1.0,
+      0.0,
+      0.0
+    ],
+    "reasons": [],
+    "report": "(the fit crate's whole report)",
+    "state": "fits",
+    "summary": "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of a; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for 100.00 mm.",
+    "travel": {
+      "free_mm": 100.0,
+      "meant_mm": null
+    },
+    "view": {
+      "edges": true,
+      "in": "/path/to/project",
+      "map": true,
+      "name": "pump-on-bracket",
+      "pose": "seated",
+      "project": "pump-mount",
+      "view": "fit"
+    }
+  }
+}

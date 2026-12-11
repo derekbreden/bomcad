@@ -1,0 +1,36 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "catalog": "parts.json",
+    "counts": {
+      "changes": 1,
+      "files": 14,
+      "fits": 2,
+      "guides": 1,
+      "kinds": {
+        "assembly": 1,
+        "bought": 2,
+        "made": 3,
+        "tool": 1
+      },
+      "parts": 7,
+      "rules": 3,
+      "with_model": 5,
+      "with_print": 1
+    },
+    "id": "pump-mount",
+    "manifest": "bomcad.toml",
+    "name": "Pump mount",
+    "places": [
+      "parts",
+      "checks",
+      "changes",
+      "guides"
+    ],
+    "problems": [],
+    "project": "p1",
+    "root": "/path/to/project",
+    "took_ms": 1.0
+  }
+}

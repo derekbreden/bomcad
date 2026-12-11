@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "roots": ["PM-0001"],
+  "parts": [
+    {
+      "id": "PM-0001",
+      "name": "Pump mount",
+      "description": "Pump mount, assembled and checked",
+      "kind": "assembly",
+      "models": [{ "file": "cad/pump-mount.mesh", "groups": [{ "name": "Fasteners", "solids": ["screw-*"] }] }],
+      "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }],
+      "bom": [
+        { "part": "PM-0002", "quantity": 1, "solids": ["base"] },
+        { "part": "PM-0003", "quantity": 1, "solids": ["bracket"] },
+        { "part": "PM-0004", "quantity": 1, "solids": ["pump"] },
+        { "part": "PM-0005", "quantity": 2, "solids": ["screw-*"] },
+        { "part": "PM-0006", "quantity": 1, "solids": ["cover"] }
+      ]
+    },
+    {
+      "id": "PM-0002",
+      "name": "Base plate",
+      "description": "Base plate, 6061-T6, 100 × 60 × 5",
+      "kind": "made",
+      "aliases": ["base"],
+      "models": [{ "file": "cad/pump-mount.mesh", "solids": ["base"] }],
+      "finish": "clear anodized"
+    },
+    {
+      "id": "PM-0003",
+      "name": "Bracket",
+      "description": "L-bracket, PETG, printed on its side",
+      "kind": "made",
+      "aliases": ["bracket"],
+      "models": [{ "file": "cad/bracket.stl" }],
+      "prints": [{ "file": "prints/bracket.gcode" }],
+      "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }]
+    },
+    {
+      "id": "PM-0004",
+      "name": "Pump",
+      "description": "Diaphragm pump, 12 V, Ø30 × 45",
+      "kind": "bought",
+      "aliases": ["pump"],
+      "models": [{ "file": "cad/pump-mount.mesh", "solids": ["pump"] }],
+      "maker_number": "DP-12-30"
+    },
+    {
+      "id": "PM-0005",
+      "name": "Screw, M4 × 10, socket head",
+      "kind": "bought",
+      "aliases": ["screw"],
+      "maker_number": "ISO 4762 M4x10"
+    },
+    {
+      "id": "PM-0006",
+      "name": "Cover",
+      "description": "Cover, 2 mm aluminium sheet",
+      "kind": "made",
+      "models": [{ "file": "cad/pump-mount.mesh", "solids": ["cover"] }]
+    },
+    {
+      "id": "PM-0007",
+      "name": "Drill jig",
+      "description": "Drill jig for the base plate's screw holes",
+      "kind": "tool"
+    }
+  ]
+}

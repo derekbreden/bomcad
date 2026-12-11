@@ -1,0 +1,17 @@
+[
+  {"name": "the web carrier over http", "link": "http://bomcad.com/open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
+  {"name": "the web carrier at www", "link": "https://www.bomcad.com/open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
+  {"name": "the direct carrier with slashes", "link": "bomcad://open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
+  {"name": "space around a pasted link", "link": "  bomcad:parts\n", "view": {"view": "parts"}, "canonical": "https://bomcad.com/open#parts"},
+  {"name": "defaults written out", "link": "bomcad:print/BVM-0005?plate=1&color=type&edges=1", "view": {"view": "print", "name": "BVM-0005"}, "canonical": "https://bomcad.com/open#print/BVM-0005"},
+  {"name": "a fit's defaults written out", "link": "bomcad:fit/spool-in-bore?pose=seated&map=1", "view": {"view": "fit", "name": "spool-in-bore"}, "canonical": "https://bomcad.com/open#fit/spool-in-bore"},
+  {"name": "page and quantity 1", "link": "bomcad:guide/docs/a.pdf?page=1", "view": {"view": "guide", "name": "docs/a.pdf"}, "canonical": "https://bomcad.com/open#guide/docs/a.pdf"},
+  {"name": "quantity 1", "link": "bomcad:build/BVM-0001?quantity=1", "view": {"view": "build", "name": "BVM-0001"}, "canonical": "https://bomcad.com/open#build/BVM-0001"},
+  {"name": "options out of order", "link": "bomcad:3d/bracket?highlight=motor&cam=1,-1,0.6", "view": {"view": "3d", "name": "bracket", "highlight": ["motor"], "cam": [1, -1, 0.6]}, "canonical": "https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&highlight=motor"},
+  {"name": "lower-case hex", "link": "bomcad:3d/cad/Geh%c3%a4use.step", "view": {"view": "3d", "name": "cad/Gehäuse.step"}, "canonical": "https://bomcad.com/open#3d/cad/Geh%C3%A4use.step"},
+  {"name": "safe characters encoded", "link": "bomcad:3d/cad%2Fbracket.step?only=a%2Cb", "view": {"view": "3d", "name": "cad/bracket.step", "only": ["a", "b"]}, "canonical": "https://bomcad.com/open#3d/cad/bracket.step?only=a,b"},
+  {"name": "the plus of a fit encoded", "link": "bomcad:fit/motor%2Bcover", "view": {"view": "fit", "name": "motor+cover"}, "canonical": "https://bomcad.com/open#fit/motor+cover"},
+  {"name": "numbers with zeros and a bare point", "link": "bomcad:3d/bracket?cam=1.000,-1.0,0.60&distance=.5", "view": {"view": "3d", "name": "bracket", "cam": [1, -1, 0.6], "distance": 0.5}, "canonical": "https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&distance=0.5"},
+  {"name": "a raw space", "link": "bomcad:3d/a b", "view": {"view": "3d", "name": "a b"}, "canonical": "https://bomcad.com/open#3d/a%20b"},
+  {"name": "a long direction, rounded on writing", "link": "bomcad:3d/bracket?cam=0.57735,-0.57735,0.57735", "view": {"view": "3d", "name": "bracket", "cam": [0.57735, -0.57735, 0.57735]}, "canonical": "https://bomcad.com/open#3d/bracket?cam=0.5774,-0.5774,0.5774"}
+]

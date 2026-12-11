@@ -1,0 +1,63 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "bed": null,
+    "build_volume": {
+      "max": [
+        130.0,
+        131.75,
+        39.9
+      ],
+      "min": [
+        90.0,
+        88.25,
+        0.3
+      ]
+    },
+    "dialect": "cura",
+    "features": [
+      {
+        "grams": 3.718124649717574,
+        "seconds": 744.6134826540947,
+        "type": "outer_wall"
+      },
+      {
+        "grams": 0.0,
+        "seconds": 10.671612560749054,
+        "type": "travel"
+      }
+    ],
+    "filament": [
+      {
+        "color": null,
+        "grams": 3.718124649717574,
+        "material": "PETG",
+        "metres": 1.2466262899999974,
+        "source": "computed",
+        "tool": 0
+      }
+    ],
+    "file": "/path/to/project/prints/bracket.gcode",
+    "first_layer_seconds": 6.48078028857708,
+    "grams": 3.718124649717574,
+    "layers": 133,
+    "marks": 0,
+    "moves": 936,
+    "nozzle": 0.4,
+    "planner_seconds": 755.2850952148438,
+    "plate": 1,
+    "plates": 1,
+    "playback_seconds": 755.2850952148438,
+    "printer": null,
+    "seconds": 755.2850952148438,
+    "seconds_source": "planner",
+    "sliced_at": null,
+    "slicer": "pump_mount.py",
+    "stale": false,
+    "stale_marks": false,
+    "stated_layers": 133,
+    "time_disagreement": null,
+    "time_scale": null
+  }
+}

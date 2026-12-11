@@ -1,0 +1,19 @@
+# What must stay true of the pump mount. `bomcad check` exits 0 only if every rule ran and passed.
+
+[[rule]]
+name = "pump clears the cover by 1 mm"
+gap = ["pump", "cover"]
+min = 1.0
+
+[[rule]]
+name = "no part cuts into another"
+overlap = ["*", "*"]
+max = 0.001
+
+[[rule]]
+name = "pump slides out 20 mm along x"
+move = "pump"
+by = [20.0, 0.0, 0.0]
+steps = 10
+against = "*"
+max = 0.0

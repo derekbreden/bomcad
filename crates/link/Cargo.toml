@@ -9,3 +9,5 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+serde_json.workspace = true
+bomcad-pick.workspace = true

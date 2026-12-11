@@ -10,5 +10,15 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 bomcad-scene.workspace = true
+bomcad-io.workspace = true
+bomcad-query.workspace = true
+bomcad-render.workspace = true
+bomcad-project.workspace = true
+bomcad-link.workspace = true
+bomcad-fit.workspace = true
+bomcad-print.workspace = true
+libc = "0.2"

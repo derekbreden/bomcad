@@ -7,26 +7,32 @@ Every path in every file below is relative to the project root, with `/` separat
 key says otherwise. Lengths are millimetres.
 
 A file that is present but cannot be read (bad TOML, bad JSON, a key of the wrong type, an
-unknown key in `bomcad.toml`) is an error that names the file, the line and the key. Nothing
-is skipped silently and no default stands in for a file that failed.
+unknown key in `bomcad.toml`) is a problem that names the file, the line and the key. Nothing
+is skipped silently and no default stands in for a file that failed: a `bomcad.toml` that is
+not TOML is not read at all, so nothing it governs is read either (no discovery, no catalog);
+a section of it with a problem (`[parts]`, `[files]`, …) is not read, and neither is what that
+section governs. Everything else is read, and every problem is reported.
 
 ## With no `bomcad.toml`
 
-bomcad walks the folder, leaving out what git ignores, hidden entries, and `target`,
-`node_modules`, `build`, `dist`, `.venv` and `DerivedData` folders.
+bomcad walks the folder, leaving out what git ignores (every `.gitignore` from the folder down
+and above it, and `.git/info/exclude`, whether or not the folder is a checkout), hidden entries,
+and `target`, `node_modules`, `build`, `dist`, `.venv` and `DerivedData` folders. Discovery reads
+names, sizes and times only; it never opens a model.
 
 | Found | Becomes |
 | --- | --- |
-| A model file (`.step` `.stp` `.3mf` `.glb` `.gltf` `.stl` `.obj` `.mesh`) | A part. Its id is the path without the extension (`cad/bracket`); its name is the file's stem. |
-| Several model files with one stem in one folder (`bracket.step`, `bracket.stl`) | One part. The model shown is the first of `.mesh`, `.step`/`.stp`, `.3mf`, `.glb`/`.gltf`, `.obj`, `.stl`. |
-| `X.step.mesh` beside `X.step` (or `X.glb.mesh` beside `X.glb`, and so on) | The triangles of `X.step`, as its producer wrote them. Read instead of converting `X.step`. |
-| A model file holding more than one body | An assembly. |
-| A sliced file (`.gcode.3mf`, `.gcode`) | The print of the part with the same stem, in the same folder or any folder below the part's; with no such part, a print by itself. The newest wins when several match. |
+| A model file (`.step` `.stp` `.3mf` `.glb` `.gltf` `.stl` `.obj` `.mesh`) | A part of kind `file`. Its id is the path without the extension (`cad/bracket`); its name is the file's stem. How many solids it holds is read when its details are asked for. |
+| Several model files with one stem in one folder (`bracket.step`, `bracket.stl`) | One part. The model shown is the first of `.mesh`, `.step`/`.stp`, `.3mf`, `.glb`/`.gltf`, `.obj`, `.stl`; the others are listed with it. |
+| `X.step.mesh` beside `X.step` (or `X.glb.mesh` beside `X.glb`, and so on) | The triangles of `X.step`, as its producer wrote them. Read instead of converting `X.step`, here and wherever a catalog names `X.step`. Without `X.step` beside it, it is a model of its own whose part's id leaves out both extensions. |
+| A sliced file (`.gcode.3mf`, `.gcode`) | The print of the part with the same stem, in the same folder or any folder below the part's (the nearest part's folder wins); with no such part, a print by itself, whose id is its path. The newest wins when several match. A sliced file a catalog or `prints.json` names is not matched again. |
 | A PDF | A guide. |
 | `changes/<id>/entry.md` | A change (see Changes). |
 | `bomcad.rules.toml` | The project's rules (see Checks). |
 
-Parts are grouped by the folder they sit in.
+Parts are grouped by the folder they sit in, each group named by its folder's path and the
+top folder's by the project's name. When `bomcad.toml` names a `scene`, the part that model
+belongs to is the root, listed first.
 
 ## `bomcad.toml`
 
@@ -35,6 +41,7 @@ Every key is optional.
 ```toml
 name = "Bench Valve Module"     # shown in the window; default: the folder's name
 id = "bench-valve"              # names the project in links; default: the folder's name, lower-cased
+viewer = "https://example.org/viewer"   # the web viewer `bomcad pick link` opens picks in
 
 scene = "assembly"              # the scene CLI commands measure when none is named
 [scenes]                        # short names for model files
@@ -69,8 +76,15 @@ a = "valve-spool"
 b = "manifold-block"
 ```
 
-When `[parts] file` names a catalog, the catalog is the list of parts; a model file no part
-names is still listed, under **Other files**.
+An `id` is letters, digits, `-`, `_` and `.`; a folder's name becomes its default id with
+anything else turned to `-`. `[files] include` and `exclude` are globs over paths from the root
+(`*` stays within one folder, `**` crosses folders). A `[scenes]` entry's `units` and `up` apply
+wherever that file is read; `[files] units` and `up` apply to every other file. A file named by
+`[parts] file`, `[prints] file` or `[rules] file` that does not exist is a problem.
+
+When a catalog is read (`[parts] file`, else `parts.json` at the root), the catalog is the list
+of parts; a model or sliced file no part names is still listed, under **Other files**, with its
+path as its id.
 
 ## The catalog (`parts.json`)
 
@@ -127,7 +141,12 @@ names is still listed, under **Other files**.
 | `parts[].maker_number` | text | The maker's or seller's number for it. |
 
 Keys bomcad does not name are kept and shown under **More** in the part's details, so a
-project can carry its own facts.
+project can carry its own facts; so are the keys of an object-form `bom` besides `items`, and
+those of a model, document, print or bom entry. A part with no `id`, an `id` used twice, or no
+name (nor description) is left out and reported; a part whose `kind` cannot be read is kept, of
+kind `unknown`, and reported. A `bom` entry naming no part, a part that contains itself, and a
+root that is not a part are each reported with their line. A path that leaves the project is
+reported and left out.
 
 A reader also accepts these spellings, and a writer never writes them:
 
@@ -155,8 +174,9 @@ An object keyed by part id:
 }
 ```
 
-`slice` is accepted for `file`. A part with no entry here and none in the catalog falls back
-to discovery.
+`slice` is accepted for `file`. Paths are from the project root, as everywhere outside the
+catalog. Other keys of an entry are kept. An entry whose key is not a part is reported. A part
+with no entry here and none in the catalog falls back to discovery.
 
 ## Fits
 
@@ -182,19 +202,28 @@ to -0.01, `clear` 0.5 and up. A fit passes when the least clearance measured bet
 `b` lies in the range and, when `travel` is given, `a` can move that far along `pull` without
 cutting into anything.
 
-Any two solids can also be compared without a `[[fit]]`: that is the `fit/A+B` link.
+A fit's `id` holds no `/`, `+` or space. `a` and `b` are text (one part id, or solid globs
+separated by commas) or a list of globs. A side that is a part id stands for that part's
+solids in the fit's scene: its model's `solids` when the scene is its model (all of them when
+it names none), else the `solids` of the bom entries that name it in the parts that scene draws.
+
+Any two solids can also be compared without a `[[fit]]`: that is the `fit/A+B` link, meant to be
+`clear`, in `scene`, else the first root's model.
 
 ## Checks
 
 A check is anything that can pass or fail:
 
-| Check | From |
-| --- | --- |
-| Each `[[rule]]` | `bomcad.rules.toml` (see [`COMMANDS.md`](../cli/COMMANDS.md), `check`) |
-| Each `[[fit]]` | above |
-| The catalog holds together | every `bom[].part` exists, no part contains itself, every file a part names exists |
-| Each print is of the model as it is now | a sliced file is newer than the model it was sliced from |
-| Solids the catalog does not account for | an assembly's model against its `bom`, when the `bom` names `solids` |
+| Check | Id | From |
+| --- | --- | --- |
+| Each `[[rule]]` | `rule:` and its name, lower-case words joined by `-` | `bomcad.rules.toml` (see [`COMMANDS.md`](../cli/COMMANDS.md), `check`) |
+| Each `[[fit]]` | `fit:` and its id | above |
+| The catalog holds together | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists |
+| Each print is of the model as it is now | `print:` and the part's id | a sliced file is newer than the model it was sliced from (or its `.mesh`) |
+| Solids the catalog does not account for | `solids:` and the part's id | an assembly's model against its `bom` and its model's `groups`, when the `bom` names `solids` |
+
+The rules measure the rules file's `scene` (a `[scenes]` name, or a path from the rules file's
+folder), else the project's.
 
 A check that could not be measured is reported as that, and is never counted as a pass.
 
@@ -208,7 +237,8 @@ changes/2026-12-09-1530-handholds/
   1-after.webp
 ```
 
-`entry.md` begins with front matter:
+Pictures are `.webp`, `.png`, `.jpg` or `.jpeg`. `entry.md` begins with front matter, one
+`key: value` a line, `[a, b]` for a list; keys besides these are kept:
 
 ```
 ---
@@ -219,10 +249,12 @@ parts: [BVM-0002]
 ---
 ```
 
-Besides recorded changes, the app keeps the last versions it saw of each model file and can
-show any model against its previous version from the same camera.
+A change needs a `title`. Besides recorded changes, the engine remembers the size and time of
+each model file when it last opened the project, and reports the files that differ since then.
 
 ## Guides
 
 A PDF found by `[guides] include`, or named by a part's `documents`. `X.pdf.json` beside
-`X.pdf` may give `{ "title", "summary", "parts": [ids] }`.
+`X.pdf` may give `{ "title", "summary", "parts": [ids] }`; other keys are kept, and an id that is
+not a part is reported. A guide's parts are those its facts name and those whose `documents`
+name it. A document that is not a PDF is listed in its part's details only.

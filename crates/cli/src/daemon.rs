@@ -3,8 +3,8 @@
 //! It keeps decoded scenes warm and exits after a quiet spell.
 //!
 //! The socket carries one newline-terminated JSON request and one JSON reply per connection.
-use crate::service::{Service, reply};
 use anyhow::{Context, Result, bail, ensure};
+use bomcad_service::{Service, scenes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -44,6 +44,53 @@ pub fn build_id() -> String {
 
 pub fn configuration(cache_mb: u64) -> Value {
     json!({"cache_mb": cache_mb})
+}
+
+/// Wrap a result the way every scene command prints it.
+pub fn reply(result: Result<Value>, started: Instant) -> Value {
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match result {
+        Ok(result) => json!({"ok": true, "elapsed_ms": elapsed_ms, "result": result}),
+        Err(e) => json!({"ok": false, "elapsed_ms": elapsed_ms, "error": format!("{e:#}")}),
+    }
+}
+
+/// The engine one process holds: the service, and who it is.
+pub struct Engine {
+    service: Service,
+    build_id: String,
+    configuration: Value,
+}
+
+impl Engine {
+    pub fn new(cache_mb: u64) -> Result<Engine> {
+        let cache = runtime_dir().join("cache");
+        private_directory(&runtime_dir())?;
+        Ok(Engine { service: Service::with_budget(&cache, cache_mb)?, build_id: build_id(), configuration: configuration(cache_mb) })
+    }
+
+    fn identity(&self) -> Value {
+        json!({"build_id": self.build_id, "pid": std::process::id(), "protocol": 1, "configuration": self.configuration})
+    }
+
+    /// The whole reply to one request. A scene question answers as the scene commands print
+    /// (`error` as text); every other op answers as the service does (`error` as an object).
+    pub fn reply(&self, request: &Value) -> Value {
+        let started = Instant::now();
+        match request["op"].as_str() {
+            Some("ping") => reply(Ok(self.identity()), started),
+            Some("status") => {
+                let mut out = self.identity();
+                let status = self.service.scene_status();
+                out["cache"] = status["cache"].clone();
+                out["render"] = status["render"].clone();
+                reply(Ok(out), started)
+            }
+            Some("shutdown") => reply(Ok(json!({"stopping": true})), started),
+            Some(op) if scenes::OPS.contains(&op) => reply(self.service.scene_question(request), started),
+            _ => serde_json::from_str(&self.service.call(&request.to_string())).unwrap_or_else(|e| reply(Err(e.into()), started)),
+        }
+    }
 }
 
 pub fn runtime_dir() -> PathBuf {
@@ -103,7 +150,7 @@ fn read_message(stream: &mut UnixStream, limit: u64) -> Result<Value> {
 fn send(socket: &Path, request: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(socket)?;
     // A picture may wait on the GPU; a question is answered or stuck.
-    let wait = if matches!(request["op"].as_str(), Some("render" | "list" | "check")) {
+    let wait = if matches!(request["op"].as_str(), Some("render" | "list" | "check" | "check.run" | "thumb")) {
         None
     } else {
         Some(Duration::from_secs(600))
@@ -122,7 +169,7 @@ pub struct Client {
     pub idle_minutes: f64,
     /// Answer in this process, holding scenes only for its lifetime.
     pub no_daemon: bool,
-    local: RefCell<Option<Service>>,
+    local: RefCell<Option<Engine>>,
 }
 
 impl Client {
@@ -146,16 +193,11 @@ impl Client {
     /// Send one request and return the whole reply: `{"ok", "elapsed_ms", "result" | "error"}`.
     pub fn call(&self, request: &Value) -> Result<Value> {
         if self.no_daemon {
-            let started = Instant::now();
             let mut local = self.local.borrow_mut();
             if local.is_none() {
-                *local = Some(Service::new(
-                    self.cache_mb,
-                    build_id(),
-                    configuration(self.cache_mb),
-                )?);
+                *local = Some(Engine::new(self.cache_mb)?);
             }
-            return Ok(reply(local.as_mut().unwrap().handle(request), started));
+            return Ok(local.as_ref().unwrap().reply(request));
         }
         self.ensure_daemon()?;
         send(&self.socket, request).or_else(|e| {
@@ -294,7 +336,7 @@ pub fn serve(socket: &Path, cache_mb: u64, idle_minutes: f64) -> Result<()> {
     let listener =
         UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
-    let mut service = Service::new(cache_mb, build_id(), configuration(cache_mb))?;
+    let engine = Engine::new(cache_mb)?;
     eprintln!(
         "bomcad: pid {} listening at {}",
         std::process::id(),
@@ -312,7 +354,7 @@ pub fn serve(socket: &Path, cache_mb: u64, idle_minutes: f64) -> Result<()> {
             fs::remove_file(socket)?;
             listener.set_nonblocking(true)?;
             while let Ok((stream, _)) = listener.accept() {
-                answer(stream, &mut service);
+                answer(stream, &engine);
             }
             eprintln!(
                 "bomcad: pid {} exiting after {idle_minutes} idle minutes",
@@ -321,7 +363,7 @@ pub fn serve(socket: &Path, cache_mb: u64, idle_minutes: f64) -> Result<()> {
             return Ok(());
         }
         let (stream, _) = listener.accept()?;
-        if answer(stream, &mut service) {
+        if answer(stream, &engine) {
             break;
         }
         last = Instant::now();
@@ -354,14 +396,17 @@ fn pending(listener: &UnixListener, timeout: Duration) -> Result<bool> {
 }
 
 /// Answer one caller; true when it asked the service to stop.
-fn answer(mut stream: UnixStream, service: &mut Service) -> bool {
+fn answer(mut stream: UnixStream, engine: &Engine) -> bool {
     // An accepted socket inherits a non-blocking listener's mode on macOS.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let started = Instant::now();
     let request = read_message(&mut stream, 16 * 1024 * 1024);
     let stopping = request.as_ref().is_ok_and(|r| r["op"] == "shutdown");
-    let response = reply(request.and_then(|r| service.handle(&r)), started);
+    let response = match request {
+        Ok(request) => engine.reply(&request),
+        Err(e) => reply(Err(e), started),
+    };
     // A caller that hung up does not stop the shared service.
     if serde_json::to_writer(&mut stream, &response).is_ok() {
         let _ = stream.write_all(b"\n");

@@ -1,0 +1,220 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "checks": [
+      {
+        "evidence": [],
+        "id": "catalog",
+        "kind": "catalog",
+        "meant": "every bom part exists, no part contains itself, every file named exists",
+        "measured": "no problems",
+        "state": "pass",
+        "title": "The catalog holds together",
+        "view": {
+          "name": "catalog",
+          "view": "check"
+        }
+      },
+      {
+        "evidence": {
+          "kind": "gap",
+          "name": "pump clears the cover by 1 mm",
+          "pairs_checked": 1,
+          "pairs_failing": 0,
+          "rule": {
+            "gap": [
+              "pump",
+              "cover"
+            ],
+            "min": 1.0,
+            "name": "pump clears the cover by 1 mm"
+          },
+          "status": "pass",
+          "unit": "mm",
+          "unknown": [],
+          "value": 1.5,
+          "worst": {
+            "a": {
+              "id": "#2",
+              "name": "pump"
+            },
+            "b": {
+              "id": "#5",
+              "name": "cover"
+            },
+            "measure": "clearance_mm",
+            "point_a": [
+              95.19999694824219,
+              30.0,
+              47.0
+            ],
+            "point_b": [
+              95.19999694824219,
+              30.0,
+              48.5
+            ],
+            "surface_distance_mm": 1.5,
+            "value": 1.5
+          }
+        },
+        "id": "rule:pump-clears-the-cover-by-1-mm",
+        "kind": "rule",
+        "meant": "at least 1 mm",
+        "measured": "1.500 mm (min 1.0)",
+        "state": "pass",
+        "title": "pump clears the cover by 1 mm",
+        "view": {
+          "name": "rule:pump-clears-the-cover-by-1-mm",
+          "view": "check"
+        }
+      },
+      {
+        "evidence": {
+          "kind": "overlap",
+          "name": "no part cuts into another",
+          "pairs_checked": 4,
+          "pairs_failing": 0,
+          "rule": {
+            "max": 0.001,
+            "name": "no part cuts into another",
+            "overlap": [
+              "*",
+              "*"
+            ]
+          },
+          "status": "pass",
+          "unit": "mm3",
+          "unknown": [],
+          "value": 0.0,
+          "worst": {
+            "a": {
+              "id": "#0",
+              "name": "base"
+            },
+            "b": {
+              "id": "#1",
+              "name": "bracket"
+            },
+            "translation_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "volume_mm3": 0.0
+          },
+          "worst_pairs": []
+        },
+        "id": "rule:no-part-cuts-into-another",
+        "kind": "rule",
+        "meant": "at most 0.001 mm³ shared",
+        "measured": "base ∩ bracket 0.000 mm³ (max 0.001), 0 of 4 pairs",
+        "state": "pass",
+        "title": "no part cuts into another",
+        "view": {
+          "name": "rule:no-part-cuts-into-another",
+          "view": "check"
+        }
+      },
+      {
+        "evidence": {
+          "kind": "move",
+          "moved": {
+            "id": "#2",
+            "name": "pump"
+          },
+          "name": "pump slides out 20 mm along x",
+          "pairs_checked": 0,
+          "pairs_failing": 0,
+          "rule": {
+            "against": "*",
+            "by": [
+              20.0,
+              0.0,
+              0.0
+            ],
+            "max": 0.0,
+            "move": "pump",
+            "name": "pump slides out 20 mm along x",
+            "steps": 10
+          },
+          "status": "pass",
+          "translation_mm": [
+            20.0,
+            0.0,
+            0.0
+          ],
+          "unit": "mm3",
+          "unknown": [],
+          "value": 0.0,
+          "worst": null,
+          "worst_pairs": []
+        },
+        "id": "rule:pump-slides-out-20-mm-along-x",
+        "kind": "rule",
+        "meant": "at most 0 mm³ cut into, all along the move",
+        "measured": "no pair touches 0.000 mm³ (max 0.0), 0 of 0 pairs",
+        "state": "pass",
+        "title": "pump slides out 20 mm along x",
+        "view": {
+          "name": "rule:pump-slides-out-20-mm-along-x",
+          "view": "check"
+        }
+      },
+      {
+        "id": "fit:pump-on-bracket",
+        "kind": "fit",
+        "meant": "0.05 to 0.3 mm clearance (fixed)",
+        "measured": "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of a; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for 100.00 mm.",
+        "state": "pass",
+        "title": "Pump bolted to the bracket",
+        "verdict": "fits",
+        "view": {
+          "name": "pump-on-bracket",
+          "view": "fit"
+        }
+      },
+      {
+        "id": "fit:cover-over-pump",
+        "kind": "fit",
+        "meant": "0.5 mm clearance or more (clear)",
+        "measured": "Fits. Least clearance 1.500 mm (meant 0.50 and up). Mostly 1.540 to 1.560 mm over 48 of 407 mm² of a; the least 1.500 to 1.520 mm over 23.7 mm². Pull [0.000, 0.000, 1.000], free for 100.00 mm.",
+        "state": "pass",
+        "title": "Cover clears the pump",
+        "verdict": "fits",
+        "view": {
+          "name": "cover-over-pump",
+          "view": "fit"
+        }
+      },
+      {
+        "id": "print:PM-0003",
+        "kind": "print",
+        "meant": "the sliced file is newer than the model",
+        "measured": "sliced after the model last changed",
+        "state": "pass",
+        "title": "The print of Bracket is of its model as it is now",
+        "view": {
+          "name": "print:PM-0003",
+          "view": "check"
+        }
+      },
+      {
+        "evidence": [],
+        "id": "solids:PM-0001",
+        "kind": "solids",
+        "meant": "every solid is named by a bom entry's solids",
+        "measured": "0 of 6 solids not in the bom",
+        "state": "pass",
+        "title": "The bom of Pump mount accounts for every solid of its model",
+        "view": {
+          "name": "solids:PM-0001",
+          "view": "check"
+        }
+      }
+    ],
+    "counts": {
+      "pass": 8
+    }
+  }
+}

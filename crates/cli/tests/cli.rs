@@ -564,3 +564,139 @@ fn render_lists_bodies_through_the_service() {
     assert_eq!(reply["result"]["bodies"].as_array().unwrap().len(), 10);
     assert_eq!(reply["result"]["scene"], "examples/bracket/bracket.mesh");
 }
+
+fn text_of(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn example(name: &str) -> PathBuf {
+    repo().join("examples").join(name).canonicalize().unwrap()
+}
+
+#[test]
+fn open_prints_what_a_project_holds() {
+    let pump = example("pump-mount");
+    let out = bomcad(&pump, &["--no-daemon", "open"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = text_of(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!("Pump mount (pump-mount) · {}", pump.display()));
+    assert_eq!(lines[1], "places: parts, checks, changes, guides");
+    assert_eq!(lines[2], "parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1");
+    assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in "), "{text}");
+    assert_eq!(&lines[4..], ["catalog: parts.json", "problems: none"]);
+
+    let reply = json_of(&bomcad(&repo(), &["--no-daemon", "--json", "open", "examples/bracket"]));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"]["counts"]["parts"], 11);
+    assert_eq!(reply["result"]["places"], json!(["parts", "checks"]));
+    let link = text_of(&bomcad(&repo(), &["--no-daemon", "--link", "open", "examples/bracket"]));
+    assert_eq!(link, format!("https://bomcad.com/open#parts?in={}&project=bracket\n", example("bracket").display()));
+}
+
+#[test]
+fn open_names_every_problem_by_file_and_line() {
+    let d = dir();
+    fs::write(d.0.join("bomcad.toml"), "name = \"Broken\"\n\n[parts]\nfile = \"parts.json\"\n").unwrap();
+    fs::write(d.0.join("parts.json"), "{\n  \"schema\": 1,\n  \"parts\": [\n    {\"id\": \"a\", \"name\": \"A\", \"kind\": \"assembly\", \"bom\": [{\"part\": \"b\", \"quantity\": 1}]}\n  ]\n}\n").unwrap();
+    let text = text_of(&bomcad(&d.0, &["--no-daemon", "open"]));
+    assert!(text.contains("problems: 1\n  parts.json:4 bom: part a lists \"b\" in its bom, and no part has that id\n"), "{text}");
+    let other = d.0.join("other.toml");
+    fs::write(&other, "name = \"Other\"\nsurprise = true\n").unwrap();
+    let text = text_of(&bomcad(&d.0, &["--no-daemon", "--config", "other.toml", "open"]));
+    assert!(text.starts_with("Other ("), "{text}");
+    assert!(text.contains("  other.toml:2 surprise: unknown key \"surprise\""), "{text}");
+}
+
+#[test]
+fn parts_lists_sections_and_links() {
+    let text = text_of(&bomcad(&example("bracket"), &["--no-daemon", "parts"]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "Products");
+    assert!(lines[1].starts_with("  bracket "), "{text}");
+    assert_eq!(lines[2], "stl");
+    assert_eq!(lines.len(), 13, "{text}");
+    assert_eq!(lines[1], "  bracket           file      3d");
+    assert_eq!(lines[3], "  stl/base_plate    file      3d           base_plate");
+    let pump = example("pump-mount");
+    let found = text_of(&bomcad(&pump, &["--no-daemon", "parts", "bracket"]));
+    assert_eq!(found.lines().collect::<Vec<_>>(), ["Made", "  PM-0003  made      3d print fit Bracket"]);
+    let links = text_of(&bomcad(&pump, &["--no-daemon", "--direct", "--link", "parts", "pump"]));
+    let root = pump.display();
+    assert_eq!(
+        links.lines().collect::<Vec<_>>(),
+        [
+            format!("bomcad:3d/PM-0001?in={root}&project=pump-mount"),
+            format!("bomcad:3d/PM-0002?in={root}&project=pump-mount"),
+            format!("bomcad:3d/PM-0006?in={root}&project=pump-mount"),
+            format!("bomcad:3d/PM-0004?in={root}&project=pump-mount"),
+        ]
+    );
+    let reply = json_of(&bomcad(&pump, &["--no-daemon", "--json", "parts"]));
+    assert_eq!(reply["result"]["sections"][0]["items"][0]["name"], "PM-0001");
+}
+
+#[test]
+fn link_writes_and_checks_a_view() {
+    let pump = example("pump-mount");
+    let root = pump.display();
+    let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0003", "highlight=bracket", "cam=1,-1,0.6", "pick=solid: bracket"]);
+    assert_eq!(text_of(&out), format!("https://bomcad.com/open#3d/PM-0003?in={root}&project=pump-mount&cam=1,-1,0.6&highlight=bracket&pick=solid:%20bracket\n"));
+    let out = bomcad(&pump, &["--no-daemon", "--direct", "link", "print", "bracket", "layer=12"]);
+    assert_eq!(text_of(&out), format!("bomcad:print/bracket?in={root}&project=pump-mount&layer=12\n"));
+    let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0099"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(json_of(&out)["error"].as_str().unwrap().starts_with("no part or file named \"PM-0099\" (nearest: PM-0001"));
+    let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0003", "layer=2"]);
+    assert_eq!(json_of(&out)["error"], "layer is an option of print views, not 3d");
+    let d = dir();
+    let out = bomcad(&d.0, &["--no-daemon", "--json", "link", "fit", "a+b", "pose=apart"]);
+    assert_eq!(json_of(&out)["result"]["link"], "https://bomcad.com/open#fit/a+b?pose=apart", "outside a project nothing is added");
+}
+
+#[test]
+fn checks_measure_and_exit_by_what_they_found() {
+    let out = bomcad(&example("pump-mount"), &["--no-daemon", "checks"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = text_of(&out);
+    assert!(text.ends_with("8 passed, 0 failed, 0 unmeasured\n"), "{text}");
+    assert!(text.contains("PASS        fit:pump-on-bracket                 Pump bolted to the bracket · Fits. Least clearance 0.200 mm"), "{text}");
+    let out = bomcad(&example("bracket"), &["--no-daemon", "checks"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text_of(&out).ends_with("2 passed, 2 failed, 1 unmeasured\n"), "{}", text_of(&out));
+    let out = bomcad(&example("pump-mount"), &["--no-daemon", "--json", "checks", "--id", "catalog"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(json_of(&out)["result"]["checks"][0]["state"], "pass");
+    let out = bomcad(&example("pump-mount"), &["--no-daemon", "--link", "checks", "--id", "catalog"]);
+    assert_eq!(text_of(&out), format!("https://bomcad.com/open#check/catalog?in={}&project=pump-mount\n", example("pump-mount").display()));
+}
+
+#[test]
+fn scene_commands_print_their_link() {
+    let pump = example("pump-mount");
+    let root = pump.display();
+    let gap = text_of(&bomcad(&pump, &["--no-daemon", "--link", "gap", "pump", "bracket"]));
+    assert_eq!(gap, format!("https://bomcad.com/open#fit/pump+bracket?in={root}&project=pump-mount\n"));
+    let found = text_of(&bomcad(&pump, &["--no-daemon", "--link", "where", "screw"]));
+    assert_eq!(found, format!("https://bomcad.com/open#3d/cad/pump-mount.mesh?in={root}&project=pump-mount&highlight=screw-1,screw-2\n"));
+    let picture = text_of(&bomcad(&pump, &["--no-daemon", "--link", "render", "x.png", "--view", "top", "--only", "pump,cover"]));
+    assert_eq!(picture, format!("https://bomcad.com/open#3d/cad/pump-mount.mesh?in={root}&project=pump-mount&camera=top&only=pump,cover\n"));
+    assert!(!pump.join("x.png").exists(), "--link draws nothing");
+    let cut = text_of(&bomcad(&pump, &["--no-daemon", "--link", "section", "pump", "--normal", "0", "0", "1", "--offset", "32"]));
+    assert_eq!(cut, format!("https://bomcad.com/open#3d/cad/pump-mount.mesh?in={root}&project=pump-mount&highlight=pump&section=0,0,32:0,0,1\n"));
+    let scene = bracket();
+    let info = text_of(&bomcad(&repo(), &["--no-daemon", "--direct", "--link", "-s", scene.to_str().unwrap(), "info"]));
+    assert_eq!(info, format!("bomcad:3d/bracket.mesh?in={}\n", example("bracket").display()));
+}
+
+#[test]
+fn request_passes_any_op_to_the_engine() {
+    let root = example("pump-mount");
+    let reply = json_of(&bomcad(&repo(), &["--no-daemon", "request", &json!({"op": "project.open", "root": root}).to_string()]));
+    assert_eq!(reply["result"]["id"], "pump-mount");
+    let reply = json_of(&bomcad(&repo(), &["--no-daemon", "request", r#"{"op":"link.parse","link":"bomcad:parts"}"#]));
+    assert_eq!(reply["result"]["view"], json!({"view": "parts"}));
+    let out = bomcad(&repo(), &["--no-daemon", "request", r#"{"op":"parts.list","project":"p9"}"#]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_of(&out)["error"]["code"], "not_found");
+}

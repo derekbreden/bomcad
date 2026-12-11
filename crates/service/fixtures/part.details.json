@@ -1,0 +1,133 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "item": {
+      "kind": "assembly",
+      "marks": {
+        "failing": false,
+        "print": false
+      },
+      "name": "PM-0001",
+      "subtitle": "PM-0001",
+      "title": "Pump mount",
+      "views": [
+        "3d"
+      ]
+    },
+    "sections": [
+      {
+        "rows": [
+          {
+            "label": "Id",
+            "value": "PM-0001"
+          },
+          {
+            "label": "Name",
+            "value": "Pump mount"
+          },
+          {
+            "label": "Description",
+            "value": "Pump mount, assembled and checked"
+          },
+          {
+            "label": "Kind",
+            "value": "assembly"
+          }
+        ],
+        "title": "Identity"
+      },
+      {
+        "rows": [
+          {
+            "label": "File",
+            "value": "cad/pump-mount.mesh"
+          },
+          {
+            "label": "Size",
+            "value": "100 × 60 × 50.5 mm"
+          },
+          {
+            "label": "Solids",
+            "value": "6"
+          },
+          {
+            "label": "Triangles",
+            "value": "620"
+          },
+          {
+            "label": "Digest",
+            "value": "c01283164e1ee019630ae7d730218e36fd9a9a7322555e1235194f7f7ed2fb1c"
+          },
+          {
+            "label": "Group Fasteners",
+            "value": "screw-*"
+          }
+        ],
+        "title": "Model"
+      },
+      {
+        "rows": [
+          {
+            "label": "Contains",
+            "links": [
+              {
+                "title": "1 × Base plate",
+                "view": {
+                  "name": "PM-0002",
+                  "view": "3d"
+                }
+              },
+              {
+                "title": "1 × Bracket",
+                "view": {
+                  "name": "PM-0003",
+                  "view": "3d"
+                }
+              },
+              {
+                "title": "1 × Pump",
+                "view": {
+                  "name": "PM-0004",
+                  "view": "3d"
+                }
+              },
+              {
+                "title": "2 × Screw, M4 × 10, socket head",
+                "view": {
+                  "name": "PM-0005",
+                  "view": "3d"
+                }
+              },
+              {
+                "title": "1 × Cover",
+                "view": {
+                  "name": "PM-0006",
+                  "view": "3d"
+                }
+              }
+            ]
+          }
+        ],
+        "title": "Contains and used in"
+      },
+      {
+        "rows": [
+          {
+            "label": "Guides",
+            "links": [
+              {
+                "title": "Assembly guide",
+                "view": {
+                  "name": "docs/assembly.pdf",
+                  "view": "guide"
+                }
+              }
+            ]
+          }
+        ],
+        "title": "Documents"
+      }
+    ]
+  }
+}

@@ -140,7 +140,7 @@ pub fn pictures(client: &Client, spec: &SceneSpec, result: &Value, dir: &Path) -
             i + 1,
             slug(rule["name"].as_str().unwrap_or("rule"))
         ));
-        let caption = crate::check::detail(rule);
+        let caption = bomcad_service::rules::detail(rule);
         let mut job = json!({"out": out, "title": rule["name"], "look": true, "only": names, "context": "ghost",
             "caption": [caption]});
         if let ([a, b], Some("gap")) = (&names[..], rule["kind"].as_str()) {

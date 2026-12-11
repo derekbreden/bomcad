@@ -1,0 +1,25 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "guides": [
+      {
+        "modified": 1765359000.0,
+        "more": {},
+        "name": "docs/assembly.pdf",
+        "pages": 1,
+        "parts": [
+          "PM-0001",
+          "PM-0003"
+        ],
+        "path": "/path/to/project/docs/assembly.pdf",
+        "summary": "Six steps, from the base plate to the cover.",
+        "title": "Assembling the pump mount",
+        "view": {
+          "name": "docs/assembly.pdf",
+          "view": "guide"
+        }
+      }
+    ]
+  }
+}

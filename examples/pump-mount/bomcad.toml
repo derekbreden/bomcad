@@ -1,0 +1,27 @@
+# The pump mount sample. Every key is optional; these say what discovery alone would not.
+name = "Pump mount"
+id = "pump-mount"
+scene = "assembly"
+
+[scenes]
+assembly = "cad/pump-mount.mesh"
+
+[guides]
+include = ["docs/**/*.pdf"]
+
+[[fit]]
+id = "pump-on-bracket"
+name = "Pump bolted to the bracket"
+a = "PM-0004"
+b = "PM-0003"
+kind = "fixed"
+pull = [1, 0, 0]
+note = "Shimmed to 0.2 mm"
+
+[[fit]]
+id = "cover-over-pump"
+name = "Cover clears the pump"
+a = "PM-0006"
+b = "PM-0004"
+kind = "clear"
+pull = [0, 0, 1]

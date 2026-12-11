@@ -1,0 +1,8 @@
+{
+  "elapsed_ms": 1.0,
+  "error": {
+    "code": "bad_request",
+    "message": "layer is an option of print views, not 3d"
+  },
+  "ok": false
+}

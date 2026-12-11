@@ -1,0 +1,39 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "body": "The 3 mm foot flexed when the pump ran. It is 4 mm now; the screws sit 1 mm higher and the\npump still clears the bracket by 0.2 mm.",
+    "commit": null,
+    "date": "2026-12-10T09:30:00Z",
+    "dir": "/path/to/project/changes/2026-12-10-0930-thicker-foot",
+    "id": "2026-12-10-0930-thicker-foot",
+    "more": {},
+    "pairs": [
+      {
+        "after": "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-after.png",
+        "before": "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-before.png",
+        "number": 1
+      }
+    ],
+    "parts": [
+      "PM-0003"
+    ],
+    "title": "Bracket foot thickened to 4 mm",
+    "view": {
+      "name": "2026-12-10-0930-thicker-foot",
+      "view": "change"
+    },
+    "views": [
+      {
+        "cam": [
+          1,
+          -1.25,
+          0.8
+        ],
+        "look": true,
+        "pair": 1,
+        "size": "800x600"
+      }
+    ]
+  }
+}

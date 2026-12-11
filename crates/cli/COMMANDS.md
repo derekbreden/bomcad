@@ -1,8 +1,12 @@
 # bomcad commands
 
-Every command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
+A scene command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
 or `{"ok":false,"error":"..."}` and exit status 1. Lengths are millimetres and volumes cubic
 millimetres, in the world frame (+Z up). Every scene reply names the file's SHA-256 `digest`.
+The project commands ([`open`](#open), [`parts`](#parts), [`link`](#link), [`checks`](#checks))
+print lines for a person, or with `--json` the engine's reply ([`API.md`](../service/API.md))
+unchanged. Every command that shows a thing prints the link to it instead with `--link`
+([links](#links)); `--direct` writes `bomcad:` links.
 
 The examples run from the repository root on `examples/bracket/bracket.mesh`, through the
 resident daemon. Long arrays are cut to their first two entries (`… N more`); everything else
@@ -24,7 +28,8 @@ up = "z"                          # y or z
 ```
 
 `--units` and `--up` override both. `--root DIR` looks for `bomcad.toml` from `DIR` instead of
-the working directory. Replies print the scene path relative to the directory holding
+the working directory. `bomcad.toml` may say more about the project
+([`PROJECT.md`](../project/PROJECT.md)); a command refuses one with any problem, naming its line. Replies print the scene path relative to the directory holding
 `bomcad.toml`, else relative to the working directory, else as written.
 
 ## Selectors
@@ -577,7 +582,7 @@ bomcad -s examples/bracket/bracket.mesh convert /tmp/bracket.glb
 
 ## request
 
-Sends one request as the socket protocol reads it: `op` plus the question's fields. `scene` may be an alias or a path; without it the default scene is used.
+Sends one request as the socket protocol reads it: `op` plus the question's fields. For a scene question `scene` may be an alias or a path; without it the default scene is used. Any other op of [`API.md`](../service/API.md), and a scene question that names `project` and `name`, goes to the engine as written and prints its reply unchanged; a project stays open in the daemon between calls.
 
 ```sh
 bomcad request '{"op": "gap", "a": "#2", "b": "#4", "scene": "examples/bracket/bracket.mesh"}'
@@ -774,6 +779,107 @@ bomcad check crates/cli/examples/bracket.rules.toml
 ```
 
 Exit status 1.
+
+## open
+
+Opens a project folder (default: the folder of the nearest `bomcad.toml`, else the working
+directory) and prints what it holds: its places, its parts by kind, and every problem with its
+file and line. `--config FILE` reads the manifest from another file. `--json` prints the
+`project.open` reply.
+
+```sh
+bomcad open examples/pump-mount
+```
+
+```text
+Pump mount (pump-mount) · /path/to/bomcad/examples/pump-mount
+places: parts, checks, changes, guides
+parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1
+fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in 9.9 ms
+catalog: parts.json
+problems: none
+```
+
+A problem reads `  FILE:LINE KEY: message`, as `  parts.json:4 bom: part a lists "b" in its bom, and no part has that id`.
+
+## parts
+
+The project's parts in the sections of the app's sidebar: the roots first, then by kind with a
+catalog or by folder without one. `QUERY` keeps the parts whose id, name, description, alias,
+maker number or model file holds it, ignoring case. Each line is the name a link uses, the
+kind, the views it has, and its title.
+
+```sh
+bomcad --root examples/pump-mount parts screw
+```
+
+```text
+Bought
+  PM-0005  bought                 Screw, M4 × 10, socket head
+Tools
+  PM-0007  tool                   Drill jig
+```
+
+`--link` prints one link per part that has a view.
+
+## link
+
+`bomcad link VIEW [NAME] [KEY=VALUE…]` prints the link to a view ([`LINKS.md`](../link/LINKS.md)).
+Options are the link's keys, written without percent-encoding. Inside a project the name is
+looked up first (a name that finds nothing is an error with the nearest names), and the link
+gets `in` and the project's `id`. `--direct` writes the `bomcad:` carrier.
+
+```sh
+bomcad --root examples/pump-mount link 3d PM-0003 highlight=bracket cam=1,-1,0.6
+bomcad --root examples/pump-mount --direct link fit pump-on-bracket pose=apart
+```
+
+```text
+https://bomcad.com/open#3d/PM-0003?in=/path/to/bomcad/examples/pump-mount&project=pump-mount&cam=1,-1,0.6&highlight=bracket
+bomcad:fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&project=pump-mount&pose=apart
+```
+
+## checks
+
+Measures the project's checks: each rule of the rules file, each `[[fit]]`, the catalog holding
+together, each print against its model, and the solids an assembly's bom accounts for. `--id`
+measures one. Exit 0: all pass. 1: a check failed. 2: the project could not be opened. 3: a check
+could not be measured.
+
+```sh
+bomcad --root examples/bracket checks
+```
+
+```text
+PASS        rule:motor-clears-the-cover-by-1-5-mm                motor clears the cover by 1.5 mm · 2.000 mm (min 1.5)
+PASS        rule:carriage-rides-1-mm-above-the-plate             carriage rides 1 mm above the plate · 1.000 mm (min 1.0)
+FAIL        rule:no-part-cuts-into-another                       no part cuts into another · base_plate ∩ limit_switch 40.000 mm³ (max 0.001), 1 of 13 pairs
+FAIL        rule:carriage-can-travel-12-5-mm-toward-the-bracket  carriage can travel 12.5 mm toward the bracket · carriage ∩ bracket 195.000 mm³ (max 0.0), 1 of 2 pairs
+UNMEASURED  rule:the-encoder-clears-the-motor                    the encoder clears the motor · no solid matches "encoder"; use bomcad where to list names
+2 passed, 2 failed, 1 unmeasured
+```
+
+Exit status 1.
+
+## links
+
+With `--link`, a command prints the link to what it showed instead of its answer: `gap` and
+`overlap` the fit of the two solids, `where`, `around`, `move` and `ray` the scene with the
+solids they named highlighted, `section` the scene cut by the plane, `info` the scene, `render`
+(without drawing) the scene from the picture's camera with its `only`, `hide`, `xray`, `ghost`,
+`highlight`, `select`, `section` and `clip`, `check` every check, and `open`, `parts` and
+`checks` their places. The scene is named from the folder of the nearest `bomcad.toml`, else
+from its own folder.
+
+```sh
+bomcad --root examples/pump-mount --link gap pump bracket
+bomcad --root examples/pump-mount --link render out.png --view top --only pump,cover
+```
+
+```text
+https://bomcad.com/open#fit/pump+bracket?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
+https://bomcad.com/open#3d/cad/pump-mount.mesh?in=/path/to/bomcad/examples/pump-mount&project=pump-mount&camera=top&only=pump,cover
+```
 
 ## pick
 

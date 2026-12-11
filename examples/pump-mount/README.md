@@ -1,0 +1,41 @@
+# pump-mount: a sample project with a catalog
+
+A pump bolted to an L-bracket on a base plate, under a cover. It holds one of each thing a
+project folder can hold ([`PROJECT.md`](../../crates/project/PROJECT.md)), and it is the app's
+built-in sample (**Open the Sample**).
+
+| File | What |
+| --- | --- |
+| [`bomcad.toml`](bomcad.toml) | Name, id, the default scene, where guides are, and two fits. |
+| [`parts.json`](parts.json) | The catalog: one assembly, three made parts, two bought parts, one tool; a bom with quantities and `solids`. |
+| [`cad/pump-mount.mesh`](cad/pump-mount.mesh) | The assembly: `base`, `bracket`, `pump`, `screw-1`, `screw-2`, `cover`. |
+| [`cad/bracket.stl`](cad/bracket.stl) | The bracket alone. |
+| [`prints/bracket.gcode`](prints/bracket.gcode) | The bracket sliced on its side, 0.3 mm layers, PETG. |
+| [`bomcad.rules.toml`](bomcad.rules.toml) | Three rules: a clearance, no interference, and a trial move. |
+| [`changes/`](changes) | One recorded change with before and after pictures. |
+| [`docs/assembly.pdf`](docs/assembly.pdf) | A one-page assembly guide, with its facts in `assembly.pdf.json`. |
+
+World frame: millimetres, +Z up; the base plate's lower corner is the origin.
+
+## Designed numbers
+
+| | parts | designed |
+| --- | --- | --- |
+| clearance, fit `pump-on-bracket` (fixed, 0.05 to 0.30) | `pump` ↔ `bracket` | **0.20 mm**: pump end x 50.2, upright face x 50 |
+| clearance, fit `cover-over-pump` (clear, 0.5 and up) | `cover` ↔ `pump` | **1.50 mm**: pump top z 47, cover underside z 48.5 |
+| free travel along +X | `pump` | nothing in its way for 20 mm |
+| volumes | `base`, `bracket` | 30 000 mm³ and 12 720 mm³ |
+
+Faces that touch by design: the bracket foot on the plate, the screw heads on the foot, the cover
+on the top of the upright (z 48.5).
+
+## Rebuilding
+
+```sh
+python3 pump_mount.py
+bomcad -s cad/pump-mount.obj convert cad/pump-mount.mesh && rm cad/pump-mount.obj
+```
+
+The change's pictures are drawn from the assembly before and after it, with
+`bomcad render OUT.png --look --cam 1,-1.25,0.8 --size 800x600`; `python3 pump_mount.py --before
+before.obj` writes the assembly as it was before.

@@ -1,13 +1,28 @@
 //! One request/response API over the engine, shared by the CLI, MCP and the app.
 //!
-//! [`API.md`](../API.md) lists the requests.
+//! [`API.md`](../API.md) lists the requests. [`Service::call`] answers every one of them;
+//! [`Service::resolve_stage`] tells a stage what to draw for a view.
 
-use anyhow::{Result, bail};
+mod checks;
+mod measures;
+mod parts;
+mod projects;
+pub mod rules;
+mod sample;
+pub mod scenes;
+pub mod store;
+mod thumbs;
+mod views;
+
+use anyhow::Result;
+use bomcad_project::Project;
 use bomcad_scene::{Units, Up};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Instant,
 };
 
 /// A model file and how to read it.
@@ -50,11 +65,128 @@ pub struct StageSpec {
     pub view: Value,
 }
 
+/// Why a request was not answered: one of API.md's codes, what happened, and what to do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub code: &'static str,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+impl Failure {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Failure {
+        Failure { code, message: message.into(), hint: None }
+    }
+
+    pub fn hint(mut self, hint: impl Into<String>) -> Failure {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    fn json(&self) -> Value {
+        let mut error = json!({ "code": self.code, "message": self.message });
+        if let Some(hint) = &self.hint {
+            error["hint"] = json!(hint);
+        }
+        error
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.hint {
+            Some(hint) => write!(f, "{} ({hint})", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+pub(crate) type Reply = std::result::Result<Value, Failure>;
+
+pub(crate) fn bad(message: impl Into<String>) -> Failure {
+    Failure::new("bad_request", message)
+}
+
+pub(crate) fn not_found(message: impl Into<String>) -> Failure {
+    Failure::new("not_found", message)
+}
+
+/// One request's fields, read strictly.
+pub(crate) struct Request<'a> {
+    pub op: &'a str,
+    pub fields: &'a Map<String, Value>,
+}
+
+impl Request<'_> {
+    /// Refuses any key besides `op` and `keys`.
+    pub fn allow(&self, keys: &[&str]) -> std::result::Result<(), Failure> {
+        for key in self.fields.keys() {
+            if key != "op" && !keys.contains(&key.as_str()) {
+                let takes = if keys.is_empty() { "takes nothing else".to_owned() } else { format!("takes {}", keys.join(", ")) };
+                return Err(bad(format!("{} has no key {key:?}; it {takes}", self.op)));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn text(&self, key: &str) -> std::result::Result<&str, Failure> {
+        self.text_or(key)?.ok_or_else(|| bad(format!("{} needs {key}", self.op)))
+    }
+
+    pub fn text_or(&self, key: &str) -> std::result::Result<Option<&str>, Failure> {
+        match self.fields.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
+            Some(_) => Err(bad(format!("{key} must be text"))),
+        }
+    }
+
+    pub fn whole(&self, key: &str) -> std::result::Result<Option<u64>, Failure> {
+        match self.fields.get(key) {
+            None => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| bad(format!("{key} must be a whole number"))),
+        }
+    }
+
+    pub fn texts(&self, key: &str) -> std::result::Result<Option<Vec<String>>, Failure> {
+        match self.fields.get(key) {
+            None => Ok(None),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|i| i.as_str().map(str::to_owned).ok_or_else(|| bad(format!("{key} must be a list of text"))))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(bad(format!("{key} must be a list of text"))),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.fields.get(key)
+    }
+}
+
 type Listener = Box<dyn Fn(&str) + Send + Sync>;
+
+/// An open project and what the engine remembers about it.
+pub(crate) struct Open {
+    pub handle: String,
+    pub project: Arc<Project>,
+    pub options: bomcad_project::Options,
+    /// The last result of each check, by id.
+    pub checks: BTreeMap<String, Value>,
+    /// Model files that changed on disk since the engine last saw them.
+    pub on_disk: Vec<Value>,
+}
 
 struct Inner {
     cache_dir: PathBuf,
     listeners: Mutex<Vec<Listener>>,
+    projects: Mutex<Vec<Open>>,
+    next: AtomicU64,
+    scenes: Arc<Mutex<scenes::Scenes>>,
+    thumbs: thumbs::Thumbs,
 }
 
 /// The engine behind every request. Cheap to clone; every clone is the same engine.
@@ -63,11 +195,29 @@ pub struct Service {
     inner: Arc<Inner>,
 }
 
+/// Memory the scene store may hold in decoded scenes, in MiB, unless told otherwise.
+pub const CACHE_MB: u64 = 768;
+
 impl Service {
     /// `cache_dir` holds thumbnails, converted models and model history.
     pub fn new(cache_dir: &Path) -> Result<Service> {
+        Service::with_budget(cache_dir, CACHE_MB)
+    }
+
+    /// A service whose scene store holds at most `cache_mb` MiB of decoded scenes.
+    pub fn with_budget(cache_dir: &Path, cache_mb: u64) -> Result<Service> {
         std::fs::create_dir_all(cache_dir)?;
-        Ok(Service { inner: Arc::new(Inner { cache_dir: cache_dir.to_owned(), listeners: Mutex::new(Vec::new()) }) })
+        let cache_dir = cache_dir.canonicalize()?;
+        Ok(Service {
+            inner: Arc::new(Inner {
+                thumbs: thumbs::Thumbs::new(&cache_dir),
+                cache_dir,
+                listeners: Mutex::new(Vec::new()),
+                projects: Mutex::new(Vec::new()),
+                next: AtomicU64::new(1),
+                scenes: Arc::new(Mutex::new(scenes::Scenes::new(cache_mb)?)),
+            }),
+        })
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -76,32 +226,157 @@ impl Service {
 
     /// Answers one request. The reply is always a JSON object with `ok`.
     pub fn call(&self, request_json: &str) -> String {
-        let op = serde_json::from_str::<Value>(request_json)
-            .ok()
-            .and_then(|request| request.get("op").and_then(Value::as_str).map(str::to_owned));
-        let error = match op {
-            None => json!({ "code": "bad_request", "message": "a request is a JSON object with an \"op\"" }),
-            Some(op) => json!({ "code": "unsupported", "message": format!("no op named {op:?}") }),
+        let started = Instant::now();
+        let answer = match serde_json::from_str::<Value>(request_json) {
+            Err(e) => Err(bad(format!("a request is one JSON object: {e}"))),
+            Ok(request) => self.answer(&request),
         };
-        json!({ "ok": false, "error": error }).to_string()
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match answer {
+            Ok(result) => json!({ "ok": true, "elapsed_ms": elapsed_ms, "result": result }),
+            Err(failure) => json!({ "ok": false, "elapsed_ms": elapsed_ms, "error": failure.json() }),
+        }
+        .to_string()
+    }
+
+    /// Answers one request already read as JSON: its result, or why not.
+    pub fn answer(&self, request: &Value) -> std::result::Result<Value, Failure> {
+        let Some(fields) = request.as_object() else {
+            return Err(bad("a request is a JSON object with an \"op\""));
+        };
+        let op = match fields.get("op") {
+            Some(Value::String(op)) => op.as_str(),
+            Some(_) => return Err(bad("op must be text")),
+            None => return Err(bad("a request is a JSON object with an \"op\"")),
+        };
+        let request = Request { op, fields };
+        match op {
+            "project.open" => projects::open(self, &request),
+            "project.close" => projects::close(self, &request),
+            "project.refresh" => projects::refresh(self, &request),
+            "project.sample" => projects::sample(self, &request),
+            "parts.list" => parts::list(self, &request),
+            "part.details" => parts::details(self, &request),
+            "thumb" => parts::thumb(self, &request),
+            "link.parse" => views::parse(&request),
+            "link.format" => views::format(&request),
+            "view.resolve" => views::resolve(self, &request),
+            "checks.list" => checks::list(self, &request, false),
+            "check.run" => checks::list(self, &request, true),
+            "changes.list" => projects::changes(self, &request),
+            "change.get" => projects::change(self, &request),
+            "guides.list" => projects::guides(self, &request),
+            "ping" => {
+                request.allow(&[])?;
+                Ok(json!({ "protocol": 1, "version": env!("CARGO_PKG_VERSION") }))
+            }
+            "print.summary" => measures::print_summary(self, &request),
+            "print.targets" => Err(Failure::new("unsupported", "print.targets is not answered by the engine: the app finds what prints on the Mac")),
+            "fit.measure" => measures::op(self, &request),
+            "cost.summary" | "build.plan" => Err(Failure::new("unsupported", format!("{op} is not answered by this build"))),
+            op if scenes::OPS.contains(&op) => self.scene_op(&request),
+            _ => Err(Failure::new("unsupported", format!("no op named {op:?}")).hint("API.md lists every op")),
+        }
+    }
+
+    /// Answers a scene question with the command line's old reply: the result, or an error
+    /// as one line of text. `scene` is an absolute path.
+    pub fn scene_question(&self, request: &Value) -> Result<Value> {
+        self.inner.scenes.lock().map_err(|_| anyhow::anyhow!("the scene store stopped after a failure"))?.answer(request)
+    }
+
+    /// What the scene store and the renderer hold.
+    pub fn scene_status(&self) -> Value {
+        match self.inner.scenes.lock() {
+            Ok(scenes) => json!({ "cache": scenes.store.status(), "render": scenes.render_status() }),
+            Err(_) => json!({ "error": "the scene store stopped after a failure" }),
+        }
+    }
+
+    fn scene_op(&self, request: &Request) -> Reply {
+        let mut fields = request.fields.clone();
+        let project = fields.remove("project");
+        let name = fields.remove("name");
+        let mut allowed: Vec<&str> = vec!["scene", "units", "up"];
+        match request.op {
+            "info" => (),
+            "check" => allowed.push("rules"),
+            "render" | "list" => allowed.push("job"),
+            _ => allowed.clear(),
+        }
+        if !allowed.is_empty() {
+            Request { op: request.op, fields: &fields }.allow(&allowed)?;
+        }
+        match (project, name) {
+            (Some(Value::String(handle)), Some(Value::String(name))) => {
+                if fields.contains_key("scene") {
+                    return Err(bad(format!("{} takes scene, or project and name, not both", request.op)));
+                }
+                let open = self.project(&handle)?;
+                let model = views::model_of(&open, &name)?;
+                fields.insert("scene".into(), json!(open.path(&model.read)));
+                if let (Some(units), false) = (model.units, fields.contains_key("units")) {
+                    fields.insert("units".into(), json!(units.name()));
+                }
+                if let (Some(up), false) = (model.up, fields.contains_key("up")) {
+                    fields.insert("up".into(), json!(bomcad_project::config::up_name(up)));
+                }
+            }
+            (None, None) => {
+                if !fields.get("scene").and_then(Value::as_str).is_some_and(|s| Path::new(s).is_absolute()) {
+                    return Err(bad(format!("{} needs scene (an absolute path), or project and name", request.op)));
+                }
+            }
+            _ => return Err(bad(format!("{} names a project's scene with project and name, both text", request.op))),
+        }
+        self.scene_question(&Value::Object(fields)).map_err(|e| {
+            let message = format!("{e:#}");
+            let code = if message.contains("scene not found") || message.contains("cannot read") || message.contains("changed while it was read") {
+                "unreadable"
+            } else if message.contains(" matches ") && message.contains(" solids") {
+                "ambiguous"
+            } else if message.contains("no solid") || message.contains("matched no") || message.contains("matches no") {
+                "not_found"
+            } else {
+                "bad_request"
+            };
+            Failure::new(code, message)
+        })
     }
 
     /// `listener` hears every event the engine raises, as one JSON object each, on an engine thread.
     pub fn subscribe(&self, listener: impl Fn(&str) + Send + Sync + 'static) {
-        self.inner.listeners.lock().unwrap().push(Box::new(listener));
+        self.inner.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(listener));
     }
 
     /// Raises an event to every listener.
     pub fn emit(&self, event: &Value) {
         let text = event.to_string();
-        for listener in self.inner.listeners.lock().unwrap().iter() {
+        for listener in self.inner.listeners.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             listener(&text);
         }
     }
 
     /// What a stage draws for `view` (a View as `API.md` describes) of an open project.
-    pub fn resolve_stage(&self, project: &str, _view: &Value) -> Result<StageSpec> {
-        bail!("no open project {project:?}")
+    pub fn resolve_stage(&self, project: &str, view: &Value) -> Result<StageSpec> {
+        let open = self.project(project)?;
+        Ok(views::stage(&open, view)?)
+    }
+
+    /// The open project behind a handle.
+    pub(crate) fn project(&self, handle: &str) -> std::result::Result<Arc<Project>, Failure> {
+        let projects = self.inner.projects.lock().unwrap_or_else(|e| e.into_inner());
+        projects
+            .iter()
+            .find(|o| o.handle == handle)
+            .map(|o| o.project.clone())
+            .ok_or_else(|| not_found(format!("no open project {handle:?}")).hint("open it with project.open"))
+    }
+
+    pub(crate) fn with_open<T>(&self, handle: &str, f: impl FnOnce(&mut Open) -> T) -> std::result::Result<T, Failure> {
+        let mut projects = self.inner.projects.lock().unwrap_or_else(|e| e.into_inner());
+        let open = projects.iter_mut().find(|o| o.handle == handle).ok_or_else(|| not_found(format!("no open project {handle:?}")).hint("open it with project.open"))?;
+        Ok(f(open))
     }
 }
 
@@ -117,5 +392,8 @@ mod tests {
         assert_eq!(reply["error"]["code"], "bad_request");
         let reply: Value = serde_json::from_str(&service.call(r#"{"op":"nope"}"#)).unwrap();
         assert_eq!(reply["error"]["code"], "unsupported");
+        let reply: Value = serde_json::from_str(&service.call(r#"{"op":"ping","extra":1}"#)).unwrap();
+        assert_eq!(reply["error"]["code"], "bad_request");
+        assert_eq!(reply["error"]["message"], "ping has no key \"extra\"; it takes nothing else");
     }
 }

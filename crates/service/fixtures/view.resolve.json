@@ -1,0 +1,46 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "stage": {
+      "fit": {
+        "a": [
+          "pump"
+        ],
+        "b": [
+          "bracket"
+        ],
+        "meant": [
+          0.05,
+          0.3
+        ],
+        "pull": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "print": null,
+      "scene": {
+        "file": "/path/to/project/cad/pump-mount.mesh",
+        "units": null,
+        "up": null
+      },
+      "solids": [
+        "pump",
+        "bracket"
+      ]
+    },
+    "subtitle": "fit · Pump mount",
+    "title": "Pump bolted to the bracket",
+    "view": {
+      "edges": true,
+      "in": "/path/to/project",
+      "map": true,
+      "name": "pump-on-bracket",
+      "pose": "seated",
+      "project": "pump-mount",
+      "view": "fit"
+    }
+  }
+}

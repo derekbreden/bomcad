@@ -1,0 +1,115 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "checks": [
+      {
+        "evidence": [],
+        "id": "catalog",
+        "kind": "catalog",
+        "meant": "every bom part exists, no part contains itself, every file named exists",
+        "measured": "no problems",
+        "state": "pass",
+        "title": "The catalog holds together",
+        "view": {
+          "name": "catalog",
+          "view": "check"
+        }
+      },
+      {
+        "id": "rule:pump-clears-the-cover-by-1-mm",
+        "kind": "rule",
+        "meant": "at least 1 mm",
+        "measured": null,
+        "reason": "not measured yet: run check.run",
+        "state": "unmeasured",
+        "title": "pump clears the cover by 1 mm",
+        "view": {
+          "name": "rule:pump-clears-the-cover-by-1-mm",
+          "view": "check"
+        }
+      },
+      {
+        "id": "rule:no-part-cuts-into-another",
+        "kind": "rule",
+        "meant": "at most 0.001 mm³ shared",
+        "measured": null,
+        "reason": "not measured yet: run check.run",
+        "state": "unmeasured",
+        "title": "no part cuts into another",
+        "view": {
+          "name": "rule:no-part-cuts-into-another",
+          "view": "check"
+        }
+      },
+      {
+        "id": "rule:pump-slides-out-20-mm-along-x",
+        "kind": "rule",
+        "meant": "at most 0 mm³ cut into, all along the move",
+        "measured": null,
+        "reason": "not measured yet: run check.run",
+        "state": "unmeasured",
+        "title": "pump slides out 20 mm along x",
+        "view": {
+          "name": "rule:pump-slides-out-20-mm-along-x",
+          "view": "check"
+        }
+      },
+      {
+        "id": "fit:pump-on-bracket",
+        "kind": "fit",
+        "meant": "0.05 to 0.3 mm clearance (fixed)",
+        "measured": null,
+        "reason": "not measured yet: run check.run",
+        "state": "unmeasured",
+        "title": "Pump bolted to the bracket",
+        "view": {
+          "name": "pump-on-bracket",
+          "view": "fit"
+        }
+      },
+      {
+        "id": "fit:cover-over-pump",
+        "kind": "fit",
+        "meant": "0.5 mm clearance or more (clear)",
+        "measured": null,
+        "reason": "not measured yet: run check.run",
+        "state": "unmeasured",
+        "title": "Cover clears the pump",
+        "view": {
+          "name": "cover-over-pump",
+          "view": "fit"
+        }
+      },
+      {
+        "id": "print:PM-0003",
+        "kind": "print",
+        "meant": "the sliced file is newer than the model",
+        "measured": "sliced after the model last changed",
+        "state": "pass",
+        "title": "The print of Bracket is of its model as it is now",
+        "view": {
+          "name": "print:PM-0003",
+          "view": "check"
+        }
+      },
+      {
+        "id": "solids:PM-0001",
+        "kind": "solids",
+        "meant": "every solid is named by a bom entry's solids",
+        "measured": null,
+        "reason": "not measured yet: run check.run",
+        "state": "unmeasured",
+        "title": "The bom of Pump mount accounts for every solid of its model",
+        "view": {
+          "name": "solids:PM-0001",
+          "view": "check"
+        }
+      }
+    ],
+    "counts": {
+      "pass": 2,
+      "unmeasured": 6
+    }
+  }
+}

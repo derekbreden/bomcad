@@ -185,16 +185,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bomcad-io",
+ "bomcad-link",
  "bomcad-pick",
+ "bomcad-project",
  "bomcad-query",
  "bomcad-render",
  "bomcad-scene",
+ "bomcad-service",
  "clap",
  "libc",
  "serde",
  "serde_json",
  "sha2",
- "toml",
 ]
 
 [[package]]
@@ -343,8 +345,10 @@ name = "bomcad-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-fit",
  "bomcad-io",
  "bomcad-link",
+ "bomcad-print",
  "bomcad-project",
  "bomcad-query",
  "bomcad-render",

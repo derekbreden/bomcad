@@ -1,12 +1,12 @@
 //! bomcad: geometry instruments for agents over any CAD export.
 //!
-//! Every command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
-//! or `{"ok":false,"error":"..."}` with exit status 1.
-mod check;
+//! A scene command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
+//! or `{"ok":false,"error":"..."}` with exit status 1. A project command (`open`, `parts`,
+//! `link`, `checks`) prints lines for a person, or with `--json` the engine's reply unchanged.
 mod daemon;
 mod mcp;
+mod places;
 mod project;
-mod service;
 
 use anyhow::{Context, Result, bail};
 use bomcad_query::Query;
@@ -49,6 +49,18 @@ struct Args {
     /// Minutes without a request before a daemon this call starts exits; 0 keeps it running.
     #[arg(long, global = true, default_value_t = 15.0)]
     idle_minutes: f64,
+    /// Print the engine's reply as JSON (open, parts, link, checks).
+    #[arg(long, global = true)]
+    json: bool,
+    /// Print the link to what the command shows instead of the answer.
+    #[arg(long, global = true)]
+    link: bool,
+    /// Write links in the direct carrier, `bomcad:`, instead of `https://bomcad.com/open#`.
+    #[arg(long, global = true)]
+    direct: bool,
+    /// Read the project's manifest from this file instead of its bomcad.toml.
+    #[arg(long, global = true, value_name = "BOMCAD.TOML")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -116,7 +128,10 @@ enum Action {
     /// Write the scene as .glb or as a .mesh scene file.
     Convert { out: PathBuf },
     /// Send one JSON request, as the socket protocol reads it.
-    Request { json: String },
+    Request {
+        #[arg(value_name = "JSON")]
+        text: String,
+    },
     /// Check the rules in a rules file (default bomcad.rules.toml beside bomcad.toml).
     /// Exit 0: all pass. 1: a rule failed. 2: the rules or scene could not be read. 3: a rule could not be measured.
     Check {
@@ -142,6 +157,28 @@ enum Action {
     Daemon,
     /// This build's socket and executable; starts nothing.
     Endpoint,
+    /// Open a project folder (default: the nearest bomcad.toml's, else here) and print what it
+    /// holds: places, counts and every problem with its file and line.
+    Open { folder: Option<PathBuf> },
+    /// The project's parts in the sidebar's sections; QUERY keeps those whose id, name,
+    /// description, alias, maker number or model file holds it.
+    Parts { query: Option<String> },
+    /// The link to a view: `bomcad link 3d PM-0003 highlight=bracket cam=1,-1,0.6`. Options are
+    /// LINKS.md's keys, written KEY=VALUE without encoding. Inside a project the name is checked
+    /// and the link says which folder it is in.
+    Link {
+        /// 3d, print, fit, check, change, guide, cost, build or parts.
+        view: String,
+        /// NAME, then KEY=VALUE options.
+        rest: Vec<String>,
+    },
+    /// Measure the project's checks: rules, fits, the catalog, prints, and the solids a bom names.
+    /// Exit 0: all pass. 1: a check failed. 2: the project could not be opened. 3: a check could not be measured.
+    Checks {
+        /// Only this check.
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 fn triple(v: Vec<f64>) -> Result<[f64; 3]> {
@@ -154,6 +191,10 @@ pub struct Invocation {
     pub scene: Option<String>,
     pub units: Option<String>,
     pub up: Option<String>,
+    pub json: bool,
+    pub link: bool,
+    pub direct: bool,
+    pub config: Option<PathBuf>,
 }
 
 impl Invocation {
@@ -242,7 +283,7 @@ fn check(
             .map_or_else(|| context.start.clone(), |p| p.dir().to_path_buf())
             .join(project::RULES_FILE)
     });
-    let file = match check::read(&path) {
+    let file = match read_rules(&path) {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
@@ -293,8 +334,19 @@ fn check(
             render::pictures(client, &spec, &response["result"], &context.start.join(dir));
     }
     response["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
-    let code = check::exit_code(&response["result"]);
+    let code = bomcad_service::rules::exit_code(&response["result"]);
     (response, code)
+}
+
+/// A rules file, refused whole when any rule in it has a problem.
+fn read_rules(path: &Path) -> Result<bomcad_project::rules::RulesFile> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let (file, problems) = bomcad_project::rules::read(&text, &path.display().to_string());
+    if let Some(p) = problems.first() {
+        let line = p.line.map(|l| format!(" line {l}")).unwrap_or_default();
+        bail!("{}{line}: {}", p.file, p.message);
+    }
+    file.with_context(|| format!("{} is not a rules file", path.display()))
 }
 
 mod render;
@@ -334,6 +386,10 @@ fn run() -> Result<i32> {
         scene: args.scene,
         units: args.units,
         up: args.up,
+        json: args.json,
+        link: args.link,
+        direct: args.direct,
+        config: args.config,
     };
     let query = match args.command {
         Action::Daemon => {
@@ -363,11 +419,43 @@ fn run() -> Result<i32> {
             print(&response);
             return Ok(if response["ok"] == true { 0 } else { 1 });
         }
+        Action::Open { folder } => return printed(places::open_command(&client, &context, folder.as_deref()), started),
+        Action::Parts { query } => return printed(places::parts_command(&client, &context, query.as_deref()), started),
+        Action::Link { view, rest } => return printed(places::link_command(&client, &context, &view, &rest), started),
+        Action::Checks { id } => {
+            return match places::checks_command(&client, &context, id.as_deref()) {
+                Ok(out) => {
+                    print!("{}", out.text);
+                    Ok(out.code)
+                }
+                Err(e) => {
+                    print(&failure(&e, started));
+                    Ok(2)
+                }
+            };
+        }
         Action::Convert { out } => {
             let response =
                 convert(&context, &out, started).unwrap_or_else(|e| failure(&e, started));
             print(&response);
             return Ok(if response["ok"] == true { 0 } else { 1 });
+        }
+        Action::Render(args) if context.link => {
+            let linked = (|| {
+                let spec = context.spec()?;
+                let job = args.jobs()?.into_iter().next().unwrap_or_default();
+                places::render_link(&context, &spec, &job)
+            })();
+            return match linked {
+                Ok(link) => {
+                    println!("{link}");
+                    Ok(0)
+                }
+                Err(e) => {
+                    print(&failure(&e, started));
+                    Ok(1)
+                }
+            };
         }
         Action::Render(args) => {
             let response = render::command(&client, &context, &args, started)
@@ -418,10 +506,19 @@ fn run() -> Result<i32> {
             text,
         } => {
             let (response, code) = check(&client, &context, rules, pictures, started);
-            if text && response["ok"] == true {
+            if context.link && response["ok"] == true {
+                let spec = context.spec();
+                match spec.and_then(|spec| places::scene_link(&context, &spec, "check", &json!({}), &response["result"])) {
+                    Ok(link) => println!("{link}"),
+                    Err(e) => {
+                        print(&failure(&e, started));
+                        return Ok(1);
+                    }
+                }
+            } else if text && response["ok"] == true {
                 print!(
                     "{}",
-                    check::text(
+                    bomcad_service::rules::text(
                         &response["result"],
                         response["result"]["scene"].as_str().unwrap_or("")
                     )
@@ -436,11 +533,11 @@ fn run() -> Result<i32> {
             }
             return Ok(code);
         }
-        Action::Request { json: text } => {
+        Action::Request { text } => {
             let mut request: Value =
                 serde_json::from_str(&text).context("the request is not JSON")?;
             let op = request["op"].as_str().unwrap_or("").to_owned();
-            if matches!(op.as_str(), "ping" | "status" | "shutdown") {
+            if matches!(op.as_str(), "ping" | "status" | "shutdown") || !bomcad_service::scenes::OPS.contains(&op.as_str()) || request.get("project").is_some() {
                 let response = client.call(&request)?;
                 print(&response);
                 return Ok(if response["ok"] == true { 0 } else { 1 });
@@ -508,9 +605,28 @@ fn run() -> Result<i32> {
         })?,
     };
     let spec = context.spec()?;
-    let response = ask(&client, &spec, &with_scene(&spec, query))?;
+    let response = ask(&client, &spec, &with_scene(&spec, query.clone()))?;
+    if context.link && response["ok"] == true {
+        let op = query["op"].as_str().unwrap_or("");
+        println!("{}", places::scene_link(&context, &spec, op, &query, &response["result"])?);
+        return Ok(0);
+    }
     print(&response);
     Ok(if response["ok"] == true { 0 } else { 1 })
+}
+
+/// Prints what a project command printed, or its error, and returns its exit status.
+fn printed(result: Result<places::Printed>, started: Instant) -> Result<i32> {
+    match result {
+        Ok(out) => {
+            print!("{}", out.text);
+            Ok(out.code)
+        }
+        Err(e) => {
+            print(&failure(&e, started));
+            Ok(1)
+        }
+    }
 }
 
 fn main() {

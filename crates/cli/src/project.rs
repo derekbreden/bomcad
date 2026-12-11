@@ -1,45 +1,20 @@
 //! Which scene a command measures: `--scene`, else `BOMCAD_SCENE`, else the `scene` named in
 //! the nearest `bomcad.toml` above the working directory.
 use anyhow::{Context, Result, bail};
+use bomcad_project::config::{self, SceneEntry};
 use bomcad_scene::{Units, Up};
-use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
-pub const PROJECT_FILE: &str = "bomcad.toml";
-pub const RULES_FILE: &str = "bomcad.rules.toml";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProjectFile {
-    scene: Option<String>,
-    #[serde(default)]
-    scenes: BTreeMap<String, Entry>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Entry {
-    Path(String),
-    Full(Full),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Full {
-    path: String,
-    units: Option<String>,
-    up: Option<String>,
-}
+pub const PROJECT_FILE: &str = config::FILE;
+pub const RULES_FILE: &str = bomcad_project::rules::FILE;
 
 /// The project file found above a directory.
 pub struct Project {
     pub file: PathBuf,
-    default: Option<String>,
-    scenes: BTreeMap<String, Entry>,
+    pub config: config::Config,
 }
 
 /// One scene to load: an absolute path and how to read it.
@@ -73,26 +48,17 @@ pub fn parse_units(text: &str) -> Result<Units> {
 }
 
 pub fn parse_up(text: &str) -> Result<Up> {
-    match text
-        .trim()
-        .trim_start_matches('+')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "y" => Ok(Up::Y),
-        "z" => Ok(Up::Z),
-        _ => bail!("unknown up axis {text:?}; use y or z"),
-    }
+    config::parse_up(text).with_context(|| format!("unknown up axis {text:?}; use y or z"))
 }
 
-pub fn up_name(up: Up) -> &'static str {
-    match up {
-        Up::Y => "y",
-        Up::Z => "z",
-    }
-}
+pub use config::up_name;
 
 impl Project {
+    /// The path of the nearest `bomcad.toml` in `start` or a directory above it, unread.
+    pub fn find_file(start: &Path) -> Option<PathBuf> {
+        start.ancestors().map(|dir| dir.join(PROJECT_FILE)).find(|file| file.is_file())
+    }
+
     /// The nearest `bomcad.toml` in `start` or a directory above it.
     pub fn find(start: &Path) -> Result<Option<Project>> {
         for dir in start.ancestors() {
@@ -100,13 +66,15 @@ impl Project {
             if file.is_file() {
                 let text = fs::read_to_string(&file)
                     .with_context(|| format!("reading {}", file.display()))?;
-                let parsed: ProjectFile = toml::from_str(&text)
-                    .with_context(|| format!("{} is not a valid project file", file.display()))?;
-                return Ok(Some(Project {
-                    file,
-                    default: parsed.scene,
-                    scenes: parsed.scenes,
-                }));
+                let (config, problems) = config::read(&text);
+                if !problems.is_empty() {
+                    let lines: Vec<String> = problems
+                        .iter()
+                        .map(|p| format!("line {}: {}", p.line.map_or("?".into(), |l| l.to_string()), p.message))
+                        .collect();
+                    bail!("{} is not a valid project file: {}", file.display(), lines.join("; "));
+                }
+                return Ok(Some(Project { file, config }));
             }
         }
         Ok(None)
@@ -118,31 +86,19 @@ impl Project {
 
     /// The scene an alias names, with paths taken relative to the project file.
     fn alias(&self, name: &str) -> Result<Option<SceneSpec>> {
-        let Some(entry) = self.scenes.get(name) else {
+        let Some(SceneEntry { path, units, up, .. }) = self.config.scenes.iter().find(|s| s.name == name) else {
             return Ok(None);
         };
-        let (path, units, up) = match entry {
-            Entry::Path(path) => (path, None, None),
-            Entry::Full(full) => (&full.path, full.units.as_deref(), full.up.as_deref()),
-        };
-        let units = units
-            .map(parse_units)
-            .transpose()
-            .with_context(|| format!("scene {name:?} in {}", self.file.display()))?;
-        let up = up
-            .map(parse_up)
-            .transpose()
-            .with_context(|| format!("scene {name:?} in {}", self.file.display()))?;
         Ok(Some(SceneSpec {
             path: self.dir().join(path),
             shown: path.clone(),
-            units,
-            up,
+            units: *units,
+            up: *up,
         }))
     }
 
     pub fn aliases(&self) -> Vec<String> {
-        self.scenes.keys().cloned().collect()
+        self.config.scenes.iter().map(|s| s.name.clone()).collect()
     }
 }
 
@@ -189,7 +145,7 @@ pub fn resolve(
         named(project.as_ref(), value, start)?
     } else if let Some((project, value)) = project
         .as_ref()
-        .and_then(|p| p.default.as_deref().map(|v| (p, v)))
+        .and_then(|p| p.config.scene.as_deref().map(|v| (p, v)))
     {
         named(Some(project), value, project.dir())?
     } else {

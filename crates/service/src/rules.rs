@@ -1,160 +1,15 @@
-//! Rules as code: a TOML file of clearances, interferences and trial moves that must hold.
+//! Rules as code: clearances, interferences and trial moves measured against a scene.
 //!
 //! Each rule ends `pass`, `fail` or `unknown`. `unknown` means it could not be measured: a
 //! selector matched nothing, or a solid is not closed so its clearance or volume is unknown.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use bomcad_project::{glob, rules::Rule};
 use bomcad_query::{Prepared, geometry, matches, one};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RulesFile {
-    pub scene: Option<String>,
-    #[serde(default, rename = "rule")]
-    pub rules: Vec<Rule>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rule {
-    pub name: String,
-    /// Two selectors whose solid clearance is held to `min` (and `max`, when given).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gap: Option<[String; 2]>,
-    /// Two selectors whose intersection volume is held to `max`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overlap: Option<[String; 2]>,
-    /// One solid moved by `by` and held to `max` intersection volume against `against`.
-    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
-    pub moved: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<[f64; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub against: Option<String>,
-    /// Positions tested along `by`, evenly spaced and ending at the full move. 1 tests the end only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steps: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
-    /// Pairs meant to touch or interpenetrate, skipped by an overlap rule.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow: Vec<[String; 2]>,
-}
-
-/// Read and check a rules file. Every problem names the file and the rule.
-pub fn read(path: &Path) -> Result<RulesFile> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let file: RulesFile = toml::from_str(&text)
-        .with_context(|| format!("{} is not a valid rules file", path.display()))?;
-    ensure!(
-        !file.rules.is_empty(),
-        "{} holds no [[rule]]",
-        path.display()
-    );
-    for rule in &file.rules {
-        rule.validate()
-            .with_context(|| format!("{}: rule {:?}", path.display(), rule.name))?;
-    }
-    Ok(file)
-}
-
-impl Rule {
-    fn validate(&self) -> Result<()> {
-        let kinds = [
-            self.gap.is_some(),
-            self.overlap.is_some(),
-            self.moved.is_some(),
-        ]
-        .iter()
-        .filter(|k| **k)
-        .count();
-        ensure!(
-            kinds == 1,
-            "a rule needs exactly one of gap, overlap or move"
-        );
-        for limit in [self.min, self.max].into_iter().flatten() {
-            ensure!(
-                limit.is_finite() && limit >= 0.0,
-                "limits are finite nonnegative numbers"
-            );
-        }
-        if self.gap.is_some() {
-            ensure!(
-                self.min.is_some() || self.max.is_some(),
-                "a gap rule needs min or max (mm)"
-            );
-            ensure!(
-                self.by.is_none()
-                    && self.against.is_none()
-                    && self.steps.is_none()
-                    && self.allow.is_empty(),
-                "a gap rule takes only gap, min and max"
-            );
-        }
-        if self.overlap.is_some() {
-            ensure!(self.max.is_some(), "an overlap rule needs max (mm³)");
-            ensure!(
-                self.min.is_none()
-                    && self.by.is_none()
-                    && self.against.is_none()
-                    && self.steps.is_none(),
-                "an overlap rule takes only overlap, max and allow"
-            );
-        }
-        if self.moved.is_some() {
-            let by = self.by.context("a move rule needs by = [x, y, z] (mm)")?;
-            ensure!(by.iter().all(|v| v.is_finite()), "by must be finite");
-            ensure!(self.max.is_some(), "a move rule needs max (mm³)");
-            ensure!(
-                self.min.is_none() && self.allow.is_empty(),
-                "a move rule takes only move, by, against, steps and max"
-            );
-            ensure!(
-                self.steps.is_none_or(|s| (1..=1000).contains(&s)),
-                "steps is between 1 and 1000"
-            );
-        }
-        Ok(())
-    }
-
-    fn kind(&self) -> &'static str {
-        if self.gap.is_some() {
-            "gap"
-        } else if self.overlap.is_some() {
-            "overlap"
-        } else {
-            "move"
-        }
-    }
-}
+use std::sync::Arc;
 
 fn is_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
-}
-
-/// `*` matches any run of characters and `?` one character, ignoring case.
-pub fn glob(pattern: &str, name: &str) -> bool {
-    fn go(p: &[char], n: &[char]) -> bool {
-        match p.split_first() {
-            None => n.is_empty(),
-            Some(('*', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
-            Some(('?', rest)) => !n.is_empty() && go(rest, &n[1..]),
-            Some((c, rest)) => {
-                n.first()
-                    .is_some_and(|m| m.to_lowercase().eq(c.to_lowercase()))
-                    && go(rest, &n[1..])
-            }
-        }
-    }
-    go(
-        &pattern.chars().collect::<Vec<_>>(),
-        &name.chars().collect::<Vec<_>>(),
-    )
 }
 
 /// One thing a selector names: a solid, or a feature of one.
@@ -582,40 +437,5 @@ pub fn exit_code(result: &Value) -> i32 {
         3
     } else {
         0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn globs_match_whole_names_ignoring_case() {
-        assert!(glob("*", "anything"));
-        assert!(glob("tube-*", "Tube-3"));
-        assert!(!glob("tube-*", "a-tube-3"));
-        assert!(glob("pump-?", "pump-a"));
-        assert!(!glob("pump-?", "pump-ab"));
-        assert!(glob("*/1", "compressor/1"));
-    }
-
-    #[test]
-    fn a_rule_must_say_what_it_measures() {
-        let parse = |text: &str| -> Result<()> {
-            let file: RulesFile = toml::from_str(text)?;
-            for rule in &file.rules {
-                rule.validate()?;
-            }
-            Ok(())
-        };
-        assert!(parse("[[rule]]\nname = \"x\"\ngap = [\"a\", \"b\"]\nmin = 3.0\n").is_ok());
-        assert!(parse("[[rule]]\nname = \"x\"\ngap = [\"a\", \"b\"]\n").is_err());
-        assert!(parse("[[rule]]\nname = \"x\"\ngap = [\"a\", \"b\"]\noverlap = [\"a\", \"b\"]\nmin = 1.0\nmax = 1.0\n").is_err());
-        assert!(parse("[[rule]]\nname = \"x\"\nmove = \"a\"\nmax = 0.0\n").is_err());
-        assert!(parse("[[rule]]\nname = \"x\"\noverlap = [\"*\", \"*\"]\nmax = 0.5\nallow = [[\"a*\", \"b*\"]]\n").is_ok());
-        assert!(
-            parse("[[rule]]\nname = \"x\"\noverlap = [\"*\", \"*\"]\nmax = 0.5\nmystery = 1\n")
-                .is_err()
-        );
     }
 }

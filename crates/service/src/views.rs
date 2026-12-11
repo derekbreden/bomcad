@@ -1,0 +1,265 @@
+//! Links and views: `link.parse`, `link.format`, `view.resolve`, and what a stage draws.
+use crate::{FitSides, Failure, PrintFile, Reply, Request, SceneFile, Service, StageSpec, bad, not_found};
+use bomcad_link::Carrier;
+use bomcad_project::{Found, Model, Part, Project, config::up_name, walk};
+use serde_json::{Value, json};
+
+pub(crate) fn parse(request: &Request) -> Reply {
+    request.allow(&["link"])?;
+    let view = bomcad_link::parse(request.text("link")?).map_err(|e| bad(e.0))?;
+    Ok(json!({ "view": view }))
+}
+
+pub(crate) fn format(request: &Request) -> Reply {
+    request.allow(&["view", "carrier"])?;
+    let view = request.get("view").ok_or_else(|| bad("link.format needs view"))?;
+    let carrier = match request.text_or("carrier")? {
+        None => Carrier::Web,
+        Some(c) => Carrier::parse(c).ok_or_else(|| bad(format!("carrier must be web or direct, not {c:?}")))?,
+    };
+    let link = bomcad_link::format(view, carrier).map_err(|e| bad(e.0))?;
+    Ok(json!({ "link": link }))
+}
+
+/// The nearest names to `name` among the project's part ids, names and aliases, for a hint.
+pub(crate) fn nearest(project: &Project, name: &str) -> Option<String> {
+    fn distance(a: &str, b: &str) -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let here = row[j + 1];
+                row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(row[j + 1] + 1);
+                prev = here;
+            }
+        }
+        row[b.len()]
+    }
+    let mut scored: Vec<(usize, &str)> = project
+        .parts
+        .iter()
+        .flat_map(|p| std::iter::once(p.id.as_str()).chain(p.aliases.iter().map(String::as_str)))
+        .map(|candidate| (distance(name, candidate), candidate))
+        .filter(|(d, c)| *d <= (name.chars().count().max(c.chars().count()) / 2).max(2) || c.to_lowercase().contains(&name.to_lowercase()))
+        .collect();
+    scored.sort();
+    scored.dedup_by(|a, b| a.1 == b.1);
+    let names: Vec<&str> = scored.iter().take(3).map(|(_, c)| *c).collect();
+    (!names.is_empty()).then(|| format!("nearest: {}", names.join(", ")))
+}
+
+/// The part a name finds, or why there is none.
+pub(crate) fn part<'a>(project: &'a Project, name: &str) -> Result<Found<'a>, Failure> {
+    match project.find(name) {
+        Found::Nothing => {
+            let failure = not_found(format!("no part or file named {name:?}"));
+            Err(match nearest(project, name) {
+                Some(hint) => failure.hint(hint),
+                None => failure,
+            })
+        }
+        Found::Ambiguous(parts) => {
+            let ids: Vec<&str> = parts.iter().map(|p| p.id.as_str()).collect();
+            Err(Failure::new("ambiguous", format!("{name:?} is an alias of {} parts", ids.len())).hint(format!("name one of {}", ids.join(", "))))
+        }
+        found => Ok(found),
+    }
+}
+
+/// The model a name draws: a part's first model, or a model file.
+pub(crate) fn model_of(project: &Project, name: &str) -> Result<Model, Failure> {
+    match part(project, name)? {
+        Found::Part(part) => part.models.first().cloned().ok_or_else(|| not_found(format!("{} has no model", part.id))),
+        Found::File(path) if walk::model_ext(&path).is_some() => Ok(project.model_file(&path)),
+        Found::File(path) => Err(Failure::new("unsupported", format!("{path} is not a model file"))),
+        _ => unreachable!("part() returns parts and files"),
+    }
+}
+
+fn scene_file(project: &Project, model: &Model) -> SceneFile {
+    SceneFile { path: project.path(&model.read), units: model.units, up: model.up }
+}
+
+/// The solids of `scene` (a file from the root) that a part is: its own model's solids when the
+/// scene is its model, else what the bom entries naming it in that scene's parts say.
+fn part_solids(project: &Project, part: &Part, scene: &str) -> Result<Vec<String>, Failure> {
+    if let Some(model) = part.models.iter().find(|m| m.file == scene || m.read == scene) {
+        return Ok(if model.solids.is_empty() { vec!["*".into()] } else { model.solids.clone() });
+    }
+    let solids: Vec<String> = project
+        .parts
+        .iter()
+        .filter(|p| p.models.first().is_some_and(|m| m.file == scene || m.read == scene))
+        .flat_map(|p| p.bom.iter().filter(|i| i.part == part.id).flat_map(|i| i.solids.clone()))
+        .collect();
+    if solids.is_empty() {
+        return Err(not_found(format!("part {} has no solids named in {scene}", part.id))
+            .hint("name its solids in its model's solids, or in the bom entry that names it"));
+    }
+    Ok(solids)
+}
+
+fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, Failure> {
+    if let [one] = side {
+        if let Some(part) = project.part(one) {
+            return part_solids(project, part, scene);
+        }
+    }
+    Ok(side.to_vec())
+}
+
+/// The model two sides meet in: `named`, else the project's default scene, else the first side's model.
+fn fit_scene(project: &Project, named: Option<&str>, first: &[String]) -> Result<Model, Failure> {
+    if let Some(named) = named {
+        let path = project.scene_path(named).ok_or_else(|| not_found(format!("scene {named:?} is neither a [scenes] name nor a file")))?;
+        return Ok(project.model_file(&path));
+    }
+    if let Some(scene) = project.default_scene() {
+        return Ok(project.model_file(&scene));
+    }
+    if let [one] = first {
+        if let Some(model) = project.part(one).and_then(|p| p.models.first()) {
+            return Ok(model.clone());
+        }
+    }
+    Err(not_found("no model to measure the fit in").hint("name one with scene in the [[fit]], or scene in bomcad.toml"))
+}
+
+fn subtitle(project: &Project, id: &str, title: &str) -> String {
+    if id == title { project.name.clone() } else { format!("{id} · {}", project.name) }
+}
+
+/// Everything a view resolves to.
+pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failure> {
+    bomcad_link::format(view, Carrier::Web).map_err(|e| bad(e.0))?;
+    let kind = view["view"].as_str().unwrap_or_default();
+    let name = view.get("name").and_then(Value::as_str);
+    let mut resolved = view.clone();
+    resolved["project"] = json!(project.id);
+    resolved["in"] = json!(project.root);
+    let mut spec = StageSpec { title: String::new(), subtitle: project.name.clone(), scene: None, solids: Vec::new(), print: None, fit: None, view: Value::Null };
+    if ["3d", "print", "fit"].contains(&kind) && resolved.get("edges").is_none() {
+        resolved["edges"] = json!(true);
+    }
+    match (kind, name) {
+        ("3d", Some(name)) => match part(project, name)? {
+            Found::Part(part) => {
+                let model = part.models.first().ok_or_else(|| not_found(format!("{} has no model to show", part.id)))?;
+                spec.title = part.name.clone();
+                spec.subtitle = subtitle(project, &part.id, &part.name);
+                spec.scene = Some(scene_file(project, model));
+                spec.solids = model.solids.clone();
+            }
+            Found::File(path) => {
+                let model = model_of(project, &path)?;
+                spec.title = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                spec.subtitle = subtitle(project, &path, &spec.title);
+                spec.scene = Some(scene_file(project, &model));
+            }
+            _ => unreachable!("part() returns parts and files"),
+        },
+        ("print", Some(name)) => {
+            let (title, id, print, model) = match part(project, name)? {
+                Found::Part(part) => (part.name.clone(), part.id.clone(), part.prints.first().cloned(), part.models.first().cloned()),
+                Found::File(path) => {
+                    let sliced = walk::classify(&path) == Some(walk::Found::Sliced);
+                    let print = sliced.then(|| bomcad_project::PrintRef { file: path.clone(), plate: 1, title: None, from: bomcad_project::PrintSource::Discovery, more: Default::default() });
+                    let model = (!sliced && walk::model_ext(&path).is_some()).then(|| project.model_file(&path));
+                    (path.rsplit('/').next().unwrap_or(&path).to_owned(), path.clone(), print, model)
+                }
+                _ => unreachable!("part() returns parts and files"),
+            };
+            spec.subtitle = subtitle(project, &id, &title);
+            spec.title = title;
+            spec.scene = model.as_ref().map(|m| scene_file(project, m));
+            spec.solids = model.map(|m| m.solids).unwrap_or_default();
+            if let Some(print) = print {
+                let plate = view.get("plate").and_then(Value::as_u64).map_or(print.plate, |p| p as u32);
+                spec.print = Some(PrintFile { path: project.path(&print.file), plate });
+                resolved["plate"] = json!(plate);
+            }
+            if resolved.get("color").is_none() {
+                resolved["color"] = json!("type");
+            }
+        }
+        ("fit", Some(name)) => {
+            let (title, a, b, scene, pull, meant) = match (project.fits.iter().find(|f| f.id == name), name.split_once('+')) {
+                (Some(fit), _) => {
+                    let scene = fit_scene(project, fit.scene.as_deref(), &fit.a)?;
+                    (fit.name.clone().unwrap_or_else(|| fit.id.clone()), fit.a.clone(), fit.b.clone(), scene, fit.pull, Some(fit.meant()))
+                }
+                (None, Some((a, b))) => {
+                    let (a, b) = (vec![a.to_owned()], vec![b.to_owned()]);
+                    let scene = fit_scene(project, None, &a)?;
+                    (format!("{} + {}", a[0], b[0]), a, b, scene, None, None)
+                }
+                (None, None) => {
+                    let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
+                    let failure = not_found(format!("no fit named {name:?}"));
+                    return Err(if known.is_empty() { failure.hint("compare two solids with fit/A+B") } else { failure.hint(format!("the fits are {}", known.join(", "))) });
+                }
+            };
+            let a = side(project, &a, &scene.file)?;
+            let b = side(project, &b, &scene.file)?;
+            spec.title = title;
+            spec.subtitle = format!("fit · {}", project.name);
+            spec.scene = Some(scene_file(project, &scene));
+            spec.solids = a.iter().chain(&b).cloned().collect();
+            spec.fit = Some(FitSides { a, b, pull, meant });
+            if resolved.get("pose").is_none() {
+                resolved["pose"] = json!("seated");
+            }
+            if resolved.get("map").is_none() {
+                resolved["map"] = json!(true);
+            }
+        }
+        ("check", _) => spec.title = name.map_or("Checks".into(), str::to_owned),
+        ("change", None) => spec.title = "Changes".into(),
+        ("change", Some(id)) => {
+            let change = project.changes.iter().find(|c| c.id == id).ok_or_else(|| not_found(format!("no change named {id:?}")))?;
+            spec.title = change.title.clone();
+        }
+        ("guide", None) => spec.title = "Guides".into(),
+        ("guide", Some(file)) => {
+            let guide = project.guides.iter().find(|g| g.file == file).ok_or_else(|| not_found(format!("no guide at {file:?}")))?;
+            spec.title = guide.title.clone();
+        }
+        ("parts", _) => spec.title = "Parts".into(),
+        ("cost", _) | ("build", _) => return Err(Failure::new("unsupported", format!("the {kind} view is not answered by this build"))),
+        _ => return Err(bad(format!("a {kind} view needs a name"))),
+    }
+    spec.view = resolved;
+    Ok(spec)
+}
+
+fn scene_json(scene: &SceneFile) -> Value {
+    json!({ "file": scene.path, "units": scene.units.map(|u| u.name()), "up": scene.up.map(up_name) })
+}
+
+/// A stage spec as `view.resolve` answers it.
+pub(crate) fn stage_json(spec: &StageSpec) -> Value {
+    let staged = spec.scene.is_some() || spec.print.is_some() || spec.fit.is_some();
+    let stage = staged.then(|| {
+        json!({
+            "scene": spec.scene.as_ref().map(scene_json),
+            "solids": spec.solids,
+            "print": spec.print.as_ref().map(|p| json!({ "file": p.path, "plate": p.plate })),
+            "fit": spec.fit.as_ref().map(|f| json!({
+                "a": f.a,
+                "b": f.b,
+                "pull": f.pull,
+                "meant": f.meant.map(|[lo, hi]| json!([lo, if hi.is_finite() { json!(hi) } else { Value::Null }])),
+            })),
+        })
+    });
+    json!({ "title": spec.title, "subtitle": spec.subtitle, "stage": stage, "view": spec.view })
+}
+
+pub(crate) fn resolve(service: &Service, request: &Request) -> Reply {
+    request.allow(&["project", "view"])?;
+    let project = service.project(request.text("project")?)?;
+    let view = request.get("view").ok_or_else(|| bad("view.resolve needs view"))?;
+    Ok(stage_json(&stage(&project, view)?))
+}

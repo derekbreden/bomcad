@@ -8,16 +8,18 @@ A link never opens anything by itself, and nothing in it reaches a server: every
 `#` stays on the Mac.
 
 ```
-https://bomcad.com/open#3d/bracket?highlight=motor&cam=1,-1,0.6
-https://bomcad.com/open#print/HSM-0079?layer=240&in=/Users/sam/soda
+https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&highlight=motor
+https://bomcad.com/open#print/BVM-0005?in=/Volumes/work/bench-valve&layer=240
 https://bomcad.com/open#fit/spool-in-bore
 bomcad:3d/cad/assembly.glb?only=carriage,rail*&section=0,15,0:1,0,0
 ```
 
 The cases in [`fixtures/links.json`](fixtures/links.json) are the contract: every writer
-produces each case's `link` from its `view` byte for byte, and every reader reads each `link`
-back to the same `view`. [`fixtures/refused.json`](fixtures/refused.json) lists links a reader
-must refuse, with the reason it must give.
+produces each case's `link` (and `direct`) from its `view` byte for byte, and every reader reads
+each back to the same `view`. [`fixtures/accepted.json`](fixtures/accepted.json) lists other
+spellings a reader accepts, with the view each reads to and the canonical link a writer then
+writes. [`fixtures/refused.json`](fixtures/refused.json) lists links a reader must refuse, with
+the reason it must give.
 
 ## Two carriers, one body
 
@@ -38,8 +40,11 @@ OPTION  = KEY "=" VALUE
 ```
 
 `NAME` and every `VALUE` are percent-encoded UTF-8. A writer leaves `A-Z a-z 0-9 - . _ ~ / , : *`
-as they are in a `NAME` or `VALUE` and encodes every other byte as `%XX` in upper-case hex. A
-reader decodes any `%XX` and refuses a body that is not valid UTF-8 after decoding.
+as they are in a `NAME` or `VALUE`, and `+` as it is in a `NAME` (so `fit/A+B` reads as
+written), and encodes every other byte as `%XX` in upper-case hex. A reader decodes any `%XX`
+in either case, refuses a `%` not followed by two hex digits, and refuses a body that is not
+valid UTF-8 after decoding. `KEY` is `a-z`, `0-9`, `-` and `_`, never encoded. A body holds no
+second `#`.
 
 ## Views
 
@@ -55,6 +60,9 @@ reader decodes any `%XX` and refuses a body that is not valid UTF-8 after decodi
 | `build` | a part, or none | What stock covers for building that part. |
 | `parts` | none | The catalog. |
 
+`3d`, `print` and `fit` need a `NAME`; `cost` and `parts` take none. A fit between two solids
+is `A+B`, each side non-empty.
+
 ### How a `NAME` is found
 
 In this order, and the first that exists wins:
@@ -68,14 +76,17 @@ substitutes a near match.
 
 ## Options
 
-Every option is optional and each key appears at most once, except `pick`. Unknown keys are
-kept and ignored, so an older app opens a newer link.
+Every option is optional and each key appears at most once, except `pick`; an empty value is
+refused. An option of one view on another (`layer` on a `3d` link) is refused. Unknown keys are
+kept and ignored, so an older app opens a newer link: a reader keeps their values as text, and
+a writer writes them back after the known keys, in alphabetical order. `view` and `name` are
+never options.
 
 ### Which project
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `in` | an absolute folder path | The project folder the link was made in. |
+| `in` | an absolute folder path, starting `/` | The project folder the link was made in. |
 | `project` | a project id | The project's `id`; used when `in` is absent or is not on this Mac. |
 
 The app opens `in` when it is inside a folder the person has already opened. Otherwise it asks
@@ -85,11 +96,12 @@ frontmost window.
 ### The model (`3d`, `print`, `fit`)
 
 These are the flags of `bomcad render` without their dashes, with the same values (see
-[`LOOK.md`](../render/LOOK.md)).
+[`LOOK.md`](../render/LOOK.md)), except that the named camera, `--view` to `render`, is `camera`
+here: `view` already names the view.
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `view` | `front` `back` `left` `right` `top` `bottom` `iso` | A named camera. |
+| `camera` | `front` `back` `left` `right` `top` `bottom` `iso` | A named camera. |
 | `cam` | `x,y,z` | Direction from the target to the camera. |
 | `up` | `x,y,z` | The camera's up. |
 | `target` | `x,y,z` | The point looked at, mm. |
@@ -103,7 +115,7 @@ These are the flags of `bomcad render` without their dashes, with the same value
 | `select` | globs | The selection colour through everything. |
 | `section` | `x,y,z:nx,ny,nz` | Cut by the plane through the point, removing the side the normal points to. |
 | `clip` | `a:lo,hi` | Keep geometry with coordinate `a` (x, y or z) between `lo` and `hi`. |
-| `edges` | `1` or `0` | Feature edges on or off. |
+| `edges` | `1` or `0` | Feature edges on or off. Default `1`. |
 | `pick` | pick text | Geometry to light and frame, in the [pick grammar](../pick/GRAMMAR.md); one line per `pick`. Repeatable. |
 
 Globs are comma-separated `*` and `?` patterns over whole solid names, as everywhere else.
@@ -112,35 +124,50 @@ Globs are comma-separated `*` and `?` patterns over whole solid names, as everyw
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `plate` | a number from 1 | Which plate of a sliced file. |
+| `plate` | a number from 1 | Which plate of a sliced file. Default 1. |
 | `layer` | a number from 1 | The layer shown. |
 | `time` | seconds | The moment shown; wins over `layer`. |
-| `color` | `type` `height` `speed` `filament` | What the toolpath colours mean. |
+| `color` | `type` `height` `speed` `filament` | What the toolpath colours mean. Default `type`. |
 
 ### Fit
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `pose` | `seated` or `apart` | Parts as assembled, or drawn apart along the fit's pull. |
-| `map` | `1` or `0` | Clearance colours on the meeting surfaces. |
+| `pose` | `seated` or `apart` | Parts as assembled, or drawn apart along the fit's pull. Default `seated`. |
+| `map` | `1` or `0` | Clearance colours on the meeting surfaces. Default `1`. |
 
 ### Other views
 
 | Key | View | Value | Meaning |
 | --- | --- | --- | --- |
-| `page` | `guide` | a number from 1 | The page shown. |
-| `quantity` | `build` | a number from 1 | How many to build. |
+| `page` | `guide` | a number from 1 | The page shown. Default 1. |
+| `quantity` | `build` | a number from 1 | How many to build. Default 1. |
 
 ## Numbers
 
-A writer prints lengths and coordinates in mm with up to three decimals and no trailing zeros
-(`12.5`, `0`, `-3.125`), and directions with up to four. A reader accepts any plain decimal and
-refuses exponents, `inf` and `nan`.
+A writer prints lengths, coordinates and times with up to three decimals and no trailing zeros
+(`12.5`, `0`, `-3.125`), and directions (`cam`, `up`, a section's normal) with up to four. A
+reader accepts any plain decimal (`-0.5`, `.5`, `3.`) and refuses exponents, a leading `+`,
+`inf` and `nan`. `distance` and `span` are above 0, `time` is 0 or more, a direction is not
+`0,0,0`, and a clip's `lo` is below its `hi`.
 
 ## Canonical form
 
 A writer emits keys in the order of the tables above and leaves out any option that has its
-default value, so two links to the same view are the same text.
+default value, so two links to the same view are the same text. A reader leaves defaults out of
+the view it reads, so `plate=1` reads as no `plate`.
+
+## As a view object
+
+The engine and the app carry a link as a JSON object ([`API.md`](../service/API.md)): `view`,
+`name`, and each option under its key. Globs and `pick` are arrays of text; `cam`, `up` and
+`target` arrays of three numbers; `section` is `{"at": [x, y, z], "normal": [x, y, z]}`; `clip`
+is `{"axis": "z", "lo": 0, "hi": 40}`; `edges` and `map` are `true` or `false`; counts, lengths
+and times are numbers; everything else is text.
+
+```json
+{ "view": "3d", "name": "bracket", "cam": [1, -1, 0.6], "highlight": ["motor"], "edges": false }
+```
 
 ## Same view, same tab
 

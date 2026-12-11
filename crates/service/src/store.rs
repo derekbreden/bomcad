@@ -1,18 +1,14 @@
-//! Answers one request. The resident daemon and an in-process call share this code.
-//!
-//! A request is one JSON object: `op`, and for a scene question `scene` (an absolute path) with
-//! optional `units` and `up`, plus the question's own fields.
-use crate::{check, project};
-use anyhow::{Context, Result, anyhow, ensure};
-use bomcad_query::{Prepared, Query};
-use bomcad_scene::Scene;
+//! Decoded scenes held in memory: read once, found again by path while the file is unchanged.
+use anyhow::{Context, Result, ensure};
+use bomcad_project::config::{parse_up, up_name};
+use bomcad_query::Prepared;
+use bomcad_scene::{Scene, Units};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
 };
 
 /// Everything that identifies a file's bytes on disk without reading them.
@@ -136,7 +132,7 @@ impl Store {
         let reading = format!(
             "{}|{}",
             options.units.map_or("-", |u| u.name()),
-            options.up.map_or("-", project::up_name)
+            options.up.map_or("-", up_name)
         );
         let slot = (path.to_path_buf(), reading.clone());
         let before = signature(path)?;
@@ -273,119 +269,21 @@ pub fn scene_of(request: &Value) -> Result<(PathBuf, bomcad_io::LoadOptions)> {
     );
     let units = request["units"]
         .as_str()
-        .map(project::parse_units)
+        .map(|u| Units::parse(u).with_context(|| format!("unknown unit {u:?}; use mm, cm, m, in or ft")))
         .transpose()?;
-    let up = request["up"].as_str().map(project::parse_up).transpose()?;
+    let up = request["up"]
+        .as_str()
+        .map(|u| parse_up(u).with_context(|| format!("unknown up axis {u:?}; use y or z")))
+        .transpose()?;
     Ok((path, bomcad_io::LoadOptions { units, up }))
-}
-
-pub struct Service {
-    pub store: Store,
-    pub build_id: String,
-    pub configuration: Value,
-    renderer: Option<bomcad_render::Renderer>,
-}
-
-/// What a scene request reads besides its question.
-const SCENE_FIELDS: [&str; 3] = ["scene", "units", "up"];
-
-impl Service {
-    pub fn new(cache_mb: u64, build_id: String, configuration: Value) -> Result<Service> {
-        Ok(Service {
-            store: Store::new(cache_mb)?,
-            build_id,
-            configuration,
-            renderer: None,
-        })
-    }
-
-    fn identity(&self) -> Value {
-        json!({"build_id": self.build_id, "pid": std::process::id(), "protocol": 1, "configuration": self.configuration})
-    }
-
-    /// Answer one request; the result, or the error to report.
-    pub fn handle(&mut self, request: &Value) -> Result<Value> {
-        let op = request["op"].as_str().context("a request needs an op")?;
-        match op {
-            "ping" => return Ok(self.identity()),
-            "status" => {
-                let mut out = self.identity();
-                out["cache"] = self.store.status();
-                out["render"] = self.render_status();
-                return Ok(out);
-            }
-            "shutdown" => return Ok(json!({"stopping": true})),
-            _ => (),
-        }
-        let started = Instant::now();
-        let (path, options) = scene_of(request)?;
-        let (prepared, key, resident) = self.store.load(&path, &options, need(request))?;
-        let load_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let mut result = match op {
-            "info" => info(prepared.scene()),
-            "check" => {
-                let rules: Vec<check::Rule> =
-                    serde_json::from_value(request["rules"].clone()).context("check rules")?;
-                check::evaluate(&prepared, &rules)
-            }
-            "render" | "list" => self.render(op, prepared.scene(), request)?,
-            _ => {
-                let mut fields = request
-                    .as_object()
-                    .cloned()
-                    .context("a request is a JSON object")?;
-                for key in SCENE_FIELDS {
-                    fields.remove(key);
-                }
-                let query: Query = serde_json::from_value(Value::Object(fields))
-                    .map_err(|e| anyhow!("{op}: {e}"))?;
-                bomcad_query::answer(&prepared, &query)?
-            }
-        };
-        self.store.evict(Some(&key));
-        if let Some(object) = result.as_object_mut() {
-            object.insert("scene".into(), json!(path));
-            object.insert("load_ms".into(), json!(load_ms));
-            object.insert("resident".into(), json!(resident));
-        }
-        Ok(result)
-    }
-
-    fn render_status(&self) -> Value {
-        match &self.renderer {
-            Some(renderer) => renderer.status(),
-            None => json!({"warm": false}),
-        }
-    }
-
-    fn render(&mut self, op: &str, scene: &Arc<Scene>, request: &Value) -> Result<Value> {
-        let job: bomcad_render::job::Job =
-            serde_json::from_value(request["job"].clone()).context("render job")?;
-        let renderer = self
-            .renderer
-            .get_or_insert_with(bomcad_render::Renderer::new);
-        if op == "list" {
-            renderer.list(scene, &job)
-        } else {
-            renderer.render(scene, &job)
-        }
-    }
 }
 
 /// What the file is and holds.
 pub fn info(scene: &Scene) -> Value {
     json!({"digest": scene.digest, "format": scene.format.name(), "file_units": scene.units.name(),
-        "file_up": project::up_name(scene.up), "units": "mm", "frame": "world millimetres, +Z up",
+        "file_up": up_name(scene.up), "units": "mm", "frame": "world millimetres, +Z up",
         "solids": scene.solids.len(), "triangles": scene.triangle_count(),
         "features": scene.solids.iter().map(|s| s.features.len()).sum::<usize>(),
         "bounds_mm": scene.bounds(), "meta": scene.meta})
 }
 
-/// Wrap a result the way every command prints it.
-pub fn reply(result: Result<Value>, started: Instant) -> Value {
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    match result {
-        Ok(result) => json!({"ok": true, "elapsed_ms": elapsed_ms, "result": result}),
-        Err(e) => json!({"ok": false, "elapsed_ms": elapsed_ms, "error": format!("{e:#}")}),
-    }
-}

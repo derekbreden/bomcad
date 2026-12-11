@@ -1,0 +1,42 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "data": {
+      "parts": [
+        {
+          "color": null,
+          "faces": 0,
+          "id": "#0",
+          "max_mm": [
+            50.0,
+            50.0,
+            48.5
+          ],
+          "min_mm": [
+            10.0,
+            10.0,
+            5.0
+          ],
+          "name": "bracket",
+          "size_mm": [
+            40.0,
+            40.0,
+            43.5
+          ],
+          "triangles": 20
+        }
+      ],
+      "scene_solids": 1,
+      "scene_triangles": 20,
+      "selected_triangles": 20
+    },
+    "digest": "f44445f4f947731da342626417d5c0d5b8b6d680bed073fc8939df60c3ebc784",
+    "format": "stl",
+    "frame": "world millimetres, +Z up",
+    "load_ms": 1.0,
+    "resident": false,
+    "scene": "/path/to/project/cad/bracket.stl",
+    "units": "mm"
+  }
+}
