@@ -60,9 +60,55 @@ pub struct Toolpath {
 impl PrintFile {
     /// Reads plate `number` (from 1) into a toolpath.
     pub fn read(&self, number: u32) -> Result<Toolpath> {
+        self.read_watched(number, &mut |_| {})
+    }
+
+    /// Reads plate `number` as `read` does, telling `progress` the share of its G-code read so
+    /// far, from 0 to 1, after each megabyte.
+    pub fn read_watched(&self, number: u32, progress: &mut dyn FnMut(f64)) -> Result<Toolpath> {
         let plate = self.plate(number)?.clone();
-        let pass = self.with_gcode(number, |reader, size| gcode::read(reader, size))?;
+        let pass = self.with_gcode(number, |reader, size| {
+            gcode::read(Watched { inner: reader, read: 0, told: 0, size, progress }, size)
+        })?;
         Toolpath::assemble(pass, &plate, self.plates().len() as u32)
+    }
+}
+
+/// A G-code stream that counts what is read of it.
+struct Watched<'a> {
+    inner: &'a mut dyn BufRead,
+    read: u64,
+    told: u64,
+    size: u64,
+    progress: &'a mut dyn FnMut(f64),
+}
+
+impl std::io::Read for Watched<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        self.consume_counted(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Watched<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.inner.consume(n);
+        self.consume_counted(n);
+    }
+}
+
+impl Watched<'_> {
+    fn consume_counted(&mut self, n: usize) {
+        self.read += n as u64;
+        if self.size > 0 && self.read >= self.told + (1 << 20) {
+            self.told = self.read;
+            (self.progress)((self.read as f64 / self.size as f64).min(1.0));
+        }
     }
 }
 

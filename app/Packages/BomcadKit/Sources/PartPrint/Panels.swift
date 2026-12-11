@@ -1,0 +1,126 @@
+import AppKit
+import Design
+import Engine
+import SwiftUI
+
+/// Top leading: layers, time, filament by material and weight, and the printer; what is off
+/// about the slice, in one plain line each; and a plate picker when the file has several.
+struct PrintSummary: View {
+    let info: PrintInfo
+    let tab: TabModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            Text("\(PrintFormat.count(info.summary.layers)) layers · \(PrintFormat.duration(info.summary.seconds))")
+                .font(.headline)
+                .numberRole()
+            ForEach(info.filaments) { filament in
+                Text(PrintFormat.filament(material: filament.material, grams: filament.grams))
+                    .numberRole()
+            }
+            if let printer = info.summary.printer {
+                Text(printer).foregroundStyle(.secondary)
+            }
+            if let disagreement = info.summary.timeDisagreement {
+                Label(PrintFormat.disagreement(disagreement), systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(Palette.warning)
+            }
+            if info.stale == true {
+                Label("Sliced before the model last changed", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Palette.warning)
+            }
+            if info.summary.plates > 1 {
+                Picker("Plate", selection: Binding(get: { info.plate }, set: { show(plate: $0) })) {
+                    ForEach(1...info.summary.plates, id: \.self) { plate in
+                        Text("Plate \(plate)").tag(plate)
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                .help("Which plate of the sliced file")
+            }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
+        .padding(Spacing.m)
+        .glassEffect(.regular, in: .rect(cornerRadius: Spacing.l))
+        .frame(maxWidth: 340, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func show(plate: Int) {
+        var next = tab.current
+        next.options["plate"] = plate == 1 ? nil : .number(Double(plate))
+        for key in ["time", "layer", "playing"] { next.options[key] = nil }
+        tab.show(next)
+    }
+}
+
+/// The trailing edge: the layer shown, and a slider through the layers.
+struct LayerRail: View {
+    let playback: PrintPlayback
+    let layers: Int
+
+    var body: some View {
+        VStack(spacing: Spacing.s) {
+            Text(PrintFormat.count(playback.layer))
+                .font(.callout.weight(.semibold))
+                .numberRole()
+                .contentTransition(.numericText())
+            VerticalSlider(value: playback.layer, range: 1...max(layers, 1)) { playback.seek(layer: $0) }
+                .frame(width: 22)
+                .frame(maxHeight: 420)
+            Text("1")
+                .font(.caption)
+                .numberRole()
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, Spacing.m)
+        .padding(.horizontal, Spacing.s)
+        .glassEffect(.regular, in: .capsule)
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.vertical, Spacing.xl * 3)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Layer \(playback.layer) of \(layers)")
+    }
+}
+
+/// A system slider standing upright, the top its high end, that reports each step as it is
+/// dragged.
+struct VerticalSlider: NSViewRepresentable {
+    let value: Int
+    let range: ClosedRange<Int>
+    let changed: (Int) -> Void
+
+    func makeNSView(context: Context) -> NSSlider {
+        let slider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: context.coordinator, action: #selector(Coordinator.moved(_:)))
+        slider.isVertical = true
+        slider.isContinuous = true
+        slider.controlSize = .small
+        slider.setAccessibilityLabel("Layer")
+        return slider
+    }
+
+    func updateNSView(_ slider: NSSlider, context: Context) {
+        context.coordinator.changed = changed
+        slider.minValue = Double(range.lowerBound)
+        slider.maxValue = Double(range.upperBound)
+        if Int(slider.doubleValue.rounded()) != value {
+            slider.doubleValue = Double(value)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(changed: changed) }
+
+    final class Coordinator: NSObject {
+        var changed: (Int) -> Void
+
+        init(changed: @escaping (Int) -> Void) {
+            self.changed = changed
+        }
+
+        @objc func moved(_ slider: NSSlider) {
+            changed(Int(slider.doubleValue.rounded()))
+        }
+    }
+}

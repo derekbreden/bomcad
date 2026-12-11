@@ -14,3 +14,13 @@ serde_json.workspace = true
 bomcad-render.workspace = true
 bomcad-service.workspace = true
 bomcad-print.workspace = true
+
+# The stage's own GPU API: Metal on a Mac, Vulkan elsewhere, as `bomcad-render` builds it.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "std", "parking_lot"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl", "std", "parking_lot"] }
+
+[dev-dependencies]
+glam = "0.34.1"
