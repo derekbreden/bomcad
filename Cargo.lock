@@ -300,6 +300,7 @@ name = "bomcad-project"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-io",
  "bomcad-scene",
  "globset",
  "ignore",
@@ -336,7 +337,6 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
- "sha2",
  "tiny-skia",
  "wgpu",
 ]

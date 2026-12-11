@@ -1,15 +1,16 @@
 //! Shared scenes (version 4): a header of instances, each placing a mesh asset (a flat scene file
-//! named by its SHA-256) with a 3x4 transform and naming and colouring its entries. Flattening
-//! resolves every asset and writes one version 3 flat scene file.
-use crate::payload::{encode, header};
+//! named by its SHA-256) with a 3x4 transform and naming and colouring its entries. An instance's
+//! asset is mapped into memory (read whole where mapping is not available), checked against its
+//! name, and its entries are read from it one at a time.
+use crate::payload::{Entry, header};
 use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::HashSet,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
-
-const ARRAYS: [&str; 6] = ["pos", "nrm", "idx", "fac", "col", "uv"];
 
 /// Where assets are looked for: each directory in `BOMCAD_ASSETS` (colon-separated), then
 /// `.cache/meshes/scene-assets` in the scene file's directory and each directory above it.
@@ -32,14 +33,259 @@ pub fn asset_dirs(origin: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-fn load_asset(hash: &str, dirs: &[PathBuf]) -> Result<Vec<u8>> {
+/// One instance of a shared scene, as its header row states it.
+pub(crate) struct Instance {
+    /// `instance <n> (<name>)`, for messages.
+    pub label: String,
+    asset: Option<String>,
+    transform: Value,
+    /// Its entries' names and colours, in order.
+    pub names: Vec<String>,
+    pub colors: Vec<Value>,
+    /// Its first entry's index among the scene's solids.
+    pub first: usize,
+}
+
+/// Every instance of a shared scene's `meshes`, and its entries, from the header alone.
+pub(crate) fn instances(meshes: &Value) -> Result<Vec<Instance>> {
+    let mut out = Vec::new();
+    let mut first = 0;
+    for (n, node) in meshes.as_array().context("shared scene has no `meshes` list")?.iter().enumerate() {
+        let entries = node["entries"].as_array().with_context(|| format!("instance {n} has no `entries`"))?;
+        let names = entries
+            .iter()
+            .map(|e| e["name"].as_str().map(str::to_string).with_context(|| format!("instance {n}: an entry has no name")))
+            .collect::<Result<Vec<_>>>()?;
+        let colors = entries
+            .iter()
+            .map(|e| match e["color"].as_array() {
+                Some(c) if c.len() > 3 => json!(&c[..3]),
+                _ => e["color"].clone(),
+            })
+            .collect();
+        out.push(Instance {
+            label: node["name"].as_str().map_or_else(|| format!("instance {n}"), |s| format!("instance {n} ({s})")),
+            asset: node["asset"].as_str().map(str::to_string),
+            transform: node["transform"].clone(),
+            names,
+            colors,
+            first,
+        });
+        first += entries.len();
+    }
+    Ok(out)
+}
+
+/// A row-major 3x4 placement: points through it, normals through its inverse transpose, and
+/// triangle winding reversed when it mirrors.
+pub(crate) struct Placement {
+    a: [[f64; 4]; 3],
+    co: [[f64; 3]; 3],
+    det: f64,
+}
+
+impl Placement {
+    fn new(frame: &Value) -> Result<Placement> {
+        let m = frame.as_array().context("placement is not a list of rows")?;
+        ensure!(
+            m.len() >= 3 && m[..3].iter().all(|r| r.as_array().is_some_and(|r| r.len() == 4)),
+            "placement is not 3 rows of 4 numbers"
+        );
+        let mut a = [[0.; 4]; 3];
+        for r in 0..3 {
+            for c in 0..4 {
+                a[r][c] = m[r][c].as_f64().context("placement number")?;
+                ensure!(a[r][c].is_finite(), "non-finite placement number");
+            }
+        }
+        let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+            + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+        ensure!(det.abs() > 1e-15, "singular placement");
+        let co = [
+            [a[1][1] * a[2][2] - a[1][2] * a[2][1], a[1][2] * a[2][0] - a[1][0] * a[2][2], a[1][0] * a[2][1] - a[1][1] * a[2][0]],
+            [a[0][2] * a[2][1] - a[0][1] * a[2][2], a[0][0] * a[2][2] - a[0][2] * a[2][0], a[0][1] * a[2][0] - a[0][0] * a[2][1]],
+            [a[0][1] * a[1][2] - a[0][2] * a[1][1], a[0][2] * a[1][0] - a[0][0] * a[1][2], a[0][0] * a[1][1] - a[0][1] * a[1][0]],
+        ];
+        Ok(Placement { a, co, det })
+    }
+
+    /// Places a solid's positions, normals and winding, in place.
+    pub fn place(&self, solid: &mut bomcad_scene::Solid) {
+        let Placement { a, co, det } = self;
+        for p in &mut solid.positions {
+            let q = p.map(f64::from);
+            for r in 0..3 {
+                let mut n = a[r][3];
+                for c in 0..3 {
+                    n += a[r][c] * q[c];
+                }
+                p[r] = n as f32;
+            }
+        }
+        for n in &mut solid.normals {
+            let q = n.map(f64::from);
+            let mut values = [0.; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    values[r] += co[r][c] * q[c] / det;
+                }
+            }
+            let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
+            *n = values.map(|v| (v / norm) as f32);
+        }
+        if *det < 0. {
+            for tri in solid.indices.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
+    }
+}
+
+/// A file mapped read-only into memory: its pages are the file's, read as they are touched and
+/// never copied into the heap.
+#[cfg(unix)]
+struct Mapped {
+    at: *mut std::ffi::c_void,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+}
+
+#[cfg(unix)]
+impl Mapped {
+    fn open(file: &std::fs::File, len: usize) -> std::io::Result<Mapped> {
+        use std::os::fd::AsRawFd;
+        const PROT_READ: i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        let at = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if at as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Mapped { at, len })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // The mapping lives, read-only, until this is dropped.
+        unsafe { std::slice::from_raw_parts(self.at as *const u8, self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { munmap(self.at, self.len) };
+    }
+}
+
+/// An asset's bytes: mapped where the platform maps files, else read.
+enum Bytes {
+    #[cfg(unix)]
+    Mapped(Mapped),
+    Read(Vec<u8>),
+}
+
+impl Bytes {
+    fn open(path: &Path) -> std::io::Result<Bytes> {
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::open(path)?;
+            let len = file.metadata()?.len() as usize;
+            if len > 0 {
+                return Mapped::open(&file, len).map(Bytes::Mapped);
+            }
+        }
+        std::fs::read(path).map(Bytes::Read)
+    }
+
+    fn get(&self) -> &[u8] {
+        match self {
+            #[cfg(unix)]
+            Bytes::Mapped(m) => m.bytes(),
+            Bytes::Read(v) => v,
+        }
+    }
+}
+
+/// An instance's mesh asset, open: its bytes checked against its name, its header read.
+pub(crate) struct Asset {
+    hash: String,
+    bytes: Bytes,
+    rows: Vec<Value>,
+    start: usize,
+    placement: Option<Placement>,
+}
+
+impl Instance {
+    /// This instance's asset, found in `dirs`, checked against its name unless `verified` holds
+    /// it, and its rows matched to this instance's entries.
+    pub fn open(&self, dirs: &[PathBuf], verified: &Mutex<HashSet<String>>) -> Result<Asset> {
+        let label = &self.label;
+        let hash = self.asset.as_deref().with_context(|| format!("{label} has no `asset`"))?;
+        let bytes = find(hash, dirs, verified).with_context(|| label.clone())?;
+        let (mut object, start) = header(bytes.get()).with_context(|| format!("mesh asset {hash}"))?;
+        ensure!(
+            matches!(object["v"].as_u64(), Some(2 | 3)),
+            "mesh asset {hash} has version {}; assets are flat scene files of version 2 or 3",
+            object["v"]
+        );
+        let Value::Array(rows) = object["meshes"].take() else { bail!("mesh asset {hash} has no `meshes`") };
+        ensure!(rows.len() == self.names.len(), "{label} names {} entries but mesh asset {hash} holds {}", self.names.len(), rows.len());
+        let placement = match &self.transform {
+            Value::Null => None,
+            t => Some(Placement::new(t).with_context(|| label.clone())?),
+        };
+        Ok(Asset { hash: hash.to_string(), bytes, rows, start, placement })
+    }
+}
+
+impl Asset {
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.get()
+    }
+
+    /// Where the asset's arrays begin, and how many bytes of them it holds.
+    pub fn start(&self) -> u64 {
+        self.start as u64
+    }
+
+    pub fn data(&self) -> u64 {
+        (self.bytes().len() - self.start) as u64
+    }
+
+    pub fn placement(&self) -> Option<&Placement> {
+        self.placement.as_ref()
+    }
+
+    /// Entry `k` of `instance`: the asset's row `k`, named and coloured by the instance.
+    pub fn entry(&self, instance: &Instance, k: usize) -> Result<Entry> {
+        let mut entry = Entry::deserialize(&self.rows[k])?;
+        entry.name = instance.names[k].clone();
+        entry.color = Option::<Vec<f64>>::deserialize(&instance.colors[k])?;
+        Ok(entry)
+    }
+}
+
+/// The asset named `hash` from the first of `dirs` that holds it, checked against its name.
+fn find(hash: &str, dirs: &[PathBuf], verified: &Mutex<HashSet<String>>) -> Result<Bytes> {
     ensure!(
         hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
         "mesh asset reference `{hash}` is not a SHA-256 digest"
     );
     for dir in dirs {
-        if let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.mesh"))) {
-            ensure!(crate::digest(&bytes) == hash, "mesh asset {hash} in {} does not match its digest", dir.display());
+        if let Ok(bytes) = Bytes::open(&dir.join(format!("{hash}.mesh"))) {
+            let known = verified.lock().unwrap_or_else(|e| e.into_inner()).contains(hash);
+            if !known {
+                ensure!(crate::digest(bytes.get()) == hash, "mesh asset {hash} in {} does not match its digest", dir.display());
+                verified.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_string());
+            }
             return Ok(bytes);
         }
     }
@@ -52,196 +298,4 @@ fn load_asset(hash: &str, dirs: &[PathBuf]) -> Result<Vec<u8>> {
         "mesh asset {hash}.mesh is missing ({searched}); put the assets in .cache/meshes/scene-assets \
          beside or above the scene file, or list their directory in BOMCAD_ASSETS"
     )
-}
-
-fn span<'a>(blob: &'a [u8], row: &Value, key: &str) -> Result<&'a [u8]> {
-    let at = row[key][0].as_u64().with_context(|| format!("array `{key}` offset"))? as usize;
-    let len = row[key][1].as_u64().with_context(|| format!("array `{key}` count"))? as usize;
-    let end = len.checked_mul(4).and_then(|n| at.checked_add(n)).context("array length overflow")?;
-    ensure!(at % 4 == 0, "array `{key}` starts at byte {at}, not a multiple of 4");
-    blob.get(at..end).with_context(|| format!("array `{key}` ends past the end of the asset"))
-}
-
-/// Applies a row-major 3x4 placement to one array: points for `pos`, the inverse transpose for
-/// `nrm`, and reversed winding for `idx` when the placement mirrors.
-fn carry(bytes: &mut [u8], key: &str, frame: &Value) -> Result<()> {
-    let m = frame.as_array().context("placement is not a list of rows")?;
-    ensure!(
-        m.len() >= 3 && m[..3].iter().all(|r| r.as_array().is_some_and(|r| r.len() == 4)),
-        "placement is not 3 rows of 4 numbers"
-    );
-    let mut a = [[0.; 4]; 3];
-    for r in 0..3 {
-        for c in 0..4 {
-            a[r][c] = m[r][c].as_f64().context("placement number")?;
-            ensure!(a[r][c].is_finite(), "non-finite placement number");
-        }
-    }
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-    ensure!(det.abs() > 1e-15, "singular placement");
-    let co = [
-        [a[1][1] * a[2][2] - a[1][2] * a[2][1], a[1][2] * a[2][0] - a[1][0] * a[2][2], a[1][0] * a[2][1] - a[1][1] * a[2][0]],
-        [a[0][2] * a[2][1] - a[0][1] * a[2][2], a[0][0] * a[2][2] - a[0][2] * a[2][0], a[0][1] * a[2][0] - a[0][0] * a[2][1]],
-        [a[0][1] * a[1][2] - a[0][2] * a[1][1], a[0][2] * a[1][0] - a[0][0] * a[1][2], a[0][0] * a[1][1] - a[0][1] * a[1][0]],
-    ];
-    if key == "idx" {
-        if det < 0. {
-            for tri in bytes.chunks_exact_mut(12) {
-                for c in 0..4 {
-                    tri.swap(4 + c, 8 + c);
-                }
-            }
-        }
-        return Ok(());
-    }
-    for xyz in bytes.chunks_exact_mut(12) {
-        let p: [f64; 3] = std::array::from_fn(|i| f32::from_le_bytes(xyz[i * 4..i * 4 + 4].try_into().unwrap()) as f64);
-        let mut values = [0.; 3];
-        for r in 0..3 {
-            let mut n = if key == "pos" { a[r][3] } else { 0. };
-            for c in 0..3 {
-                n += if key == "pos" { a[r][c] * p[c] } else { co[r][c] * p[c] / det };
-            }
-            values[r] = n;
-        }
-        let norm = if key == "nrm" { values.iter().map(|v| v * v).sum::<f64>().sqrt().max(f64::MIN_POSITIVE) } else { 1. };
-        for r in 0..3 {
-            xyz[r * 4..r * 4 + 4].copy_from_slice(&((values[r] / norm) as f32).to_le_bytes());
-        }
-    }
-    Ok(())
-}
-
-/// The version 3 flat scene file a shared scene describes, keeping the header's other keys.
-pub fn flatten(bytes: &[u8], origin: Option<&Path>) -> Result<Vec<u8>> {
-    let dirs = asset_dirs(origin);
-    flatten_with(bytes, None, |hash| load_asset(hash, &dirs))
-}
-
-/// Only the entries at `selected` (indices over every instance's entries, in scene order), in
-/// scene order. Instances with no selected entry are not opened.
-pub fn flatten_selected(bytes: &[u8], origin: Option<&Path>, selected: &[usize]) -> Result<Vec<u8>> {
-    let dirs = asset_dirs(origin);
-    flatten_with(bytes, Some(selected), |hash| load_asset(hash, &dirs))
-}
-
-/// Every entry's name, in scene order, from the header alone.
-pub fn names(head: &Value) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for (n, node) in head["meshes"].as_array().context("shared scene has no `meshes` list")?.iter().enumerate() {
-        for entry in node["entries"].as_array().with_context(|| format!("instance {n} has no `entries`"))? {
-            out.push(entry["name"].as_str().with_context(|| format!("instance {n}: an entry has no name"))?.to_string());
-        }
-    }
-    Ok(out)
-}
-
-/// World bounds of the entries at `keep`, in that order, scanning only their position arrays.
-pub fn bounds(bytes: &[u8], origin: Option<&Path>, keep: &[usize]) -> Result<Vec<[[f64; 3]; 2]>> {
-    let (head, _) = header(bytes)?;
-    let dirs = asset_dirs(origin);
-    let mut owner = Vec::new();
-    for (n, node) in head["meshes"].as_array().context("shared scene has no `meshes` list")?.iter().enumerate() {
-        let count = node["entries"].as_array().with_context(|| format!("instance {n} has no `entries`"))?.len();
-        owner.extend((0..count).map(|e| (n, e)));
-    }
-    let mut held: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    keep.iter()
-        .map(|&k| {
-            let &(n, e) = owner.get(k).with_context(|| format!("solid index {k} is out of range ({} solids)", owner.len()))?;
-            let node = &head["meshes"][n];
-            let hash = node["asset"].as_str().with_context(|| format!("instance {n} has no `asset`"))?;
-            if !held.contains_key(hash) {
-                held.insert(hash.into(), load_asset(hash, &dirs)?);
-            }
-            let data = &held[hash];
-            let (object, start) = header(data)?;
-            let row = object["meshes"].get(e).with_context(|| format!("mesh asset {hash} has no entry {e}"))?;
-            let positions = span(&data[start..], row, "pos")?;
-            ensure!(!positions.is_empty() && positions.len() % 12 == 0, "mesh asset {hash} entry {e}: invalid position count");
-            let transform = &node["transform"];
-            let mut frame = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
-            if !transform.is_null() {
-                for r in 0..3 {
-                    for c in 0..4 {
-                        frame[r][c] = transform[r][c].as_f64().context("placement number")?;
-                    }
-                }
-            }
-            let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
-            for xyz in positions.chunks_exact(12) {
-                let p: [f64; 3] = std::array::from_fn(|i| f32::from_le_bytes(xyz[i * 4..i * 4 + 4].try_into().unwrap()) as f64);
-                for r in 0..3 {
-                    let v = if transform.is_null() { p[r] } else { (frame[r][3] + (0..3).map(|c| frame[r][c] * p[c]).sum::<f64>()) as f32 as f64 };
-                    ensure!(v.is_finite(), "non-finite coordinate in mesh asset {hash}");
-                    out[0][r] = out[0][r].min(v);
-                    out[1][r] = out[1][r].max(v);
-                }
-            }
-            Ok(out)
-        })
-        .collect()
-}
-
-fn flatten_with(bytes: &[u8], selected: Option<&[usize]>, mut load: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
-    let (mut head, _) = header(bytes)?;
-    ensure!(head["v"] == 4, "not a shared scene");
-    let mut output = Vec::new();
-    let mut rows = Vec::new();
-    let mut held: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut first = 0;
-    for (n, node) in head["meshes"].as_array().context("shared scene has no `meshes` list")?.iter().enumerate() {
-        let label = node["name"].as_str().map_or_else(|| format!("instance {n}"), |s| format!("instance {n} ({s})"));
-        let entries = node["entries"].as_array().with_context(|| format!("{label} has no `entries`"))?;
-        let base = first;
-        first += entries.len();
-        if selected.is_some_and(|selected| !(base..first).any(|i| selected.contains(&i))) {
-            continue;
-        }
-        let hash = node["asset"].as_str().with_context(|| format!("{label} has no `asset`"))?;
-        if !held.contains_key(hash) {
-            held.insert(hash.into(), load(hash).with_context(|| label.clone())?);
-        }
-        let data = &held[hash];
-        let (object, start) = header(data).with_context(|| format!("mesh asset {hash}"))?;
-        ensure!(
-            matches!(object["v"].as_u64(), Some(2 | 3)),
-            "mesh asset {hash} has version {}; assets are flat scene files of version 2 or 3",
-            object["v"]
-        );
-        let object_rows = object["meshes"].as_array().with_context(|| format!("mesh asset {hash} has no `meshes`"))?;
-        ensure!(
-            object_rows.len() == entries.len(),
-            "{label} names {} entries but mesh asset {hash} holds {}",
-            entries.len(),
-            object_rows.len()
-        );
-        for (index, original) in object_rows.iter().enumerate() {
-            if selected.is_some_and(|selected| !selected.contains(&(base + index))) {
-                continue;
-            }
-            let mut row = original.clone();
-            let instance = &entries[index];
-            row["name"] = instance["name"].clone();
-            row["color"] = match instance["color"].as_array() {
-                Some(c) if c.len() > 3 => json!(&c[..3]),
-                _ => instance["color"].clone(),
-            };
-            for key in ARRAYS {
-                if original.get(key).is_some_and(|v| !v.is_null()) {
-                    let mut array = span(&data[start..], original, key).with_context(|| format!("mesh asset {hash}"))?.to_vec();
-                    if matches!(key, "pos" | "nrm" | "idx") && !node["transform"].is_null() {
-                        carry(&mut array, key, &node["transform"]).with_context(|| label.clone())?;
-                    }
-                    row[key] = json!([output.len(), array.len() / 4]);
-                    output.extend(array);
-                }
-            }
-            rows.push(row);
-        }
-    }
-    head["v"] = json!(3);
-    head["meshes"] = json!(rows);
-    encode(&head, &output)
 }

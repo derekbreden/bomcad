@@ -63,3 +63,4 @@ fn repeated_names_are_numbered() {
 mod payload_files;
 mod gltf_files;
 mod mesh_files;
+mod stream_files;

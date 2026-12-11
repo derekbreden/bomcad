@@ -25,7 +25,6 @@ png = "0.18.1"
 pollster = "1.0.1"
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tiny-skia = "0.12.0"
 
 # Metal on a Mac; Vulkan elsewhere, which a machine with no GPU answers with Mesa's lavapipe.

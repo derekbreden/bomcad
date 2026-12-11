@@ -269,3 +269,16 @@ fn cadquery_glb_reads_one_solid_per_part_in_millimetres() {
     let metres = load(&path, &LoadOptions::default()).unwrap();
     assert!((bounds_by_name(&metres)["base_plate"][1][0] - 120_000.0).abs() < 1.0);
 }
+
+#[test]
+fn an_unstated_gltf_extent_is_read_from_its_json_alone() {
+    let path = examples().join("../bracket/bracket.glb");
+    let extent = unstated_gltf_extent(&path).unwrap().unwrap();
+    assert!((extent - 120.0).abs() < 1e-3, "the plate's 120 along x, in the file's own numbers: {extent}");
+    let dir = temp_dir("gltf-extent");
+    let ours = dir.join("ours.glb");
+    std::fs::write(&ours, write_glb(&two_cubes()).unwrap()).unwrap();
+    assert_eq!(unstated_gltf_extent(&ours).unwrap(), None, "a file bomcad wrote states millimetres");
+    assert_eq!(unstated_gltf_extent(&examples().join("../bracket/stl/motor.stl")).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

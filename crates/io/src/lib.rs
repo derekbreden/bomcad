@@ -4,20 +4,25 @@
 //! indices in range, finite coordinates, ordered face ranges, one source group per face. A file
 //! a reader does not understand is an error naming the construct, never a partial scene.
 //! `FORMATS.md` beside this crate describes each format.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path};
 
+mod cache;
 mod gltf;
 mod obj;
 mod payload;
 mod shared;
 mod step;
 mod stl;
+mod stream;
 mod threemf;
 
 pub use step::{NodeConverter, StepConverter, set_step_converter};
+pub use cache::{STEP_CACHE_BYTES, trim_step_cache};
+pub use gltf::unstated_extent as unstated_gltf_extent;
+pub use stream::{Stream, digest_file, stream};
 
 /// How to read a file whose units or up axis the file does not state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -52,11 +57,14 @@ pub fn load(path: &Path, options: &LoadOptions) -> Result<Scene> {
             path.display()
         )
     })?;
-    if format == Format::Step {
-        return step::load(path, options).with_context(|| format!("{}", path.display()));
+    match format {
+        Format::Step => step::load(path, options).with_context(|| format!("{}", path.display())),
+        Format::Payload => stream(path, options)?.scene(None),
+        _ => {
+            let bytes = std::fs::read(path).with_context(|| format!("{}: cannot read", path.display()))?;
+            decode(&bytes, format, options, Some(path)).with_context(|| format!("{}", path.display()))
+        }
     }
-    let bytes = std::fs::read(path).with_context(|| format!("{}: cannot read", path.display()))?;
-    decode(&bytes, format, options, Some(path)).with_context(|| format!("{}", path.display()))
 }
 
 /// Read a file's bytes. `origin` is where they came from: it names single-solid files, locates
@@ -70,8 +78,10 @@ pub fn decode(bytes: &[u8], format: Format, options: &LoadOptions, origin: Optio
         Format::Obj => obj::decode(bytes, options, origin)?,
         Format::Step => step::decode(bytes, options, origin)?,
     };
-    for solid in &mut scene.solids {
-        check(solid)?;
+    if format != Format::Payload {
+        for solid in &mut scene.solids {
+            check(solid)?;
+        }
     }
     if scene.digest.is_empty() {
         scene.digest = digest(bytes);
@@ -86,75 +96,45 @@ pub struct Outline {
     pub format: Format,
     pub units: Units,
     pub up: Up,
-    /// Solid names in file order; `load_selected` and `bounds_selected` index into this.
+    /// Solid names in file order; `load_selected`, `bounds_selected` and `Stream` index into this.
     pub names: Vec<String>,
+    /// Each solid's colour as the file states it, where the outline can say without reading the
+    /// solid; the solid read is what counts.
+    pub colors: Vec<Option<[f64; 3]>>,
     pub meta: serde_json::Value,
-}
-
-fn read_file(path: &Path) -> Result<(Format, Vec<u8>)> {
-    let format = format_of(path).with_context(|| {
-        format!("{}: bomcad reads .mesh, .step.mesh, .glb, .gltf, .stl, .3mf, .obj, .step and .stp files", path.display())
-    })?;
-    let bytes = std::fs::read(path).with_context(|| format!("{}: cannot read", path.display()))?;
-    Ok((format, bytes))
 }
 
 /// The solid names, digest and header facts of `path`. A flat scene file is read from its header
 /// alone (a shared scene opens none of its assets); every other format is loaded whole.
 pub fn outline(path: &Path, options: &LoadOptions) -> Result<Outline> {
-    let (format, bytes) = read_file(path)?;
-    if format == Format::Payload {
-        let (names, meta) = payload::outline(&bytes).with_context(|| format!("{}", path.display()))?;
-        return Ok(Outline { digest: digest(&bytes), format, units: Units::Millimetre, up: Up::Z, names, meta });
-    }
-    let scene = load(path, options)?;
-    Ok(Outline {
-        names: scene.solids.iter().map(|s| s.name.clone()).collect(),
-        digest: scene.digest,
-        format: scene.format,
-        units: scene.units,
-        up: scene.up,
-        meta: scene.meta,
-    })
+    stream(path, options)?.outline()
 }
 
 /// Only the solids at these indices of `Outline.names`, in that order. `Scene.digest` is the
 /// whole file's digest. A flat scene file reads only the selected arrays and assets; every other
 /// format is loaded whole and then selected.
 pub fn load_selected(path: &Path, options: &LoadOptions, keep: &[usize]) -> Result<Scene> {
-    let (format, bytes) = read_file(path)?;
-    let mut scene = if format == Format::Payload {
-        payload::decode_selected(&bytes, Some(path), Some(keep)).with_context(|| format!("{}", path.display()))?
-    } else {
-        let mut scene = load(path, options)?;
-        let count = scene.solids.len();
-        scene.solids = keep
-            .iter()
-            .map(|&k| {
-                scene.solids.get(k).cloned().with_context(|| format!("{}: solid index {k} is out of range ({count} solids)", path.display()))
-            })
-            .collect::<Result<_>>()?;
-        scene
-    };
-    for solid in &scene.solids {
-        check(solid).with_context(|| format!("{}", path.display()))?;
-    }
-    if format != Format::Step {
-        scene.digest = digest(&bytes);
-    }
-    Ok(scene)
+    stream(path, options)?.scene(Some(keep))
 }
 
-/// World bounds of the solids at these indices of `Outline.names`, in that order. A flat scene
-/// file scans only their position arrays (and a shared scene opens only their assets); every
-/// other format is loaded whole.
+/// World bounds of the solids at these indices of `Outline.names`, in that order, read one solid
+/// at a time. A flat scene file reads only those solids (and a shared scene opens only their
+/// assets); every other format is loaded whole.
 pub fn bounds_selected(path: &Path, options: &LoadOptions, keep: &[usize]) -> Result<Vec<[[f64; 3]; 2]>> {
-    let (format, bytes) = read_file(path)?;
-    if format == Format::Payload {
-        return payload::bounds(&bytes, Some(path), keep).with_context(|| format!("{}", path.display()));
+    let stream = stream(path, options)?;
+    let count = stream.outline()?.names.len();
+    if let Some(&bad) = keep.iter().find(|&&k| k >= count) {
+        bail!("{}: solid index {bad} is out of range ({count} solids)", path.display());
     }
-    let scene = load_selected(path, options, keep)?;
-    Ok(scene.solids.iter().map(|s| s.bounds().expect("checked solids have vertices")).collect())
+    let mut sorted = keep.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut boxes = Vec::with_capacity(sorted.len());
+    stream.read_many(sorted.iter().copied(), &mut Solid::default(), &mut |_, solid| {
+        boxes.push(solid.bounds().expect("checked solids have vertices"));
+        Ok(())
+    })?;
+    Ok(keep.iter().map(|k| boxes[sorted.binary_search(k).expect("sorted from keep")]).collect())
 }
 
 /// The version 3 flat scene file for `scene`.

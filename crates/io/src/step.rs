@@ -139,6 +139,7 @@ fn flat(step: &Path, digest: &str) -> Result<Vec<u8>> {
     };
     let kept = || {
         let bytes = std::fs::read(cached.as_deref()?).ok()?;
+        crate::cache::used(cached.as_deref()?);
         crate::payload::header(&bytes).is_ok().then_some(bytes)
     };
     if let Some(bytes) = kept() {
@@ -177,6 +178,7 @@ fn flat(step: &Path, digest: &str) -> Result<Vec<u8>> {
             if std::fs::rename(&out, path).is_err() {
                 let _ = std::fs::remove_file(&out);
             }
+            crate::cache::trim_step_cache(&dir, crate::cache::STEP_CACHE_BYTES);
         }
         None => {
             let _ = std::fs::remove_file(&out);

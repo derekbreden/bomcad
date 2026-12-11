@@ -475,6 +475,83 @@ pub fn decode(bytes: &[u8], format: Format, options: &LoadOptions, origin: Optio
     Ok(Scene { digest: String::new(), format, units, up, solids, meta })
 }
 
+/// For a glTF file that does not state its units: the longest side of what it holds, in the
+/// file's own numbers, read from its JSON alone (each position accessor's `min` and `max`). glTF's
+/// standard unit is the metre, so a value past a few metres usually means a file written in
+/// millimetres. `None` for any other file, and for a glTF that states its units.
+pub fn unstated_extent(path: &Path) -> Result<Option<f64>> {
+    if !matches!(crate::format_of(path), Some(Format::Glb | Format::Gltf)) {
+        return Ok(None);
+    }
+    Ok(extent(&json_of(path).with_context(|| format!("{}", path.display()))?))
+}
+
+/// The JSON of a `.glb` (read up to the end of its JSON chunk) or a `.gltf` file.
+fn json_of(path: &Path) -> Result<Value> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).with_context(|| format!("{}: cannot read", path.display()))?;
+    let mut head = [0u8; 20];
+    let read = file.read(&mut head)?;
+    if read < 4 || &head[..4] != MAGIC {
+        let mut bytes = head[..read].to_vec();
+        file.read_to_end(&mut bytes)?;
+        return serde_json::from_slice(&bytes).context("not a GLB (no `glTF` magic) and not glTF JSON");
+    }
+    ensure!(read == 20, "truncated GLB header");
+    let length = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+    ensure!(u32::from_le_bytes(head[16..20].try_into().unwrap()) == JSON_CHUNK, "the GLB's first chunk is not its JSON");
+    let mut text = vec![0u8; length];
+    file.read_exact(&mut text).context("the GLB's JSON chunk runs past the end of the file")?;
+    serde_json::from_slice(&text).context("GLB JSON chunk")
+}
+
+/// The longest side of the box a glTF's meshes fill, in the file's own numbers (metres, by the
+/// standard), from each position accessor's `min` and `max` placed by its nodes; `None` when
+/// the file states its units in bomcad's own extras or holds no positions.
+fn extent(json: &Value) -> Option<f64> {
+    if ours(&json["asset"]["extras"]).is_object() {
+        return None;
+    }
+    let nodes = json["nodes"].as_array()?;
+    let mut child = vec![false; nodes.len()];
+    for node in nodes {
+        for c in node["children"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            if let Some(slot) = c.as_u64().and_then(|c| child.get_mut(c as usize)) {
+                *slot = true;
+            }
+        }
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let mut stack: Vec<(usize, Frame, usize)> = (0..nodes.len()).filter(|&i| !child[i]).map(|n| (n, IDENTITY, 0)).collect();
+    while let Some((n, parent, depth)) = stack.pop() {
+        let Some(node) = nodes.get(n).filter(|_| depth < 256) else { continue };
+        let frame = compose(&parent, &node_frame(node, n).ok()?);
+        let mesh = node["mesh"].as_u64().and_then(|m| json["meshes"].get(m as usize));
+        for primitive in mesh.and_then(|m| m["primitives"].as_array()).map(Vec::as_slice).unwrap_or_default() {
+            let Some(accessor) = primitive["attributes"]["POSITION"].as_u64().and_then(|a| json["accessors"].get(a as usize)) else { continue };
+            let corner = |key: &str| -> Option<[f64; 3]> {
+                let v = accessor[key].as_array().filter(|v| v.len() == 3)?;
+                Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?])
+            };
+            let (Some(a), Some(b)) = (corner("min"), corner("max")) else { continue };
+            for k in 0..8 {
+                let p = [if k & 1 == 0 { a[0] } else { b[0] }, if k & 2 == 0 { a[1] } else { b[1] }, if k & 4 == 0 { a[2] } else { b[2] }];
+                for r in 0..3 {
+                    let v = frame[r][3] + (0..3).map(|c| frame[r][c] * p[c]).sum::<f64>();
+                    lo[r] = lo[r].min(v);
+                    hi[r] = hi[r].max(v);
+                }
+            }
+        }
+        for c in node["children"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            if let Some(c) = c.as_u64() {
+                stack.push((c as usize, frame, depth + 1));
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then(|| (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max))
+}
+
 fn read_primitive(doc: &Document, primitive: &Value, what: &str) -> Result<Solid> {
     let mode = primitive["mode"].as_u64().unwrap_or(TRIANGLES);
     ensure!(mode == TRIANGLES, "{what}: primitive mode {mode} (bomcad reads triangles, mode 4)");

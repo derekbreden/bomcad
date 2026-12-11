@@ -27,11 +27,27 @@ STEP, of the STEP file).
 keep)` returns only the solids at the given indices of those names, in that order;
 `bounds_selected(path, keep)` returns their world bounds.
 
-- Flat scene file, versions 2 and 3: `outline` parses the header only; `load_selected` decodes
-  only the kept rows' arrays; `bounds_selected` scans only their position arrays.
+- Flat scene file, versions 2 and 3: `outline` parses the header only; `load_selected` and
+  `bounds_selected` read only the kept rows' arrays.
 - Shared scene (version 4): `outline` reads the header and opens no asset; `load_selected` and
   `bounds_selected` open only the assets of the instances holding a kept entry.
 - Every other format: the file is loaded whole, then the solids are selected.
+
+## Reading one solid at a time
+
+`stream(path)` opens a file: it digests the file and, for a scene file, reads its header. Then
+`Stream::outline` gives the names, stated colours and header facts; `Stream::groups` gives runs
+of solid indices best read together (a shared scene's instance, else each solid alone; runs may
+be read on different threads); `Stream::read_many(indices, solid, each)` decodes each solid into
+one `Solid` the caller reuses, places it, checks it as every reader does, and hands it on; and
+`Stream::read(i)` reads one solid. Every whole-file read of a scene file (`load`, `decode`,
+`load_selected`, `bounds_selected`) is built on this reader.
+
+- Flat scene file: each array is read from the file straight into the solid's storage.
+- Shared scene: each instance's asset is mapped into memory (read whole where mapping is not
+  available), checked against its digest once per stream, and its entries decoded from it.
+- Every other format: the file is read whole on first need; each solid is then handed out once
+  and let go, and reading it again reads the file again.
 
 ## Flat scene file (`.mesh`, `.step.mesh`)
 
@@ -125,6 +141,12 @@ Read:
   colour, per-vertex colours are kept as well.
 - Required extensions that only affect materials or lights (`KHR_materials_*`,
   `KHR_texture_transform`, `KHR_lights_punctual`) are accepted.
+- Units: the standard's metres, unless `asset.extras.bomcad` states millimetres or the caller
+  says otherwise (`--units`, a project's `[files] units` or `[scenes]` entry). Many CAD tools
+  write millimetres into a glTF without saying so; `unstated_gltf_extent(path)` reads the longest
+  side of what such a file holds from its JSON alone (each position accessor's `min` and `max`,
+  placed by its nodes), and a project reports a glTF longer than 10 m read as metres as a problem
+  that asks for its unit ([`PROJECT.md`](../project/PROJECT.md)). Nothing is guessed.
 
 Refused, naming the feature and the mesh or node: primitive modes other than 4 (points,
 lines, strips, fans), Draco (`KHR_draco_mesh_compression`), meshopt (`EXT_meshopt_compression`
@@ -225,6 +247,9 @@ With a cache directory, each conversion is kept as `<cache>/step/<key>.mesh`, th
 of the STEP file's SHA-256 and the converter's version: a file converts once, again when its
 bytes or the converter change, and a refusal is not kept. Conversions run one at a time across
 the process, whoever asks (a stage, a thumbnail, a details pane); with a cache, a second
-request for a file being converted waits for it and reads the kept result. The converter's scene is checked as any
+request for a file being converted waits for it and reads the kept result. The cache is kept
+under `STEP_CACHE_BYTES` (2 GiB): after each conversion, and when the engine starts, the least
+recently used conversions are deleted until the rest fit (`trim_step_cache`); reading a kept
+conversion marks it used. The converter's scene is checked as any
 flat scene file is. Names, faces and face sources are whatever the converter writes;
 `Scene.format` is `step` and the digest is the STEP file's.
