@@ -11,7 +11,7 @@ struct GuidePage: View {
     let name: String
     @Environment(\.requests) private var injected
     @State private var guide: Loadable<GuidesList.Guide?> = .loading
-    @State private var titles: [String: String] = [:]
+    @State private var items: [String: Item] = [:]
 
     private var requests: PageRequests { PageRequests(injected: injected, tab: tab) }
 
@@ -27,7 +27,7 @@ struct GuidePage: View {
                     "No guide named “\(name)”", systemImage: "book.closed",
                     message: "The project lists no guide at this path; the Guides page lists the ones it has.")
             case .loaded(let guide?):
-                GuideReader(tab: tab, guide: guide, titles: titles)
+                GuideReader(tab: tab, guide: guide, items: items)
                     .id(guide.path + "|\(guide.modified ?? 0)")
             }
         }
@@ -41,7 +41,7 @@ struct GuidePage: View {
             let reply: GuidesList = try await requests.current.call("guides.list", ["project": requests.project])
             let found = reply.guides.first { $0.name == name || $0.path == name }
             guide = .loaded(found)
-            if let parts = found?.parts, !parts.isEmpty { titles = await partTitles(requests) }
+            if let parts = found?.parts, !parts.isEmpty { items = await catalogItems(requests) }
         } catch is CancellationError {
         } catch {
             if guide.value == nil { guide = .failed(EngineError(error)) }
@@ -135,13 +135,13 @@ func previewApplication() -> URL? {
 private struct GuideReader: View {
     let tab: TabModel
     let guide: GuidesList.Guide
-    let titles: [String: String]
+    let items: [String: Item]
     @State private var controller = PDFController()
     @State private var query = ""
 
     var body: some View {
         VStack(spacing: 0) {
-            GuideBar(tab: tab, guide: guide, titles: titles, controller: controller, query: $query)
+            GuideBar(tab: tab, guide: guide, items: items, controller: controller, query: $query)
             Divider()
             if let failure = controller.failure {
                 EmptyState("Couldn't open the PDF", systemImage: "exclamationmark.triangle", message: failure)
@@ -177,28 +177,47 @@ private struct UncheckedDocument: @unchecked Sendable {
 private struct GuideBar: View {
     let tab: TabModel
     let guide: GuidesList.Guide
-    let titles: [String: String]
+    let items: [String: Item]
     let controller: PDFController
     @Binding var query: String
 
     var body: some View {
-        HStack(spacing: Spacing.m) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(guide.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                if controller.pageCount > 0 {
-                    Text("Page \(controller.page) of \(controller.pageCount)")
-                        .font(.callout)
-                        .numberRole()
-                        .foregroundStyle(.secondary)
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Spacing.m) {
+                pageTools.fixedSize()
+                Spacer(minLength: 8)
+                search
             }
-            .layoutPriority(1)
+            VStack(spacing: Spacing.s) {
+                pageTools
+                search.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, Spacing.l)
+        .padding(.vertical, Spacing.s)
+        .onChange(of: query) { _, text in
+            if text.isEmpty { controller.find("") }
+        }
+    }
+
+    private var pageTools: some View {
+        HStack(spacing: Spacing.s) {
+            if controller.pageCount > 1 {
+                Text("\(controller.page) / \(controller.pageCount)")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Page \(controller.page) of \(controller.pageCount)")
+            }
             if let parts = guide.parts, !parts.isEmpty {
-                PartLinks(tab: tab, parts: parts, titles: titles)
+                Menu("Parts") {
+                    ForEach(parts, id: \.self) { part in
+                        let view = items[part]?.defaultView ?? ViewSpec(view: "3d", name: part)
+                        Button(items[part]?.title ?? part) { open(view, in: tab, ClickIntent.current) }
+                    }
+                }
+                .fixedSize()
+                .help("Parts in this guide")
             }
-            Spacer(minLength: Spacing.s)
             ControlGroup {
                 Button("Zoom Out", systemImage: "minus.magnifyingglass") { controller.zoomOut() }
                     .keyboardShortcut("-", modifiers: .command)
@@ -209,19 +228,6 @@ private struct GuideBar: View {
             }
             .labelStyle(.iconOnly)
             .fixedSize()
-            HStack(spacing: Spacing.xs) {
-                FindField(text: $query, prompt: "Search in guide") { backward in
-                    if controller.searched == query { controller.step(backward: backward) } else { controller.find(query) }
-                }
-                .frame(width: 180)
-                if !controller.searched.isEmpty {
-                    Text(controller.matches.isEmpty ? "Not found" : "\(controller.match + 1) of \(controller.matches.count)")
-                        .font(.callout)
-                        .numberRole()
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-            }
             Button("Print…", systemImage: "printer") { controller.print() }
                 .labelStyle(.iconOnly)
                 .keyboardShortcut("p", modifiers: .command)
@@ -233,49 +239,25 @@ private struct GuideBar: View {
             .labelStyle(.iconOnly)
             .help("Open in Preview")
         }
-        .padding(.horizontal, Spacing.l)
-        .padding(.vertical, Spacing.s)
-        .onChange(of: query) { _, text in
-            if text.isEmpty { controller.find("") }
+    }
+
+    private var search: some View {
+        HStack(spacing: Spacing.xs) {
+            FindField(text: $query, prompt: "Search in guide") { backward in
+                if controller.searched == query { controller.step(backward: backward) } else { controller.find(query) }
+            }
+            .frame(minWidth: 140, maxWidth: 200)
+            if !controller.searched.isEmpty {
+                Text(controller.matches.isEmpty ? "Not found" : "\(controller.match + 1) of \(controller.matches.count)")
+                    .font(.callout)
+                    .numberRole()
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
         }
     }
 }
 
-/// The parts a guide is about, each a link that shows it in this tab.
-private struct PartLinks: View {
-    let tab: TabModel
-    let parts: [String]
-    let titles: [String: String]
-
-    var body: some View {
-        HStack(spacing: Spacing.s) {
-            ForEach(parts.prefix(3), id: \.self) { part in
-                link(part)
-            }
-            if parts.count > 3 {
-                Menu("\(parts.count - 3) more") {
-                    ForEach(parts.dropFirst(3), id: \.self) { part in
-                        Button(titles[part] ?? part) { tab.show(ViewSpec(view: "3d", name: part)) }
-                    }
-                }
-                .menuStyle(.button)
-                .buttonStyle(.link)
-                .fixedSize()
-            }
-        }
-    }
-
-    private func link(_ part: String) -> some View {
-        let view = ViewSpec(view: "3d", name: part)
-        return Button(titles[part] ?? part) { open(view, in: tab, ClickIntent.current) }
-            .buttonStyle(.link)
-            .lineLimit(1)
-            .help("Show \(part) in 3D")
-            .contextMenu { LinkMenu(tab: tab, view: view) }
-    }
-}
-
-/// The system search field; Return finds, and Shift-Return finds backward.
 struct FindField: NSViewRepresentable {
     @Binding var text: String
     let prompt: String
@@ -324,7 +306,8 @@ private struct PDFPane: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSSplitView {
         let pdf = PDFView()
-        pdf.displayMode = .singlePageContinuous
+        let single = controller.document?.pageCount == 1
+        pdf.displayMode = single ? .singlePage : .singlePageContinuous
         pdf.displaysPageBreaks = true
         pdf.autoScales = true
         pdf.document = controller.document
@@ -339,10 +322,12 @@ private struct PDFPane: NSViewRepresentable {
         let split = NSSplitView()
         split.isVertical = true
         split.dividerStyle = .thin
-        split.addArrangedSubview(strip)
+        if !single {
+            split.addArrangedSubview(strip)
+            strip.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+            split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        }
         split.addArrangedSubview(pdf)
-        strip.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
 
         controller.view = pdf
         context.coordinator.observe(pdf)

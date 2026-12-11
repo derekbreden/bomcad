@@ -501,7 +501,7 @@ fn pick_reads_every_fixture_and_refuses_by_line() {
     }
 
     let root = pump_mount();
-    let read = kit.ok("pick", json!({"project": root, "text": "file: cad/pump-mount.mesh\nface: x=20.000 y=20.000 z=5.000"}));
+    let read = kit.ok("pick", json!({"project": root, "text": "file: cad/pump-mount.mesh\nface: x=70.000 y=20.000 z=5.000"}));
     assert_eq!(read["model"], "cad/pump-mount.mesh");
     assert_eq!(read["picks"][0]["drawn"]["probes"][0]["on"]["solid"], "base", "{read}");
     assert!(link_of(&read).contains("#3d/cad/pump-mount.mesh?") && link_of(&read).contains("pick=face"), "{read}");

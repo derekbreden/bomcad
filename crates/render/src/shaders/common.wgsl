@@ -11,18 +11,19 @@ struct View {
   back: vec4<f32>,
   // width, height, near, far
   screen: vec4<f32>,
-  // near, far, on
+  // near, far, on, strength
   fog: vec4<f32>,
   fog_color: vec4<f32>,
   // The contact shadow's centre (z is its height), its half extents (xy) and its opacity (z).
   shadow_center: vec4<f32>,
   shadow_half: vec4<f32>,
-  // The stage backdrop's centre, middle and edge colours, sRGB-encoded.
+  // World centre and reciprocal span of the overhead softbox's depth map.
+  light: vec4<f32>,
+  // Centre, middle and edge colours, sRGB-encoded.
   backdrop: array<vec4<f32>, 3>,
   // Keep where dot(xyz, p) + w >= 0.
   clip: array<vec4<f32>, 8>,
-  // x: clip planes in use, w: the clip planes the ground shadow is cut by too (the bands, ahead
-  // of a section's plane)
+  // x: clip planes in use, y: overhead shadow enabled, w: planes that also cut the ground.
   counts: vec4<u32>,
   // The translation MOVED draws move by, mm.
   moved: vec4<f32>,
@@ -76,6 +77,8 @@ struct VertexAux {
 @group(0) @binding(3) var env_extra: texture_cube_array<f32>;
 @group(0) @binding(4) var linear_clamp: sampler;
 @group(0) @binding(5) var shadow_map: texture_2d<f32>;
+@group(0) @binding(6) var light_map: texture_depth_2d;
+@group(0) @binding(7) var light_sampler: sampler_comparison;
 @group(1) @binding(0) var surface_image: texture_2d<f32>;
 @group(1) @binding(1) var surface_sampler: sampler;
 // One solid's feature edges, six floats a segment (two ends), and its per-vertex colours and UVs.
@@ -135,5 +138,29 @@ fn fogged(color: vec3<f32>, depth: f32) -> vec3<f32> {
     return color;
   }
   let f = smoothstep(view.fog.x, view.fog.y, depth);
-  return mix(color, view.fog_color.rgb, f);
+  return mix(color, view.fog_color.rgb, f * view.fog.w);
+}
+
+// An overhead softbox, seen obliquely so the light reaches into recesses.
+const LIGHT_SLOPE = vec2<f32>(-0.09, 0.12);
+fn light_position(world: vec3<f32>) -> vec3<f32> {
+  let p = (world - view.light.xyz) * view.light.w;
+  return vec3<f32>((p.xy - LIGHT_SLOPE * p.z) * vec2<f32>(1.0, -1.0), -p.z) + 0.5;
+}
+
+// Follow the receiving plane across a soft edge to keep a sloping face from shadowing itself.
+fn shade_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
+  let p = light_position(world);
+  let facing = dot(n, vec3<f32>(LIGHT_SLOPE, 1.0));
+  let tilt = n.xy * vec2<f32>(1.0, -1.0) / max(0.18, facing);
+  let texel = 1.0 / f32(textureDimensions(light_map).x);
+  let bias = (0.15 + length(tilt) * 0.9) * texel;
+  var sum = 0.0;
+  for (var i = 0; i < 9; i++) {
+    let offset = vec2<f32>(f32(i % 3) - 1.0, f32(i / 3) - 1.0);
+    let d = offset * 1.65 * texel;
+    let weight = (2.0 - abs(offset.x)) * (2.0 - abs(offset.y));
+    sum += weight * textureSampleCompareLevel(light_map, light_sampler, p.xy + d, p.z - bias + dot(d, tilt));
+  }
+  return (1.0 - sum / 16.0) * smoothstep(0.0, 0.5, facing);
 }

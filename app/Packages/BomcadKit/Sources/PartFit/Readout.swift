@@ -3,8 +3,7 @@ import Design
 import Engine
 import SwiftUI
 
-/// Top leading: the verdict, the least clearance against what is meant, where it is tightest,
-/// any overlap, how far the part travels, and how the clearance is spread.
+/// Keep the contact area visible. The full report opens beside the measurement.
 struct ReadoutPanel: View {
     let tab: TabModel
     let report: FitReport?
@@ -12,8 +11,6 @@ struct ReadoutPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            Sides(tab: tab, report: report)
-            Divider()
             if let report, report.status == "measured" {
                 Measured(report: report, frameTightest: frameTightest)
             } else if let report, report.status == "failed" {
@@ -30,8 +27,11 @@ struct ReadoutPanel: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            Divider()
+            Sides(tab: tab, report: report)
         }
-        .frame(width: 300, alignment: .leading)
+        .frame(width: 234, alignment: .leading)
+        .tint(Palette.marine)
         .padding(Spacing.m)
         .glassEffect(.regular, in: .rect(cornerRadius: 16))
     }
@@ -43,17 +43,17 @@ private struct Sides: View {
     let report: FitReport?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            if let report {
+        if let report {
+            HStack(spacing: 14) {
                 side(report.a, swatch: Palette.fitA, role: "Moves")
-                side(report.b, swatch: Palette.fitB, role: "Sits in")
+                side(report.b, swatch: Palette.fitB, role: "Against")
             }
-            HStack(spacing: Spacing.s) {
-                OtherSideButton(tab: tab, side: report?.a ?? [])
-                OtherFitsMenu(tab: tab)
-            }
-            .controlSize(.small)
         }
+        HStack(spacing: Spacing.s) {
+            OtherSideButton(tab: tab, side: report?.a ?? [])
+            OtherFitsMenu(tab: tab)
+        }
+        .controlSize(.small)
     }
 
     private func side(_ globs: [String], swatch: Swatch, role: String) -> some View {
@@ -76,30 +76,29 @@ private struct Measured: View {
     let report: FitReport
     let frameTightest: () async -> Void
 
+    @State private var showingReport = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
             HStack(spacing: Spacing.s) {
                 VerdictMark(state: report.state)
                 Text(FitWords.verdict(report.state))
                     .font(.title3.weight(.semibold))
+                Spacer(minLength: 0)
+                if let least = report.least {
+                    Text("\(FitWords.mm(least.mm)) mm")
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .textSelection(.enabled)
+                        .accessibilityLabel("Minimum clearance, \(FitWords.mm(least.mm)) millimetres")
+                }
             }
-            .accessibilityElement(children: .combine)
-            if let least = FitWords.least(report) {
-                Text(least)
-                    .numberRole()
-                    .textSelection(.enabled)
-            }
-            if report.least != nil {
-                Button("Show where it is tightest") { Task { await frameTightest() } }
-                    .buttonStyle(.link)
+            if !FitWords.range(report.meant).isEmpty {
+                Text("Target clearance  \(FitWords.range(report.meant)) mm")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
             if let overlap = FitWords.interference(report.interferenceMm3) {
                 Text(overlap).numberRole()
-            }
-            if let travel = FitWords.travel(report) {
-                Text(travel)
-                    .numberRole()
-                    .fixedSize(horizontal: false, vertical: true)
             }
             if report.state == "unmeasured" || report.meets == false {
                 ForEach(report.reasons ?? [], id: \.self) { reason in
@@ -108,9 +107,34 @@ private struct Measured: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let histogram = report.histogram, histogram.areaMm2.contains(where: { $0 > 0 }) {
-                ClearanceChart(histogram: histogram, legend: report.legend, meant: report.meant)
+            HStack(spacing: 15) {
+                if report.least != nil {
+                    Button("Locate gap", systemImage: "viewfinder") { Task { await frameTightest() } }
+                        .help("Show where the fit is tightest")
+                }
+                if FitWords.travel(report) != nil || report.histogram != nil {
+                    Button("Details", systemImage: "chart.bar") { showingReport.toggle() }
+                        .help("Show travel and clearance distribution")
+                        .popover(isPresented: $showingReport) {
+                            VStack(alignment: .leading, spacing: Spacing.m) {
+                                Text("Fit measurements").font(.headline)
+                                if let least = FitWords.least(report) {
+                                    Text(least).numberRole()
+                                }
+                                if let travel = FitWords.travel(report) {
+                                    Text(travel).fixedSize(horizontal: false, vertical: true)
+                                }
+                                if let histogram = report.histogram, histogram.areaMm2.contains(where: { $0 > 0 }) {
+                                    ClearanceChart(histogram: histogram, legend: report.legend, meant: report.meant)
+                                }
+                            }
+                            .frame(width: 312, alignment: .leading)
+                            .padding(Spacing.l)
+                        }
+                }
             }
+            .font(.callout.weight(.medium))
+            .buttonStyle(.borderless)
         }
     }
 }
@@ -168,7 +192,7 @@ struct ClearanceChart: View {
                 if let lo = meant.first ?? nil {
                     RectangleMark(xStart: .value("From", lo), xEnd: .value("To", (meant.count > 1 ? meant[1] : nil) ?? (bins.last?.to ?? lo)))
                         .foregroundStyle(.secondary.opacity(0.15))
-                        .accessibilityLabel("Meant \(FitWords.range(meant)) mm")
+                        .accessibilityLabel("Target \(FitWords.range(meant)) mm")
                 }
                 ForEach(bins) { bin in
                     RectangleMark(
@@ -190,7 +214,7 @@ struct ClearanceChart: View {
                 }
             }
             .frame(height: 72)
-            Text("mm; the shaded band is the range meant")
+            Text("The shaded band marks the target clearance in mm.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

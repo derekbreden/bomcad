@@ -1,4 +1,5 @@
 [
+  {"name": "a catalog record", "link": "bomcad:parts/PM-0005", "view": {"view": "parts", "name": "PM-0005"}, "canonical": "https://bomcad.com/open#parts/PM-0005"},
   {"name": "the web carrier over http", "link": "http://bomcad.com/open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
   {"name": "the web carrier at www", "link": "https://www.bomcad.com/open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
   {"name": "the direct carrier with slashes", "link": "bomcad://open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},

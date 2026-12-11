@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy · bomcad</title>
-<meta name="description" content="bomcad collects nothing and sends nothing: no account, no analytics. What the app, the agent connection, links and this site do with your data.">
+<meta name="description" content="How bomcad handles project files, local storage, connections to agents, shared links and the web viewer.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
@@ -19,31 +19,31 @@
 </header>
 <main id="content" class="prose">
 <h1>Privacy</h1>
-<p class="lead">bomcad collects nothing and sends nothing. There is no account and no analytics.</p>
+<p class="lead">bomcad opens your projects locally on your Mac. It requires no account and includes no analytics.</p>
 
 <h2>The Mac app</h2>
 <ul>
-<li><strong>It reads the folders you open.</strong> The app runs in the macOS sandbox and can read only the folders you choose to open in it. It remembers those folders so it can open them again.</li>
-<li><strong>It does not reach the internet.</strong> The app is not allowed to open outgoing network connections: its sandbox grants it no network client access. It writes nothing into your project folders; a picture you save goes where you choose.</li>
-<li><strong>It keeps a cache on your Mac.</strong> Pictures of parts, models converted from STEP, earlier versions of model files (the last few of each, so a model can be compared with how it was), the results of checks, and the size and time of each model file it has seen are kept in the app's own container, in <code>~/Library/Containers/com.bomcad.mac.app/Data/Library/Caches</code>. Your open tabs and the agent connection's token are kept beside it, in that container's <code>Application Support</code>. Deleting the app's container removes all of it.</li>
+<li>The app runs in the macOS sandbox. It remembers the project folders you choose so it can reopen them. You choose where to save pictures and copies of the sample project.</li>
+<li>The app has no permission to make outgoing network connections. When you open a print in another app, that app receives the sliced file.</li>
+<li>The app caches part previews, converted STEP models, earlier versions, file sizes and dates, and check results in <code>~/Library/Containers/com.bomcad.mac.app/Data/Library/Caches</code>. It saves open tabs under <code>Application Support</code> in the same container.</li>
 </ul>
 
 <h2>The agent connection</h2>
 <ul>
-<li>It is off until you turn on <strong>Let agents connect</strong> in Settings › Agents.</li>
-<li>When it is on, it listens only on this Mac, at 127.0.0.1. It answers only requests that carry its token, and refuses requests that come from a web page.</li>
-<li>Agents can read only the folders you have opened in the app. No tool changes a file.</li>
-<li>Making a new token in Settings disconnects every agent app until you paste its new line.</li>
+<li>The connection is off until you turn on <strong>Let agents connect</strong> in Settings › Agents. The app listens only on this Mac at <code>127.0.0.1</code> and requires a token.</li>
+<li>The app stores its token in Keychain. Local builds without Keychain access keep it in the app’s <code>Application Support</code> folder. Choose <strong>New Token</strong> in Settings to revoke the previous setup lines.</li>
+<li>The app’s read-only tools let connected agents inspect projects you have opened. Check your agent’s privacy settings to see how it handles the information it receives.</li>
 </ul>
 
 <h2>The command</h2>
 <p>The <code>bomcad</code> command reads the files you point it at. <code>bomcad mcp</code> talks to the agent app that started it over standard input and output. A helper process the command starts for itself listens on a Unix socket on this Mac. None of it sends anything over the network.</p>
 
 <h2>Links</h2>
-<p>A bomcad link carries what it names after the <code>#</code>, for example <code>bomcad.com/open#3d/bracket</code>. Browsers do not send the part after <code>#</code> to the website. The page at <code>bomcad.com/open</code> reads it in your browser, shows what it names, and hands it to the app on your Mac; it sends it nowhere else. A link can hold the path of the project folder on your Mac, so look at a link before you share it.</p>
+<p>In a link like <code>bomcad.com/open#3d/bracket</code>, the browser keeps the part after <code>#</code> out of the request to the website. The link page reads it locally and passes it to the Mac app. Check a link before sharing it, since it may include your project folder’s path.</p>
 
 <h2>This website</h2>
-<p>bomcad.com is a set of static pages hosted by GitHub Pages. It has no cookies, no scripts except the one on the link page, no analytics and no trackers. GitHub keeps its own logs of requests to the site, such as your IP address; see <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub's privacy statement</a>.</p>
+<p>The <a href="../#site">interactive demo</a> loads the viewer and the sample model from this site when you start it. Your browser renders the model and calculates picks locally. The viewer can copy a pick to your clipboard. The build instructions and the link page also offer copy buttons.</p>
+<p>The site uses no tracking scripts or analytics. GitHub Pages hosts the files and handles web requests as described in <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a>.</p>
 
 <h2>Questions</h2>
 <p>Ask on the project's <a href="https://github.com/derekbreden/bomcad/issues">GitHub issues</a>.</p>

@@ -87,7 +87,7 @@ fn exists(project: &Project, file: &str) -> bool {
     project.index.models.contains_key(file) || project.index.sliced.contains_key(file) || project.index.pdfs.contains_key(file) || project.path(file).exists()
 }
 
-/// The catalog holds together: every bom part exists, no part contains itself, every file named
+/// Catalog integrity: every bom part exists, no part contains itself, every file named
 /// exists (a model whose `.mesh` beside it is there counts as there).
 fn catalog_check(project: &Project) -> Option<Value> {
     let file = project.catalog_file.as_ref()?;
@@ -105,22 +105,22 @@ fn catalog_check(project: &Project) -> Option<Value> {
     }
     let state = if evidence.is_empty() { "pass" } else { "fail" };
     let measured = if evidence.is_empty() { "no problems".to_owned() } else { format!("{} problems", evidence.len()) };
-    let mut out = check("catalog", "catalog", CATALOG_TITLE, state, Some(measured), "every bom part exists, no part contains itself, every file named exists");
+    let mut out = check("catalog", "catalog", CATALOG_TITLE, state, Some(measured), "All files and parts exist, with no circular references");
     out["evidence"] = json!(evidence);
     Some(out)
 }
 
-const CATALOG_TITLE: &str = "The catalog holds together";
+const CATALOG_TITLE: &str = "Catalog integrity";
 
 fn print_title(name: &str) -> String {
-    format!("The print of {name} is of its model as it is now")
+    format!("{name} print")
 }
 
 fn solids_title(name: &str) -> String {
-    format!("The bom of {name} accounts for every solid of its model")
+    format!("{name} parts list")
 }
 
-const PRINT_MEANT: &str = "the sliced file is of the model as it is now";
+const PRINT_MEANT: &str = "Slice matches the current model";
 
 /// The box a print's toolpaths span, read from its file.
 fn toolpath_extents(project: &Project, part: &bomcad_project::Part) -> Option<([f64; 3], [f64; 3])> {
@@ -222,7 +222,7 @@ pub(crate) fn heavy(project: &Project) -> Vec<Heavy> {
             continue;
         }
         let id = format!("solids:{}", part.id);
-        let mut listed = unmeasured(&id, "solids", &solids_title(&part.name), "every solid is named by a bom entry's solids", NOT_YET);
+        let mut listed = unmeasured(&id, "solids", &solids_title(&part.name), "Every solid belongs to a part or group", NOT_YET);
         listed["evidence_view"] = model_view(&part.id, Vec::new());
         out.push(Heavy { id, listed, what: What::Solids(part.id.clone()) });
     }
@@ -269,7 +269,7 @@ fn now() -> f64 {
 
 /// What checks measure and how their results read, counted: raised whenever either changes, so a
 /// result kept from before is measured again.
-const REVISION: u32 = 2;
+const REVISION: u32 = 3;
 
 /// Everything a check's result depends on, as one digest: the definition of the check, the
 /// digest of every file it reads, and [`REVISION`]. An error says why it cannot be measured.
@@ -397,7 +397,7 @@ fn measure(service: &Service, project: &Project, heavy: &Heavy) -> Value {
                     let globs: Vec<&String> = part.bom.iter().flat_map(|i| &i.solids).chain(model.groups.iter().flat_map(|g| &g.solids)).collect();
                     let left: Vec<&String> = names.iter().filter(|n| !globs.iter().any(|g| glob(g, n))).collect();
                     let state = if left.is_empty() { "pass" } else { "fail" };
-                    let mut out = check(id, "solids", title, state, Some(format!("{} of {} solids not in the bom", left.len(), names.len())), meant);
+                    let mut out = check(id, "solids", title, state, Some(format!("{} of {} solids assigned", names.len() - left.len(), names.len())), meant);
                     out["evidence"] = json!(left.iter().take(50).collect::<Vec<_>>());
                     out
                 }

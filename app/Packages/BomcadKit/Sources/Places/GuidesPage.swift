@@ -7,6 +7,7 @@ import SwiftUI
 struct GuidesPage: View {
     let tab: TabModel
     @Environment(\.requests) private var injected
+    @State private var query = ""
     @State private var guides: Loadable<[GuidesList.Guide]> = .loading
 
     private var requests: PageRequests { PageRequests(injected: injected, tab: tab) }
@@ -23,7 +24,12 @@ struct GuidesPage: View {
                     "No guides", systemImage: "book.closed",
                     message: "Add PDFs under a folder named in [guides] include in bomcad.toml, or name one in a part's documents, and they appear here.")
             case .loaded(let list):
-                shelf(list)
+                let shown = list.filter { matches(query, [$0.title, $0.name, $0.section, $0.summary]) }
+                shelf(shown)
+                    .overlay {
+                        if shown.isEmpty { ContentUnavailableView.search(text: query) }
+                    }
+                    .indexSearch($query, prompt: "Search guides")
             }
         }
         .task { await reload(clearing: false) }

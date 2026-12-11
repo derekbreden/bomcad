@@ -12,8 +12,7 @@ func makeConverter() throws -> StepConverter {
 }
 
 func scratchFolder(_ name: String) throws -> URL {
-    let folder = FileManager.default.temporaryDirectory.appending(path: "bomcad-step-tests-\(name)-\(getpid())")
-    try? FileManager.default.removeItem(at: folder)
+    let folder = FileManager.default.temporaryDirectory.appending(path: "bomcad-step-tests-\(name)-\(UUID())")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     return folder
 }
@@ -101,6 +100,7 @@ let shared = try! makeConverter()
 @Test(arguments: Case.all)
 func sharedCase(_ c: Case) throws {
     let folder = try scratchFolder("cases")
+    defer { try? FileManager.default.removeItem(at: folder) }
     let file = folder.appending(path: c.file)
     try c.contents(try String(contentsOf: sample, encoding: .utf8)).write(to: file, atomically: true, encoding: .utf8)
     if let pattern = c.error {
@@ -124,12 +124,15 @@ func sharedCase(_ c: Case) throws {
 }
 
 @Test func missingResourcesSayWhatToInstall() throws {
-    let error = try #require(throws: StepError.self) { try StepConverter(folder: try scratchFolder("empty")) }
+    let folder = try scratchFolder("empty")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let error = try #require(throws: StepError.self) { try StepConverter(folder: folder) }
     #expect(error.message.contains("occt-import-js.js"))
 }
 
 @Test func theEngineReadsAStepPartThroughTheConverterAndKeepsIt() async throws {
     let folder = try scratchFolder("engine")
+    defer { try? FileManager.default.removeItem(at: folder) }
     let project = folder.appending(path: "project")
     try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
     try FileManager.default.copyItem(at: sample, to: project.appending(path: "bracket.step"))

@@ -1,0 +1,7 @@
+{
+  "images": [
+    { "idiom": "mac", "scale": "1x" },
+    { "idiom": "mac", "scale": "2x", "filename": "WelcomeAssembly.png" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}

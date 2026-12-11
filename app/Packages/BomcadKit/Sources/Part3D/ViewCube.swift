@@ -10,7 +10,7 @@ struct ViewCube: View {
     let model: StageModel
     @State private var hovered: SIMD3<Int>?
 
-    private static let side: CGFloat = 76
+    private static let side: CGFloat = 60
     /// How far in from a face's rim the face itself starts, as a fraction of the side.
     private static let rim = 0.22
 
@@ -68,8 +68,8 @@ struct ViewCube: View {
                 let n = vector(face.normal)
                 let shape = PolygonShape(points: Self.corners(of: face.normal).map(screen))
                 shape
-                    .fill(Color(nsColor: .windowBackgroundColor))
-                    .overlay { shape.fill(.black.opacity((1 - simd_dot(n, camera.direction)) * 0.22)) }
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .overlay { shape.fill(.black.opacity((1 - n.z) * 0.055 + abs(n.x) * 0.065)) }
                     .overlay { shape.stroke(Color(nsColor: .separatorColor), lineWidth: 1) }
             }
             ForEach(patches) { patch in
@@ -87,16 +87,15 @@ struct ViewCube: View {
             ForEach(faces.filter { simd_dot(vector($0.normal), camera.direction) > 0.15 }, id: \.title) { face in
                 let n = vector(face.normal)
                 Text(face.title)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .scaleEffect(x: max(0.35, simd_dot(n, camera.direction)), y: 1)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.78))
+                    .opacity(min(1, max(0, (simd_dot(n, camera.direction) - 0.22) * 5)))
                     .position(screen(n))
                     .allowsHitTesting(false)
             }
         }
-        .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
-        // The studio is the same in light and dark, and so is the cube standing in it.
-        .environment(\.colorScheme, .light)
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.09), radius: 3, y: 2)
         .help(hovered.map(Self.name) ?? "Double-click to go home")
     }
 

@@ -18,7 +18,7 @@ const ALSO: [&str; 3] = ["http://bomcad.com/open#", "https://www.bomcad.com/open
 /// Every view a link can name, in the order of `LINKS.md`.
 pub const VIEWS: [&str; 9] = ["3d", "print", "fit", "check", "change", "guide", "cost", "build", "parts"];
 const NAMED: [&str; 3] = ["3d", "print", "fit"];
-const UNNAMED: [&str; 2] = ["cost", "parts"];
+const UNNAMED: [&str; 1] = ["cost"];
 
 /// Why a link or a view was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]

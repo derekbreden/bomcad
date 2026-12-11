@@ -62,7 +62,7 @@ private struct CheckRow: View {
         switch check.state {
         case .measuring: "Measuring…"
         case .unmeasured: check.reason
-        case .pass, .fail: check.measured?.lineText
+        case .pass, .fail: check.measurementSummary
         }
     }
 }
@@ -218,7 +218,7 @@ private struct GuideTile: View {
                 .overlay {
                     if selected {
                         RoundedRectangle(cornerRadius: Radius.thumbnail)
-                            .strokeBorder(.tint, lineWidth: 3)
+                            .strokeBorder(Palette.marine, lineWidth: 2)
                     }
                 }
             Text(guide.title)

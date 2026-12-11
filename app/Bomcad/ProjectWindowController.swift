@@ -148,8 +148,17 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         slot.phase = .ready(tab)
         watching?.cancel()
         watching = Task { [weak self] in
-            for await _ in Observations({ (tab.current.view, tab.current.name, tab.canGoBack, tab.canGoForward) }) {
-                self?.tabDidChange()
+            var previous: ViewSpec?
+            for await current in Observations({ tab.current }) {
+                if previous?.showsSameThing(as: current) != true {
+                    self?.resolved = nil
+                    self?.readableTitle = nil
+                    self?.modes = []
+                    self?.updateChrome()
+                    self?.resolveTitle()
+                    previous = current
+                }
+                AppModel.shared.stateDidChange()
             }
         }
     }
@@ -163,22 +172,12 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func tabDidChange() {
-        updateChrome()
-        resolveTitle()
-        AppModel.shared.stateDidChange()
-    }
-
     private func resolveTitle() {
         resolving?.cancel()
         guard let tab else { return }
         let view = tab.current
         let project = tab.project.project
         let engine = session.engine
-        if let resolved, resolved.view.map({ !$0.showsSameThing(as: view) }) ?? true {
-            self.resolved = nil
-            readableTitle = nil
-        }
         resolving = Task { [weak self] in
             let resolved = try? await engine.call(
                 "view.resolve", ["project": project, "view": JSONValue.object(view.object).any], as: ResolvedView.self)

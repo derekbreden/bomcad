@@ -1,4 +1,4 @@
 [
-  { "pair": 1, "caption": "The bracket foot, 3 mm before and 4 mm after", "cam": [1, -1.25, 0.8], "size": "480x360", "stage": true },
-  { "pair": 2, "caption": "The foot from the side, close: 3 mm before, 4 mm after, on the 5 mm base plate", "cam": [0, -1, 0], "target": [16, 30, 7.5], "span": 8, "hide": ["pump", "cover"], "size": "480x360", "stage": true }
+  { "pair": 1, "caption": "The bracket foot, 3 mm before and 4 mm after", "cam": [1, -1.25, 0.8], "target": [50, 30, 16], "span": 50, "size": "480x360", "stage": true },
+  { "pair": 2, "caption": "The foot from the side, close: 3 mm before, 4 mm after, on the 5 mm base plate", "cam": [0, -1, 0], "target": [16, 30, 6.5], "span": 8, "hide": ["pump", "cover"], "size": "480x360", "stage": true }
 ]

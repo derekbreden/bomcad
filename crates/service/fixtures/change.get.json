@@ -48,7 +48,13 @@
         "caption": "The bracket foot, 3 mm before and 4 mm after",
         "pair": 1,
         "size": "480x360",
-        "stage": true
+        "span": 50,
+        "stage": true,
+        "target": [
+          50,
+          30,
+          16
+        ]
       },
       {
         "cam": [
@@ -68,7 +74,7 @@
         "target": [
           16,
           30,
-          7.5
+          6.5
         ]
       }
     ]

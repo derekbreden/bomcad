@@ -169,6 +169,13 @@ struct Shown {
     loaded_said: bool,
 }
 
+/// The first framing responds to window size. A turn keeps its original pivot, adjusted only
+/// at the frame edges. A pan, zoom, explicit camera or other manual framing ends both.
+enum Automatic {
+    Opening(Job),
+    Orbit { home: Pose, boxes: Vec<Aabb>, whole: Aabb },
+}
+
 struct State {
     width: u32,
     height: u32,
@@ -200,12 +207,14 @@ struct State {
     bounds: Aabb,
     /// What such a stage's camera frames, within `bounds`.
     framed: Aabb,
-    /// While the camera is the stage's own first framing, untouched: the job it was framed
-    /// from, so a new frame size frames it again.
-    auto: Option<Job>,
+    auto: Option<Automatic>,
     /// Where the frame sits in the backdrop it continues, in pixels: its top-left corner's
     /// offset and the backdrop's size. Zero size: the frame is the whole backdrop.
     backdrop: [f32; 4],
+    /// Window appearance is local to this viewport and never travels in the model's link.
+    dark: bool,
+    /// The print summary, layer rail and transport occupy these fractions of the frame.
+    insets: [f64; 4],
 }
 
 /// Where a stage with a layer draws: the layer's surface and the targets a frame of its size
@@ -310,6 +319,8 @@ impl Viewport {
                 framed: Aabb::EMPTY,
                 auto: None,
                 backdrop: [0.0; 4],
+                dark: false,
+                insets: [0.0; 4],
             }),
             screen: Mutex::new(None),
             offscreen: Mutex::new(None),
@@ -335,7 +346,6 @@ impl Viewport {
         (self.emit)(json!({"event": "view.failed", "view": self.id, "error": {"code": code, "message": message}}));
     }
 
-    /// The layer's drawable size in pixels, and pixels per point.
     /// The layer's drawable size in pixels, and pixels per point. A camera still at the stage's
     /// first framing is framed again for the new size.
     pub fn resize(&self, width: u32, height: u32, scale: f64) {
@@ -348,10 +358,10 @@ impl Viewport {
         if changed
             && width > 0
             && height > 0
-            && let Some(base) = st.auto.clone()
+            && let Some(Automatic::Opening(base)) = &st.auto
             && let Some(shown) = &st.shown
         {
-            let camera = self.camera_with(&st, &base, &shown.model.meta(), width, height);
+            let camera = self.camera_with(&st, base, &shown.model.meta(), width, height);
             Pose::of(&camera).write(&mut st.job);
         }
     }
@@ -360,7 +370,17 @@ impl Viewport {
     /// the frame is the part of it left clear): `x`, `y` the frame's top-left corner in the
     /// backdrop, `width`, `height` the backdrop's size, all in pixels.
     pub fn set_backdrop(&self, x: f64, y: f64, width: f64, height: f64) {
+        self.place_backdrop([x, y, width, height], None, None);
+    }
+
+    fn place_backdrop(&self, [x, y, width, height]: [f64; 4], dark: Option<bool>, insets: Option<[f64; 4]>) {
         let mut st = self.state();
+        if let Some(dark) = dark {
+            st.dark = dark;
+        }
+        if let Some(insets) = insets {
+            st.insets = insets;
+        }
         st.backdrop = if width >= 1.0 && height >= 1.0 && x.is_finite() && y.is_finite() {
             [x as f32, y as f32, width as f32, height as f32]
         } else {
@@ -482,7 +502,7 @@ impl Viewport {
                 if !st.pinned {
                     let (w, h) = (st.width.max(1), st.height.max(1));
                     let camera = self.camera_of(&st, &model.meta(), w, h);
-                    st.auto = Some(st.job.clone());
+                    st.auto = Some(Automatic::Opening(st.job.clone()));
                     Pose::of(&camera).write(&mut st.job);
                     st.pinned = true;
                 }
@@ -557,13 +577,32 @@ impl Viewport {
             Pose::between(&turn.from, &turn.to, t).write(&mut job);
         }
         let plan = Plan::new(meta, &job);
+        if !plan.whole.is_empty() && job.framing() == Framing::Posed && job.moved.is_none()
+            && job.cam.is_none() && job.view.is_none() && job.target.is_none() && job.up.is_none()
+            && job.distance.is_none() && !job.is_ortho()
+        {
+            let boxes = meta.bodies.iter().zip(&plan.roles)
+                .filter(|(_, role)| **role != Role::Dropped)
+                .map(|(body, _)| &body.bbox);
+            return Camera::opening(boxes, &plan.whole, w, h);
+        }
         let unit = Aabb { min: [-50.0; 3], max: [50.0; 3] };
         let (subject, whole) = match (plan.whole.is_empty(), st.bounds.is_empty()) {
             (false, _) => (plan.subject, plan.whole),
             (true, false) => (st.framed, st.bounds),
             (true, true) => (unit, unit),
         };
-        Camera::fit(&job, &subject, &whole, &whole, w, h, FILL)
+        Self::fit(st, job, &subject, &whole, w, h)
+    }
+
+    /// Leave the print controls clear on first load and Fit All. Once the camera has been
+    /// placed by a link or by hand it is independent of the overlay's size.
+    fn fit(st: &State, job: Job, subject: &Aabb, whole: &Aabb, w: u32, h: u32) -> Camera {
+        if st.shown.is_none() && st.insets != [0.0; 4] && job.target.is_none() && job.distance.is_none() && job.span.is_none() {
+            Camera::fit_inside(job, std::iter::once(subject), subject, whole, [w, h], st.insets.map(|v| v.max(0.08)))
+        } else {
+            Camera::fit(&job, subject, whole, whole, w, h, FILL)
+        }
     }
 
     /// The camera for a frame of `w × h` through the model, or with no model through the layers'
@@ -600,7 +639,22 @@ impl Viewport {
     pub fn orbit(&self, dx: f64, dy: f64) {
         let mut st = self.state();
         let scale = st.scale;
+        let auto = st.auto.take();
         let Some((mut pose, camera)) = self.pin(&mut st) else { return };
+        st.auto = match auto {
+            Some(Automatic::Opening(_)) if st.layers.is_empty() && !camera.ortho => st.shown.as_ref().map(|shown| {
+                let meta = shown.model.meta();
+                let plan = Plan::new(&meta, &self.draw_job(&st));
+                let boxes = if meta.bodies.len() <= 512 {
+                    meta.bodies.iter().zip(&plan.roles).filter(|(_, r)| **r != Role::Dropped).map(|(b, _)| b.bbox).collect()
+                } else {
+                    vec![plan.whole]
+                };
+                Automatic::Orbit { home: pose, boxes, whole: plan.whole }
+            }),
+            Some(a @ Automatic::Orbit { .. }) => Some(a),
+            _ => None,
+        };
         let d = pose.dir;
         let (mut az, mut el) = if d.z.abs() < 0.999 {
             (d.y.atan2(d.x), d.z.asin())
@@ -613,6 +667,12 @@ impl Viewport {
         el = (el + (dy / scale * DEGREES_PER_POINT).to_radians()).clamp(-MAX_ELEVATION_DEG.to_radians(), MAX_ELEVATION_DEG.to_radians());
         pose.dir = DVec3::new(el.cos() * az.cos(), el.cos() * az.sin(), el.sin());
         pose.up = DVec3::Z;
+        if let Some(Automatic::Orbit { home, boxes, whole }) = &st.auto {
+            let mut job = Job::default();
+            Pose { dir: pose.dir, up: pose.up, ..*home }.write(&mut job);
+            let camera = Camera::fit_inside(job, boxes.iter(), whole, whole, [camera.width, camera.height], [0.04, 0.04, 0.04, 0.08]);
+            pose = Pose::of(&camera);
+        }
         pose.write(&mut st.job);
         st.dirty = true;
     }
@@ -687,7 +747,7 @@ impl Viewport {
         job.frame = Some(Framing::Look);
         let mut whole = Plan::new(meta, &job).whole;
         whole.union(&st.bounds);
-        let camera = Camera::fit(&job, subject, &whole, &whole, st.width.max(1), st.height.max(1), FILL);
+        let camera = Self::fit(st, job, subject, &whole, st.width.max(1), st.height.max(1));
         Some(Pose::of(&camera))
     }
 
@@ -902,9 +962,11 @@ impl Viewport {
                 self.select(text("solids").as_deref(), picks);
             }
             "backdrop" => {
-                let v: Vec<f64> = command["frame"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-                ensure!(v.len() == 4, "a backdrop's \"frame\" is [x, y, width, height] in pixels");
-                self.set_backdrop(v[0], v[1], v[2], v[3]);
+                let frame = serde_json::from_value(command["frame"].clone())
+                    .context("a backdrop's \"frame\" is [x, y, width, height] in pixels")?;
+                let insets = serde_json::from_value(command["insets"].clone())
+                    .context("the frame's \"insets\" are [left, top, right, bottom] as fractions")?;
+                self.place_backdrop(frame, command["dark"].as_bool(), insets);
             }
             "section.drag" => self.drag_section(command["dx_px"].as_f64().unwrap_or(0.0), command["dy_px"].as_f64().unwrap_or(0.0))?,
             "camera" => return self.camera_info(),
@@ -1347,6 +1409,7 @@ impl Viewport {
     /// the backdrop continued from the one around the frame.
     fn frame_parts(&self, st: &State, w: u32, h: u32, in_backdrop: bool) -> Result<Ready> {
         let job = self.draw_job(st);
+        let preset = plan::Preset::for_appearance(&job, st.dark);
         let (mut built, buffers) = match st.shown.as_ref() {
             Some(shown) => {
                 let meta = shown.model.meta();
@@ -1366,7 +1429,7 @@ impl Viewport {
                     marks.faces.extend(found.marks.faces.iter().copied());
                     marks.paths.extend((0..st.hover_paths.len()).map(|p| (base + p, true)));
                 }
-                (plan::build_marked(&meta, &job, &plan, &camera, &lit, &marks)?, shown.model.buffers())
+                (plan::build_with(&meta, &job, &plan, &camera, &lit, &marks, preset)?, shown.model.buffers())
             }
             None => {
                 let empty = no_model();
@@ -1375,7 +1438,7 @@ impl Viewport {
                     Camera::frame(&job, &unit, &unit, &unit, w, h)
                 });
                 let plan = Plan::new(empty, &job);
-                (plan::build(empty, &job, &plan, &camera, &[])?, Vec::new())
+                (plan::build_with(empty, &job, &plan, &camera, &[], &Marks::default(), preset)?, Vec::new())
             }
         };
         if in_backdrop && st.backdrop[2] > 0.0 {

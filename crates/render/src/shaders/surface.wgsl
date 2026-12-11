@@ -224,6 +224,16 @@ fn fs_surface(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
     }
     color = standard(m, base, n, v, geometry_roughness);
     if (m.coat.x > 0.0) { color = clearcoated(m, color, n, v, geometry_roughness); }
+    if (view.light.w > 0.0) {
+      // A broad ceiling panel falls off across the assembly. Its long strip reflection
+      // makes the curvature of turned parts visible even on very dark stock.
+      let relative = (in.world - view.light.xyz) * view.light.w;
+      let panel = relative - vec3<f32>(-0.32, -0.15, 0.42);
+      let strip = 1.0 - smoothstep(0.04, 0.49, abs(reflect(-v, n).z - 0.54));
+      color *= 1.17 - 0.66 * dot(panel, panel);
+      color += (0.075 * strip * (1.0 - m.params.x)) * (1.0 - m.params.y + base * m.params.y);
+      if (view.counts.y != 0u) { color *= 1.0 - 0.41 * shade_at(in.world, n); }
+    }
   }
   var mapped = color;
   if ((flags & NO_TONE_MAP) == 0u) { mapped = tone_map(color); }

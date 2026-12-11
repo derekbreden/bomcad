@@ -25,12 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let model else { return }
         // The agent connection the person left on comes back on without a window asking for it.
         _ = AgentsModel.shared(for: model.engine)
-        #if DEBUG
-        if let proof = UserDefaults.standard.string(forKey: "studioProof") {
-            Task { await StudioProof.render(model, proof: proof) }
-            return
-        }
-        #endif
         model.restoreWindows()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             if !model.hasProjectWindows, !model.isOpeningSomething { WelcomeWindowController.shared.showWindow(nil) }

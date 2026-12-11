@@ -1,54 +1,63 @@
-# pump-mount: a sample project with a catalog
+# Pump mount
 
-A pump bolted to an L-bracket on a base plate, under a cover. It holds one of each thing a
-project folder can hold ([`PROJECT.md`](https://github.com/derekbreden/bomcad/blob/main/crates/project/PROJECT.md)), and it is the app's
-built-in sample (**Open the Sample**). The formats it uses are also printed by `bomcad reference`,
-and by the app's `reference` tool for a connected agent.
+![A vented cover above a diaphragm pump, a printed bracket and a counterbored base plate](changes/2026-12-10-0930-thicker-foot/1-after.png)
 
-| File | What |
-| --- | --- |
-| [`bomcad.toml`](bomcad.toml) | Name, id, the default scene, where guides are, and two fits. |
-| [`parts.json`](parts.json) | The catalog: one assembly, three made parts, two bought parts, one tool; a bom with quantities and `solids`. |
-| [`cad/pump-mount.mesh`](cad/pump-mount.mesh) | The assembly: `base`, `bracket`, `pump`, `screw-1`, `screw-2`, `cover`. |
-| [`cad/bracket.stl`](cad/bracket.stl) | The bracket alone. |
-| [`prints/bracket.gcode.3mf`](prints/bracket.gcode.3mf) | The bracket sliced by Bambu Studio standing on its foot: 0.28 mm layers, PETG, walls and 15% infill. |
-| [`bomcad.rules.toml`](bomcad.rules.toml) | Three rules: a clearance, no interference, and a trial move. |
-| [`changes/`](changes) | One recorded change with two pairs of before and after pictures. |
-| [`docs/assembly.pdf`](docs/assembly.pdf) | A one-page assembly guide, with its facts in `assembly.pdf.json`. |
+Choose **File → Open the Sample** in bomcad. In **Checks**, open **Pump bolted to the bracket**
+to see the 0.20 mm gap. In **Changes**, compare the 3 mm and 4 mm bracket feet. The
+[illustrated assembly guide](docs/assembly.pdf) shows how the parts go together.
 
-World frame: millimetres, +Z up; the base plate's lower corner is the origin.
+## Measurements
 
-## Designed numbers
+The model uses millimetres, with +Z up and the origin at the lower corner of the base plate.
 
-| | parts | designed |
+| Feature | Design | Measurement |
 | --- | --- | --- |
-| clearance, fit `pump-on-bracket` (fixed, 0.05 to 0.30) | `pump` ↔ `bracket` | **0.20 mm**: pump end x 50.2, upright face x 50 |
-| clearance, fit `cover-over-pump` (clear, 0.5 and up) | `cover` ↔ `pump` | **1.50 mm**: pump top z 47, cover underside z 48.5 |
-| free travel along +X | `pump` | nothing in its way for 20 mm |
-| volumes | `base`, `bracket` | 30 000 mm³ and 12 720 mm³ |
+| Pump to upright | 0.05 to 0.30 mm | **0.20 mm** between x = 50 and x = 50.2 |
+| Cover over pump | At least 0.50 mm | **1.50 mm** between z = 47 and z = 48.5 |
+| Pump removal | 20 mm along +X | Clear at all 10 test positions |
+| Base plate | 100 × 60 × 5 mm with four counterbores and rounded corners | 29,059 mm³ |
+| Printed bracket | 40 × 40 × 43.5 mm with a 4 mm foot | 12,720 mm³ |
 
-Faces that touch by design: the bracket foot on the plate, the screw heads on the foot, the cover
-on the top of the upright (z 48.5).
+The foot rests on the plate, the screw heads sit on the foot and the cover touches the top
+of the upright. The assembly shows screw heads only. The pump, including its fittings, is
+one solid.
 
-## Rebuilding
+## Try a design change
 
-```sh
-python3 pump_mount.py
-```
+Choose **File → Save a Copy of the Sample…**. In the copy, open **Bracket** in **3D**
+so bomcad keeps that version. In [`pump_mount.py`](pump_mount.py), change `FOOT_T` from `4.0` to `6.0` and run
+`python3 pump_mount.py` in the copy. Python 3 rebuilds the assembly, bracket STL and
+[illustrated guide](docs/assembly.pdf) without any additional packages.
 
-The script needs only Python 3. It writes the assembly (`cad/pump-mount.mesh`, a flat scene file
-with each part's colour, in millimetres with +Z up), the bracket alone (`cad/bracket.stl`) and the
-guide (`docs/assembly.pdf`); every dimension is a named constant at its top. To change the
-design, edit a constant (the bracket's foot is `FOOT_T`, 4 mm) and run the script again: the app
-and `bomcad` see the new files at once. The slice in `prints/` is not remade; the print check then
-says it was sliced from an older model and how to slice it again.
+Use **Compare** to see the thicker foot. In **Checks**, the print needs a fresh slice because
+the supplied file was sliced with a 4 mm foot. Set `FOOT_T`
+back to `4.0` and rerun the script to restore the original model.
 
-The print is a real slice of `cad/bracket.stl` by Bambu Studio 02.08.02.61's command line, with
-its stock profiles `Bambu Lab A1 mini 0.4 nozzle`, `0.28mm Extra Draft @BBL A1M` and `Bambu PETG
-Basic @BBL A1M 0.4 nozzle` on the Textured PEI Plate, made as
-[`PRINT.md`](https://github.com/derekbreden/bomcad/blob/main/crates/print/PRINT.md#test-file) makes the print crate's test file: each
-preset merged with its parents into one file, the plate set with `"curr_bed_type": "Textured PEI
-Plate"` in the process file, then, in a scratch folder with an empty data folder:
+## Project files
+
+| File | Contents |
+| --- | --- |
+| [`bomcad.toml`](bomcad.toml) | Project name, ID, default scene, guide paths and two fits |
+| [`parts.json`](parts.json) | One assembly, three made parts, two bought parts and one tool, with bill of materials and solid names |
+| [`cad/pump-mount.mesh`](cad/pump-mount.mesh) | Six coloured solids named `base`, `bracket`, `pump`, `screw-1`, `screw-2` and `cover` |
+| [`cad/bracket.stl`](cad/bracket.stl) | The bracket alone |
+| [`prints/bracket.gcode.3mf`](prints/bracket.gcode.3mf) | PETG bracket sliced upright on its foot with 0.28 mm layers and 15% infill |
+| [`bomcad.rules.toml`](bomcad.rules.toml) | Cover clearance, interference and pump removal checks |
+| [Recorded change](changes/2026-12-10-0930-thicker-foot/) | Two pairs of before and after views |
+| [Assembly guide](docs/assembly.pdf) | One page with an exploded view and six steps, indexed by [its metadata](docs/assembly.pdf.json) |
+
+The [project format](https://github.com/derekbreden/bomcad/blob/main/crates/project/PROJECT.md)
+is also available from `bomcad reference` and the app's `reference` tool for connected agents.
+
+## Reproduce the print
+
+Bambu Studio 02.08.02.61 sliced the bracket on the Textured PEI Plate with its stock
+`Bambu Lab A1 mini 0.4 nozzle`, `0.28mm Extra Draft @BBL A1M` and
+`Bambu PETG Basic @BBL A1M 0.4 nozzle` profiles. Follow the
+[preset preparation steps](https://github.com/derekbreden/bomcad/blob/main/crates/print/PRINT.md#test-file)
+to merge each preset with its parents. Set `"curr_bed_type": "Textured PEI Plate"` in the
+process file. Run the command in a scratch folder with the three settings files, the STL
+and an empty data folder.
 
 ```sh
 BambuStudio --datadir "$PWD/data" \
@@ -57,8 +66,26 @@ BambuStudio --datadir "$PWD/data" \
   --outputdir "$PWD/out" --export-3mf bracket.gcode.3mf bracket.stl
 ```
 
-The change's pictures are drawn from the assembly before and after it in the app's studio look:
-pair 1 from the thumbnails' camera, with `bomcad -s SCENE render OUT.png --stage --cam 1,-1.25,0.8
---size 480x360`, and pair 2 close on the foot from the side, with `--cam 0,-1,0 --target 16,30,7.5
---span 8 --hide pump,cover` in place of the camera; `python3 pump_mount.py --before before.mesh`
-writes the assembly as it was before.
+## Reproduce the change views
+
+[The assembly](changes/2026-12-10-0930-thicker-foot/1-after.png) and
+[the close view of the foot](changes/2026-12-10-0930-thicker-foot/2-after.png)
+use the cameras in [the view definitions](changes/2026-12-10-0930-thicker-foot/views.json).
+With the stock dimensions, run these commands from the project folder.
+
+```sh
+out=$(mktemp -d)
+python3 pump_mount.py --before "$out/before.mesh"
+for phase in before after; do
+  scene=cad/pump-mount.mesh
+  if [ "$phase" = before ]; then scene="$out/before.mesh"; fi
+  bomcad -s "$scene" render "$out/1-$phase.png" --stage --size 480x360 \
+    --cam 1,-1.25,0.8 --target 50,30,16 --span 50
+  bomcad -s "$scene" render "$out/2-$phase.png" --stage --size 480x360 \
+    --cam 0,-1,0 --target 16,30,6.5 --span 8 --hide pump,cover
+done
+printf '%s\n' "$out"
+```
+
+The bundled PNGs use lossless compression. On a Mac with Xcode, run
+`xcrun pngcrush -q "$out/1-after.png" "$out/compact.png"` for the same encoding.

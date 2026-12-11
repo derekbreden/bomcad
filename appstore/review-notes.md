@@ -11,7 +11,7 @@ is needed.
 To try it: on first launch, the welcome window offers "Open the Sample". It opens a small
 built-in project (a pump on a bracket under a cover). Click a part in the sidebar to see it in
 3D; choose Print on the Bracket to play its sliced print; choose Fit on the Pump to see how it
-meets the bracket; the second icon in the sidebar lists the project's checks.
+meets the bracket. Choose Checks in the sidebar to see the project's measurements.
 
 THE AGENT CONNECTION (network server entitlement)
 Settings › Agents has one switch, "Let agents connect". It is off until the person turns it on.

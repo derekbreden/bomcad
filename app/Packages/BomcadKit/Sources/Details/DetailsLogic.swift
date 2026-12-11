@@ -239,6 +239,9 @@ func inspectorSections(_ sections: [DetailSection], item: Item?) -> [DetailSecti
         case "Identity" where item != nil:
             let rows = section.rows.filter { !["Name", "Kind", "Description", "Id"].contains($0.label) }
             if !rows.isEmpty { result.append(DetailSection(title: "Part details", rows: rows)) }
+        case "Check", "Guide", "Change":
+            let rows = section.rows.filter { !["Title", "Statement"].contains($0.label) }
+            if !rows.isEmpty { result.append(DetailSection(title: section.title, rows: rows)) }
         case "Contains and used in":
             for row in section.rows { result.append(DetailSection(title: row.label, rows: [row])) }
         case "Model":

@@ -245,8 +245,8 @@ A check is anything that can pass or fail:
 | --- | --- | --- |
 | Each `[[rule]]` | `rule:` and its name, lower-case words joined by `-` | `bomcad.rules.toml` (see [`COMMANDS.md`](../cli/COMMANDS.md), `check`) |
 | Each `[[fit]]` | `fit:` and its id | above |
-| The catalog holds together | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists (a model whose `X.mesh` is beside it counts) |
-| Each print is of the model as it is now | `print:` and the part's id | the sliced file against the part's model, below |
+| Catalog integrity | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists (a model whose `X.mesh` is beside it counts) |
+| Print matches the current model | `print:` and the part's id | the sliced file against the part's model, below |
 | Solids the catalog does not account for | `solids:` and the part's id | an assembly's model against its `bom` and its model's `groups`, when the `bom` names `solids` |
 
 The rules measure the rules file's `scene` (a `[scenes]` name, or a path from the rules file's

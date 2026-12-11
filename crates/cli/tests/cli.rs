@@ -718,7 +718,7 @@ fn every_tool_answers_as_a_command_in_lines() {
     };
     let print = lines(&["--no-daemon", "print", "PM-0003"]);
     assert!(print.contains("time: 36 min 51 s (2211 s) · 156 layers\nfilament: 8.81 g · 2.93 m PETG\n"), "{print}");
-    assert!(print.contains("slice: the slice carries the model as it is now"), "{print}");
+    assert!(print.contains("slice: matching geometry"), "{print}");
     let fit = lines(&["--no-daemon", "fit", "pump-on-bracket"]);
     assert!(fit.starts_with("Fits. Least clearance 0.200 mm (meant 0.05 to 0.30)."), "{fit}");
     assert!(fit.ends_with(&format!("link: https://bomcad.com/open#fit/pump-on-bracket?in={root}&project=pump-mount\n")), "{fit}");

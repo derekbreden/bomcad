@@ -1,90 +1,53 @@
-# Bomcad for Mac: the interface
+# Bomcad for Mac
 
-Bomcad is the person's seat in a hardware project that agents work on. An agent hands the
-person a link; the person looks, checks, points back, and prints.
-
-## Rules
-
-1. **A Mac app first.** The system draws the window, toolbar, sidebar, tabs, menus, type and
-   accent colour, in light and dark. Bomcad draws nothing the system already draws.
-2. **The model is the picture.** Chrome stays quiet. Colour belongs to geometry (selection,
-   clearance, toolpaths) and to state (pass, fail), never to decoration.
-3. **Every view has a link.** Whatever is on screen can be copied as a link, and any link
-   opens exactly that view ([`LINKS.md`](../crates/link/LINKS.md)).
-4. **The app never speaks first.** Nothing opens, moves or pops up unless the person clicked.
-   When a file changes, what is on screen updates in place and the camera stays put.
-5. **Nothing is specific to one project.** A place with nothing in it is not shown.
-6. **Nothing blocks.** Every engine call runs off the main thread. A view that is waiting
-   shows what it is waiting for.
+![The project browser, assembly, viewport tools and inspector](../docs/images/hero-3d-1600.webp)
 
 ## Window
 
-One tab group per project. A tab is one view, which is one link.
+Open a folder to browse its files. A project can provide a parts catalog, checks, changes
+and guides. Its name and folder menu sit above the destinations in the sidebar.
+The window title identifies the item in the active tab. A mode picker appears when an item
+supports more than one of 3D, Print and Fit. The inspector shows the part number, dimensions,
+relationships and linked documents.
 
-```
-┌─────────────┬──────────────────────────────────────────────────────────────┐
-│ ● ● ●       │ ‹ ›  Enclosure front top        [ 3D | Print | Fit ]     ⬆  ⓘ │ toolbar
-│ Project ⌄   ├──────────────────────────────────────────────────────────────┤
-│ ▣ ✓ ⇄ ▤ $ ⚒ │ Machine │ Enclosure front top │ Cost                       + │ tabs (native)
-│ ⌕ Search    ├──────────────────────────────────────────────────────────────┤
-│             │                                                 │            │
-│ Assemblies  │                                                 │  Details   │
-│ ▢ ▢         │                    the view                     │ (inspector)│
-│ Made        │                                                 │            │
-│ ▢ ▢ ▢ ▢     │                                                 │            │
-└─────────────┴─────────────────────────────────────────────────┴────────────┘
-```
-
-- **Tabs** are native window tabs: ⌘T, drag out, merge, and the tab overview all work. Tabs
-  and their views come back on relaunch.
-- **A click in the sidebar** shows that item in the current tab. ⌘-click, middle-click or
-  double-click opens it in a new tab. **A link from outside** opens a new tab, or brings
-  forward the tab that already shows the same thing.
-- **Back and forward** (⌘[ and ⌘]) walk the tab's history, as in a browser.
-- **Title**: the item's name. **Subtitle**: its id, then the project's name.
-- **Toolbar**, leading to trailing: sidebar toggle, back/forward, title, the mode picker
-  (only the modes the item has), flexible space, Share (Copy Link ⇧⌘C, Copy Picture, Save
-  Picture…, Reveal in Finder), Details toggle (⌥⌘I).
-- **Open Quickly** (⇧⌘O): type a name or id, jump to anything in the project.
+- A click opens an item here. Use ⌘-click, a middle click or a double click to open another tab.
+- Use ⌘[ and ⌘] for Back and Forward. Tabs support dragging, merging and restoring on launch.
+- Open Quickly (⇧⌘O) searches the project by name or ID.
+- Share offers Copy Link (⇧⌘C), Copy Picture, Save Picture and Reveal in Finder.
+  A [link](../crates/link/LINKS.md) opens a tab or brings a matching tab forward.
+- The sidebar and Details (⌥⌘I) can each be hidden.
 
 ## Sidebar
 
-- **Project header**: the project's name. Its menu: Open Folder…, recent projects, Reveal in
-  Finder.
-- **Places**: one segmented row of icons with tooltips. Parts, Checks, Changes, Guides, Cost,
-  Build. Only places the project has anything for.
-- **Search** filters the list below.
-- **Parts** is a grid of tiles, two across at the default width, in sections: the roots
-  first, then by kind (Assemblies, Made, Bought, Tools) for a project with a catalog, or by
-  folder without one. A tile is a thumbnail on the stage colour (4:3, 8 pt corners), the name
-  (two lines at most), and the id in small monospaced digits. A small printer glyph marks a
-  part that has a print; a red dot marks one with a failing check. A list layout with small
-  thumbnails is the alternative (View menu).
-- **Checks**: rows with a pass, fail or could-not-measure mark, the name, and the measured
-  value. Failing first.
-- **Changes**: rows with the before and after thumbnails, the title and the date, newest
-  first. Models that changed on disk since the app last looked come first, as "Just now".
-- **Guides**: cover tiles.
-- **Cost** and **Build**: their sections, and the parts that can be built.
-- **Footer**: the agent connection, as one quiet row: a dot and "Agents on" or "Agents off".
-  It opens the connection popover.
+The project menu opens another folder, switches to a recent project or reveals the folder in
+Finder. In the sample, the same menu saves a working copy. Each available destination has a
+name, a symbol and a count when available.
 
-## The stage (3D, Print, Fit)
+- **Parts** opens the catalog with category filters. Select a part to see its model, print or
+  catalog record. The compact browser groups parts by category or folder. Search matches
+  names, IDs, aliases and filenames. Switch to tiles beside the search field or in View.
+  A printer marks sliced parts. A red dot flags a failed check.
+- **Checks** groups results by status, with failures first. Run Again repeats the checks.
+- **Changes** lists changes on disk and recorded versions. Review a pair with the wipe,
+  side by side or by flipping the images.
+- **Guides** shows document covers and opens PDFs with search, zoom, print and links to parts.
+  A page strip appears for multi-page guides.
+- **Agents** in the footer shows connection status and opens the connection controls.
 
-The model fills the content area edge to edge, under the toolbar's glass.
+## The stage
 
-- **Backdrop**: one studio, in light and dark alike: a slate gradient
-  (`#75838B` at the centre top, `#66737A`, `#4F5B62` at the edges), a soft contact shadow under
-  the model, feature edges on.
-- **Pointer**: drag orbits about +Z. Scroll and pinch zoom toward the pointer. Right-drag,
-  ⇧-drag and middle-drag pan. Double-click frames what is under the pointer; on empty space
-  it frames everything. (Settings can make two-finger scroll pan.)
-- **View cube**, top trailing: click a face, edge or corner to look from there.
-- **Floating controls** are glass capsules over the stage, never panels with borders.
+The light studio shades from `#FCFDFD` through `#EFF3F5` to `#DDE5EA`. Dark mode uses
+`#333A42`, `#252B31` and `#181D22`. Soft shadows place the model on the ground. The stage
+uses the same appearance for the open model and thumbnails.
+
+Drag to orbit. Scroll or pinch to zoom toward the pointer. Right-drag, ⇧-drag or middle-drag
+to pan. Double-click a solid to frame it, or empty space to frame the whole assembly.
+Click a face, edge or corner of the view cube for a standard direction.
 
 ### 3D
 
-- **Bottom centre**: Select (Part, Face, Edge), then Section, X-ray, Edges, Rulers.
+- Choose Part, Face or Edge to control selection. Section, X-ray, Edges and Rulers use
+  text and symbols when space permits. Compact controls retain tooltips and VoiceOver labels.
 - **Hover** outlines what a click would pick. **Click** selects it in the selection colour and
   shows it in Details. A capsule appears above the controls: the name, **Copy Pick** (⌥⌘C,
   and ⌘C when nothing else takes Copy), Isolate, Hide, Frame. Escape clears.
@@ -100,53 +63,47 @@ The model fills the content area edge to edge, under the toolbar's glass.
 
 ### Print
 
-- **The plate** with the toolpaths, coloured by type.
-- **Dock**, a glass bar along the bottom: Play, the timeline, elapsed and total time, speed;
-  colour by (Type, Height, Speed, Filament); the legend, each entry a switch; **Print**.
-- **Layer slider** on the trailing edge.
-- **Summary**, top leading: layers, time, filament, material, printer.
-- **Print** hands the sliced file to what prints in this shop: the printer app or slicer found
-  on the Mac, chosen once, changeable from the button's menu.
-- A model with no sliced file says so and offers to open it in the slicer. A slice older than
-  its model says so.
+![Playback and layer controls](../docs/images/print-960.webp)
+
+The summary shows the printer, layer count, time and filament. Drag the vertical slider for
+a layer or use playback, the timeline and speed below the plate. Choose Type, Height, Speed
+or Filament to color the paths. The legend toggles individual paths. Initial framing accounts
+for the playback bar, summary and layer slider.
+
+Print opens the sliced file in a printer app or slicer chosen from the menu. A model without
+a slice offers to open in a slicer. Bomcad flags stale slices.
 
 ### Fit
 
-- The two parts in two colours, everything else faint.
-- **Clearance colours** on the surfaces that meet: cutting in, tight, as meant, loose.
-- **Seated / Apart**, and a section through the tightest point.
-- **Readout**: least clearance against the range meant, where it is, how far the part can
-  travel, and one verdict: Fits, Too tight, Too loose, Cuts in, or Could not measure.
-- For a part with several fits, they are listed in Details; any other solid can be chosen to
-  check against.
+![Pump clearance and target](../docs/images/fit-960.webp)
 
-## Details (inspector)
+The readout shows the result, the minimum gap and the target range. Locate gap frames the
+tightest point. Details opens the travel report and clearance chart. Switch between Seated
+and Apart, cut a section through the tightest point or check against another solid.
 
-Sections appear only when they have something: identity; the model (file, size, volume,
-solids); the selection (its pick text, with Copy); Contains and Used in; Print; Fits;
-Documents; More.
+## Details
 
-## Other places
-
-- **Checks**: the check's statement, what was measured, pass or fail, and the geometry that
-  shows it on a stage.
-- **Changes**: before and after from the same camera, with a wipe, side by side, and flip.
-- **Guides**: the PDF, with page thumbnails.
-- **Cost**, **Build**: tables and bars with system type and colours; every part named is a
-  link to it.
+The inspector leads with the part kind, ID and description. A selection adds a copyable pick.
+Components have individual links and quantities. A catalog record links back to the assemblies
+that use it, including for parts without geometry.
 
 ## Colour and type
 
-- Interface: system colours and materials only; the accent is the person's system accent.
-- Stage selection: amber `#FFB224`. Compare: added `#38BDF8`, removed `#FB7C45`. Fit: part A `#4C9AFF`, part B `#F25FAE`. Clearance:
-  cutting in `#E5484D`, tight `#F5A524`, as meant `#30A46C`, loose `#8DA4EF`.
-- State: system green, red, orange and secondary label.
-- Type: the system font. Numbers that line up use monospaced digits; ids use the monospaced
-  face one size down. No all-caps labels beyond the system's own section headers.
+System text and materials adapt to appearance. Teal `#007A76` marks selected parts and
+active tools. The interface uses monospaced digits for measurements and a monospaced face
+for IDs. Status uses system green, red, orange and the secondary label colour.
+
+| Meaning | Colours |
+| --- | --- |
+| Selection on the model | `#FFB224` |
+| Added and removed material | `#38BDF8`, `#FB7C45` |
+| Moving and fixed fit sides | `#3589AF`, `#D17A49` |
+| Interference, tight, in range, loose | `#E5484D`, `#F5A524`, `#30A46C`, `#8DA4EF` |
 
 ## First run
 
-A welcome window: Open a Folder…, Open the Sample, recent projects, and "Connect your agent".
+Welcome offers Open a Folder, Open the Sample and Connect an Agent. The right side previews
+the pump mount on first use and lists recent projects when available.
 
 ## Agents
 

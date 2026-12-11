@@ -462,7 +462,7 @@ pub struct Job {
     pub edges: bool,
     /// No feature edges, even where the stage look draws them.
     pub no_edges: bool,
-    /// The app's stage look: a slate backdrop, feature edges on, the selection in `#FFB224`.
+    /// The app's light studio with feature edges and an amber selection.
     pub stage: bool,
     /// Presentation materials, last matching row wins. JSON only.
     pub materials: Vec<Surface>,

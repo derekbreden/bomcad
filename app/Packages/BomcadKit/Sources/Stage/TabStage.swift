@@ -31,19 +31,20 @@ extension TabStage where Overlay == EmptyView {
 /// The keys of a view that place the camera.
 let cameraKeys: Set<String> = ["camera", "cam", "up", "target", "distance", "span"]
 
-/// The studio every stage stands in: the slate gradient brightest at the top centre, reaching the
-/// edge colour at the farthest corner, exactly as the engine draws the stage's own backdrop, so
-/// the two meet without a seam.
+/// The studio continues past the Metal layer beneath the window's translucent controls.
 public struct StageStudio: View {
+    @Environment(\.colorScheme) private var appearance
+
     public init() {}
 
     public var body: some View {
+        let dark = appearance == .dark
         GeometryReader { proxy in
             RadialGradient(
                 stops: [
-                    .init(color: Palette.stageTop.color, location: 0),
-                    .init(color: Palette.stageMiddle.color, location: 0.5),
-                    .init(color: Palette.stageEdge.color, location: 1),
+                    .init(color: (dark ? Palette.stageDarkTop : Palette.stageTop).color, location: 0),
+                    .init(color: (dark ? Palette.stageDarkMiddle : Palette.stageMiddle).color, location: 0.5),
+                    .init(color: (dark ? Palette.stageDarkEdge : Palette.stageEdge).color, location: 1),
                 ],
                 center: .top,
                 startRadius: 0,
@@ -113,16 +114,12 @@ private struct TabStageHost<Overlay: View>: View {
                 StageView(model: model, backdrop: backdrop)
                     .opacity(model.hasDrawn ? 1 : 0)
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { area = $0 }
-                Group {
-                    StageStatus(model: model, name: tab.current.name ?? "the model") {
-                        show(tab.current, keepCamera: false)
-                    }
-                    if model.failure == nil {
-                        overlay(model)
-                    }
+                StageStatus(model: model, name: tab.current.name ?? "the model") {
+                    show(tab.current, keepCamera: false)
                 }
-                // The studio is dark in light and dark alike, and so is the glass over it.
-                .environment(\.colorScheme, .dark)
+                if model.failure == nil {
+                    overlay(model)
+                }
             }
         }
         .onAppear(perform: start)

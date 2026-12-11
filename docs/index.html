@@ -3,364 +3,239 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad: your seat in a hardware project that agents work on</title>
-<meta name="description" content="A Mac app for the person, and a command, an MCP server and Rust libraries for the agent. The agent hands you a link; the link opens exactly that view of your project's files.">
+<title>bomcad · CAD review for Mac</title>
+<meta name="description" content="Review 3D assemblies on your Mac, check clearances, and preview sliced prints. Share a precise face, edge or view with your coding agent.">
+<meta property="og:title" content="bomcad · CAD review for Mac">
+<meta property="og:description" content="See how your parts fit. Review assemblies, measure gaps and preview prints with your coding agent.">
+<meta property="og:image" content="https://bomcad.com/images/hero-3d-1600.webp">
+<meta property="og:image:alt" content="The pump mount assembly open in bomcad on Mac">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="brand/favicon-180.png">
 <link rel="stylesheet" href="site.css">
 </head>
-<body>
+<body class="home">
 <a class="skip" href="#content">Skip to content</a>
 <header class="site">
-<div class="bar">
-<a class="brand" href="./"><img src="brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
-<nav aria-label="Site"><a href="reference/">Reference</a><a href="support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
-</div>
+  <div class="bar">
+    <a class="brand" href="./"><img src="brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+    <nav aria-label="Site">
+      <a href="reference/">Reference</a>
+      <a href="support/">Support</a>
+      <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+    </nav>
+  </div>
 </header>
 
 <main id="content">
-
-<section class="section hero" aria-labelledby="top">
-  <div class="intro">
-    <img src="brand/icon-128.png" width="72" height="72" alt="">
-    <div>
-      <h1 id="top">Your seat in a hardware project that agents work on.</h1>
-      <p class="lead">Your coding agent writes the CAD as code, exports the models and slices the prints. bomcad is the Mac app you keep open to see what it made. The agent hands you a link. You open it when you choose, as often as you like, and it shows exactly that view of the files as they are then.</p>
-    </div>
-  </div>
-
-  <div class="exchange">
-    <div>
-      <div class="message">
-        <p class="who">An agent, after measuring the fit</p>
-        <p>The pump sits 0.20 mm off the bracket, inside the 0.05 to 0.30 mm the fit is meant to have. It can travel at least 100 mm out along +X without meeting anything.</p>
-        <a class="link" href="https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/pump-mount&amp;project=pump-mount">https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/pump-mount&amp;project=pump-mount</a>
+  <section class="hero" aria-labelledby="top">
+    <div class="wrap">
+      <h1 id="top">See how your parts fit.</h1>
+      <p class="lead">Review CAD on your Mac, preview a print layer by layer, and show your coding agent exactly which face needs work.</p>
+      <div class="actions">
+        <a class="button" href="#site" id="try-model">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+            <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/>
+          </svg>
+          Try the 3D model
+        </a>
+        <a class="more" href="#get">Build from source</a>
       </div>
-      <p class="arrow">The link opens a tab in bomcad on that fit, measured again from the files now.</p>
-      <p class="actions"><a class="button" href="#get">Build it today</a><a class="button quiet" href="https://github.com/derekbreden/bomcad">Source on GitHub</a></p>
-      <p class="soft" style="font-size:0.9rem;margin-top:0.75rem">Open source under the MIT licence. Headed to the Mac App Store.</p>
+      <a class="shot" href="images/hero-3d-1600.webp" title="View the assembly at full size">
+        <img src="images/hero-3d-1600.webp" srcset="images/hero-3d-960.webp 960w, images/hero-3d-1600.webp 1600w"
+             sizes="(max-width: 76rem) 94vw, 71rem" width="1600" height="1000" fetchpriority="high"
+             alt="The pump mount in bomcad, with the 3D assembly beside the project’s parts list.">
+      </a>
     </div>
-    <figure class="shot">
-      <img src="images/fit-1600.webp" srcset="images/fit-960.webp 960w, images/fit-1600.webp 1600w" sizes="(max-width: 52rem) 100vw, 46rem" width="1600" height="1000" alt="The bomcad window on the Fit view of the sample's pump and bracket. The bracket is pink and the pump blue; a label at the meeting point reads 0.20 mm. A panel says Fits, 0.20 mm, meant 0.05 to 0.30, with a chart of surface area by clearance. Seated, Apart and Section controls sit along the bottom.">
-      <figcaption>The tab that link opens: the built-in sample's pump and bracket where they meet.</figcaption>
-    </figure>
+  </section>
+
+  <section class="wrap split" id="look" aria-labelledby="look-title">
+    <h2 class="visually-hidden" id="look-title">Review a project</h2>
+    <div id="folder">
+      <h3 id="folder-title">Open a project folder.</h3>
+      <p>Press <kbd>⌘O</kbd> to open your models, sliced prints and PDF guides together. Cut a section or turn on X-ray to see inside. As files change, the model updates and your camera stays put.</p>
+      <p><a class="more" href="reference/formats/">Supported file formats</a></p>
+    </div>
+    <div id="agent">
+      <h3 id="agent-title">Share the exact view.</h3>
+      <p>Copy a <a href="reference/links/">view link</a> with <kbd>⇧⌘C</kbd> or select a face or edge and press <kbd>⌥⌘C</kbd> to copy its geometry. Paste it into your agent’s chat. The agent can measure the gap and link you back to the result.</p>
+      <p><a class="more" href="#connect">Connect an agent</a></p>
+    </div>
+  </section>
+
+  <section id="site" aria-labelledby="site-title">
+    <div class="wrap demo">
+      <div class="explain">
+        <h2 id="site-title">Take a closer look.</h2>
+        <p>Drag to rotate the pump mount. Select the bracket to see it through the other parts.</p>
+        <p>Switch to <strong>Pick</strong> and choose a flat or curved face, or an edge. The web viewer copies the same text as <strong>Copy Pick</strong> on Mac.</p>
+        <p><a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
+      </div>
+      <div id="viewer-box">
+        <img class="poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy"
+             alt="The sample pump mounted to its bracket beneath a vented cover.">
+        <button class="viewer-gate" type="button" hidden><span>Explore in 3D</span></button>
+        <button class="viewer-done" type="button" hidden>Done</button>
+      </div>
+      <noscript>Turn on JavaScript to rotate the model and pick a face.</noscript>
+      <div class="readout" hidden>
+        <strong id="pick-label">Last pick</strong>
+        <pre aria-labelledby="pick-label" aria-live="polite"><code id="pick-line"></code></pre>
+      </div>
+      <p class="error" role="status"></p>
+    </div>
+  </section>
+
+  <div class="wrap split examples">
+    <section id="check">
+      <a class="shot" href="images/fit-1600.webp" title="View the fit at full size">
+        <img src="images/fit-960.webp" srcset="images/fit-960.webp 960w, images/fit-1600.webp 1600w"
+             sizes="(max-width: 48rem) 92vw, (max-width: 76rem) 44vw, 33rem" width="1600" height="1000" loading="lazy"
+             alt="The Fit view measures the clearance between the pump and bracket at 0.20 mm.">
+      </a>
+      <h2>Check the clearance.</h2>
+      <p>The pump sits <strong>0.20 mm</strong> from the bracket, within the specified 0.05–0.30 mm range. Pull the parts apart to see where the gap narrows. Cut a section through the tightest point.</p>
+      <p><a class="more" href="reference/fit/">How bomcad measures fit</a></p>
+    </section>
+    <section id="make">
+      <a class="shot" href="images/print-1600.webp" title="View the print at full size">
+        <img src="images/print-960.webp" srcset="images/print-960.webp 960w, images/print-1600.webp 1600w"
+             sizes="(max-width: 48rem) 92vw, (max-width: 76rem) 44vw, 33rem" width="1600" height="1000" loading="lazy"
+             alt="Colored toolpaths partway through the bracket’s sliced print, with playback and layer controls.">
+      </a>
+      <h2>Walk through the print.</h2>
+      <p>Play the sliced bracket or jump to a layer. Inspect toolpaths by speed, height or filament, then check the time and material estimates. <strong>Print</strong> opens the file in your chosen slicer or printer app.</p>
+      <p><a class="more" href="reference/print/">How print playback works</a></p>
+    </section>
   </div>
-</section>
 
-<section class="section" id="look" aria-labelledby="look-title">
-  <header>
-    <p class="kicker">What you do</p>
-    <h2 id="look-title">Look, make, check</h2>
-    <p class="lead">Three things, each a view with its own link. Copy the link of anything on screen (<kbd>⇧⌘C</kbd>) to hand it back.</p>
-  </header>
-
-  <div class="feature stacked">
-    <div class="text">
-      <h3>Look</h3>
+  <section class="wrap install" id="get" aria-labelledby="get-title">
+    <header>
+      <img src="brand/icon-128.png" width="64" height="64" alt="" loading="lazy">
+      <h2 id="get-title">Build bomcad for Mac.</h2>
+    </header>
+    <div class="build">
       <div>
-      <p>The model, live, on one quiet slate stage. When the agent changes the file, the model updates where it stands and the camera stays put.</p>
-      <ul>
-        <li>Select a part, a face or an edge.</li>
-        <li>Cut a section, with the cut faces capped.</li>
-        <li>X-ray, edges and rulers in millimetres.</li>
-        <li>Find any solid by name.</li>
-      </ul>
+        <p>You’ll need an Apple silicon Mac with macOS 26 or later, Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.js. Run these commands in Terminal.</p>
+        <p>In bomcad, choose <strong>File › Open the Sample</strong>. With the sample open, <a href="open/#fit/pump-on-bracket?project=pump-mount">inspect the pump’s fit in the app</a>.</p>
       </div>
+      <div class="commands">
+        <div><span>Terminal</span><button id="copy-commands" type="button" hidden>Copy commands</button></div>
+        <pre><code id="build-commands">git clone https://github.com/derekbreden/bomcad
+cd bomcad
+(cd step &amp;&amp; npm ci)
+scripts/build-app.sh --release
+open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre>
+      </div>
+    </div>
+    <div class="setup" id="connect">
+      <h3>Connect your coding agent</h3>
       <div>
-      <p>Point at something and choose <strong>Copy Pick</strong> (<kbd>⌥⌘C</kbd>). You get a line of text that names exactly that geometry, ready to paste to the agent:</p>
-      <pre class="wrap"><code>file: cad/pump-mount.mesh
-solid: bracket
-face: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000</code></pre>
+        <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>. Copy the setup line for your agent app. The built-in MCP server gives it read-only access to the project folders you’ve opened.</p>
+        <p><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
       </div>
     </div>
-    <div class="pair">
-      <figure class="shot">
-        <img src="images/look-section-960.webp" srcset="images/look-section-960.webp 960w, images/look-section-1600.webp 1600w" sizes="(max-width: 52rem) 100vw, 35rem" width="1600" height="1000" loading="lazy" alt="A soda machine assembly cut in half by a section plane, showing the reservoir, valves and tubing inside, with rulers reading 221 mm, 481.1 mm and 367 mm along its edges.">
-        <figcaption>A section with rulers.</figcaption>
-      </figure>
-      <figure class="shot">
-        <img src="images/look-xray-960.webp" srcset="images/look-xray-960.webp 960w, images/look-xray-1600.webp 1600w" sizes="(max-width: 52rem) 100vw, 35rem" width="1600" height="1000" loading="lazy" alt="The same soda machine with its enclosure drawn in x-ray, so the pumps, valves, wiring and tanks inside show through; the two pumps are lit in amber.">
-        <figcaption>X-ray, with the two pumps lit.</figcaption>
-      </figure>
-      <p class="soft" style="grid-column:1/-1;font-size:0.88rem;margin:0">A real machine being built with agents: 737 solids and just over 9 million triangles in one file.</p>
-    </div>
-  </div>
-
-  <div class="feature" id="make">
-    <div>
-      <h3>Make</h3>
-      <p>Open a sliced print and play it layer by layer, or drag the layer slider. Colour the toolpaths by type, height, speed or filament. The summary gives layers, time, filament and material from the sliced file.</p>
-      <p><strong>Print</strong> hands the sliced file to the printer app or slicer it finds on your Mac. You choose which once, and can change it from the button's menu.</p>
-      <p class="soft">Reads sliced files from Bambu Studio, OrcaSlicer, PrusaSlicer and Cura. Only Bambu Studio files have been tested on real output so far.</p>
-    </div>
-    <figure class="shot">
-      <img src="images/print-1600.webp" srcset="images/print-960.webp 960w, images/print-1600.webp 1600w" sizes="(max-width: 52rem) 100vw, 46rem" width="1600" height="1000" loading="lazy" alt="The Print view of the sample's bracket at layer 100 of 133, coloured by speed from 29 to 30 mm per second. A summary reads 133 layers, 13 min, PETG, 3.7 g. A dock along the bottom holds play, a timeline at 9:28 of 12:35, colour choices and a Print button.">
-      <figcaption>The sample's bracket, sliced on its side, at layer 100 of 133.</figcaption>
-    </figure>
-  </div>
-
-  <div class="feature" id="check">
-    <div>
-      <h3>Check</h3>
-      <p><strong>Fit</strong> shows two parts where they meet, in two colours, with the clearance painted on the surfaces that meet:</p>
-      <ul class="swatches">
-        <li><span style="background:#E5484D"></span>cutting in</li>
-        <li><span style="background:#F5A524"></span>tight</li>
-        <li><span style="background:#30A46C"></span>as meant</li>
-        <li><span style="background:#8DA4EF"></span>loose</li>
-      </ul>
-      <p style="margin-top:1rem">See them seated or drawn apart, cut a section through the tightest point, and get one verdict: Fits, Too tight, Too loose, Cuts in, or Could not measure.</p>
-      <p><strong>Checks</strong> are the project's rules, fits and housekeeping: a clearance, no part cutting into another, a part that must slide out, a print older than its model. bomcad measures them in the background and measures again only when a file they read changes. Each shows what it measured and the geometry that shows it.</p>
-    </div>
-    <figure class="shot">
-      <img src="images/check-1600.webp" srcset="images/check-960.webp 960w, images/check-1600.webp 1600w" sizes="(max-width: 52rem) 100vw, 46rem" width="1600" height="1000" loading="lazy" alt="A check named pump clears the cover by 1 mm, marked Passes, measured 1.500 mm against at least 1 mm. Below it, the pump mount on the stage with the pump and cover lit in amber. The sidebar lists eight passing checks.">
-      <figcaption>A check with what it measured and the geometry that shows it.</figcaption>
-    </figure>
-  </div>
-</section>
-
-<section class="section" id="agent" aria-labelledby="agent-title">
-  <header>
-    <p class="kicker">For your agent</p>
-    <h2 id="agent-title">Tools that measure, and links to hand back</h2>
-    <p class="lead">The agent gets a <code>bomcad</code> command, an MCP server and Rust libraries. Every tool only reads. Every reply that shows something carries the link to it.</p>
-  </header>
-
-  <div class="columns">
-    <div>
-      <table class="tools">
-        <caption class="visually-hidden">The MCP tools</caption>
-        <thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
-        <tbody>
-          <tr><td><code>project</code></td><td>What the folder holds, and every problem with its file and line.</td></tr>
-          <tr><td><code>parts</code>, <code>part</code></td><td>The parts, and one part's model, contents, print, fits and documents.</td></tr>
-          <tr><td><code>measure</code></td><td>Gaps, overlaps, a trial move, a section, a ray, what is where.</td></tr>
-          <tr><td><code>fit</code></td><td>How two parts meet, with a verdict.</td></tr>
-          <tr><td><code>print</code></td><td>A sliced file's layers, time and filament, and whether it is older than its model.</td></tr>
-          <tr><td><code>checks</code></td><td>Every check, pass or fail, with evidence.</td></tr>
-          <tr><td><code>link</code></td><td>The link to any view, to hand to the person.</td></tr>
-          <tr><td><code>picture</code></td><td>A PNG of a view, drawn as the app draws it.</td></tr>
-          <tr><td><code>pick</code></td><td>What a pasted pick names: the solid, the face, the geometry there.</td></tr>
-          <tr><td><code>reference</code></td><td>The full text of a format, so the agent can write the project's files.</td></tr>
-        </tbody>
-      </table>
-      <p style="margin-top:1rem"><a href="reference/agent-tools/">All the agent tools</a> · <a href="reference/commands/">Every command</a></p>
-    </div>
-
-    <div>
-      <div class="transcript" role="group" aria-label="An agent using the tools on the sample">
-        <div class="turn"><p class="who">Person</p><p>Does the cover clear the pump?</p></div>
-        <div class="turn"><p class="who">Agent calls <code>measure</code></p><pre><code>{"question": "gap", "a": "pump", "b": "cover", "project": "/path/to/pump-mount"}</code></pre>
-          <pre><code>"clearance_mm": 1.5, "point_a": [95.2, 30, 47], "point_b": [95.2, 30, 48.5],
-"link": "https://bomcad.com/open#fit/pump+cover?in=/path/to/pump-mount&amp;project=pump-mount"</code></pre></div>
-        <div class="turn"><p class="who">Agent</p><p>Yes, by 1.50 mm, between the pump's top and the cover's underside. <a href="https://bomcad.com/open#fit/pump+cover?in=/path/to/pump-mount&amp;project=pump-mount">Open the fit</a>.</p></div>
-        <div class="turn"><p class="who">Person pastes a pick</p><pre><code>file: cad/pump-mount.mesh
-solid: bracket
-face: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000</code></pre></div>
-        <div class="turn"><p class="who">Agent calls <code>pick</code></p><pre><code>"on": {"solid": "bracket", "distance": 0.0},
-"measured": {"kind": "plane", "normal": [1, 0, 0], "flatness": 0.0,
-  "region": {"kind": "flat region", "area": 1740.0, "lo": [50, 10, 5], "hi": [50, 50, 48.5]}}</code></pre></div>
-        <div class="turn"><p class="who">Agent</p><p>That is the face of the bracket's upright at x = 50 mm: flat, 1740 mm², the face the pump sits 0.20 mm from.</p></div>
-      </div>
-      <p class="soft" style="font-size:0.88rem;margin-top:0.75rem">Real replies from the built-in sample, shortened. The folder's path is written as <code>/path/to/pump-mount</code>.</p>
-    </div>
-  </div>
-
-  <div class="columns" style="margin-top:2.5rem">
-    <div>
-      <h3>Connect an agent app</h3>
-      <p>In bomcad, open <strong>Settings › Agents</strong> and turn on <strong>Let agents connect</strong>. It shows the line to paste into Claude Code, Codex, Antigravity, OpenCode, VS Code, Cursor or Claude Desktop, with the port and token filled in. For Claude Code it reads:</p>
-      <pre class="wrap"><code>claude mcp add --scope user --transport http bomcad http://127.0.0.1:&lt;port&gt;/mcp --header "Authorization: Bearer &lt;token&gt;"</code></pre>
-      <p>Without the app, an agent app can run the command as its MCP server:</p>
-      <pre><code>claude mcp add bomcad -- bomcad mcp</code></pre>
-    </div>
-    <div>
-      <h3>Nothing leaves your Mac</h3>
-      <ul>
-        <li>The app's connection is off until you switch it on. It listens only on this Mac (127.0.0.1), answers only requests that carry its token, and refuses requests from web pages.</li>
-        <li><code>bomcad mcp</code> talks to the agent app over standard input and output.</li>
-        <li>No tool changes a file or what the app shows.</li>
-        <li>A link's content sits after the <code>#</code>, which browsers keep to themselves; the page at bomcad.com/open only passes it to the app.</li>
-      </ul>
-      <p>The Rust libraries behind the tools (<code>bomcad-fit</code>, <code>bomcad-print</code>, <code>bomcad-pick</code>, <code>bomcad-link</code>, <code>bomcad-project</code>, <code>bomcad-render</code> and the rest) are in the repository under <a href="https://github.com/derekbreden/bomcad/tree/main/crates"><code>crates/</code></a>.</p>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="site" aria-labelledby="site-title">
-  <header>
-    <p class="kicker">For your project's own site</p>
-    <h2 id="site-title">Show your parts on your own web page</h2>
-    <p class="lead"><code>&lt;bomcad-viewer&gt;</code> puts a model in a web page. Its pick mode writes the same line the app copies, so a visitor can point at a part and hand what they pointed at to an agent.</p>
-  </header>
-
-  <div class="viewer-demo">
-    <div class="viewer-box" id="viewer-box">
-      <img class="poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy" alt="The sample pump mount in the web viewer: a base plate, an L-shaped bracket, a cylindrical pump and a cover, on the slate stage.">
-      <button class="viewer-gate" type="button" hidden><span>Click to turn the model and pick a point</span></button>
-      <button class="viewer-done" type="button" hidden>Done</button>
-    </div>
-    <div class="pick-out">
-      <p class="who" id="pick-label">The line an agent reads</p>
-      <pre class="wrap" aria-labelledby="pick-label" aria-live="polite"><code id="pick-line">Choose Pick in the viewer, then click the model.</code></pre>
-      <p class="soft">The same text the app copies with Copy Pick. An agent passes it to the <code>pick</code> tool to learn what was pointed at. This sample's scene states no CAD faces, so a click names the flat or rounded face under it, as the app's Face mode does; near an edge, it names the edge.</p>
-    </div>
-  </div>
-
-  <div class="columns" style="margin-top:2rem">
-    <div>
-      <h3>Two lines of HTML</h3>
-      <pre class="wrap"><code>&lt;script type="module" src="/viewer/bomcad-viewer.js"&gt;&lt;/script&gt;
-&lt;bomcad-viewer src="/scenes/pump-mount.mesh"&gt;&lt;/bomcad-viewer&gt;</code></pre>
-    </div>
-    <div>
-      <h3>What it takes</h3>
-      <p>Copy <code>web/viewer/</code> onto your site, beside a scene file or a GLB that <code>bomcad convert</code> writes. Plain ES modules and three.js, no build step, nothing fetched from anywhere else. <a href="reference/viewer/">The viewer's reference</a></p>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="folder" aria-labelledby="folder-title">
-  <header>
-    <p class="kicker">A project is a folder</p>
-    <h2 id="folder-title">Open any folder. Nothing has to be added.</h2>
-    <p class="lead">Usually it is a git checkout. bomcad reads the files already in it, including the exported models and sliced files you keep out of git.</p>
-  </header>
-
-  <div class="feature" style="padding-top:0">
-    <div>
-      <h3>Found with no setup</h3>
-      <ul>
-        <li>Models: STEP, 3MF, glTF and GLB, STL, OBJ, and bomcad's own scene files.</li>
-        <li>Sliced prints (<code>.gcode.3mf</code>, <code>.gcode</code>), matched to the model they were sliced from.</li>
-        <li>PDFs, as guides.</li>
-        <li>Recorded changes: <code>changes/&lt;id&gt;/entry.md</code> with before and after pictures.</li>
-        <li>Rules, in <code>bomcad.rules.toml</code>.</li>
-      </ul>
-      <p class="soft">On the soda machine's repository, with its parts catalog, the command reads 23,328 files and 976 parts in under 0.2 seconds.</p>
-    </div>
-    <figure class="shot">
-      <img src="images/hero-3d-1600.webp" srcset="images/hero-3d-960.webp 960w, images/hero-3d-1600.webp 1600w" sizes="(max-width: 52rem) 100vw, 46rem" width="1600" height="1000" loading="lazy" alt="The bomcad window on a soda machine's enclosure assembly in 3D: a dark, ribbed cabinet with a display on the front. The sidebar lists the folder's models as thumbnails grouped by folder. The details panel gives its size, 221 by 481.13 by 367 mm, 737 solids and 9,008,708 triangles.">
-      <figcaption>A real project opened as it is, with no setup: the models are listed by folder.</figcaption>
-    </figure>
-  </div>
-
-  <div class="columns" style="margin-top:2.5rem">
-    <div>
-      <h3>Say more with <code>bomcad.toml</code></h3>
-      <p>Every key is optional. This is the sample's:</p>
-      <pre><code>name = "Pump mount"
-id = "pump-mount"
-scene = "assembly"
-
-[scenes]
-assembly = "cad/pump-mount.mesh"
-
-[[fit]]
-id = "pump-on-bracket"
-name = "Pump bolted to the bracket"
-a = "PM-0004"
-b = "PM-0003"
-kind = "fixed"          # 0.05 to 0.30 mm
-pull = [1, 0, 0]</code></pre>
-    </div>
-    <div>
-      <h3>A parts catalog</h3>
-      <p><code>parts.json</code> names the parts, their kind, their models, prints and documents, and what an assembly is made of:</p>
-      <pre><code>{
-  "schema": 1,
-  "roots": ["PM-0001"],
-  "parts": [
-    { "id": "PM-0003", "name": "Bracket", "kind": "made",
-      "models": [{ "file": "cad/bracket.stl" }],
-      "prints": [{ "file": "prints/bracket.gcode.3mf" }] },
-    { "id": "PM-0004", "name": "Pump", "kind": "bought",
-      "models": [{ "file": "cad/pump-mount.mesh", "solids": ["pump"] }],
-      "maker_number": "DP-12-30" }
-  ]
-}</code></pre>
-      <p><a href="reference/projects/">Everything a project folder can hold</a></p>
-    </div>
-  </div>
-</section>
-
-<section class="section" id="get" aria-labelledby="get-title">
-  <header>
-    <p class="kicker">Get it</p>
-    <h2 id="get-title">Build it from source today</h2>
-    <p class="lead">The Mac app is headed to the Mac App Store. There is no download yet. Until then, build it yourself; it takes a Mac with Apple silicon and macOS 26.</p>
-  </header>
-
-  <div class="columns">
-    <div>
-      <h3>The Mac app</h3>
-      <p>You need Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.</p>
-      <ol class="steps">
-        <li><pre><code>git clone https://github.com/derekbreden/bomcad
-cd bomcad</code></pre></li>
-        <li>Install the STEP reader the app ships:<pre><code>(cd step &amp;&amp; npm ci)</code></pre></li>
-        <li>Build, then open the app it prints:<pre><code>scripts/build-app.sh --release
-open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre></li>
-      </ol>
-      <p>The welcome window offers <strong>Open the Sample</strong>, the pump mount shown on this page.</p>
-    </div>
-    <div>
-      <h3>The command</h3>
-      <pre><code>cargo install --path crates/cli</code></pre>
-      <pre><code>bomcad project examples/pump-mount
-bomcad --root examples/pump-mount checks
-bomcad --root examples/pump-mount link fit pump-on-bracket</code></pre>
-      <p>Reading STEP files from the command needs Node and the helper in <code>step/</code>; <a href="reference/formats/#step-step-stp">how it is found</a>.</p>
-      <div class="note"><p>bomcad is MIT-licensed. It ships occt-import-js, which carries OpenCascade, as separate unmodified files under the LGPL 2.1; see the <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">third-party notices</a>.</p></div>
-    </div>
-  </div>
-</section>
-
+    <details>
+      <summary>Install the command-line tools</summary>
+      <p>From the same checkout, install the command and run the sample’s checks.</p>
+      <pre><code>cargo install --path crates/cli
+bomcad --root examples/pump-mount checks</code></pre>
+      <p>Run <code>bomcad mcp</code> to start a standalone MCP server. See the <a href="reference/commands/">command reference</a> for more options, or learn how to <a href="reference/projects/">set up a project</a>.</p>
+    </details>
+  </section>
 </main>
 
-<script>
-(() => {
-  const box = document.getElementById("viewer-box");
-  if (!box || !("IntersectionObserver" in window)) return;
-  const gate = box.querySelector(".viewer-gate");
-  const done = box.querySelector(".viewer-done");
-  const line = document.getElementById("pick-line");
-  const touch = matchMedia("(hover: none)").matches;
-  gate.querySelector("span").textContent = touch ? "Tap to turn the model and pick a point" : "Click to turn the model and pick a point";
-  let viewer = null;
-  const load = () => {
+<footer class="site">
+  <div class="bar">
+    <p>bomcad is open source under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+    <nav aria-label="More information">
+      <a href="reference/">Reference</a>
+      <a href="support/">Support</a>
+      <a href="privacy/">Privacy</a>
+      <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a>
+    </nav>
+  </div>
+</footer>
+
+<script type="module">
+const box = document.querySelector("#viewer-box");
+const gate = box.querySelector(".viewer-gate");
+const done = box.querySelector(".viewer-done");
+const readout = document.querySelector(".readout");
+const error = document.querySelector(".demo .error");
+let viewer;
+
+function activate() {
+  gate.hidden = true;
+  done.hidden = false;
+  viewer.inert = false;
+  done.focus({ preventScroll: true });
+}
+
+function unavailable() {
+  viewer?.remove();
+  viewer = null;
+  gate.disabled = false;
+  gate.hidden = false;
+  gate.querySelector("span").textContent = "Try again";
+  error.textContent = "The model couldn’t load. Check your connection and make sure WebGL 2 is available.";
+}
+
+async function explore() {
+  if (gate.disabled) return;
+  if (viewer) return activate();
+  gate.disabled = true;
+  gate.querySelector("span").textContent = "Loading model…";
+  error.textContent = "";
+  try {
+    await import("./viewer/bomcad-viewer.js");
     viewer = document.createElement("bomcad-viewer");
     viewer.setAttribute("src", "viewer/pump-mount.mesh");
     viewer.setAttribute("file", "cad/pump-mount.mesh");
     viewer.setAttribute("transparent", "");
-    viewer.addEventListener("load", () => box.classList.add("loaded"), { once: true });
-    viewer.addEventListener("pick", (event) => { line.textContent = event.detail.text; });
+    viewer.inert = true;
+    viewer.addEventListener("load", () => {
+      box.classList.add("loaded");
+      gate.disabled = false;
+      gate.querySelector("span").textContent = "Resume 3D";
+      activate();
+    }, { once: true });
+    viewer.addEventListener("error", unavailable, { once: true });
+    viewer.addEventListener("pick", ({ detail }) => {
+      document.querySelector("#pick-line").textContent = detail.text;
+      readout.hidden = false;
+    });
     box.insertBefore(viewer, gate);
-    import("./viewer/bomcad-viewer.js").then(() => { gate.hidden = false; });
-  };
-  const watch = new IntersectionObserver((entries) => {
-    if (entries.some((entry) => entry.isIntersecting)) { watch.disconnect(); load(); }
-  }, { rootMargin: "600px 0px" });
-  watch.observe(box);
-  gate.addEventListener("click", () => {
-    box.classList.add("active");
-    gate.hidden = true;
-    done.hidden = false;
-    done.focus();
-  });
-  done.addEventListener("click", () => {
-    box.classList.remove("active");
-    done.hidden = true;
-    gate.hidden = false;
-    gate.focus();
-  });
-})();
-</script>
+    if (!viewer.shadowRoot.querySelector("canvas")) unavailable();
+  } catch {
+    unavailable();
+  }
+}
 
-<footer class="site">
-<div class="bar">
-<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="privacy/">Privacy</a> · <a href="support/">Support</a> · <a href="reference/">Reference</a></p>
-</div>
-</footer>
+gate.hidden = false;
+gate.addEventListener("click", explore);
+document.querySelector("#try-model").addEventListener("click", event => {
+  if (!(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) explore();
+});
+done.addEventListener("click", () => {
+  viewer.inert = true;
+  done.hidden = true;
+  gate.hidden = false;
+  gate.focus({ preventScroll: true });
+});
+
+const copy = document.querySelector("#copy-commands");
+const commands = document.querySelector("#build-commands");
+copy.hidden = !navigator.clipboard?.writeText;
+copy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(commands.textContent);
+    copy.textContent = "Copied";
+  } catch {
+    window.getSelection().selectAllChildren(commands);
+    copy.textContent = "Select and copy";
+  }
+  setTimeout(() => { copy.textContent = "Copy commands"; }, 2200);
+});
+</script>
 </body>
 </html>

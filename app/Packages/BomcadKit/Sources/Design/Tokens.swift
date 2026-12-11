@@ -22,19 +22,22 @@ public struct Swatch: ShapeStyle, Hashable, Sendable {
 
 /// Every colour bomcad chooses. The interface itself uses system colours and the person's accent.
 public enum Palette {
-    /// The stage backdrop's slate gradient: the centre top, the middle, and the edges.
-    public static let stageTop = Swatch(hex: 0x75838B)
-    public static let stageMiddle = Swatch(hex: 0x66737A)
-    public static let stageEdge = Swatch(hex: 0x4F5B62)
+    /// Radial stops at 0, ½ and 1, matching the stage presets in crates/render/src/plan.rs.
+    public static let stageTop = Swatch(hex: 0xFCFDFD)
+    public static let stageMiddle = Swatch(hex: 0xEFF3F5)
+    public static let stageEdge = Swatch(hex: 0xDDE5EA)
+    public static let stageDarkTop = Swatch(hex: 0x333A42)
+    public static let stageDarkMiddle = Swatch(hex: 0x252B31)
+    public static let stageDarkEdge = Swatch(hex: 0x181D22)
     /// Marks drawn over the stage backdrop, such as a placeholder glyph.
-    public static let stageInk = Color(.sRGB, white: 1, opacity: 0.35)
+    public static let stageInk = Color.primary.opacity(0.48)
 
     /// What is selected on a stage.
     public static let selection = Swatch(hex: 0xFFB224)
 
     /// The two parts of a fit.
-    public static let fitA = Swatch(hex: 0x4C9AFF)
-    public static let fitB = Swatch(hex: 0xF25FAE)
+    public static let fitA = Swatch(hex: 0x3589AF)
+    public static let fitB = Swatch(hex: 0xD17A49)
 
     /// Clearance between surfaces that meet.
     public static let clearanceCuts = Swatch(hex: 0xE5484D)

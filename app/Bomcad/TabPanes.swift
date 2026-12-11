@@ -131,6 +131,7 @@ struct TabContent: View {
 
     var body: some View {
         switch tab.current.view {
+        case "parts" where tab.current.name != nil: CatalogRecord(tab: tab)
         case "3d": Part3DView(tab: tab)
         case "print": PartPrintView(tab: tab)
         case "fit": PartFitView(tab: tab)

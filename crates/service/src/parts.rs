@@ -296,7 +296,8 @@ pub(crate) fn shown_as(project: &Project, id: &str) -> Value {
         Some(p) if !p.models.is_empty() => json!({ "view": "3d", "name": id }),
         Some(p) if !p.prints.is_empty() => json!({ "view": "print", "name": id }),
         Some(_) => json!({ "view": "parts", "name": id }),
-        None => json!({ "view": "parts" }),
+        // A guide or change can refer directly to a scene file.
+        None => json!({ "view": "3d", "name": id }),
     }
 }
 

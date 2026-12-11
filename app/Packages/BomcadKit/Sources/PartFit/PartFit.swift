@@ -116,6 +116,14 @@ struct FitControls: View {
     let send: ([String: Any]) async -> Void
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            controls.labelStyle(.titleAndIcon).fixedSize()
+            controls.labelStyle(.titleOnly).fixedSize()
+            controls.labelStyle(.iconOnly).fixedSize()
+        }
+    }
+
+    private var controls: some View {
         GlassCapsule {
             HStack(spacing: Spacing.m) {
                 StageSegments(
@@ -148,7 +156,7 @@ struct FitControls: View {
                 .help("Cut through the tightest point")
 
                 Toggle(isOn: Binding(get: { report?.map ?? true }, set: { on in Task { await send(["do": "map", "on": on]) } })) {
-                    Label("Clearance colours", systemImage: "paintpalette")
+                    Label("Clearance", systemImage: "paintpalette")
                 }
                 .toggleStyle(StageToolStyle())
                 .help("Clearance colours on the surfaces that meet")

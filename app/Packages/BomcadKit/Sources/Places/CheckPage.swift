@@ -86,45 +86,64 @@ private struct CheckHeader: View {
     let failure: EngineError?
     let run: () -> Void
 
+    private var title: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+            StateMark(check.state)
+                .font(.title2)
+            VStack(alignment: .leading, spacing: Spacing.xxs) {
+                Text(check.title)
+                    .font(.title2.weight(.semibold))
+                    .textSelection(.enabled)
+                Text(check.state.title)
+                    .foregroundStyle(check.state == .pass ? AnyShapeStyle(.secondary) : AnyShapeStyle(check.state.tint))
+            }
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: Spacing.s) {
+            if running {
+                ProgressView().controlSize(.small)
+                Text("Measuring…").foregroundStyle(.secondary)
+            }
+            Button("Run Again", action: run)
+                .disabled(running)
+                .keyboardShortcut("r", modifiers: .command)
+                .help("Measure this check now")
+            if let view = stageView(of: check) {
+                Menu {
+                    Button("Open in New Tab") { tab.openTab(view) }
+                    Button("Copy Link") { tab.copyLink(view) }
+                } label: {
+                    Text(openTitle(for: view))
+                } primaryAction: {
+                    open(view, in: tab, ClickIntent.current)
+                }
+                .fixedSize()
+            }
+        }
+        .fixedSize()
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.m) {
-            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                StateMark(check.state)
-                    .font(.title2)
-                VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    Text(check.title)
-                        .font(.title2.weight(.semibold))
-                        .textSelection(.enabled)
-                    Text(check.state.title)
-                        .foregroundStyle(check.state == .pass ? AnyShapeStyle(.secondary) : AnyShapeStyle(check.state.tint))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Spacing.l) {
+                    title.fixedSize()
+                    Spacer(minLength: 0)
+                    actions
                 }
-                Spacer(minLength: Spacing.l)
-                if running {
-                    ProgressView().controlSize(.small)
-                    Text("Measuring…").foregroundStyle(.secondary)
-                }
-                Button("Run Again", action: run)
-                    .disabled(running)
-                    .keyboardShortcut("r", modifiers: .command)
-                    .help("Measure this check now")
-                if let view = stageView(of: check) {
-                    Menu {
-                        Button("Open in New Tab") { tab.openTab(view) }
-                        Button("Copy Link") { tab.copyLink(view) }
-                    } label: {
-                        Text(openTitle(for: view))
-                    } primaryAction: {
-                        open(view, in: tab, ClickIntent.current)
-                    }
-                    .fixedSize()
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    title.fixedSize(horizontal: false, vertical: true)
+                    actions
                 }
             }
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Spacing.m, verticalSpacing: Spacing.xs) {
-                if let measured = check.measured?.lineText {
+                if let measured = check.measurementSummary {
                     KeyValueRow("Measured", value: measured)
                 }
                 if let meant = check.meant?.lineText {
-                    KeyValueRow("Meant", value: meant)
+                    KeyValueRow("Target", value: meant)
                 }
                 if check.state == .unmeasured, let reason = check.reason {
                     KeyValueRow("Why not", value: reason)

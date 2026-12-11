@@ -46,10 +46,10 @@ struct CatalogPage: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            Text(tab.project.name)
-                .font(.largeTitle.weight(.bold))
+            Text(tab.catalogSection ?? tab.project.name)
+                .font(.largeTitle.weight(.semibold))
                 .textSelection(.enabled)
-            if let counts = tab.project.counts {
+            if tab.catalogSection == nil, let counts = tab.project.counts {
                 Text(holdings(counts))
                     .font(.title3)
                     .numberRole()
@@ -102,7 +102,9 @@ struct CatalogPage: View {
     }
 
     private func filtered(_ all: [PartsList.Section]) -> [PartSection] {
-        all.compactMap { section in
+        let group = tab.catalogSection.flatMap { name in all.contains { $0.title == name } ? name : nil }
+        return all.compactMap { section in
+            guard group == nil || section.title == group else { return nil }
             let items = section.items.filter { engineMatches.contains($0.name) || matches(query, [$0.title, $0.name, $0.subtitle]) }
             return items.isEmpty ? nil : PartSection(title: section.title, items: items)
         }
@@ -113,6 +115,9 @@ struct CatalogPage: View {
         do {
             let list: PartsList = try await requests.current.call("parts.list", ["project": requests.project])
             sections = .loaded(list.sections)
+            if let group = tab.catalogSection, !list.sections.contains(where: { $0.title == group }) {
+                tab.catalogSection = nil
+            }
             thumbs?.redrawChanged(list.sections.flatMap(\.items))
         } catch is CancellationError {
         } catch {
@@ -157,6 +162,7 @@ private struct PartTile: View {
         } label: {
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 PartImage(item: item, path: thumbs?.path(for: item), version: thumbs?.version(for: item) ?? 0)
+                    .accessibilityHidden(!item.views.isEmpty)
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: Spacing.xs) {
                             if item.marks?.failing == true {

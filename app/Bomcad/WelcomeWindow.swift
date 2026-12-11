@@ -1,4 +1,5 @@
 import AppKit
+import Design
 import Engine
 import SwiftUI
 
@@ -35,125 +36,155 @@ struct WelcomeView: View {
     @State private var selection: String?
 
     private var app: AppModel { AppModel.shared }
+    private static let icon: NSImage = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) } ?? NSApp.applicationIconImage
+
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
 
     var body: some View {
+        let recent = app.existingRecent()
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                Spacer()
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 112, height: 112)
-                    .accessibilityHidden(true)
-                Text("Bomcad")
-                    .font(.largeTitle.weight(.semibold))
-                    .padding(.top, 8)
-                Text("Version \(version)")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
-                Spacer()
-                VStack(alignment: .leading, spacing: 10) {
-                    WelcomeAction(title: "Open a Folder…", detail: "A project is a folder of models.", symbol: "folder") {
-                        app.chooseFolder()
-                    }
-                    WelcomeAction(title: "Open the Sample", detail: "A small assembly to look around in.", symbol: "shippingbox") {
-                        app.openSample()
-                    }
-                    WelcomeAction(title: "Connect your agent", detail: "Let agents hand you links.", symbol: "point.3.connected.trianglepath.dotted") {
-                        SettingsWindowController.shared.show(.agents)
+                HStack(spacing: 12) {
+                    Image(nsImage: Self.icon)
+                        .resizable()
+                        .frame(width: 78, height: 78)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Bomcad")
+                            .font(.system(size: 31, weight: .semibold))
+                        Text("Version \(version)")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .frame(width: 300)
-                Spacer()
+                .padding(.bottom, 35)
+                WelcomeAction(title: "Open a Folder…", detail: "Browse models, parts and prints.", symbol: "folder") {
+                    app.chooseFolder()
+                }
+                if !recent.isEmpty {
+                    WelcomeAction(title: "Open the Sample", detail: "Explore the pump mount assembly.", symbol: "cube") {
+                        app.openSample()
+                    }
+                }
+                WelcomeAction(title: "Connect an Agent…", detail: "Share views and measurements.", symbol: "point.3.connected.trianglepath.dotted") {
+                    SettingsWindowController.shared.show(.agents)
+                }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 32)
-
-            RecentProjects(selection: $selection)
-                .frame(width: 280)
+            .frame(width: 300)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            if recent.isEmpty {
+                VStack(spacing: 12) {
+                    Image(.welcomeAssembly)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 300, height: 214)
+                        .accessibilityLabel("A pump and bracket under a vented copper cover")
+                    Text("Pump mount").font(.title2.weight(.semibold))
+                    Text("Inspect a fit, play a print layer by layer\nor follow the assembly guide.")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(2)
+                    Button("Open the Sample") { app.openSample() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .tint(Palette.enamel)
+                        .padding(.top, 6)
+                }
+                .frame(width: 360)
+                .frame(maxHeight: .infinity)
+                .background { StageBackdrop() }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Recent Projects")
+                        .font(.headline)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 42)
+                    RecentProjects(selection: $selection, recent: recent)
+                }
+                .frame(width: 336)
+                .background(.background.secondary)
+            }
         }
-        .frame(minWidth: 760, minHeight: 440)
+        .frame(width: 760, height: 440)
+        .ignoresSafeArea()
     }
 }
 
-/// One of the welcome window's actions: a large plain button with a symbol and a line of detail.
-struct WelcomeAction: View {
+private struct WelcomeAction: View {
     let title: String
     let detail: String
     let symbol: String
     let action: () -> Void
+    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: symbol)
                     .font(.title2)
-                    .frame(width: 32)
-                    .foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 1) {
+                    .frame(width: 28)
+                    .foregroundStyle(Palette.marine)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.headline)
                     Text(detail).font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(12)
+            .background(Palette.marine.opacity(hovered ? 0.10 : 0), in: .rect(cornerRadius: 12))
             .contentShape(.rect)
         }
-        .buttonStyle(.borderless)
-        .controlSize(.large)
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 }
 
 /// The welcome window's list of recent projects.
 struct RecentProjects: View {
     @Binding var selection: String?
+    let recent: [FolderGrant]
     private var app: AppModel { AppModel.shared }
 
     var body: some View {
-        let recent = app.existingRecent()
-        Group {
-            if recent.isEmpty {
-                ContentUnavailableView("No recent projects", systemImage: "clock", description: Text("Folders you open appear here."))
-            } else {
-                List(recent, id: \.path, selection: $selection) { grant in
-                    HStack(spacing: 10) {
-                        Image(systemName: "folder")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(grant.name).lineLimit(1)
-                            Text((grant.path as NSString).abbreviatingWithTildeInPath)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(grant.name)
-                    .accessibilityValue(grant.path)
-                }
-                .contextMenu(forSelectionType: String.self) { paths in
-                    Button("Open") { paths.forEach { app.openRecent(path: $0) } }
-                    Button("Remove from Recent Projects") { paths.forEach { app.forgetRecent(path: $0) } }
-                } primaryAction: { paths in
-                    paths.forEach { app.openRecent(path: $0) }
-                }
-                .onKeyPress(.return) {
-                    guard let selection else { return .ignored }
-                    app.openRecent(path: selection)
-                    return .handled
+        List(recent, id: \.path, selection: $selection) { grant in
+            HStack(spacing: 10) {
+                Image(systemName: "folder")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(grant.name).lineLimit(1)
+                    Text((grant.path as NSString).abbreviatingWithTildeInPath)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
+            .padding(.vertical, 3)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(grant.name)
+            .accessibilityValue(grant.path)
+        }
+        .contextMenu(forSelectionType: String.self) { paths in
+            Button("Open") { paths.forEach { app.openRecent(path: $0) } }
+            Button("Remove from Recent Projects") { paths.forEach { app.forgetRecent(path: $0) } }
+        } primaryAction: { paths in
+            paths.forEach { app.openRecent(path: $0) }
+        }
+        .onKeyPress(.return) {
+            guard let selection else { return .ignored }
+            app.openRecent(path: selection)
+            return .handled
         }
         .frame(maxHeight: .infinity)
-        .background(.background.secondary)
     }
 }

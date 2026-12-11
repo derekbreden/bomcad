@@ -1,9 +1,9 @@
 //! Where the camera stands, the planes it sees between and the fog it sees through, by the
 //! same rules a three.js viewer of the scene uses.
 
-use crate::job::{Framing, Job};
+use crate::job::{Framing, Job, Vec3};
 use crate::scene::Aabb;
-use glam::{DMat4, DVec3, DVec4};
+use glam::{DMat4, DVec2, DVec3, DVec4};
 
 /// The perspective camera's vertical field of view.
 pub const FOV_Y_DEG: f64 = 45.0;
@@ -166,6 +166,10 @@ impl Axes {
     }
 }
 
+fn corners(b: &Aabb) -> impl Iterator<Item = DVec3> {
+    (0..8).map(|i| DVec3::from(std::array::from_fn::<f64, 3, _>(|k| if i >> k & 1 == 1 { b.max[k] } else { b.min[k] })))
+}
+
 impl Camera {
     /// Frame `subject` for `job`; the depth planes are fitted to `whole`, everything in the frame.
     pub fn frame(job: &Job, subject: &Aabb, whole: &Aabb, fog_box: &Aabb, width: u32, height: u32) -> Camera {
@@ -218,10 +222,7 @@ impl Camera {
             return first;
         }
         let aspect = first.aspect().max(1e-6);
-        let corners = (0..8).map(|i| {
-            let p = DVec3::from(std::array::from_fn::<f64, 3, _>(|k| if i >> k & 1 == 1 { subject.max[k] } else { subject.min[k] }));
-            first.view.transform_vector3(p - first.target)
-        });
+        let corners = corners(subject).map(|p| first.view.transform_vector3(p - first.target));
         let least = subject.max_dim().max(1e-3) * 1e-3;
         let mut job = job.clone();
         if first.ortho {
@@ -233,6 +234,55 @@ impl Camera {
             job.distance = Some(distance.max(least));
         }
         Camera::frame(&job, subject, whole, fog_box, width, height)
+    }
+
+    /// A first view, framed on the projected bodies. In perspective the centre of a 3D box can
+    /// sit well above the centre of the part's silhouette. Fit each side independently, leaving
+    /// a little more room below the part for the tools.
+    pub(crate) fn opening<'a>(bodies: impl Iterator<Item = &'a Aabb>, whole: &Aabb, width: u32, height: u32) -> Camera {
+        let job = Job { cam: Some(Vec3([1.0, -1.2, 1.12])), ..Job::default() };
+        Camera::fit_inside(job, bodies, whole, whole, [width, height], [0.1, 0.08, 0.1, 0.15])
+    }
+
+    /// Fit the projected bodies between the insets (fractions from left, top, right, bottom).
+    /// The depth range still takes in the whole scene, including any build plate.
+    pub(crate) fn fit_inside<'a>(
+        mut job: Job, bodies: impl Iterator<Item = &'a Aabb>, subject: &Aabb, whole: &Aabb,
+        [width, height]: [u32; 2], insets: [f64; 4],
+    ) -> Camera {
+        let basis = Camera::frame(&job, subject, whole, whole, width, height);
+        let [left, top, right, bottom] = insets.map(|v| 1.0 - 2.0 * v.clamp(0.0, 0.4));
+        let scale = if basis.ortho { 1.0 } else { (FOV_Y_DEG.to_radians() / 2.0).tan() };
+        let lower = DVec2::new(left * basis.aspect(), bottom) * scale;
+        let upper = DVec2::new(right * basis.aspect(), top) * scale;
+        let mut low = DVec2::splat(f64::INFINITY);
+        let mut high = -low;
+        for point in bodies.filter(|b| !b.is_empty()).flat_map(corners) {
+            let p = basis.view.transform_vector3(point - basis.target);
+            // Project the four sides of the frustum back to the target plane. A point z
+            // closer to the eye has z times the side's slope less room on that side.
+            let z = if basis.ortho { 0.0 } else { p.z };
+            low = low.min(p.truncate() - lower * z);
+            high = high.max(p.truncate() + upper * z);
+        }
+        if !low.is_finite() { return basis; }
+        let needed = ((high - low) / (lower + upper)).max_element().max(1e-3);
+        let (size, offset) = if let Some(distance) = job.distance {
+            // An orbit of the opening view keeps the original pivot and distance while
+            // there is room. At an edge, move the least amount that keeps the part in view.
+            let size = distance.max(needed);
+            (size, DVec2::ZERO.max(high - upper * size).min(low + lower * size))
+        } else {
+            (needed, (high + low + (lower - upper) * needed) * 0.5)
+        };
+        let target = basis.target + basis.view.inverse().transform_vector3(offset.extend(0.0));
+        job.target = Some(Vec3(target.to_array()));
+        if basis.ortho {
+            job.span = Some(size);
+        } else {
+            job.distance = Some(size);
+        }
+        Camera::frame(&job, subject, whole, whole, width, height)
     }
 
     pub fn update(&mut self) {
@@ -379,12 +429,30 @@ mod tests {
                 job.ortho = ortho;
                 let c = Camera::fit(&job, &b, &b, &b, w, h, 0.8);
                 let mut reach: f64 = 0.0;
-                for i in 0..8 {
-                    let p = DVec3::from(std::array::from_fn::<f64, 3, _>(|k| if i >> k & 1 == 1 { b.max[k] } else { b.min[k] }));
+                for p in corners(&b) {
                     let (x, y, _) = c.to_screen(p);
                     reach = reach.max((x / w as f64 * 2.0 - 1.0).abs()).max((y / h as f64 * 2.0 - 1.0).abs());
                 }
                 assert!((reach - 0.8).abs() < 1e-6, "{w}x{h} ortho {ortho}: the farthest corner reaches {reach}");
+            }
+        }
+    }
+
+    #[test]
+    fn opening_frames_tall_and_wide_parts_clear_of_the_tools() {
+        for size in [[25.0, 60.0, 325.0], [680.0, 15.0, 40.0], [100.0, 60.0, 50.5]] {
+            let b = Aabb { min: [0.0; 3], max: size };
+            for (w, h) in [(1600, 1200), (600, 900), (2400, 500)] {
+                let c = Camera::opening([&b].into_iter(), &b, w, h);
+                let mut bounds = Extent::EMPTY;
+                for p in corners(&b) {
+                    let (x, y, z) = c.to_screen(p);
+                    bounds.add(DVec3::new(x / w as f64, y / h as f64, z));
+                }
+                assert!(bounds.lo.min_element() >= 0.0 && bounds.hi.max_element() <= 1.0, "{bounds:?}");
+                assert!(bounds.lo.y > 0.079 && bounds.hi.y < 0.851, "{bounds:?}");
+                let extent = bounds.hi - bounds.lo;
+                assert!(extent.x > 0.799 || extent.y > 0.769, "{bounds:?}");
             }
         }
     }

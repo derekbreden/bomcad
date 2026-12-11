@@ -1,17 +1,18 @@
 import ImageIO
 import SwiftUI
 
-/// The studio every model is shown in: the slate gradient, brightest at the centre top.
+/// The studio every model is shown in: a soft gradient, brightest at the centre top.
 public struct StageBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
     public init() {}
 
     public var body: some View {
         GeometryReader { proxy in
             EllipticalGradient(
                 stops: [
-                    .init(color: Palette.stageTop.color, location: 0),
-                    .init(color: Palette.stageMiddle.color, location: 0.45),
-                    .init(color: Palette.stageEdge.color, location: 1),
+                    .init(color: (scheme == .dark ? Palette.stageDarkTop : Palette.stageTop).color, location: 0),
+                    .init(color: (scheme == .dark ? Palette.stageDarkMiddle : Palette.stageMiddle).color, location: 0.45),
+                    .init(color: (scheme == .dark ? Palette.stageDarkEdge : Palette.stageEdge).color, location: 1),
                 ],
                 center: .top,
                 startRadiusFraction: 0,
@@ -49,6 +50,7 @@ public struct ThumbnailTile: View {
                         .foregroundStyle(Palette.stageInk)
                         .accessibilityLabel("Picture being drawn")
                 }
+                .padding(.horizontal, 3)
             }
             .aspectRatio(thumbnailAspectRatio, contentMode: .fit)
             .clipShape(.rect(cornerRadius: cornerRadius))
@@ -77,6 +79,8 @@ public struct CachedImage<Placeholder: View>: View {
 
     public var body: some View {
         GeometryReader { proxy in
+            let pixels = max(proxy.size.width, proxy.size.height) * displayScale
+            let longSide = max(64, (pixels / 64).rounded(.up) * 64)
             Group {
                 if let image {
                     Image(decorative: image, scale: displayScale)
@@ -87,17 +91,13 @@ public struct CachedImage<Placeholder: View>: View {
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .task(id: Key(path: path, version: version)) {
+            .task(id: Key(path: path, version: version, pixels: longSide)) {
                 guard let path else {
                     image = nil
                     return
                 }
-                if let cached = ImageCache.shared.image(for: path) {
-                    image = cached
-                    return
-                }
-                let longSide = max(proxy.size.width, proxy.size.height) * displayScale
-                image = await ImageCache.shared.load(path, longSide: max(longSide, 64))
+                let decoded = await ImageCache.shared.load(path, longSide: longSide)
+                if !Task.isCancelled { image = decoded }
             }
         }
     }
@@ -106,23 +106,40 @@ public struct CachedImage<Placeholder: View>: View {
 private struct Key: Hashable {
     let path: String?
     let version: Int
+    let pixels: CGFloat
 }
 
 /// Pictures already read from disk, by path.
-public final class ImageCache: @unchecked Sendable {
+@MainActor
+public final class ImageCache {
     public static let shared = ImageCache()
-    private let cache = NSCache<NSString, CGImage>()
+
+    private final class Preview {
+        let image: CGImage
+        let requested: CGFloat
+
+        init(_ image: CGImage, requested: CGFloat) {
+            self.image = image
+            self.requested = requested
+        }
+    }
+
+    private let cache = NSCache<NSString, Preview>()
 
     init() {
         cache.countLimit = 600
+        cache.totalCostLimit = 96 * 1024 * 1024
     }
 
     public func image(for path: String) -> CGImage? {
-        cache.object(forKey: path as NSString)
+        cache.object(forKey: path as NSString)?.image
     }
 
     /// Reads the picture at `path`, scaled down so its long side is at most `longSide` pixels.
     public func load(_ path: String, longSide: CGFloat) async -> CGImage? {
+        if let preview = cache.object(forKey: path as NSString), preview.requested >= longSide {
+            return preview.image
+        }
         let image = await Task.detached(priority: .utility) { () -> CGImage? in
             guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
             let options: [CFString: Any] = [
@@ -133,7 +150,13 @@ public final class ImageCache: @unchecked Sendable {
             ]
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         }.value
-        if let image { cache.setObject(image, forKey: path as NSString) }
+        if let image, !Task.isCancelled {
+            // A small row and a large tile can ask for the same file concurrently.
+            if let larger = cache.object(forKey: path as NSString), larger.requested >= longSide {
+                return larger.image
+            }
+            cache.setObject(Preview(image, requested: longSide), forKey: path as NSString, cost: image.bytesPerRow * image.height)
+        }
         return image
     }
 

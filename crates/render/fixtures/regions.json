@@ -19,13 +19,13 @@
     "words": "plane"
   },
   {
-    "area": 4238.1,
+    "area": 2183.8,
     "dir": [
       0.0,
       1.0,
       0.0
     ],
-    "face": "face: cylinder · r=15.000 · axis x=72.700 y=30.000 z=32.000 · dir x=1.000 y=0.000 z=0.000",
+    "face": "face: cylinder · r=15.000 · axis x=66.606 y=30.000 z=32.000 · dir x=1.000 y=0.000 z=0.000",
     "file": "cad/pump-mount.mesh",
     "from": [
       70.0,
@@ -33,18 +33,18 @@
       35.0
     ],
     "solid": "pump",
-    "triangle": 88,
+    "triangle": 671,
     "triangles": 96,
     "words": "cylinder ⌀30.000"
   },
   {
-    "area": 50.1,
+    "area": 7.8,
     "dir": [
       0.0,
       0.0,
       -1.0
     ],
-    "face": "face: plane · n x=0.000 y=0.000 z=1.000 · thru x=21.000 y=19.000 z=12.000",
+    "face": "face: plane · n x=0.000 y=0.000 z=1.000 · thru x=21.000 y=19.000 z=10.300",
     "file": "cad/pump-mount.mesh",
     "from": [
       21.0,
@@ -52,7 +52,7 @@
       100.0
     ],
     "solid": "screw-1",
-    "triangle": 167,
+    "triangle": 667,
     "triangles": 48,
     "words": "plane"
   }

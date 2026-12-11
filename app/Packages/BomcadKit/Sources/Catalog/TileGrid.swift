@@ -14,6 +14,7 @@ struct TileGrid<Tile: View, Menu: View>: View {
     let sections: [TileSection]
     let selected: String?
     let minimumWidth: CGFloat
+    var list = false
     let activate: (String, ClickIntent) -> Void
     @ViewBuilder let menu: (String) -> Menu
     @ViewBuilder let tile: (String, Bool) -> Tile
@@ -25,9 +26,9 @@ struct TileGrid<Tile: View, Menu: View>: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: minimumWidth), spacing: Spacing.s, alignment: .top)],
+                    columns: [GridItem(list ? .flexible() : .adaptive(minimum: minimumWidth), spacing: Spacing.s, alignment: .top)],
                     alignment: .leading,
-                    spacing: Spacing.m
+                    spacing: list ? 1 : Spacing.m
                 ) {
                     ForEach(sections) { section in
                         Section {
@@ -48,11 +49,13 @@ struct TileGrid<Tile: View, Menu: View>: View {
                         } header: {
                             if let title = section.title {
                                 SectionTitle(title)
+                                    .padding(.horizontal, list ? 8 : 0)
+                                    .padding(.bottom, list ? 3 : 0)
                             }
                         }
                     }
                 }
-                .padding(.horizontal, Spacing.m)
+                .padding(.horizontal, list ? 10 : Spacing.m)
                 .padding(.bottom, Spacing.m)
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                     let usable = width - 2 * Spacing.m + Spacing.s
@@ -73,7 +76,7 @@ struct TileGrid<Tile: View, Menu: View>: View {
                     case .upArrow: .up
                     default: .down
                     }
-                    next = move(direction, from: position, sectionSizes: sections.map(\.names.count), columns: columns)
+                    next = move(direction, from: position, sectionSizes: sections.map(\.names.count), columns: list ? 1 : columns)
                 } else {
                     next = 0
                 }
@@ -82,7 +85,7 @@ struct TileGrid<Tile: View, Menu: View>: View {
                 proxy.scrollTo(names[next])
                 return .handled
             }
-            .onAppear {
+            .onChange(of: selected, initial: true) { _, selected in
                 if let selected { proxy.scrollTo(selected) }
             }
         }

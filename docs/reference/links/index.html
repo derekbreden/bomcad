@@ -69,10 +69,10 @@ second <code>#</code>.</p>
 <tr><td><code>guide</code></td><td>a document's path, or none</td><td>A guide or drawing, or the shelf of them.</td></tr>
 <tr><td><code>cost</code></td><td>none</td><td>What a unit costs and what the next units need.</td></tr>
 <tr><td><code>build</code></td><td>a part, or none</td><td>What stock covers for building that part.</td></tr>
-<tr><td><code>parts</code></td><td>none</td><td>The catalog.</td></tr>
+<tr><td><code>parts</code></td><td>a part or file, or none</td><td>The catalog record for one item, or the whole catalog.</td></tr>
 </tbody>
 </table></div>
-<p><code>3d</code>, <code>print</code> and <code>fit</code> need a <code>NAME</code>; <code>cost</code> and <code>parts</code> take none. A fit between two solids
+<p><code>3d</code>, <code>print</code> and <code>fit</code> need a <code>NAME</code>. Omit it for <code>cost</code>. A fit between two solids
 is <code>A+B</code>, each side non-empty.</p>
 <h3 id="how-a-name-is-found"><a class="anchor" href="#how-a-name-is-found">How a <code>NAME</code> is found</a></h3>
 <p>One lookup finds every name bomcad takes: a link's <code>NAME</code>, a request's or a tool's <code>name</code>, a

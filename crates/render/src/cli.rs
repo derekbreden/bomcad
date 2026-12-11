@@ -137,7 +137,7 @@ pub struct RenderArgs {
     /// Feature edges on the solid bodies too.
     #[arg(long)]
     pub edges: bool,
-    /// The app's stage look: a slate backdrop, feature edges on, the selection in #FFB224.
+    /// The app's light studio with feature edges and an amber selection.
     #[arg(long)]
     pub stage: bool,
 

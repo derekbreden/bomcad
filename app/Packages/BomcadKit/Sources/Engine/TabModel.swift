@@ -13,6 +13,8 @@ public final class TabModel: Identifiable {
     public let project: ProjectInfo
     /// What the tab shows now.
     public private(set) var current: ViewSpec
+    /// The group selected while browsing this tab's parts catalog.
+    public var catalogSection: String?
     private var behind: [ViewSpec] = []
     private var ahead: [ViewSpec] = []
 

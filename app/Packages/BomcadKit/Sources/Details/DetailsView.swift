@@ -67,9 +67,7 @@ private struct Inspector: View {
                     Task { await load(shown, keepShown: false) }
                 }
             case .loaded(let details):
-                let projectOnly = !record && shown.view == "parts" && shown.name != nil
-                let info = projectOnly ? ShownDetails(title: tab.project.name, subtitle: nil, picture: nil, sections: projectSections(tab.project)) : details
-                DetailsContent(tab: tab, details: info, record: record)
+                DetailsContent(tab: tab, details: details, record: record)
                     .id(shown)
             }
         }
@@ -98,10 +96,13 @@ private struct Inspector: View {
     }
 
     private func read(_ shown: Shown) async throws -> ShownDetails {
+        if !record && (shown.view == "parts" || shown.name == nil && shown.view != "check") {
+            return ShownDetails(title: tab.project.name, subtitle: nil, picture: nil, sections: projectSections(tab.project))
+        }
         let project = JSONValue.string(tab.project.project)
         do {
             let reply: ViewDetails = try await requests.call(viewDetailsOp, ["project": project, "view": .object(shown.spec.object)])
-            let sections = reply.sections.isEmpty && shown.name == nil ? projectSections(tab.project) : reply.sections
+            let sections = shown.name == nil ? reply.sections + projectSections(tab.project) : reply.sections
             return ShownDetails(
                 title: reply.title ?? reply.item?.title ?? fallbackTitle(shown), subtitle: reply.subtitle ?? reply.item?.subtitle,
                 picture: reply.item, sections: sections)
@@ -178,12 +179,12 @@ private struct DetailsContent: View {
         let content = inspectorSections(sections, item: details.picture)
         ScrollView {
             VStack(alignment: .leading, spacing: record ? 22 : 15) {
-                heading
+                if details.picture != nil || content.isEmpty { heading }
                 if record, let item = details.picture, !item.views.isEmpty {
                     Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
                 }
                 ForEach(content) { section in
-                    Divider()
+                    if details.picture != nil || section.id != content.first?.id { Divider() }
                     DetailSectionView(tab: tab, section: section)
                 }
             }
@@ -201,6 +202,7 @@ private struct DetailsContent: View {
                     Image(systemName: item.kindSymbol)
                         .font(.system(size: record ? 20 : 16, weight: .medium))
                         .foregroundStyle(Palette.marine)
+                        .accessibilityHidden(true)
                     Text(item.kindLabel)
                         .font(.system(size: 14, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
@@ -243,6 +245,15 @@ private struct DetailSectionView: View {
     let tab: TabModel
     let section: DetailSection
 
+    private func factTitle(_ label: String) -> String {
+        switch label {
+        case "Meant": "Target"
+        case "Travel free": "Free travel"
+        case "Kind" where section.title == "Fit": "Type"
+        default: label
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(section.title)
@@ -251,7 +262,7 @@ private struct DetailSectionView: View {
             ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
                 switch row {
                 case .value(let label, let value):
-                    Fact(label: label, value: value, code: false)
+                    Fact(label: factTitle(label), value: value, code: false)
                 case .code(let label, let value):
                     Fact(label: label, value: value, code: true)
                 case .links(let label, let links, let more):

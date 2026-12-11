@@ -22,11 +22,20 @@ enum Place: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var overview: ViewSpec {
+        switch self {
+        case .checks: ViewSpec(view: "check")
+        case .changes: ViewSpec(view: "change")
+        case .guides: ViewSpec(view: "guide")
+        default: ViewSpec(view: rawValue)
+        }
+    }
+
     var systemImage: String {
         switch self {
-        case .parts: "square.grid.2x2"
+        case .parts: "cube"
         case .checks: "checkmark.circle"
-        case .changes: "arrow.left.arrow.right"
+        case .changes: "clock.arrow.circlepath"
         case .guides: "book.closed"
         case .cost: "dollarsign.circle"
         case .build: "hammer"
@@ -50,6 +59,13 @@ enum Place: String, CaseIterable, Identifiable, Sendable {
     static func shown(for project: ProjectInfo) -> [Place] {
         var seen = Set<Place>()
         return project.places.compactMap(Place.init(rawValue:)).filter { seen.insert($0).inserted }
+    }
+
+    /// Overviews already show their full index in the main pane. Keep parts at hand
+    /// until the user drills into a check, change or guide.
+    static func browser(for view: ViewSpec, among places: [Place]) -> Place? {
+        if view.name == nil, places.contains(.parts) { return .parts }
+        return holding(view, among: places)
     }
 
     /// The place whose list holds what `view` shows, among `places`.

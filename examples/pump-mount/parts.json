@@ -5,7 +5,7 @@
     {
       "id": "PM-0001",
       "name": "Pump mount",
-      "description": "Pump mount, assembled and checked",
+      "description": "Vented mount for a 12 V diaphragm pump.",
       "kind": "assembly",
       "models": [{ "file": "cad/pump-mount.mesh", "groups": [{ "name": "Fasteners", "solids": ["screw-*"] }] }],
       "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }],
@@ -20,7 +20,7 @@
     {
       "id": "PM-0002",
       "name": "Base plate",
-      "description": "Base plate, 6061-T6, 100 × 60 × 5",
+      "description": "6061-T6 aluminium with four counterbored mounting holes.",
       "kind": "made",
       "aliases": ["base"],
       "models": [{ "file": "cad/pump-mount.mesh", "solids": ["base"] }],
@@ -29,7 +29,7 @@
     {
       "id": "PM-0003",
       "name": "Bracket",
-      "description": "L-bracket, PETG, printed standing on its foot",
+      "description": "PETG angle printed upright on its foot.",
       "kind": "made",
       "aliases": ["bracket"],
       "models": [{ "file": "cad/bracket.stl" }],
@@ -39,7 +39,7 @@
     {
       "id": "PM-0004",
       "name": "Pump",
-      "description": "Diaphragm pump, 12 V, Ø30 × 45",
+      "description": "12 V diaphragm pump, Ø30 × 45 mm.",
       "kind": "bought",
       "aliases": ["pump"],
       "models": [{ "file": "cad/pump-mount.mesh", "solids": ["pump"] }],
@@ -55,7 +55,7 @@
     {
       "id": "PM-0006",
       "name": "Cover",
-      "description": "Cover, 2 mm aluminium sheet",
+      "description": "Seven ventilation slots in 2 mm aluminium sheet.",
       "kind": "made",
       "models": [{ "file": "cad/pump-mount.mesh", "solids": ["cover"] }]
     },

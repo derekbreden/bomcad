@@ -104,7 +104,10 @@ pub const AMBER: u32 = 0xffa733;
 /// The stage's selection amber.
 pub const STAGE_AMBER: u32 = 0xffb224;
 /// The stage's backdrop: its colour at the top centre, halfway out, and at the edges.
-pub const STAGE_BACKDROP: [u32; 3] = [0x75838b, 0x66737a, 0x4f5b62];
+pub const STAGE_BACKDROP: [u32; 3] = [0xfcfdfd, 0xeff3f5, 0xdde5ea];
+pub const DARK_BACKDROP: [u32; 3] = [0x333a42, 0x252b31, 0x181d22];
+/// Satin aluminium for parts without an authored colour, including most STL files.
+const STAGE_STOCK: u32 = 0xa6b0b9;
 const GHOST_EDGE: u32 = 0x8fa3bd;
 /// A cut face is the solid's colour most of the way to a steel blue-grey, and a highlighted
 /// solid cuts a darker amber.
@@ -115,6 +118,7 @@ const SECTION_AMBER: u32 = 0xb8700f;
 const FOG_COLOR: u32 = 0x10319c;
 const BACK_DARKEN: f32 = 0.75;
 const EDGE_WIDTH: f32 = 1.4;
+const STAGE_EDGE_WIDTH: f32 = 1.0;
 const SELECT_EDGE_WIDTH: f32 = 1.0;
 const XRAY_OPACITY: f32 = 0.14;
 const SHELL_OPACITY: f32 = 0.16;
@@ -369,12 +373,17 @@ pub struct Preset {
 impl Preset {
     /// The command line's look (`LOOK.md`).
     pub const PICTURE: Preset = Preset { amber: AMBER, fog: FOG_COLOR, backdrop: None, edges: false, shadow: 1.0 };
-    /// The app's stage (`app/DESIGN.md`): a slate backdrop, a soft contact shadow, feature edges
-    /// on, the selection in amber `#FFB224`.
-    pub const STAGE: Preset = Preset { amber: STAGE_AMBER, fog: STAGE_BACKDROP[1], backdrop: Some(STAGE_BACKDROP), edges: true, shadow: 0.4 };
+    /// The app's stage in light and dark appearances. The parts keep the same light in both.
+    pub const STAGE: Preset = Preset { amber: STAGE_AMBER, fog: STAGE_BACKDROP[1], backdrop: Some(STAGE_BACKDROP), edges: true, shadow: 0.33 };
+    pub const DARK: Preset = Preset { fog: DARK_BACKDROP[1], backdrop: Some(DARK_BACKDROP), shadow: 0.6, ..Self::STAGE };
 
     pub fn of(job: &Job) -> Preset {
-        if job.stage { Preset { edges: !job.no_edges, ..Preset::STAGE } } else { Preset::PICTURE }
+        Self::for_appearance(job, false)
+    }
+
+    pub(crate) fn for_appearance(job: &Job, dark: bool) -> Preset {
+        if !job.stage { return Self::PICTURE; }
+        Preset { edges: !job.no_edges, ..if dark { Self::DARK } else { Self::STAGE } }
     }
 }
 
@@ -455,8 +464,11 @@ pub fn in_frame(camera: &Camera, bbox: &Aabb, margin_px: f64) -> bool {
 
 /// `build`, with a stage's marks drawn over the selection.
 pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit: &[bool], marks: &Marks) -> Result<Built> {
+    build_with(scene, job, plan, camera, lit, marks, Preset::of(job))
+}
+
+pub(crate) fn build_with(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit: &[bool], marks: &Marks, preset: Preset) -> Result<Built> {
     let clips = clip_planes(job)?;
-    let preset = Preset::of(job);
     let section = job.section.is_some();
     let mut materials = Materials::default();
     let mut opaque: Vec<(i32, u8, u32, f64, usize, Draw)> = Vec::new();
@@ -464,8 +476,9 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
     let mut textures: Vec<PathBuf> = Vec::new();
     let mut overlay: Vec<(u8, f64, usize, Draw)> = Vec::new();
     let table = table();
-    let default_color = table.color;
+    let default_color = if job.stage { hex_linear(STAGE_STOCK) } else { table.color };
     let amber = hex_linear(preset.amber);
+    let width = if job.stage { STAGE_EDGE_WIDTH } else { EDGE_WIDTH };
     let moved: Vec<bool> =
         scene.meshes.iter().map(|m| job.moved.as_ref().is_some_and(|v| v.moves(&m.name, &scene.bodies[m.body].name))).collect();
     let shown: Vec<bool> = scene
@@ -488,7 +501,7 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
         let (base, finish) = (mesh.color.unwrap_or(default_color), finish_for(table, mesh.color));
         let edges = |materials: &mut Materials, color: [f64; 3]| Draw::Lines {
             mesh: mi,
-            slot: materials.slot(line(color, 1.0, EDGE_WIDTH, flag::NO_FOG)),
+            slot: materials.slot(line(color, 1.0, width, flag::NO_FOG)),
         };
         let cut = if section { flag::FRONT_ONLY } else { 0 };
         let custom = job.materials.iter().rev().find(|m|
@@ -550,8 +563,8 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                 opaque.push((spec.order, 1, slot, z, mi, Draw::Cap { mesh: mi, slot }));
             }
             if (job.edges || job.framing() == Framing::Look || preset.edges) && spec.edges != Some(false) {
-                let color = if preset.edges && !job.edges { edge_shade(color) } else { color };
-                let slot = materials.slot(line(color, 1.0, EDGE_WIDTH, flag::NO_FOG | wipe));
+                let color = if preset.edges { edge_shade(color) } else { color };
+                let slot = materials.slot(line(color, 1.0, width, flag::NO_FOG | wipe));
                 opaque.push((spec.order, 2, slot, z, mi, Draw::Lines { mesh: mi, slot }));
             }
             if lit[body] {
@@ -589,8 +602,8 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                 if edged {
                     let color = match plan.tints[body] {
                         Some(t) if role == Role::Solid => hex_linear(t).map(|c| c * TINT_EDGE),
-                        _ if preset.edges && !job.edges && role == Role::Solid => edge_shade(base),
-                        _ if preset.edges && !job.edges => edge_shade(amber),
+                        _ if preset.edges && role == Role::Solid => edge_shade(base),
+                        _ if preset.edges => edge_shade(amber),
                         _ => base,
                     };
                     let draw = edges(&mut materials, color);
@@ -688,15 +701,15 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
     })
 }
 
-/// Below this linear luminance a surface is too dark for darker edges to show, on it or on the
-/// slate: its edges are drawn lighter, by this share of the way to white.
+/// Below this linear luminance a surface is too dark for darker edges to show. Its edges are
+/// drawn lighter by this share of the way to white.
 const DARK_SURFACE: f64 = 0.05;
-const DARK_EDGE_LIFT: f64 = 0.3;
+const DARK_EDGE_LIFT: f64 = 0.16;
 
 /// A stage edge: a shade darker than its surface, or lighter where the surface is dark.
 fn edge_shade(c: [f64; 3]) -> [f64; 3] {
     let luminance = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    if luminance < DARK_SURFACE { lerp(c, [1.0; 3], DARK_EDGE_LIFT) } else { c.map(|v| v * 0.35) }
+    if luminance < DARK_SURFACE { lerp(c, [1.0; 3], DARK_EDGE_LIFT) } else { c.map(|v| v * 0.48) }
 }
 
 fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -710,7 +723,7 @@ fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], pre
         clip[i] = c.map(|v| v as f32);
     }
     let fog = if job.fog() {
-        [camera.fog.0 as f32, camera.fog.1 as f32, 1.0, 0.0]
+        [camera.fog.0 as f32, camera.fog.1 as f32, 1.0, if job.stage { 0.27 } else { 1.0 }]
     } else {
         [0.0; 4]
     };
@@ -722,6 +735,11 @@ fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], pre
     let whole = &plan.whole;
     let size = whole.size();
     let center = whole.center();
+    let light = if job.stage && !whole.is_empty() && whole.radius() > 0.0 {
+        f(DVec3::from(center), (0.44 / whole.radius()) as f32)
+    } else {
+        [0.0; 4]
+    };
     let over = shadow::QUAD_OVER_FOOTPRINT;
     ViewUniform {
         view_proj: camera.view_proj().as_mat4().to_cols_array_2d(),
@@ -739,10 +757,11 @@ fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], pre
             0.0,
         ],
         shadow_half: [(size[0] * over / 2.0) as f32, (size[1] * over / 2.0) as f32, preset.shadow as f32, 0.0],
+        light,
         backdrop,
         clip,
         // clip_planes puts the bands first; the shadow is cut by those and not by a section.
-        counts: [clips.len() as u32, 0, 0, 2 * job.clip.len() as u32],
+        counts: [clips.len() as u32, job.wipe.is_none() as u32, 0, 2 * job.clip.len() as u32],
         moved: job.moved.as_ref().map_or([0.0; 4], |m| [m.by[0] as f32, m.by[1] as f32, m.by[2] as f32, 0.0]),
         backdrop_frame: [0.0, 0.0, camera.width as f32, camera.height as f32],
         wipe: [job.wipe.map_or(0.0, |w| (w.clamp(0.0, 1.0) * camera.width as f64) as f32), 0.0, 0.0, 0.0],

@@ -1,9 +1,8 @@
 import AppKit
+import Design
 import SwiftUI
 
-/// A switch on the stage drawn as its symbol: in the label colour while off, and on the accent
-/// colour while on, as the selected segment of a segmented control is, so neither state reads as
-/// disabled over any model.
+/// A stage switch inherits its label style from the space available for the tools.
 public struct StageToolStyle: ToggleStyle {
     public init() {}
 
@@ -12,12 +11,12 @@ public struct StageToolStyle: ToggleStyle {
             configuration.isOn.toggle()
         } label: {
             configuration.label
-                .labelStyle(.iconOnly)
-                .font(.body.weight(.medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(configuration.isOn ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-                .frame(width: 30, height: 24)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 28, minHeight: 26)
                 .background {
-                    if configuration.isOn { Capsule().fill(.tint) }
+                    if configuration.isOn { Capsule().fill(Palette.enamel) }
                 }
                 .contentShape(.capsule)
         }
@@ -47,6 +46,7 @@ public struct StageSegments<Value: Hashable>: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> NSSegmentedControl {
         let control = NSSegmentedControl(labels: choices.map(\.label), trackingMode: .selectOne, target: context.coordinator, action: #selector(Coordinator.chose(_:)))
+        control.selectedSegmentBezelColor = NSColor(Palette.enamel)
         control.setContentHuggingPriority(.required, for: .horizontal)
         update(control, context: context)
         return control
@@ -68,7 +68,6 @@ public struct StageSegments<Value: Hashable>: NSViewRepresentable {
         control.isEnabled = context.environment.isEnabled
         control.toolTip = help
         // VoiceOver reads the control through its cell.
-        // VoiceOver reads a segmented control through its cell.
         control.cell?.setAccessibilityLabel(title)
     }
 
@@ -77,7 +76,7 @@ public struct StageSegments<Value: Hashable>: NSViewRepresentable {
     }
 
     /// Hands a click on a segment to the binding.
-    public final class Coordinator: NSObject {
+    @MainActor public final class Coordinator: NSObject {
         var choose: (Int) -> Void = { _ in }
 
         @objc func chose(_ control: NSSegmentedControl) {

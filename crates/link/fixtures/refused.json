@@ -7,7 +7,6 @@
   {"link": "bomcad:print?layer=2", "reason": "a print view needs a name"},
   {"link": "bomcad:3d/", "reason": "the name is empty"},
   {"link": "bomcad:cost/bracket", "reason": "a cost view takes no name"},
-  {"link": "bomcad:parts/bracket", "reason": "a parts view takes no name"},
   {"link": "bomcad:fit/a+b+c", "reason": "a fit between two solids is named A+B"},
   {"link": "bomcad:fit/+b", "reason": "a fit between two solids is named A+B"},
   {"link": "bomcad:3d/bracket#motor", "reason": "a link holds one #"},

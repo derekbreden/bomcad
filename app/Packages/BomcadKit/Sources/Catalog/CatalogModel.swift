@@ -49,7 +49,7 @@ final class CatalogModel {
         self.tab = tab
         self.requests = requests
         places = Place.shown(for: tab.project)
-        place = Place.holding(tab.current, among: places) ?? places.first ?? .parts
+        place = Place.browser(for: tab.current, among: places) ?? places.first ?? .parts
     }
 
     func count(for place: Place) -> Int? {

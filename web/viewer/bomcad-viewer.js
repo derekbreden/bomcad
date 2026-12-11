@@ -21,9 +21,8 @@ import { buildChunks, raycastSolid, nearestTriangle } from "./surface.js";
 import { formatPicks, parsePicks, scoreFace, scoreEdge, fnum, MATCH_TOLERANCE } from "./pick-text.js";
 
 const EDGE_PICK_PX = 8;
-const ACCENT = new THREE.Color(0x2f7cf6);
-const HOVER = new THREE.Color(0x19b6e6);
-const PICKED = new THREE.Color(0xffb000);
+const HOVER = new THREE.Color(0x17c4b2);
+const PICKED = new THREE.Color(0xffb224);
 const DEFAULT_BODY = [0.52, 0.56, 0.6];
 const XRAY_OPACITY = 0.1;
 const ISO_AZ = -45, ISO_EL = 35.264;
@@ -34,28 +33,32 @@ const v3 = (a) => new THREE.Vector3(a[0], a[1], a[2]);
 const STYLE = `
 :host { display: block; position: relative; height: 420px; min-height: 120px; overflow: hidden;
   font: 13px/1.35 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --cv-bg: #f4f5f7; --cv-fg: #1d232b; --cv-muted: #66707c; --cv-panel: rgba(255,255,255,.82);
-  --cv-line: rgba(20,30,45,.12); --cv-accent: #2f7cf6; --cv-error: #b42318; color: var(--cv-fg); }
-:host([data-theme="dark"]) { --cv-bg: #15181d; --cv-fg: #e6e9ee; --cv-muted: #98a2ae;
-  --cv-panel: rgba(28,32,39,.82); --cv-line: rgba(255,255,255,.12); --cv-accent: #5b9bff; --cv-error: #ff8a80; }
+  --cv-bg: #eff3f5; --cv-fg: #152429; --cv-muted: #42565b; --cv-panel: rgba(255,255,255,.92);
+  --cv-line: rgba(21,52,58,.15); --cv-accent: #007670; --cv-active-ink: white; --cv-error: #b42318; color: var(--cv-fg); }
+:host([data-theme="dark"]) { --cv-bg: #252b31; --cv-fg: #f2f7f7; --cv-muted: #c7d9da;
+  --cv-panel: rgba(23,36,40,.94); --cv-line: rgba(209,239,235,.19); --cv-accent: #69dfcb;
+  --cv-active-ink: #063b3a; --cv-error: #ff9e95; }
 :host([transparent]) { --cv-bg: transparent; }
 .stage { position: absolute; inset: 0; background: var(--cv-bg); }
 canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
-.bar { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; }
-.seg, .btn { display: flex; background: var(--cv-panel); border: 1px solid var(--cv-line); border-radius: 8px;
+.bar { position: absolute; top: 10px; right: 10px; display: flex; gap: 8px; }
+.seg, .btn { display: flex; padding: 2px; background: var(--cv-panel); border: 1px solid var(--cv-line);
+  border-radius: 18px; box-shadow: 0 2px 7px #15343a14;
   backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); overflow: hidden; }
-button { all: unset; cursor: pointer; padding: 5px 10px; color: var(--cv-muted); font-weight: 500; }
-button:hover { color: var(--cv-fg); }
-button:focus-visible { outline: 2px solid var(--cv-accent); outline-offset: -2px; }
-button[aria-pressed="true"] { color: #fff; background: var(--cv-accent); }
+button { all: unset; cursor: pointer; padding: 5px 12px; color: var(--cv-muted); font-weight: 550; border-radius: 16px; }
+button:hover { color: var(--cv-fg); background: var(--cv-line); }
+button:focus-visible, canvas:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+button[aria-pressed="true"] { color: var(--cv-active-ink); background: var(--cv-accent); }
+@media (pointer: coarse) { button { padding-block: 8px; } }
 .info { position: absolute; left: 10px; bottom: 10px; padding: 3px 8px; border-radius: 6px; background: var(--cv-panel);
   border: 1px solid var(--cv-line); color: var(--cv-muted); font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
   pointer-events: none; max-width: calc(100% - 20px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tip { position: absolute; padding: 3px 7px; border-radius: 6px; background: var(--cv-panel); border: 1px solid var(--cv-line);
-  pointer-events: none; white-space: nowrap; transform: translate(12px, 12px); display: none; font-size: 12px; }
+.tip { position: absolute; padding: 4px 8px; border-radius: 7px; background: var(--cv-panel); border: 1px solid var(--cv-line);
+  max-width: calc(100% - 38px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  pointer-events: none; transform: translate(12px, 12px); display: none; font-size: 12px; }
 .toast { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 5px 12px; border-radius: 8px;
   background: var(--cv-fg); color: var(--cv-bg); opacity: 0; transition: opacity .2s; pointer-events: none; }
-:host([transparent]) .toast { color: #fff; background: #1d232b; }
+:host([transparent]) .toast { color: #fff; background: #152429; }
 .toast.show { opacity: .92; }
 .status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
   text-align: center; color: var(--cv-muted); pointer-events: none; }
@@ -214,7 +217,7 @@ class BomcadViewer extends HTMLElement {
     this.dataset.theme = dark ? "dark" : "light";
     if (this.renderer) {
       if (this.hasAttribute("transparent")) this.renderer.setClearColor(0x000000, 0);
-      else this.renderer.setClearColor(dark ? 0x15181d : 0xf4f5f7, 1);
+      else this.renderer.setClearColor(dark ? 0x252b31 : 0xeff3f5, 1);
     }
     this.#dirty();
   }
@@ -330,7 +333,7 @@ class BomcadViewer extends HTMLElement {
       const luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
       this.solids.push({
         index, name: data.name, data, mesh, color, box: geometry.boundingBox.clone(),
-        edgeColor: new THREE.Color(luminance < 0.06 ? 0x8a939e : 0x1b2027),
+        edgeColor: new THREE.Color(luminance < 0.06 ? 0x8b9ca1 : 0x152429),
         chunks: buildChunks(data.positions, data.indices),
         faceKinds: new Map(), edges: null, lines: null,
       });
@@ -407,10 +410,10 @@ class BomcadViewer extends HTMLElement {
     s.mesh.renderOrder = ghost ? 3 : 0;
     const emphasis = s.index === this.selected || lit.has(s.index);
     const hovered = s.index === this.hoverSolid && this.mode === "select" && !emphasis;
-    mat.emissive.copy(emphasis ? ACCENT : HOVER).multiplyScalar(emphasis ? 0.18 : hovered ? 0.12 : 0);
+    mat.emissive.copy(emphasis ? PICKED : HOVER).multiplyScalar(emphasis ? 0.18 : hovered ? 0.12 : 0);
     mat.needsUpdate = true;
     if (s.lines) {
-      s.lines.material.color.copy(emphasis ? ACCENT : s.edgeColor);
+      s.lines.material.color.copy(emphasis ? PICKED : s.edgeColor);
       s.lines.material.opacity = ghost ? 0.14 : emphasis ? 0.9 : 0.6;
     }
     this.#dirty();

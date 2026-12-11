@@ -24,9 +24,9 @@ use std::time::{Duration, SystemTime};
 /// The colours of a fit (`app/DESIGN.md`, "Colour and type"), as `0xRRGGBB` in sRGB.
 pub mod colors {
     /// Side `a`, the part that moves.
-    pub const A: u32 = 0x4c9aff;
+    pub const A: u32 = 0x3589af;
     /// Side `b`, what it sits in or against.
-    pub const B: u32 = 0xf25fae;
+    pub const B: u32 = 0xd17a49;
     /// Clearance: cutting in, tighter than meant, as meant, looser than meant.
     pub const CUTS: u32 = 0xe5484d;
     pub const TIGHT: u32 = 0xf5a524;

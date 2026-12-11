@@ -28,7 +28,7 @@ each stage took, and the scene's digest.
 | `--trim` | Crop to what differs from the background, then fit the long side inside 1600 px. | `... /tmp/s.png --trim` |
 | `--no-ground` | No contact shadow under the model. | `... /tmp/s.png --no-ground` |
 | `--no-fog` | No fade with distance. | `... /tmp/s.png --no-fog` |
-| `--stage` | The app's stage: a slate gradient (`#75838B` at the top centre, `#66737A`, `#4F5B62` at the edges) unless `--bg` is given, feature edges on every solid a shade off its colour, the selection in `#FFB224`, the fade toward the slate, and a soft contact shadow (0.4 of the picture look's darkness; `--no-ground` still turns it off). | `... /tmp/s.png --stage --select tube-collar-water-word` |
+| `--stage` | Use the app's studio lighting, fine feature edges and amber selection (`#FFB224`). The backdrop runs from `#FCFDFD` at the top centre through `#EFF3F5` to `#DDE5EA` at the corners. Set `--bg` to replace it and `--no-ground` to remove the floor shadow. | `... /tmp/s.png --stage --select tube-collar-water-word` |
 | `no-edges` (jobs only) | `true`: no feature edges, even where `--stage` draws them. A View's `edges: false` becomes this. | `echo '[{"out": "/tmp/n.png", "stage": true, "no-edges": true}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 
 ## Camera
@@ -76,8 +76,9 @@ A body takes the first role that names it, in this order: `hide`, `highlight`, `
 | `wipe` (jobs only) | Where a wipe's divider stands across the picture, from 0 (left) to 1. Materials with `wipe: before` are drawn left of it, those with `wipe: after` right of it, the rest on both sides: two versions of a model from one camera. | `echo '[{"out": "/tmp/w.png", "wipe": 0.5, "materials": [{"names": ["tube-collar-water"], "wipe": "before"}, {"names": ["tube-collar-water-word"], "wipe": "after"}]}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 | `moved` (jobs only) | `{"names": [GLOBS], "by": [x, y, z]}`: those solids drawn moved by the translation, mm; their boxes move with them for framing and the shadow. A pick still finds them where the file puts them. | `echo '[{"out": "/tmp/m.png", "moved": {"names": ["tube-collar-water-word"], "by": [0, 0, 20]}}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 
-A solid that states no colour is drawn in the default material table's colour
-(`assets/materials.json`), which also gives the finish of a few stock colours. A solid whose
+A solid that states no colour uses satin aluminium (`#A6B0B9`) on the stage and the default
+material colour elsewhere. The material table (`assets/materials.json`) also gives the finish
+of a few stock colours. A solid whose
 colours vary over its vertices (a multi-colour 3MF, glTF `COLOR_0`) is drawn in them, multiplied
 into its own colour.
 
@@ -107,11 +108,17 @@ into its own colour.
 
 ## The live stage
 
-The app's stage (`viewport.rs`, driven through `crates/ffi`) draws through the same plan, draws
-and GPU code as `bomcad render`: a stage's View (`crates/link/LINKS.md`) is a job, and its
-picture is `bomcad render --stage` of that job. A model's solids are uploaded once by worker
-threads and shared by every stage that shows the file (`model.rs`); a pick reads the one solid
-it lands on back from the file (`probe.rs`).
+The app's stage (`viewport.rs`, driven through `crates/ffi`) and `bomcad render --stage` share the
+same renderer. When a View (`crates/link/LINKS.md`) opens without a camera, the app fits the
+projected bounds of the bodies with a little extra room below the part for the tools. The
+resulting View records that camera. In Dark Mode the app uses a graphite backdrop (`#333A42`,
+`#252B31`, `#181D22`) for the window and its pictures. The appearance stays out of the link.
+
+Small assemblies cast shadows from the overhead light onto each other and the floor. Wipe
+comparisons and scenes above 250,000 triangles or 256 solids skip that depth pass and keep
+the broad floor shadow. Picking never runs the lighting pass. Worker threads upload a model
+once and all stages showing that file share it (`model.rs`). A pick reads the solid it lands on
+back from the file (`probe.rs`).
 
 `bomcad render` draws from the same models (`Renderer::on` the engine's stage): the file is read
 a solid at a time onto the GPU, shared with any stage that shows it, and let go after the picture

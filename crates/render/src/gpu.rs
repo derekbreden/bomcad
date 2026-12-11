@@ -20,6 +20,11 @@ pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The pick pass: the solid drawn there, and the world point, as bits.
 const ID: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 pub const MAX_CLIPS: usize = 8;
+/// One depth map for the overhead softbox, reused in queue order. Keep the second geometry
+/// pass off large machines, where even the position-only draw can cost a frame.
+const LIGHT_SIZE: u32 = 224;
+const LIGHT_TRIANGLES: u32 = 250_000;
+const LIGHT_SOLIDS: usize = 256;
 /// Vertices drawn for each feature-edge segment (shaders/line.wgsl).
 const LINE_VERTICES: u32 = 6;
 /// The id a pick pass writes for a back face, over the solid's own.
@@ -71,6 +76,8 @@ pub struct ViewUniform {
     pub fog_color: [f32; 4],
     pub shadow_center: [f32; 4],
     pub shadow_half: [f32; 4],
+    /// World centre and reciprocal span of the overhead light's depth map. Zero disables it.
+    pub light: [f32; 4],
     /// The backdrop's centre, middle and edge colours, sRGB-encoded.
     pub backdrop: [[f32; 4]; 3],
     pub clip: [[f32; 4]; MAX_CLIPS],
@@ -184,6 +191,9 @@ pub struct Gpu {
     cap: wgpu::RenderPipeline,
     line: [wgpu::RenderPipeline; 4],
     shadow: wgpu::RenderPipeline,
+    light: wgpu::RenderPipeline,
+    light_map: wgpu::TextureView,
+    light_sampler: wgpu::Sampler,
     backdrop: wgpu::RenderPipeline,
     /// The pick pass, front faces only and both faces.
     id: [wgpu::RenderPipeline; 2],
@@ -501,6 +511,22 @@ impl Gpu {
                 texture(3, wgpu::TextureViewDimension::CubeArray),
                 sampler_entry(4),
                 texture(5, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
         let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -590,6 +616,50 @@ impl Gpu {
         let cap = make("cap", "vs_surface", "fs_surface", &surface_buffers, Pass::Opaque, false, false);
         let shadow = make("shadow", "vs_shadow", "fs_shadow", &[], Pass::Blend, false, false);
         let backdrop = make("backdrop", "vs_backdrop", "fs_backdrop", &[], Pass::Overlay, false, false);
+        let light_map = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("studio light"),
+            size: wgpu::Extent3d { width: LIGHT_SIZE, height: LIGHT_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let light_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("studio light"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let light = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("studio light"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_light"),
+                compilation_options: Default::default(),
+                buffers: &[Some(positions.clone())],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_light"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let id = [Some(wgpu::Face::Back), None].map(|cull| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("pick"),
@@ -689,6 +759,9 @@ impl Gpu {
             cap,
             line,
             shadow,
+            light,
+            light_map,
+            light_sampler,
             backdrop,
             id,
             blank,
@@ -823,7 +896,42 @@ impl Gpu {
         view
     }
 
-    fn frame_group(&self, view: &ViewUniform, materials: &[Material], shadow: Option<&Arc<ShadowMap>>) -> wgpu::BindGroup {
+    /// The depth seen by the overhead light. The same solids, cuts and motions as the stage,
+    /// excluding shells, x-ray, marks and anything else drawn without opaque faces.
+    fn cast(&self, encoder: &mut wgpu::CommandEncoder, frame: &Frame, view: &wgpu::Buffer, materials: &wgpu::Buffer) {
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("studio light"),
+            layout: &self.light.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: view.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: materials.as_entire_binding() },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("studio light"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.light_map,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.light);
+        pass.set_bind_group(0, &group, &[]);
+        for (phase, draw) in frame.draws {
+            let (Pass::Opaque, Draw::Surface { mesh, slot }) = (phase, draw) else { continue };
+            let Some(Some(s)) = frame.solids.get(*mesh) else { continue };
+            if s.triangles == 0 { continue; }
+            pass.set_vertex_buffer(0, s.positions.slice(..));
+            pass.set_index_buffer(s.indices.slice(..), s.format);
+            pass.draw_indexed(0..s.triangles * 3, 0, *slot..*slot + 1);
+        }
+    }
+
+    fn frame_group(&self, view: &ViewUniform, materials: &[Material], shadow: Option<&Arc<ShadowMap>>, light: Option<(&mut wgpu::CommandEncoder, &Frame)>) -> wgpu::BindGroup {
         let device = &self.device;
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("view"),
@@ -837,6 +945,9 @@ impl Gpu {
             contents: if bytes.is_empty() { &pad } else { bytes },
             usage: wgpu::BufferUsages::STORAGE,
         });
+        if let Some((encoder, frame)) = light {
+            self.cast(encoder, frame, &uniform, &materials);
+        }
         let shadow = shadow.map(|m| self.shadow_view(m));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame"),
@@ -851,6 +962,8 @@ impl Gpu {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(shadow.as_ref().unwrap_or(&self.blank)),
                 },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.light_map) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.light_sampler) },
             ],
         })
     }
@@ -859,7 +972,11 @@ impl Gpu {
     /// drawable) or the targets' own resolve texture.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, frame: &Frame, targets: &Targets, resolve: Option<&wgpu::TextureView>) {
         let device = &self.device;
-        let group = self.frame_group(&frame.view, frame.materials, frame.shadow);
+        let mut view = frame.view;
+        let cast = view.light[3] > 0.0 && view.counts[1] != 0 && frame.solids.len() <= LIGHT_SOLIDS
+            && frame.solids.iter().flatten().map(|s| s.triangles as u64).sum::<u64>() <= LIGHT_TRIANGLES as u64;
+        view.counts[1] = cast as u32;
+        let group = self.frame_group(&view, frame.materials, frame.shadow, cast.then_some((&mut *encoder, frame)));
         let images: Vec<wgpu::TextureView> = frame
             .textures
             .iter()
@@ -1131,7 +1248,7 @@ impl Gpu {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let group = self.frame_group(view, &[], None);
+        let group = self.frame_group(view, &[], None, None);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pick") });
         {
             let ids_view = ids.create_view(&Default::default());

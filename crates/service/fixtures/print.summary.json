@@ -104,7 +104,7 @@
     "seconds_source": "plate",
     "slice": {
       "next": null,
-      "said": "the slice carries the model as it is now: 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
+      "said": "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
       "state": "current"
     },
     "sliced_at": "2026-12-11T08:53:48",

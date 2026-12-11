@@ -9,6 +9,7 @@ struct ChangesPage: View {
     let tab: TabModel
     @Environment(\.requests) private var injected
     @State private var list: Loadable<ChangesList> = .loading
+    @State private var query = ""
     @State private var selected: String?
     @State private var titles: [String: String] = [:]
 
@@ -26,7 +27,13 @@ struct ChangesPage: View {
                     "No changes", systemImage: "arrow.left.arrow.right",
                     message: "Add a folder under changes/ with an entry.md and before and after pictures, and the change appears here.")
             case .loaded(let list):
-                content(list)
+                let changes = list.changes.filter { matches(query, [$0.title, $0.id, $0.parts.joined(separator: " ")]) }
+                let files = list.onDisk.filter { matches(query, [$0.file, $0.name, $0.name.flatMap { titles[$0] }]) }
+                content(ChangesList(changes: changes, onDisk: files))
+                    .overlay {
+                        if changes.isEmpty && files.isEmpty { ContentUnavailableView.search(text: query) }
+                    }
+                    .indexSearch($query, prompt: "Search changes")
             }
         }
         .task { await reload(clearing: false) }
@@ -87,7 +94,7 @@ struct ChangesPage: View {
         do {
             let reply: ChangesList = try await requests.current.call("changes.list", ["project": requests.project])
             list = .loaded(reply)
-            if !reply.onDisk.isEmpty { titles = await partTitles(requests) }
+            if !reply.onDisk.isEmpty { titles = await catalogItems(requests).mapValues(\.title) }
         } catch is CancellationError {
         } catch {
             if list.value == nil { list = .failed(EngineError(error)) }

@@ -28,7 +28,7 @@
           },
           {
             "label": "Description",
-            "value": "Pump mount, assembled and checked"
+            "value": "Vented mount for a 12 V diaphragm pump."
           },
           {
             "label": "Kind",
@@ -53,7 +53,7 @@
           },
           {
             "label": "Triangles",
-            "value": "620"
+            "value": "10400"
           }
         ],
         "title": "Model"
@@ -96,6 +96,7 @@
               {
                 "title": "2 × Screw, M4 × 10, socket head",
                 "view": {
+                  "name": "PM-0005",
                   "view": "parts"
                 }
               },

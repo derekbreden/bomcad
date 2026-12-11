@@ -22,7 +22,7 @@ const H: u32 = 240;
 #[derive(Clone, Copy, Debug)]
 enum Shows {
     Hue([f64; 3]),
-    /// No colour stated: the stage's neutral slate.
+    /// The stage uses neutral metal when the file supplies no colour.
     Neutral,
 }
 
@@ -301,7 +301,7 @@ fn three_mf_materials_and_colour_groups_reach_the_picture() {
 }
 
 #[test]
-fn an_stl_states_no_colour_and_keeps_the_stage_slate() {
+fn an_stl_states_no_colour_and_uses_the_stages_neutral_stock() {
     let mut bytes = vec![b' '; 80];
     bytes.extend((TRIANGLES.len() as u32).to_le_bytes());
     let v = corners(0);

@@ -24,14 +24,14 @@ private func report(_ extra: String) throws -> FitReport {
 
 @Test func theLeastClearanceReadsAgainstTheRangeMeant() throws {
     let fits = try report(#""state": "fits", "least": {"mm": 0.2234, "on_a": [0,0,0], "on_b": [0,0,0]}"#)
-    #expect(FitWords.least(fits) == "0.22 mm, meant 0.15 to 0.35")
+    #expect(FitWords.least(fits) == "Minimum gap 0.22 mm · Target 0.15 to 0.35 mm")
     var clear = fits
     clear.meant = [0.5, nil]
-    #expect(FitWords.least(clear) == "0.22 mm, meant 0.50 and up")
+    #expect(FitWords.least(clear) == "Minimum gap 0.22 mm · Target ≥0.50 mm")
     var press = fits
     press.meant = [-0.2, -0.01]
     press.least?.mm = -0.05
-    #expect(FitWords.least(press) == "\u{2212}0.050 mm, meant \u{2212}0.20 to \u{2212}0.01")
+    #expect(FitWords.least(press) == "Minimum gap \u{2212}0.050 mm · Target \u{2212}0.20 to \u{2212}0.01 mm")
 }
 
 @Test func lengthsKeepThreeDecimalsBelowATenthAndNeverShowMinusZero() {

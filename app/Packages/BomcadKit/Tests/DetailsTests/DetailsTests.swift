@@ -99,3 +99,19 @@ private func details() throws -> PartDetails {
     #expect(DetailRow(PartDetails.Row(label: "Triangles", value: "9345678")) == .value(label: "Triangles", grouped("9345678")))
     #expect(grouped("PM-0001") == "PM-0001")
 }
+
+@Test func theInspectorShowsIdentityOnceAndKeepsThePickAboveTheModel() throws {
+    let part = try details()
+    let groups = inspectorSections(shownSections(part.sections, pick: "bore"), item: part.item)
+    #expect(groups.map(\.title) == ["Selection", "Model", "Used in", "Groups"])
+    #expect(groups[0].rows == [.copy(label: "Pick", "bore")])
+    #expect(groups[2].rows.first?.label == "Used in")
+}
+
+@Test func aComponentCountKeepsTheDimensionsInItsName() {
+    let screw = componentLabel("2 × Screw, M4 × 10, socket head")
+    #expect(screw.title == "Screw, M4 × 10, socket head")
+    #expect(screw.quantity == "2")
+    #expect(componentLabel("M4 × 10").quantity == nil)
+    #expect(componentLabel("0.25 × Wire").quantity == "0.25")
+}

@@ -124,6 +124,8 @@ public final class StageModel {
     public private(set) var selection: StagePick?
     /// What clicks and hovers pick.
     public var mode: PickMode = .part
+    /// Space the overlay occupies around the automatic frame, in points.
+    public var framingInsets = EdgeInsets()
     /// Whether the stage has had anything to draw since it was shown: until then the backdrop
     /// stands in for it.
     public private(set) var hasDrawn = false
@@ -447,6 +449,7 @@ public struct StageView: NSViewRepresentable {
         let view = StageLayerView(model: model)
         view.scrollPans = scrollPans
         view.dark = context.environment.colorScheme == .dark
+        view.framingInsets = model.framingInsets
         view.backdrop = backdrop
         return view
     }
@@ -454,6 +457,7 @@ public struct StageView: NSViewRepresentable {
     public func updateNSView(_ view: StageLayerView, context: Context) {
         view.scrollPans = scrollPans
         view.dark = context.environment.colorScheme == .dark
+        view.framingInsets = model.framingInsets
         view.backdrop = backdrop
     }
 
@@ -582,6 +586,9 @@ public final class StageLayerView: NSView {
     fileprivate var dark = false {
         didSet { if dark != oldValue { placeBackdrop() } }
     }
+    fileprivate var framingInsets = EdgeInsets() {
+        didSet { if framingInsets != oldValue { placeBackdrop() } }
+    }
 
     /// A drag shorter than this, in points, is a click.
     private static let clickSlop: CGFloat = 3
@@ -706,7 +713,12 @@ public final class StageLayerView: NSView {
         guard let handle else { return }
         let scale = Double(self.scale)
         let frame: [Double] = backdrop.map { [$0.minX * scale, $0.minY * scale, $0.width * scale, $0.height * scale] } ?? [0, 0, 0, 0]
-        let command: [String: Any] = ["do": "backdrop", "frame": frame, "dark": dark]
+        let width = max(1, bounds.width), height = max(1, bounds.height)
+        let insets = [
+            framingInsets.leading / width, framingInsets.top / height,
+            framingInsets.trailing / width, framingInsets.bottom / height,
+        ]
+        let command: [String: Any] = ["do": "backdrop", "frame": frame, "dark": dark, "insets": insets]
         guard let data = try? JSONSerialization.data(withJSONObject: command) else { return }
         _ = handle.command(String(decoding: data, as: UTF8.self))
         driver.wake()

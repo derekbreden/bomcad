@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="copper" gradientUnits="userSpaceOnUse" x1="463" y1="369" x2="813" y2="369">
+      <stop offset="0" stop-color="#9D4926"/>
+      <stop offset="0.2" stop-color="#E89252"/>
+      <stop offset="0.38" stop-color="#FFD9A2"/>
+      <stop offset="0.51" stop-color="#D88550"/>
+      <stop offset="0.64" stop-color="#AE4928"/>
+      <stop offset="0.83" stop-color="#FFA462"/>
+      <stop offset="0.95" stop-color="#FFC085"/>
+      <stop offset="1" stop-color="#CA744A"/>
+    </linearGradient>
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="463" y1="434" x2="813" y2="304">
+      <stop offset="0" stop-color="#EE8440"/>
+      <stop offset="0.22" stop-color="#FFD8AC"/>
+      <stop offset="0.42" stop-color="#FB8340"/>
+      <stop offset="0.6" stop-color="#BE4616"/>
+      <stop offset="0.89" stop-color="#FFCB95"/>
+      <stop offset="1" stop-color="#DF5E27"/>
+    </linearGradient>
+    <linearGradient id="bore" gradientUnits="userSpaceOnUse" x1="517" y1="369" x2="759" y2="369">
+      <stop offset="0" stop-color="#77341C"/>
+      <stop offset="0.2" stop-color="#401714"/>
+      <stop offset="0.38" stop-color="#361610"/>
+      <stop offset="0.55" stop-color="#7D2E0C"/>
+      <stop offset="0.81" stop-color="#F6945B"/>
+      <stop offset="0.91" stop-color="#C1622B"/>
+      <stop offset="1" stop-color="#7A3012"/>
+    </linearGradient>
+    <linearGradient id="roll" gradientUnits="userSpaceOnUse" x1="463" y1="369" x2="813" y2="369">
+      <stop offset="0" stop-color="#FFEAC8"/>
+      <stop offset="0.27" stop-color="#FAAC66"/>
+      <stop offset="0.63" stop-color="#FAE7BE"/>
+      <stop offset="0.89" stop-color="#FEECBE"/>
+      <stop offset="1" stop-color="#E69555"/>
+    </linearGradient>
+    <linearGradient id="inner" gradientUnits="userSpaceOnUse" x1="517" y1="369" x2="759" y2="369">
+      <stop offset="0" stop-color="#FED59B"/>
+      <stop offset="0.4" stop-color="#BC5318"/>
+      <stop offset="0.69" stop-color="#F5AE77"/>
+      <stop offset="1" stop-color="#FCA870"/>
+    </linearGradient>
+  </defs>
+  <path d="M813 352 L813 369 A175 98 0 0 1 463 369 L463 352 Z" fill="url(#copper)"/>
+  <ellipse cx="638" cy="352" rx="175" ry="98" fill="url(#roll)"/>
+  <ellipse cx="638" cy="352" rx="171" ry="95.76" fill="url(#face)"/>
+  <ellipse cx="638" cy="352" rx="130" ry="72.8" fill="url(#inner)"/>
+  <ellipse cx="638" cy="355" rx="126" ry="70.56" fill="#FFE1B3"/>
+  <ellipse cx="638" cy="352" rx="121" ry="67.76" fill="url(#bore)"/>
+  <path d="M583.81 412.58 A121 67.76 0 0 1 692.19 412.58 A121 67.76 0 0 1 583.81 412.58 Z" fill="#142D32" opacity=".93"/>
+</svg>

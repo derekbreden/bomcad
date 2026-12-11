@@ -9,32 +9,48 @@ struct ControlsCapsule: View {
     let options: ViewOptions
 
     var body: some View {
-        GlassCapsule {
-            HStack(spacing: Spacing.m) {
-                StageSegments(
-                    "Select", help: "What a click selects", selection: $model.mode,
-                    choices: [(.part, "Part"), (.face, "Face"), (.edge, "Edge")])
-
-                Divider().frame(height: 18)
-
-                HStack(spacing: Spacing.xs) {
-                    tool("Section", systemImage: "square.split.1x2", key: "s", isOn: { options.section != nil }) {
-                        options.setSection($0)
-                    }
-                    tool("X-ray", systemImage: "cube.transparent", key: "x", isOn: { options.xray }) { options.setXray($0) }
-                    tool("Edges", systemImage: "square.dashed", key: "e", isOn: { options.edges }) { options.setEdges($0) }
-                    tool("Rulers", systemImage: "ruler", key: "r", isOn: { options.rulers }) { options.setRulers($0) }
-                }
-
-                if options.anythingHidden {
-                    Divider().frame(height: 18)
-                    Button("Show All") { options.showAll() }
-                        .help("Show every solid again")
-                }
+        ViewThatFits(in: .horizontal) {
+            bar.labelStyle(.titleAndIcon).fixedSize()
+            bar.labelStyle(.titleOnly).fixedSize()
+            VStack(spacing: Spacing.s) {
+                selectionMode
+                tools.labelStyle(.titleOnly)
             }
-            .controlSize(.regular)
+            .fixedSize()
+            .padding(.horizontal, Spacing.m)
+            .padding(.vertical, Spacing.s)
+            .glassEffect(.regular, in: .rect(cornerRadius: 18))
         }
-        .fixedSize()
+    }
+
+    private var selectionMode: some View {
+        StageSegments(
+            "Select", help: "What a click selects", selection: $model.mode,
+            choices: [(.part, "Part"), (.face, "Face"), (.edge, "Edge")])
+    }
+
+    private var bar: some View {
+        GlassCapsule {
+            HStack(spacing: Spacing.s) {
+                selectionMode
+                Divider().frame(height: 18)
+                tools
+            }
+        }
+    }
+
+    private var tools: some View {
+        HStack(spacing: 2) {
+            tool("Section", systemImage: "square.split.1x2", key: "s", isOn: { options.section != nil }) { options.setSection($0) }
+            tool("X-ray", systemImage: "cube.transparent", key: "x", isOn: { options.xray }) { options.setXray($0) }
+            tool("Edges", systemImage: "square.dashed", key: "e", isOn: { options.edges }) { options.setEdges($0) }
+            tool("Rulers", systemImage: "ruler", key: "r", isOn: { options.rulers }) { options.setRulers($0) }
+            if options.anythingHidden {
+                Divider().frame(height: 18)
+                Button("Show All") { options.showAll() }
+                    .help("Show every solid again")
+            }
+        }
     }
 
     /// A switch drawn as a symbol button, with a tooltip, a VoiceOver label and ⌥⌘-`key`.
@@ -58,13 +74,22 @@ struct SelectionCapsule: View {
     let options: ViewOptions
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            actions.labelStyle(.titleAndIcon).fixedSize()
+            actions.labelStyle(.iconOnly)
+        }
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private var actions: some View {
         GlassCapsule {
             HStack(spacing: Spacing.m) {
                 Text(selection.label)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: 260)
+                    .frame(maxWidth: 220)
+                    .help(selection.label)
                 Divider().frame(height: 18)
                 CopyButton("Copy Pick", text: selection.pick)
                     .help("Copy Pick (⌥⌘C)")
@@ -81,10 +106,8 @@ struct SelectionCapsule: View {
                 .help("Fit \(selection.solid) in the view")
             }
             .buttonStyle(.borderless)
-            .labelStyle(.titleAndIcon)
+            .tint(Palette.marine)
         }
-        .fixedSize()
-        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
 

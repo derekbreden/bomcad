@@ -3,16 +3,16 @@
     {
       "value": {
         "linear-gradient": [
-          "srgb:0.49020,0.54510,0.57647,1.00000",
-          "srgb:0.30980,0.35686,0.38431,1.00000"
+          "srgb:0.00000,0.75294,0.66667,1.00000",
+          "srgb:0.00000,0.24706,0.26667,1.00000"
         ],
         "orientation": {
           "start": {
-            "x": 0.5,
+            "x": 0.36,
             "y": 0
           },
           "stop": {
-            "x": 0.5,
+            "x": 0.64,
             "y": 1
           }
         }
@@ -22,16 +22,16 @@
       "appearance": "dark",
       "value": {
         "linear-gradient": [
-          "srgb:0.24314,0.28235,0.30588,1.00000",
-          "srgb:0.12157,0.14902,0.16078,1.00000"
+          "srgb:0.00392,0.52549,0.47451,1.00000",
+          "srgb:0.00000,0.14510,0.18039,1.00000"
         ],
         "orientation": {
           "start": {
-            "x": 0.5,
+            "x": 0.36,
             "y": 0
           },
           "stop": {
-            "x": 0.5,
+            "x": 0.64,
             "y": 1
           }
         }
@@ -40,39 +40,31 @@
   ],
   "groups": [
     {
-      "name": "Tag",
+      "name": "Bushing",
       "layers": [
         {
-          "name": "tag",
-          "image-name-specializations": [
-            {
-              "value": "tag.svg"
-            },
-            {
-              "appearance": "tinted",
-              "value": "tag-tinted.svg"
-            }
-          ],
-          "glass": true
+          "name": "bushing",
+          "image-name": "bushing.svg",
+          "glass": false
         }
       ],
       "lighting": "combined",
       "specular": true,
       "shadow": {
-        "kind": "layer-color",
-        "opacity": 0.5
+        "kind": "neutral",
+        "opacity": 0.32
       },
       "translucency": {
-        "enabled": true,
-        "value": 0.25
+        "enabled": false,
+        "value": 0
       }
     },
     {
-      "name": "Part",
+      "name": "Clevis",
       "layers": [
         {
-          "name": "part",
-          "image-name": "part.svg",
+          "name": "clevis",
+          "image-name": "clevis.svg",
           "glass": true
         }
       ],
@@ -80,11 +72,11 @@
       "specular": true,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.5
+        "opacity": 0.62
       },
       "translucency": {
         "enabled": true,
-        "value": 0.15
+        "value": 0.015
       }
     }
   ],

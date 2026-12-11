@@ -25,7 +25,7 @@ struct ChangePage: View {
     let id: String
     @Environment(\.requests) private var injected
     @State private var change: Loadable<ChangesList.Change> = .loading
-    @State private var titles: [String: String] = [:]
+    @State private var items: [String: Item] = [:]
     @State private var pairIndex = 0
     @State private var showingAfter = false
     @AppStorage("changeCompareMode") private var mode: CompareMode = .wipe
@@ -53,24 +53,30 @@ struct ChangePage: View {
         .onProjectChanged(tab) { await reload(clearing: false) }
     }
 
+    private var comparePicker: some View {
+        Picker("Compare", selection: $mode) {
+            ForEach(CompareMode.allCases) { Text($0.title).tag($0) }
+        }
+        .labelsHidden()
+    }
+
     private func content(_ change: ChangesList.Change) -> some View {
         let pairs = picturePairs(of: change)
         let index = min(pairIndex, max(pairs.count - 1, 0))
         return ScrollView {
             VStack(alignment: .leading, spacing: Spacing.l) {
-                ChangeHeader(tab: tab, change: change, titles: titles)
+                ChangeHeader(tab: tab, change: change, items: items)
                 if !pairs.isEmpty {
                     VStack(alignment: .leading, spacing: Spacing.m) {
                         HStack(spacing: Spacing.m) {
-                            Picker("Compare", selection: $mode) {
-                                ForEach(CompareMode.allCases) { Text($0.title).tag($0) }
+                            ViewThatFits(in: .horizontal) {
+                                comparePicker.pickerStyle(.segmented).fixedSize()
+                                comparePicker.pickerStyle(.menu).frame(maxWidth: 160)
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .fixedSize()
                             Spacer()
                             if pairs.count > 1 {
                                 Text("\(index + 1) of \(pairs.count)")
+                                    .fixedSize()
                                     .numberRole()
                                     .foregroundStyle(.secondary)
                                 ControlGroup {
@@ -134,7 +140,7 @@ struct ChangePage: View {
             let reply: ChangesList.Change = try await requests.current.call(
                 "change.get", ["project": requests.project, "id": .string(id)])
             change = .loaded(reply)
-            if !reply.parts.isEmpty { titles = await partTitles(requests) }
+            if !reply.parts.isEmpty { items = await catalogItems(requests) }
         } catch is CancellationError {
         } catch {
             if change.value == nil { change = .failed(EngineError(error)) }
@@ -146,7 +152,7 @@ struct ChangePage: View {
 private struct ChangeHeader: View {
     let tab: TabModel
     let change: ChangesList.Change
-    let titles: [String: String]
+    let items: [String: Item]
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
@@ -179,10 +185,11 @@ private struct ChangeHeader: View {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Spacing.m, verticalSpacing: Spacing.xs) {
                     ForEach(change.parts, id: \.self) { part in
                         GridRow {
-                            Text(titles[part] ?? part)
+                            let view = items[part]?.defaultView ?? ViewSpec(view: "3d", name: part)
+                            Text(items[part]?.title ?? part)
                             Text(part).idRole()
-                            Button("Open in 3D") { open(ViewSpec(view: "3d", name: part), in: tab, ClickIntent.current) }
-                                .contextMenu { LinkMenu(tab: tab, view: ViewSpec(view: "3d", name: part)) }
+                            Button(view.view == "parts" ? "Show Part" : openTitle(for: view)) { open(view, in: tab, ClickIntent.current) }
+                                .contextMenu { LinkMenu(tab: tab, view: view) }
                         }
                     }
                 }
@@ -210,7 +217,7 @@ private struct PairStrip: View {
                             .overlay {
                                 if index == selected {
                                     RoundedRectangle(cornerRadius: Radius.smallThumbnail)
-                                        .strokeBorder(.tint, lineWidth: 2)
+                                        .strokeBorder(Palette.marine, lineWidth: 2)
                                 }
                             }
                     }

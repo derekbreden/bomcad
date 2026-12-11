@@ -7,6 +7,7 @@ use bomcad_render::image::Image;
 use bomcad_render::job::Job;
 use bomcad_render::model::Stage;
 use bomcad_render::probe::Probe;
+use bomcad_render::scene::Aabb;
 use bomcad_render::view;
 use bomcad_render::viewport::{Emit, Mode, Show, Viewport};
 use glam::DVec3;
@@ -64,6 +65,59 @@ impl Stagehand {
     fn camera(&self) -> Camera {
         self.view.camera().expect("a model is shown")
     }
+}
+
+#[test]
+fn turning_the_opening_view_keeps_the_assembly_in_frame_until_zoomed() {
+    let stage = Stagehand::new();
+    stage.show(json!({}), false);
+    let start = stage.view.view_state();
+    let scene = bomcad_io::load(&bracket(), &Default::default()).unwrap();
+    for _ in 0..24 {
+        stage.view.orbit(50.0, 0.0);
+        let camera = stage.camera();
+        for p in scene.solids.iter().flat_map(|s| &s.positions) {
+            let (x, y, _) = camera.to_screen(DVec3::from(p.map(f64::from)));
+            assert!((0.0..W as f64).contains(&x) && (0.0..H as f64).contains(&y), "off the stage at {x}, {y}");
+        }
+    }
+    assert_eq!(stage.view.view_state(), start);
+    stage.view.zoom(3.0, 125.0, 140.0);
+    let close = stage.view.view_state();
+    stage.view.orbit(300.0, 0.0);
+    let turned = stage.view.view_state();
+    assert_eq!(turned["target"], close["target"]);
+    assert_eq!(turned["distance"], close["distance"]);
+}
+
+#[test]
+fn print_auto_fit_clears_the_dock_and_respects_a_saved_camera() {
+    let stage = Stagehand::new();
+    let view = &stage.view;
+    let print = Aabb { min: [70.0, 70.0, 0.0], max: [110.0, 110.0, 43.5] };
+    let bed = Aabb { min: [0.0; 3], max: [180.0, 180.0, 43.5] };
+    view.resize(748, 760, 1.0);
+    view.show_layers(&json!({"cam": [0.5, -1.0, 0.7]}), false).unwrap();
+    view.set_bounds(print, bed);
+    let dock = |bottom: f64| {
+        view.command(&json!({"do": "backdrop", "frame": [0, 0, 748, 760], "insets": [0, 0.14, 0.1, bottom]})).unwrap();
+    };
+    for bottom in [0.18, 0.25] {
+        dock(bottom);
+        let c = stage.camera();
+        for x in [70.0, 110.0] {
+            for y in [70.0, 110.0] {
+                for z in [0.0, 43.5] {
+                    let (sx, sy, _) = c.to_screen(DVec3::new(x, y, z));
+                    assert!(sx < 748.0 * 0.901 && sy < 760.0 * (1.001 - bottom), "print under the controls at {sx}, {sy}");
+                }
+            }
+        }
+    }
+    let saved = view.view_state();
+    view.show_layers(&saved, false).unwrap();
+    dock(0.18);
+    assert_eq!(view.view_state(), saved);
 }
 
 /// The bracket's solids read from its file, each ready to measure a point against.
@@ -183,9 +237,27 @@ fn the_stage_draws_what_render_draws_of_the_same_view() {
     assert_eq!((live.width, live.height), (still.width, still.height));
     let differ = live.rgba.chunks_exact(4).zip(still.rgba.chunks_exact(4)).filter(|(a, b)| (0..3).any(|k| a[k].abs_diff(b[k]) > 2)).count();
     assert!(differ * 1000 < (W * H) as usize, "{differ} of {} pixels differ by more than 2", W * H);
-    // The slate backdrop: the top centre is #75838B, give or take its dither.
+    // The light studio reaches #FCFDFD at the top centre, give or take its dither.
     let top = &live.rgba[((W / 2) * 4) as usize..((W / 2) * 4 + 3) as usize];
-    assert!(top.iter().zip([0x75u8, 0x83, 0x8b]).all(|(a, b)| a.abs_diff(b) <= 1), "{top:?}");
+    assert!(top.iter().zip([0xfcu8, 0xfd, 0xfd]).all(|(a, b)| a.abs_diff(b) <= 1), "{top:?}");
+}
+
+#[test]
+fn appearance_changes_the_picture_without_changing_the_link_or_pick() {
+    let stage = Stagehand::new();
+    stage.show(json!({}), false);
+    let link = stage.view.view_state();
+    let pick = || stage.view.find(200.0, 150.0, Mode::Part).unwrap().unwrap().solid;
+    let before = pick();
+    for (dark, rgb) in [(true, [0x33, 0x3a, 0x42]), (false, [0xfc, 0xfd, 0xfd])] {
+        stage.view.command(&json!({"do": "backdrop", "frame": [20, 100, 640, 480], "dark": dark})).unwrap();
+        let image = Image::decode(&stage.view.png(W, H).unwrap()).unwrap();
+        let i = ((W / 2) * 4) as usize;
+        let top = &image.rgba[i..i+3];
+        assert!(top.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 1), "{top:?}");
+        assert_eq!(stage.view.view_state(), link);
+        assert_eq!(before, pick());
+    }
 }
 
 #[test]

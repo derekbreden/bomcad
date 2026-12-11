@@ -120,6 +120,31 @@ private func names(_ sections: [ShownSection]) -> [[String]] {
     #expect(view(for: item, from: ViewSpec(view: "parts")) == ViewSpec(view: "print", name: "p"))
 }
 
+@Test func catalogOnlyPartsHaveTheirOwnAddressEvenFromPrint() throws {
+    let item = try decode(#"{"name":"PM-0005","title":"Screw","kind":"bought","views":[]}"#, as: Item.self)
+    let record = ViewSpec(view: "parts", name: "PM-0005")
+    #expect(item.defaultView == record)
+    #expect(view(for: item, from: ViewSpec(view: "print", name: "p")) == record)
+    #expect(selectedName(for: record, in: .parts) == item.name)
+}
+
+@Test func partFitsKeepTheirSelectionWithoutSelectingAnUnrelatedNamedFit() {
+    let fit = ViewSpec(view: "fit", name: "PM-0003")
+    #expect(selectedName(for: fit, in: .parts, partIDs: ["PM-0003"]) == "PM-0003")
+    #expect(selectedName(for: fit, in: .parts, partIDs: ["PM-0001"]) == nil)
+}
+
+@Test func everyDestinationOpensTheCorrectOverviewAndBrowsesItsDetails() {
+    let places = Place.allCases
+    for (place, mode) in [(Place.parts, "parts"), (.checks, "check"), (.guides, "guide"), (.changes, "change")] {
+        #expect(place.overview == ViewSpec(view: mode))
+        #expect(Place.holding(place.overview, among: places) == place)
+        #expect(Place.browser(for: place.overview, among: places) == .parts)
+        #expect(Place.browser(for: ViewSpec(view: mode, name: "entry"), among: places) == place)
+    }
+    #expect(Place.browser(for: Place.guides.overview, among: [.guides]) == .guides)
+}
+
 // MARK: Grid keys
 
 @Test func arrowKeysWalkAGridOfSections() {
@@ -214,4 +239,19 @@ private func fixture(_ op: String) -> URL {
     URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appending(path: "../../../crates/service/fixtures/\(op).json").standardizedFileURL
+}
+
+@Test @MainActor func aCatalogTileUsesMoreDetailThanTheSidebarPreview() async throws {
+    let source = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: "../../../../examples/pump-mount/changes/2026-12-10-0930-thicker-foot/1-after.png")
+        .standardizedFileURL.path
+    let cache = ImageCache.shared
+    defer { cache.forget(source) }
+    let row = await cache.load(source, longSide: 96)
+    let tile = await cache.load(source, longSide: 384)
+    let nextRow = await cache.load(source, longSide: 96)
+    #expect(row?.width == 96)
+    #expect(tile?.width == 384)
+    #expect(nextRow?.width == 384)
 }

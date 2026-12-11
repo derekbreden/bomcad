@@ -118,8 +118,11 @@ func theSummarySaysWhetherEverythingHolds(states: [CheckState], line: String) {
 @Test func withoutPicturesTheEnginesPairsAreUsed() throws {
     let list: ChangesList = try fixture("changes.list")
     let fromPictures = picturePairs(of: list.changes[0])
-    #expect(fromPictures.count == 1)
-    #expect(fromPictures[0].before?.hasSuffix("1-before.png") == true)
+    #expect(fromPictures.map(\.key) == ["1", "2"])
+    for (index, pair) in fromPictures.enumerated() {
+        #expect(pair.before?.hasSuffix("\(index + 1)-before.png") == true)
+        #expect(pair.after?.hasSuffix("\(index + 1)-after.png") == true)
+    }
     let bare = ChangesList.Change(
         id: "c", title: "C", pairs: [.init(number: 2, before: "/b2", after: nil), .init(number: 1, before: "/b1", after: "/a1"), .init(number: 3, before: nil, after: nil)])
     #expect(picturePairs(of: bare).map(\.key) == ["1", "2"])
@@ -238,4 +241,14 @@ func theSummarySaysWhetherEverythingHolds(states: [CheckState], line: String) {
     let operation = try #require(controller.printOperation())
     #expect(operation.showsPrintPanel)
     #expect(previewApplication() != nil)
+}
+
+@Test func checkSummariesDistinguishOverlapFromClearance() {
+    let fit = ChecksList.Check(id: "a", kind: "fit", title: "Mount", state: .pass,
+        evidence: .object(["least_mm": .number(0.20000076), "interference_mm3": .number(0)]))
+    let collision = ChecksList.Check(id: "b", kind: "fit", title: "Mount", state: .fail,
+        evidence: .object(["least_mm": .number(0), "interference_mm3": .number(0.00004)]))
+    #expect(fit.measurementSummary == "\(0.2.formatted(.number.precision(.fractionLength(2)))) mm minimum clearance")
+    #expect(collision.measurementSummary?.hasSuffix("mm³ overlap") == true)
+    #expect(collision.measurementSummary?.contains("4") == true)
 }

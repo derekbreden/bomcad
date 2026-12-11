@@ -1,26 +1,25 @@
-# bomcad
+# Bomcad
 
-The person's seat in a hardware project that agents work on. [bomcad.com](https://bomcad.com)
+[Bomcad](https://bomcad.com) is a Mac app for reviewing mechanical designs with a coding agent.
+Open a project folder, turn the assembly, check clearances and play a sliced print one layer at a time.
 
-Coding agents write CAD as code, export the models and slice the prints. The person keeps one
-Mac app open. An agent hands them a link; the link opens a tab on exactly that view of the
-project's files: a part in live 3D, a sliced print layer by layer with a Print button, two parts
-where they meet with their clearances measured, a check with the geometry that shows it. The
-person points at a face or an edge and pastes what they pointed at back to the agent.
+![Bomcad showing the pump mount, its parts and their quantities](docs/images/hero-3d-1600.webp)
 
-![The bomcad window on the Fit view of the sample's pump and bracket: the bracket in pink, the pump in blue, 0.20 mm between them, and a panel that says Fits, 0.20 mm, meant 0.05 to 0.30.](docs/images/fit-1600.webp)
+## Try the pump mount
 
-- **For the person:** a Mac app, in [`app/`](app) ([how it looks and behaves](app/DESIGN.md)).
-  Headed to the Mac App Store; build it from source today.
-- **For the agent:** the `bomcad` command, an MCP server (the app's own, or `bomcad mcp`), and
-  the Rust libraries under [`crates/`](crates): measure gaps and overlaps, try a move, cut a
-  section, draw the picture the app shows, read a pick, check the project's rules.
-- **Between them:** [links](crates/link/LINKS.md) that open a view, and
-  [picks](crates/pick/GRAMMAR.md) that name geometry.
+Choose **File → Open the Sample**. The [sample project](examples/pump-mount) includes the assembly,
+the parts catalog, the sliced bracket, eight checks and a one-page assembly guide.
 
-A project is a folder. With no setup, bomcad lists its models, sliced prints, PDFs and recorded
-changes; a `bomcad.toml` and a parts catalog say more ([`PROJECT.md`](crates/project/PROJECT.md)).
-[`examples/pump-mount`](examples/pump-mount) is the built-in sample.
+- Choose **Face** and click the pump. **Copy Pick** gives your agent [the exact geometry](crates/pick/GRAMMAR.md).
+- Select **Bracket** in the sidebar. Switch between **3D**, **Print** and **Fit** in the toolbar.
+- Open **Checks** to see the measurements behind a result. **Changes** compares the two versions
+  of the bracket from the same angle.
+
+[See the fit](docs/images/fit-1600.webp) · [Inspect a print](docs/images/print-1600.webp) · [Mac interface](app/DESIGN.md)
+
+A [project](crates/project/PROJECT.md) can start as a folder of models, prints and PDFs.
+Add a parts catalog and a `bomcad.toml` to describe assemblies and the fits that matter.
+[Links](crates/link/LINKS.md) let you and your agent open the same view.
 
 ## Build the Mac app
 

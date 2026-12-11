@@ -3,8 +3,7 @@ import Design
 import Engine
 import SwiftUI
 
-/// The sidebar: the project header, the places row, search, the list of the place chosen, and
-/// the agent connection at the foot.
+/// Project switcher, navigation, and the browser for the selected section.
 public struct SidebarView: View {
     private let tab: TabModel
 
@@ -54,22 +53,42 @@ private struct CatalogSidebar: View {
 
     var body: some View {
         @Bindable var model = model
-        VStack(alignment: .leading, spacing: Spacing.s) {
+        VStack(alignment: .leading, spacing: 0) {
             ProjectHeader(project: tab.project)
-                .padding(.horizontal, Spacing.m)
-            if model.places.count > 1 {
-                PlacesPicker(places: model.places, selection: $model.place)
-                    .padding(.horizontal, Spacing.m)
-            }
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
+
             if !model.places.isEmpty {
-                SearchField(text: $model.query, prompt: "Search \(model.place.title.lowercased())")
-                    .padding(.horizontal, Spacing.m)
+                VStack(spacing: 1) {
+                    ForEach(model.places) { place in
+                        DestinationRow(place: place, count: model.count(for: place), selected: place == Place.holding(tab.current, among: model.places)) {
+                            model.open(place.overview, $0)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+                Divider().padding(.horizontal, 16)
+            }
+            let browsingCatalog = tab.current.view == "parts" && tab.current.name == nil
+            if !browsingCatalog, !model.places.isEmpty, model.place != .cost, model.place != .build {
+                HStack(spacing: 10) {
+                    SearchField(text: $model.query, prompt: "Search \(model.place.title.lowercased())")
+                    if model.place == .parts {
+                        LayoutButton()
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
             }
             Group {
                 if model.places.isEmpty {
                     EmptyState("Nothing to show", systemImage: "folder", message: "No models, checks, changes or guides were found in this folder.")
                 } else {
                     switch model.place {
+                    case .parts where browsingCatalog: CatalogSections(tab: tab, model: model)
                     case .parts: PartsPlace(model: model)
                     case .checks: ChecksPlace(model: model)
                     case .changes: ChangesPlace(model: model)
@@ -79,10 +98,11 @@ private struct CatalogSidebar: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider().padding(.horizontal, 16)
             AgentsStatusButton(engine: tab.engine)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Spacing.m)
-                .padding(.bottom, Spacing.s)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
         }
         .task {
             model.requests = requests ?? .engine(tab.engine)
@@ -94,10 +114,56 @@ private struct CatalogSidebar: View {
         }
         .task(id: model.searchQuery) { await model.searchEngine() }
         .onChange(of: tab.current) { _, current in
-            if let place = Place.holding(current, among: model.places), place != model.place {
+            if current.view != "parts" || current.name != nil { tab.catalogSection = nil }
+            if let place = Place.browser(for: current, among: model.places), place != model.place {
+                model.query = ""
                 model.place = place
             }
         }
+    }
+}
+
+private struct CatalogSections: View {
+    let tab: TabModel
+    let model: CatalogModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Show in catalog")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                filter(nil)
+                if let sections = model.parts.value {
+                    ForEach(sections) { section in
+                        filter(section.title)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func filter(_ section: String?) -> some View {
+        let selected = section == tab.catalogSection
+        return Button {
+            tab.catalogSection = section
+        } label: {
+            HStack {
+                Text(section ?? "All parts")
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(Palette.marine) }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(selected ? Color.primary.opacity(0.06) : .clear, in: .rect(cornerRadius: 7))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -125,39 +191,97 @@ private struct ProjectHeader: View {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.root)])
             }
         } label: {
-            HStack(spacing: Spacing.xs) {
-                Text(project.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.semibold))
+            HStack(spacing: 11) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(Palette.marine.gradient)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project.name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(actions.saveSampleCopy != nil ? "Sample project" : "Project folder")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .contentShape(.rect)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Project, \(project.name)")
+        .accessibilityHint("Open a folder, switch projects, or reveal this folder")
         .help(project.root)
     }
 }
 
-private struct PlacesPicker: View {
-    let places: [Place]
-    @Binding var selection: Place
+private struct DestinationRow: View {
+    let place: Place
+    let count: Int?
+    let selected: Bool
+    let open: (ClickIntent) -> Void
+    @State private var hovering = false
 
     var body: some View {
-        Picker("Place", selection: $selection) {
-            ForEach(places) { place in
-                Label(place.title, systemImage: place.systemImage)
-                    .labelStyle(.iconOnly)
-                    .help(place.title)
-                    .tag(place)
+        Button {
+            open(ClickIntent.current)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: place.systemImage)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 18)
+                    .foregroundStyle(selected ? Palette.marine : Color.secondary)
+                    .accessibilityHidden(true)
+                Text(place.title)
+                    .font(.body.weight(selected ? .semibold : .regular))
+                Spacer()
+                if let count {
+                    Text(count.formatted())
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(selected ? Palette.marine : Color.secondary)
+                }
             }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(selected ? Palette.marine.opacity(0.13) : Color.primary.opacity(hovering ? 0.05 : 0), in: .rect(cornerRadius: 8))
+            .contentShape(.rect)
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: .infinity)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .onMiddleClick { open(.openTab) }
+        .accessibilityLabel(place.title)
+        .accessibilityValue(count.map { $0.formatted() } ?? "")
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityRemoveTraits(selected ? [] : [.isSelected])
+        .contextMenu { Button("Open in New Tab") { open(.openTab) } }
+    }
+}
+
+private struct LayoutButton: View {
+    @AppStorage(PartsLayout.storageKey) private var layout: PartsLayout = .list
+
+    var body: some View {
+        let next = layout == .list ? PartsLayout.grid : .list
+        let title = next == .grid ? "Show parts as grid" : "Show parts as list"
+        Button(title, systemImage: next == .grid ? "square.grid.2x2" : "list.bullet") {
+            layout = next
+        }
+        .labelStyle(.iconOnly)
+        .font(.system(size: 15))
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .frame(width: 22, height: 24)
+        .help(title)
     }
 }

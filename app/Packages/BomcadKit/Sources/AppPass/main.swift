@@ -181,7 +181,7 @@ final class Pass {
         let middle = CGPoint(x: area.midX, y: area.midY)
         var best: (CGFloat, Int, Int)?
         for y in stride(from: Int(area.minY), to: Int(area.maxY - 110 * scale), by: 6) {
-            for x in stride(from: Int(area.minX), to: Int(area.maxX), by: 6) where x < pixels.width && y < pixels.height && !Pixels.slate(pixels.rgb(x, y)) {
+            for x in stride(from: Int(area.minX), to: Int(area.maxX), by: 6) where x < pixels.width && y < pixels.height && !Pixels.backdrop(pixels.rgb(x, y)) {
                 let d = hypot(CGFloat(x) - middle.x, CGFloat(y) - middle.y)
                 if best == nil || d < best!.0 { best = (d, x, y) }
             }
@@ -378,8 +378,12 @@ func sidebarPictures(_ window: AX, root: String, within seconds: Double = 3) -> 
         let tiles = list.isEmpty ? [] : window.all(depth: 8).filter { $0.role == kAXButtonRole && modelled.contains($0.name) && $0.frame.map { list.contains($0) } == true }
         for tile in tiles {
             guard let f = tile.frame else { continue }
-            // The picture is the tile's top: as wide as the tile, three quarters as tall.
-            let picture = CGRect(x: (f.minX - frame.minX + 4) * scale, y: (f.minY - frame.minY + 4) * scale, width: (f.width - 8) * scale, height: (f.width * 0.75 - 8) * scale)
+            let picture: CGRect
+            if f.height < 72 {
+                picture = CGRect(x: (f.minX - frame.minX + 8) * scale, y: (f.midY - frame.minY - 16) * scale, width: 42 * scale, height: 32 * scale)
+            } else {
+                picture = CGRect(x: (f.minX - frame.minX + 4) * scale, y: (f.minY - frame.minY + 4) * scale, width: (f.width - 8) * scale, height: (f.width * 0.75 - 8) * scale)
+            }
             if pixels.varied(in: picture) > 0.06 { pictures += 1 } else { placeholders.append(tile.name) }
         }
         if placeholders.isEmpty && pictures > 0 { break }

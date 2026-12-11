@@ -69,7 +69,7 @@ private struct PartsGrid: View {
         let items = Dictionary(sections.flatMap(\.items).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         TileGrid(
             sections: sections.map { TileSection(title: $0.title, names: $0.items.map(\.name)) },
-            selected: selectedName(for: model.tab.current, in: .parts),
+            selected: selectedName(for: model.tab.current, in: .parts, partIDs: Set(items.keys)),
             minimumWidth: 96, list: list,
             activate: { name, intent in items[name].map { model.activate($0, intent) } },
             menu: { name in items[name].map { PartMenu(model: model, item: $0) } },
@@ -147,8 +147,9 @@ private struct PartRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .font(.body.weight(selected ? .semibold : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let subtitle = item.subtitle {
                     Text(subtitle)
                         .font(.system(.subheadline, design: .monospaced))

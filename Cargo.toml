@@ -32,7 +32,6 @@ bomcad-link = { path = "crates/link" }
 bomcad-service = { path = "crates/service" }
 bomcad-fit = { path = "crates/fit" }
 bomcad-mcp = { path = "crates/mcp" }
-bomcad-ffi = { path = "crates/ffi" }
 bomcad-stage-print = { path = "crates/stage-print" }
 bomcad-stage-fit = { path = "crates/stage-fit" }
 bomcad-tools = { path = "crates/tools" }

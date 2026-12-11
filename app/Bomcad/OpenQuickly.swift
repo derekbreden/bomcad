@@ -103,7 +103,7 @@ final class OpenQuicklyModel {
 
     /// Shows the chosen item: in this tab, or in a new tab when ⌘ is held.
     func open(_ item: Item, newTab: Bool) {
-        let view = ViewSpec(view: stageModes.first { item.views.contains($0) } ?? "3d", name: item.name)
+        let view = item.defaultView
         dismiss()
         newTab ? tab.openTab(view) : tab.show(view)
     }

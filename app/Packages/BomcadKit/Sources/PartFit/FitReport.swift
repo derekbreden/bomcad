@@ -120,18 +120,20 @@ public enum FitWords {
         return (value < 0 && !zero ? "\u{2212}" : "") + text
     }
 
-    /// The range meant: "0.15 to 0.35", or "0.50 and up".
+    /// The target clearance, with a lower bound when no upper bound is specified.
     public static func range(_ meant: [Double?]) -> String {
         let number = { (v: Double) in (v < 0 ? "\u{2212}" : "") + String(format: "%.2f", abs(v)) }
         guard let lo = meant.first ?? nil else { return "" }
         if meant.count > 1, let hi = meant[1] { return "\(number(lo)) to \(number(hi))" }
-        return "\(number(lo)) and up"
+        return "≥\(number(lo))"
     }
 
-    /// The least clearance against the range meant: "0.22 mm, meant 0.15 to 0.35".
+    /// Minimum measured clearance with the specified tolerance.
     public static func least(_ report: FitReport) -> String? {
         guard let least = report.least else { return nil }
-        return "\(mm(least.mm)) mm, meant \(range(report.meant))"
+        let target = range(report.meant)
+        let measurement = "Minimum gap \(mm(least.mm)) mm"
+        return target.isEmpty ? measurement : "\(measurement) · Target \(target) mm"
     }
 
     /// The volume the parts share, when they share any.

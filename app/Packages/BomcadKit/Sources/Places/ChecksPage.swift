@@ -9,6 +9,7 @@ struct ChecksPage: View {
     let tab: TabModel
     @Environment(\.requests) private var injected
     @State private var checks: Loadable<[ChecksList.Check]> = .loading
+    @State private var query = ""
     @State private var running = false
     @State private var runFailure: EngineError?
     @State private var selected: String?
@@ -37,13 +38,18 @@ struct ChecksPage: View {
 
     private func content(_ list: [ChecksList.Check]) -> some View {
         let views = Dictionary(list.map { ($0.id, $0.shownView) }, uniquingKeysWith: { first, _ in first })
+        let shown = list.filter { matches(query, [$0.id, $0.title, $0.kind, $0.measured?.lineText]) }
         return List(selection: clickToOpen(views)) {
             Section {
                 ChecksSummary(checks: list, running: running, failure: runFailure, run: run)
                     .selectionDisabled()
                     .listRowSeparator(.hidden)
             }
-            ForEach(grouped(list)) { group in
+            if shown.isEmpty {
+                ContentUnavailableView.search(text: query)
+                    .selectionDisabled()
+            }
+            ForEach(grouped(shown)) { group in
                 Section(group.title) {
                     ForEach(group.checks) { check in
                         CheckRow(check: check)
@@ -54,6 +60,7 @@ struct ChecksPage: View {
             }
         }
         .listStyle(.inset)
+        .indexSearch($query, prompt: "Search checks")
         .contextMenu(forSelectionType: String.self) { ids in
             if let view = ids.first.flatMap({ views[$0] }) { LinkMenu(tab: tab, view: view) }
         } primaryAction: { ids in
@@ -162,6 +169,7 @@ private struct CheckRow: View {
             StateMark(check.state)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text(check.title)
+                    .font(.body.weight(.medium))
                     .lineLimit(2)
                 Text(detail)
                     .font(.callout)
@@ -174,18 +182,19 @@ private struct CheckRow: View {
                 .foregroundStyle(.tertiary)
                 .accessibilityHidden(true)
         }
-        .padding(.vertical, Spacing.xxs)
+        .padding(.vertical, Spacing.s)
         .openingRow(check.title, value: [check.state.title, detail].filter { !$0.isEmpty }.joined(separator: ", "), hint: "Shows this check")
     }
 
     private var detail: String {
-        let meant = check.meant?.lineText.map { "meant \($0)" }
+        let meant = check.meant?.lineText.map { "Target \($0)" }
         let found: String? =
             switch check.state {
             case .unmeasured: check.reason
             case .measuring: "Measuring…"
-            case .pass, .fail: check.measured?.lineText
+            case .pass, .fail: check.measurementSummary
             }
-        return [found, meant].compactMap { $0 }.joined(separator: " · ")
+        if let found, found.count > 68 || check.kind == "print" { return found }
+        return [found, meant].compactMap { $0 }.joined(separator: "  ·  ")
     }
 }

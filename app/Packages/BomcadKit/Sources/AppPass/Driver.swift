@@ -248,12 +248,11 @@ struct Pixels {
         return (Int(data[i]), Int(data[i + 1]), Int(data[i + 2]))
     }
 
-    /// Whether a pixel is the studio's slate (grey-blue, mid-dark, low saturation), or the bed;
-    /// a near-black solid is darker than either.
-    static func slate(_ c: (Int, Int, Int)) -> Bool {
+    /// Exclude the light and dark studio gradients and the print bed.
+    static func backdrop(_ c: (Int, Int, Int)) -> Bool {
         let (r, g, b) = c
         let hi = max(r, g, b), lo = min(r, g, b)
-        return hi >= 56 && hi < 140 && hi - lo < 40 && b >= r
+        return b >= r && ((hi >= 212 && hi - lo <= 22) || (hi >= 30 && hi < 140 && hi - lo < 40))
     }
 
     /// The share of pixels in `rect` that differ from the rect's most common colour by more than
@@ -286,7 +285,7 @@ struct Pixels {
         let y0 = max(0, Int(rect.minY)), y1 = min(height, Int(rect.maxY))
         guard x0 < x1, y0 < y1 else { return (0, .null) }
         for y in stride(from: y0, to: y1, by: 2) {
-            for x in stride(from: x0, to: x1, by: 2) where !Pixels.slate(rgb(x, y)) && !holes.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
+            for x in stride(from: x0, to: x1, by: 2) where !Pixels.backdrop(rgb(x, y)) && !holes.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
                 count += 1
                 lo.x = min(lo.x, CGFloat(x)); lo.y = min(lo.y, CGFloat(y))
                 hi.x = max(hi.x, CGFloat(x)); hi.y = max(hi.y, CGFloat(y))

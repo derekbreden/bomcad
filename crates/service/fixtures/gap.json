@@ -30,7 +30,7 @@
         "volume_error": null
       }
     },
-    "digest": "e4838ab3f9753c3b9e6b6242f6a943e42585300fe95da3f9b58434dc5a54ee30",
+    "digest": "51560ccdec627fafc691d55a4d37b923a05f40428e39f1ff6fee467b89074837",
     "format": "payload",
     "frame": "world millimetres, +Z up",
     "load_ms": 1.0,

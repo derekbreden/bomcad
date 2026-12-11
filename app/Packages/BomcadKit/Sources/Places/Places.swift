@@ -114,13 +114,21 @@ struct LinkMenu: View {
     }
 }
 
-/// The titles of the project's parts, by id, for naming the parts a page links to.
+/// Part links in changes and guides can point at prints or catalog-only items.
 @MainActor
-func partTitles(_ requests: PageRequests) async -> [String: String] {
+func catalogItems(_ requests: PageRequests) async -> [String: Item] {
     guard let list: PartsList = try? await requests.current.call("parts.list", ["project": requests.project]) else { return [:] }
-    var titles: [String: String] = [:]
-    for item in list.sections.flatMap(\.items) where titles[item.name] == nil {
-        titles[item.name] = item.title
+    return Dictionary(list.sections.flatMap(\.items).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+}
+
+extension View {
+    func indexSearch(_ query: Binding<String>, prompt: String) -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            SearchField(text: query, prompt: prompt)
+                .frame(maxWidth: 280)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Spacing.l)
+                .padding(.top, Spacing.l)
+        }
     }
-    return titles
 }

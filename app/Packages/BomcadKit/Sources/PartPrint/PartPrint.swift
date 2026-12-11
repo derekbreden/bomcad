@@ -117,11 +117,21 @@ struct PrintOverlay: View {
                     HStack(alignment: .top, spacing: Spacing.m) {
                         PrintSummary(info: info, tab: tab)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                                stage.framingInsets.top = $0 + 2 * Spacing.l
+                            }
                         LayerRail(playback: playback, layers: info.layers)
                             .frame(maxHeight: .infinity)
+                            // Reserve room for the layer number as it gains digits during playback.
+                            .onGeometryChange(for: CGFloat.self) { max(56, $0.size.width) } action: {
+                                stage.framingInsets.trailing = $0 + 2 * Spacing.l
+                            }
                     }
                     .frame(maxHeight: .infinity)
                     PrintDock(playback: playback, info: info)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                            stage.framingInsets.bottom = $0 + 2 * Spacing.l
+                        }
                 }
                 .padding(Spacing.l)
             } else if let reading = playback.reading {

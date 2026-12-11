@@ -80,6 +80,9 @@ impl Engine {
                 Value::Object(map) => {
                     if map.get("label").and_then(Value::as_str) == Some("Measured at") {
                         map.insert("value".into(), json!("2025-12-10 09:30 UTC"));
+                        if let Some(time) = map.get_mut("time") {
+                            *time = json!("2025-12-10T09:30:00Z");
+                        }
                     }
                     for (key, v) in map.iter_mut() {
                         if ["elapsed_ms", "took_ms", "load_ms"].contains(&key.as_str()) && v.is_number() {
@@ -302,7 +305,7 @@ fn views_resolve_to_what_a_stage_draws() {
     let check = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "rule:pump-clears-the-cover-by-1-mm"}}));
     assert_eq!((check["title"].as_str(), check["stage"].clone()), (Some("pump clears the cover by 1 mm"), Value::Null), "a check's title is its statement");
     let check = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "print:PM-0003"}}));
-    assert_eq!(check["title"], "The print of Bracket is of its model as it is now");
+    assert_eq!(check["title"], "Bracket print");
     assert_eq!(e.fail(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "rule:nope"}}))["code"], "not_found");
     let of_part = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "fit", "name": "PM-0004"}}));
     assert_eq!(of_part["title"], "Pump bolted to the bracket", "the part's first declared fit is shown");
@@ -403,7 +406,7 @@ fn checks_are_measured_in_the_background_and_listed_at_once() {
     assert!(state("fit:pump-on-bracket")["measured"].as_str().unwrap().starts_with("Fits. Least clearance 0.200 mm (meant 0.05 to 0.30)."));
     assert!(state("fit:cover-over-pump")["measured"].as_str().unwrap().starts_with("Fits. Least clearance 1.500 mm (meant 0.50 and up)."));
     assert!(state("rule:pump-clears-the-cover-by-1-mm")["measured"].as_str().unwrap().starts_with("1.500 mm"));
-    assert_eq!(state("solids:PM-0001")["measured"], "0 of 6 solids not in the bom");
+    assert_eq!(state("solids:PM-0001")["measured"], "6 of 6 solids assigned");
     assert_eq!(state("solids:PM-0001")["evidence_view"], json!({"view": "3d", "name": "PM-0001"}));
     assert_eq!(state("solids:PM-0001")["at"], one("solids:PM-0001")["at"], "inputs unchanged since the background measured it: kept, not measured again");
     assert_eq!(reply["result"]["counts"], json!({"pass": 8}));

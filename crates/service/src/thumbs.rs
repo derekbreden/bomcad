@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Changes whenever thumbnails are drawn differently, so old ones are not reused.
-const LOOK: &str = "thumb-4 transparent edges ortho cam 1,-1.25,0.8 framed on every vertex, vertex colours";
+const LOOK: &str = "thumb-5 transparent stage ortho cam 1,-1.25,0.8 framed on every vertex, vertex colours";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Known {
@@ -158,7 +158,7 @@ mod tests {
         let (target, span) = bomcad_render::camera::ortho_fit(points, thumb, bomcad_render::thumb::UP, w, h, bomcad_render::thumb::MARGIN).unwrap();
         let out = std::env::temp_dir().join(format!("bomcad-thumb-job-{}-{w}.png", std::process::id()));
         let mut job = json!({
-            "size": format!("{w}x{h}"), "transparent": true, "edges": true, "no-ground": true,
+            "size": format!("{w}x{h}"), "transparent": true, "stage": true, "no-ground": true,
             "cam": thumb, "up": [0.0, 0.0, 1.0], "frame": "look", "ortho": true, "target": target, "span": span, "out": out,
         });
         if !solids.is_empty() {

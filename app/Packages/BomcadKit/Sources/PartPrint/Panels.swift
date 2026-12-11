@@ -130,7 +130,7 @@ struct SystemSlider: NSViewRepresentable {
             self.changed = changed
         }
 
-        @objc func moved(_ slider: NSSlider) {
+        @MainActor @objc func moved(_ slider: NSSlider) {
             changed(slider.doubleValue)
         }
     }

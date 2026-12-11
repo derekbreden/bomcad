@@ -191,11 +191,11 @@ fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f
         let on_plate = |m: &Measures| found.iter().find(|(_, f)| f.same(m));
         if let Some((name, m)) = on_plate(&drawn) {
             let which = if found.len() > 1 { format!(" as {name}") } else { String::new() };
-            return Judged::new(Verdict::Current, format!("the slice carries the model as it is now{which}: {}", m.words()));
+            return Judged::new(Verdict::Current, format!("matching geometry{which} · {}", m.words()));
         }
         let missing: Vec<&(String, Measures)> = bodies.iter().filter(|(_, m)| on_plate(m).is_none()).collect();
         if bodies.len() > 1 && missing.is_empty() {
-            return Judged::new(Verdict::Current, format!("the slice carries each of the model's {} objects as it is now", bodies.len()));
+            return Judged::new(Verdict::Current, format!("geometry matches all {} model objects", bodies.len()));
         }
         let nearest = |m: &Measures| {
             found.iter().min_by(|a, b| (a.1.volume.abs() - m.volume.abs()).abs().total_cmp(&(b.1.volume.abs() - m.volume.abs()).abs())).map(|(_, f)| f.words()).unwrap_or_default()

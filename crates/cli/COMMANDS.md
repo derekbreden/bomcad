@@ -820,7 +820,7 @@ bomcad project examples/pump-mount
 Pump mount (pump-mount) · /path/to/bomcad/examples/pump-mount
 places: parts, checks, changes, guides
 parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1
-fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in 2.3 ms
+fits 2 · rules 3 · changes 1 · guides 1 · files 16 · read in 4.0 ms
 catalog: parts.json
 checks: 1 pass, 0 fail, 0 unmeasured, 7 not measured yet; bomcad checks measures them now
 problems in its files: none
@@ -970,7 +970,7 @@ prints/bracket.gcode.3mf · plate 1 of 1
 time: 36 min 51 s (2211 s) · 156 layers
 filament: 8.81 g · 2.93 m PETG
 Bambu Lab A1 mini · nozzle 0.4 mm · BambuStudio 02.08.02.61 · sliced 2026-12-11T08:53:48
-slice: the slice carries the model as it is now: 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm
+slice: matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm
 link: https://bomcad.com/open#print/PM-0003?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
 ```
 
@@ -980,7 +980,7 @@ bomcad --root examples/pump-mount fit pump-on-bracket
 
 ```text
 Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for at least 100.00 mm, as far as it was tested.
-least clearance: 0.2 mm, at 50.2 26.812 23.284 on pump, 50 26.812 23.284 on bracket
+least clearance: 0.2 mm, at 50.2 18.1 22.869 on pump, 50 18.1 22.869 on bracket
 link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
 ```
 

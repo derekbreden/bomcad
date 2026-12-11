@@ -29,8 +29,7 @@ pub fn axes() -> Axes {
     Axes::new(CAMERA, UP)
 }
 
-/// The thumbnail's look over the stage's job: the command line's picture rather than the app's
-/// stage, and the frame once the solids' extent is known.
+/// Stage lighting and edges over a clear background, framed once the solids' extent is known.
 #[derive(Default)]
 struct Look {
     frame: Mutex<Option<([f64; 3], f64)>>,
@@ -40,9 +39,7 @@ impl Layer for Look {
     fn draw(&self, _: Phase, _: &mut wgpu::RenderPass<'_>, _: &LayerKit) {}
 
     fn adjust(&self, job: &mut Job) {
-        job.stage = false;
         job.transparent = true;
-        job.edges = true;
         job.no_ground = true;
         job.ortho = true;
         job.frame = Some(Framing::Look);

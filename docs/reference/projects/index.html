@@ -233,8 +233,8 @@ the scene leaves the side as a solid glob, since a solid may share its name.</p>
 <tbody>
 <tr><td>Each <code>[[rule]]</code></td><td><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td><code>bomcad.rules.toml</code> (see <a href="../commands/"><code>COMMANDS.md</code></a>, <code>check</code>)</td></tr>
 <tr><td>Each <code>[[fit]]</code></td><td><code>fit:</code> and its id</td><td>above</td></tr>
-<tr><td>The catalog holds together</td><td><code>catalog</code></td><td>every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
-<tr><td>Each print is of the model as it is now</td><td><code>print:</code> and the part's id</td><td>the sliced file against the part's model, below</td></tr>
+<tr><td>Catalog integrity</td><td><code>catalog</code></td><td>every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
+<tr><td>Print matches the current model</td><td><code>print:</code> and the part's id</td><td>the sliced file against the part's model, below</td></tr>
 <tr><td>Solids the catalog does not account for</td><td><code>solids:</code> and the part's id</td><td>an assembly's model against its <code>bom</code> and its model's <code>groups</code>, when the <code>bom</code> names <code>solids</code></td></tr>
 </tbody>
 </table></div>

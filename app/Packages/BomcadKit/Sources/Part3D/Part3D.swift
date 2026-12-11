@@ -38,6 +38,9 @@ struct Part3DOverlay: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 Spacer(minLength: 0)
+                HoverLabel(model: model)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .allowsHitTesting(false)
                 if let selection = model.selection {
                     SelectionCapsule(selection: selection, model: model, options: options)
                 }
@@ -52,17 +55,16 @@ struct Part3DOverlay: View {
             .padding(Spacing.l)
             .frame(maxWidth: .infinity)
             // While comparing, the comparison says what changed, and its capsule holds the top.
-            if options.comparing == nil {
+            if options.comparing == nil && !finding {
                 UpdatedCapsule(tab: tab, model: model, options: options)
                     .padding(Spacing.l)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            ViewCube(model: model)
-                .padding(Spacing.l)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            HoverLabel(model: model)
-                .padding(Spacing.l)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            if !finding {
+                ViewCube(model: model)
+                    .padding(Spacing.l)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
         }
         .animation(.snappy, value: finding)
         .animation(.snappy, value: model.selection)

@@ -87,7 +87,7 @@ fn a_print_is_judged_by_the_model_it_carries_not_by_file_times() {
     let check = |e: &Engine| e.ask(json!({"op": "check.run", "project": p, "id": "print:PM-0003"}))["checks"][0].clone();
     let now = check(&e);
     assert_eq!(now["state"], "pass", "sliced long before the model's file time, as a clone may leave it: {now}");
-    assert_eq!(now["measured"], "the slice carries the model as it is now: 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm");
+    assert_eq!(now["measured"], "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm");
     let summary = e.ask(json!({"op": "print.summary", "project": p, "name": "PM-0003"}));
     assert_eq!((summary["stale"].clone(), summary["slice"]["state"].clone()), (json!(false), json!("current")));
 

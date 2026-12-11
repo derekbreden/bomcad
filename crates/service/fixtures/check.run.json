@@ -7,10 +7,10 @@
         "evidence": [],
         "id": "catalog",
         "kind": "catalog",
-        "meant": "every bom part exists, no part contains itself, every file named exists",
+        "meant": "All files and parts exist, with no circular references",
         "measured": "no problems",
         "state": "pass",
-        "title": "The catalog holds together",
+        "title": "Catalog integrity",
         "view": {
           "name": "catalog",
           "view": "check"
@@ -34,7 +34,7 @@
           "status": "pass",
           "unit": "mm",
           "unknown": [],
-          "value": 1.5,
+          "value": 1.499999999999993,
           "worst": {
             "a": {
               "id": "#2",
@@ -46,17 +46,17 @@
             },
             "measure": "clearance_mm",
             "point_a": [
-              95.19999694824219,
-              30.0,
+              60.00299488418815,
+              29.999999999999996,
               47.0
             ],
             "point_b": [
-              95.19999694824219,
+              60.00299488418814,
               30.0,
-              48.5
+              48.49999999999999
             ],
-            "surface_distance_mm": 1.5,
-            "value": 1.5
+            "surface_distance_mm": 1.499999999999993,
+            "value": 1.499999999999993
           }
         },
         "evidence_view": {
@@ -238,7 +238,7 @@
         "id": "fit:cover-over-pump",
         "kind": "fit",
         "meant": "0.5 mm clearance or more (clear)",
-        "measured": "Fits. Least clearance 1.500 mm (meant 0.50 and up). Mostly 1.540 to 1.560 mm over 48 of 407 mm² of cover; the least 1.500 to 1.520 mm over 23.7 mm². Pull [0.000, 0.000, 1.000], free for at least 100.00 mm, as far as it was tested.",
+        "measured": "Fits. Least clearance 1.500 mm (meant 0.50 and up). Mostly 1.980 to 2.000 mm over 47 of 268 mm² of cover; the least 1.500 to 1.520 mm over 11.5 mm². Pull [0.000, 0.000, 1.000], free for at least 100.00 mm, as far as it was tested.",
         "state": "pass",
         "title": "Cover clears the pump",
         "verdict": "fits",
@@ -255,10 +255,10 @@
         },
         "id": "print:PM-0003",
         "kind": "print",
-        "meant": "the sliced file is of the model as it is now",
-        "measured": "the slice carries the model as it is now: 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
+        "meant": "Slice matches the current model",
+        "measured": "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
         "state": "pass",
-        "title": "The print of Bracket is of its model as it is now",
+        "title": "Bracket print",
         "view": {
           "name": "print:PM-0003",
           "view": "check"
@@ -273,10 +273,10 @@
         },
         "id": "solids:PM-0001",
         "kind": "solids",
-        "meant": "every solid is named by a bom entry's solids",
-        "measured": "0 of 6 solids not in the bom",
+        "meant": "Every solid belongs to a part or group",
+        "measured": "6 of 6 solids assigned",
         "state": "pass",
-        "title": "The bom of Pump mount accounts for every solid of its model",
+        "title": "Pump mount parts list",
         "view": {
           "name": "solids:PM-0001",
           "view": "check"

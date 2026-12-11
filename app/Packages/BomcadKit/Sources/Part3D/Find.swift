@@ -74,7 +74,7 @@ struct FindPanel: View {
                     .padding(Spacing.m)
             }
         }
-        .frame(width: 360)
+        .frame(maxWidth: 360)
         .glassEffect(.regular, in: .rect(cornerRadius: Radius.selection + Spacing.xs))
         .task {
             focused = true

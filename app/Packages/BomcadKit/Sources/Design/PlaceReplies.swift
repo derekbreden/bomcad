@@ -50,6 +50,29 @@ public struct ChecksList: Decodable, Hashable, Sendable {
             case evidenceView = "evidence_view"
         }
 
+        /// Short labels for the list and detail header. The inspector retains the engine report.
+        public var measurementSummary: String? {
+            guard case .object(let data) = evidence else { return measured?.lineText }
+            func value(_ number: Double) -> String {
+                if number != 0 && abs(number) < 0.001 {
+                    return number.formatted(.number.precision(.significantDigits(1...3)))
+                }
+                return number.formatted(.number.precision(.fractionLength(2...3)))
+            }
+            if kind == "fit", let distance = data["least_mm"]?.number {
+                if let overlap = data["interference_mm3"]?.number, overlap > 0 {
+                    return "\(value(overlap)) mm³ overlap"
+                }
+                return "\(value(distance)) mm minimum clearance"
+            }
+            guard kind == "rule", let amount = data["value"]?.number else { return measured?.lineText }
+            switch (data["kind"]?.string, data["unit"]?.string) {
+            case ("gap", "mm"): return "\(value(amount)) mm gap"
+            case ("move", "mm3"), ("overlap", "mm3"): return "\(value(amount)) mm³ overlap"
+            default: return measured?.lineText
+            }
+        }
+
         /// The view a click on the check shows: the check by itself.
         public var shownView: ViewSpec { ViewSpec(view: "check", name: id) }
     }

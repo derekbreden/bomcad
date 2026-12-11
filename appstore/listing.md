@@ -33,7 +33,7 @@ Bomcad is your seat in a hardware project that coding agents work on.
 Agents such as Claude Code and Codex write CAD as code, export the models and slice the prints. You keep Bomcad open. The agent hands you a link, and the link opens a tab on exactly that view of your project's files. Open it when you choose, as often as you like: it shows the files as they are then.
 
 LOOK
-• A part or a whole assembly in live 3D, on a quiet slate stage.
+• Inspect a part or a whole assembly in live 3D, in light or dark mode.
 • Select a part, a face or an edge. Cut a section with the cut faces capped. X-ray, edges and rulers in millimetres. Find any solid by name.
 • Copy Pick gives you a line of text that names exactly the geometry you pointed at. Paste it to your agent.
 • When the agent changes a file, the model updates where it stands.

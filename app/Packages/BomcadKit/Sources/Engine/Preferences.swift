@@ -4,7 +4,7 @@ import Foundation
 public enum Preferences {
     /// `true` when two-finger scroll pans the stage; `false` (the default) when it zooms.
     public static let scrollPans = "scrollPans"
-    /// The parts list's layout: `grid` (the default) or `list`.
+    /// The parts list's layout: `grid` or `list` (the default).
     public static let partsLayout = "partsLayout"
     /// `system` (the default), `light` or `dark`. A launch argument sets it for one run:
     /// `-appearance dark`.
