@@ -79,3 +79,63 @@ fn a_click_on_the_pumps_side_selects_the_cylinder_up_to_its_creases() {
     assert_eq!(face.kind, "smooth region");
     assert_eq!(face.triangles, region.len());
 }
+
+/// One click of `fixtures/regions.json`: a ray cast at one solid of a sample file, and what the
+/// app selects and writes for it.
+struct Click {
+    file: &'static str,
+    solid: &'static str,
+    from: [f64; 3],
+    dir: [f64; 3],
+}
+
+const CLICKS: [Click; 3] = [
+    Click { file: "cad/pump-mount.mesh", solid: "bracket", from: [100.0, 30.0, 30.0], dir: [-1.0, 0.0, 0.0] },
+    Click { file: "cad/pump-mount.mesh", solid: "pump", from: [70.0, -100.0, 35.0], dir: [0.0, 1.0, 0.0] },
+    Click { file: "cad/pump-mount.mesh", solid: "screw-1", from: [21.0, 19.0, 100.0], dir: [0.0, 0.0, -1.0] },
+];
+
+/// What a click selects and the `face:` line it writes, as the 3D view composes it.
+fn clicked(scene: &Scene, click: &Click) -> serde_json::Value {
+    let probe = probe(scene, click.solid);
+    let hit = probe.cast(DVec3::from(click.from), DVec3::from(click.dir)).expect("the ray meets the solid");
+    let region = probe.region(hit.triangle);
+    let kind = match probe.region_kind(&region) {
+        FaceKind::Plane { n, .. } => FaceKind::Plane { n, thru: hit.point },
+        FaceKind::Curved { .. } => FaceKind::Curved { near: hit.point },
+        other => other,
+    };
+    let face = bomcad_pick::compose(&bomcad_pick::Compose { file: None, picks: vec![face_pick(&kind)] }).unwrap();
+    serde_json::json!({
+        "file": click.file,
+        "solid": click.solid,
+        "from": click.from,
+        "dir": click.dir,
+        "triangle": hit.triangle,
+        "triangles": region.len(),
+        "area": (area(&probe, &region) * 10.0).round() / 10.0,
+        "face": face,
+        "words": bomcad_render::probe::face_words(&kind),
+    })
+}
+
+/// The web viewer (`web/viewer/regions.js`) answers each click of the fixture this test writes
+/// with the same region and the same `face:` line; its Node test reads the fixture.
+#[test]
+fn clicks_on_the_sample_write_the_regions_fixture() {
+    let scene = sample("cad/pump-mount.mesh");
+    let cases: Vec<serde_json::Value> = CLICKS.iter().map(|c| clicked(&scene, c)).collect();
+    let [bracket, pump, screw] = [&cases[0], &cases[1], &cases[2]];
+    assert_eq!(bracket["area"], 1740.0, "the upright's outer face: {bracket}");
+    assert!(bracket["face"].as_str().unwrap().starts_with("face: plane · n x=1.000 y=0.000 z=0.000"), "{bracket}");
+    assert!(pump["face"].as_str().unwrap().starts_with("face: cylinder · r=15.000") || pump["face"].as_str().unwrap().starts_with("face: cylinder · r=14.9"), "{pump}");
+    assert!(screw["face"].as_str().unwrap().starts_with("face: plane · n x=0.000 y=0.000 z=1.000"), "{screw}");
+
+    let alone = sample("cad/bracket.stl");
+    let from_stl = clicked(&alone, &Click { solid: Box::leak(alone.solids[0].name.clone().into_boxed_str()), ..CLICKS[0] });
+    assert_eq!((&from_stl["face"], &from_stl["triangles"], &from_stl["area"]), (&bracket["face"], &bracket["triangles"], &bracket["area"]), "the bracket alone reads as it does in the assembly");
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/regions.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_string_pretty(&cases).unwrap() + "\n").unwrap();
+}

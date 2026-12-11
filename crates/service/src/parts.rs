@@ -98,6 +98,37 @@ pub(crate) fn row(label: &str, value: impl Into<String>) -> Value {
     json!({ "label": label, "value": value.into() })
 }
 
+/// A row that is a moment: `value` as an agent reads it, and `time` (ISO 8601) for the app to
+/// write in the person's own date and time format, after `lead` when given.
+pub(crate) fn timed(label: &str, value: impl Into<String>, time: impl Into<String>, lead: Option<&str>) -> Value {
+    let mut out = json!({ "label": label, "value": value.into(), "time": time.into() });
+    if let Some(lead) = lead {
+        out["lead"] = json!(lead);
+    }
+    out
+}
+
+/// A file's size as Finder writes it: decimal units, three figures (`12.4 KB`, `1.2 MB`).
+pub(crate) fn file_size(bytes: u64) -> String {
+    let units = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < units.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    match unit {
+        0 => format!("{bytes} {}", if bytes == 1 { "byte" } else { "bytes" }),
+        _ if value < 10.0 => format!("{:.1} {}", value, units[unit]),
+        _ => format!("{:.0} {}", value, units[unit]),
+    }
+}
+
+/// A row whose value is code, such as a digest: the app sets it in monospaced type.
+pub(crate) fn code(label: &str, value: impl Into<String>) -> Value {
+    json!({ "label": label, "value": value.into(), "code": true })
+}
+
 pub(crate) fn links(label: &str, links: Vec<(String, Value)>) -> Value {
     json!({ "label": label, "links": links.into_iter().map(|(title, view)| json!({ "title": title, "view": view })).collect::<Vec<_>>() })
 }
@@ -184,7 +215,7 @@ pub(crate) fn sections(service: &Service, handle: &str, project: &Project, name:
             let title = path.rsplit('/').next().unwrap_or(&path).to_owned();
             let item = json!({ "name": path, "title": title, "subtitle": path, "kind": "file", "views": [], "marks": { "print": false, "failing": false } });
             let size = std::fs::metadata(project.path(&path)).map(|m| m.len()).unwrap_or(0);
-            return Ok((item, vec![("File".into(), vec![row("Path", path.clone()), row("Bytes", size.to_string())])]));
+            return Ok((item, vec![("File".into(), vec![row("Path", path.clone()), row("Size", file_size(size))])]));
         }
         _ => unreachable!("part() returns parts and files"),
     };
@@ -259,12 +290,13 @@ pub(crate) fn sections_json(sections: Vec<(String, Vec<Value>)>) -> Vec<Value> {
 }
 
 /// The view a part is shown in from another's details: its model in 3d, else its print, else
-/// the catalog, since a part with neither has no view of its own.
-fn shown_as(project: &Project, id: &str) -> Value {
+/// its catalog record.
+pub(crate) fn shown_as(project: &Project, id: &str) -> Value {
     match project.part(id) {
         Some(p) if !p.models.is_empty() => json!({ "view": "3d", "name": id }),
         Some(p) if !p.prints.is_empty() => json!({ "view": "print", "name": id }),
-        _ => json!({ "view": "parts" }),
+        Some(_) => json!({ "view": "parts", "name": id }),
+        None => json!({ "view": "parts" }),
     }
 }
 

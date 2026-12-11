@@ -1,7 +1,7 @@
 //! Links and views: `link.parse`, `link.format`, `view.resolve`, and what a stage draws.
 use crate::{FitSides, Failure, PrintFile, Reply, Request, SceneFile, Service, StageSpec, bad, not_found};
 use bomcad_link::Carrier;
-use bomcad_project::{Found, Model, Part, Project, config::up_name, walk};
+use bomcad_project::{Found, Model, Part, Project, Rule, config::up_name, walk};
 use serde_json::{Value, json};
 
 pub(crate) fn parse(request: &Request) -> Reply {
@@ -21,49 +21,16 @@ pub(crate) fn format(request: &Request) -> Reply {
     Ok(json!({ "link": link }))
 }
 
-/// The nearest names to `name` among the project's part ids, names and aliases, for a hint.
-pub(crate) fn nearest(project: &Project, name: &str) -> Option<String> {
-    fn distance(a: &str, b: &str) -> usize {
-        let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, ca) in a.iter().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, cb) in b.iter().enumerate() {
-                let here = row[j + 1];
-                row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(row[j + 1] + 1);
-                prev = here;
-            }
-        }
-        row[b.len()]
-    }
-    let mut scored: Vec<(usize, &str)> = project
-        .parts
-        .iter()
-        .flat_map(|p| std::iter::once(p.id.as_str()).chain(p.aliases.iter().map(String::as_str)))
-        .map(|candidate| (distance(name, candidate), candidate))
-        .filter(|(d, c)| *d <= (name.chars().count().max(c.chars().count()) / 2).max(2) || c.to_lowercase().contains(&name.to_lowercase()))
-        .collect();
-    scored.sort();
-    scored.dedup_by(|a, b| a.1 == b.1);
-    let names: Vec<&str> = scored.iter().take(3).map(|(_, c)| *c).collect();
-    (!names.is_empty()).then(|| format!("nearest: {}", names.join(", ")))
-}
-
-/// The part a name finds, or why there is none.
+/// The part or file a name finds by the project's one lookup, or a refusal: `ambiguous` naming
+/// everything the first matching rule matched, else `not_found` with the nearest names.
 pub(crate) fn part<'a>(project: &'a Project, name: &str) -> Result<Found<'a>, Failure> {
     match project.find(name) {
         Found::Nothing => {
             let failure = not_found(format!("no part or file named {name:?}"));
-            Err(match nearest(project, name) {
-                Some(hint) => failure.hint(hint),
-                None => failure,
-            })
+            let near = project.nearest(name);
+            Err(if near.is_empty() { failure } else { failure.hint(format!("nearest: {}", near.join(", "))) })
         }
-        Found::Ambiguous(parts) => {
-            let ids: Vec<&str> = parts.iter().map(|p| p.id.as_str()).collect();
-            Err(Failure::new("ambiguous", format!("{name:?} is an alias of {} parts", ids.len())).hint(format!("name one of {}", ids.join(", "))))
-        }
+        Found::Ambiguous(ambiguity) => Err(Failure::new("ambiguous", ambiguity.message(name)).hint("name one of them as it is listed")),
         found => Ok(found),
     }
 }
@@ -101,13 +68,30 @@ fn part_solids(project: &Project, part: &Part, scene: &str) -> Result<Vec<String
     Ok(solids)
 }
 
-pub(crate) fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, Failure> {
-    if let [one] = side {
-        if let Some(part) = project.part(one) {
-            return part_solids(project, part, scene);
-        }
+/// The part a fit's side names when it is one name the lookup finds a part by, and the rule
+/// that found it.
+fn side_part<'a>(project: &'a Project, side: &[String]) -> Option<(&'a Part, Option<Rule>)> {
+    let [one] = side else { return None };
+    match project.lookup(one) {
+        (Found::Part(part), rule) => Some((part, rule)),
+        _ => None,
     }
-    Ok(side.to_vec())
+}
+
+/// The solids a fit's side stands for in `scene`: a part's, when it names one, else its globs.
+/// A side is also solid globs, so a part found by its name or a file name (which a solid's name
+/// may share) stands for its solids only when it has solids in the scene.
+pub(crate) fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, Failure> {
+    match side_part(project, side) {
+        Some((part, Some(Rule::Id | Rule::Path | Rule::Scene))) => part_solids(project, part, scene),
+        Some((part, _)) => Ok(part_solids(project, part, scene).unwrap_or_else(|_| side.to_vec())),
+        None => Ok(side.to_vec()),
+    }
+}
+
+/// The id of the part one name of a fit's side finds, when it finds one.
+pub(crate) fn side_id(project: &Project, name: &str) -> Option<String> {
+    side_part(project, std::slice::from_ref(&name.to_owned())).map(|(part, _)| part.id.clone())
 }
 
 /// The model two sides meet in: `named`, else the project's default scene, else the first side's model.
@@ -119,10 +103,8 @@ pub(crate) fn fit_scene(project: &Project, named: Option<&str>, first: &[String]
     if let Some(scene) = project.default_scene() {
         return Ok(project.model_file(&scene));
     }
-    if let [one] = first {
-        if let Some(model) = project.part(one).and_then(|p| p.models.first()) {
-            return Ok(model.clone());
-        }
+    if let Some(model) = side_part(project, first).and_then(|(p, _)| p.models.first()) {
+        return Ok(model.clone());
     }
     Err(not_found("no model to measure the fit in").hint("name one with scene in the [[fit]], or scene in bomcad.toml"))
 }
@@ -141,7 +123,7 @@ pub(crate) fn declared_fit<'a>(project: &'a Project, name: &str) -> Option<&'a b
 
 /// The declared fits whose sides name the part `id`.
 pub(crate) fn fits_naming<'a>(project: &'a Project, id: &str) -> Vec<&'a bomcad_project::Fit> {
-    project.fits.iter().filter(|f| f.a.iter().chain(&f.b).any(|s| s == id)).collect()
+    project.fits.iter().filter(|f| f.a.iter().chain(&f.b).any(|s| s == id || side_id(project, s).as_deref() == Some(id))).collect()
 }
 
 fn with_fit_defaults(mut view: Value) -> Value {
@@ -235,6 +217,7 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
                         spec.view = with_fit_defaults(resolved);
                         return Ok(spec);
                     }
+                    Found::Ambiguous(ambiguity) => return Err(Failure::new("ambiguous", ambiguity.message(name)).hint("name one of them as it is listed")),
                     _ => {
                         let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
                         let failure = not_found(format!("no fit or part named {name:?}"));
@@ -263,7 +246,16 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             let guide = project.guides.iter().find(|g| g.file == file).ok_or_else(|| not_found(format!("no guide at {file:?}")))?;
             spec.title = guide.title.clone();
         }
-        ("parts", _) => spec.title = "Parts".into(),
+        ("parts", None) => spec.title = "Parts".into(),
+        ("parts", Some(name)) => {
+            let (id, title) = match part(project, name)? {
+                Found::Part(p) => (p.id.clone(), p.name.clone()),
+                Found::File(path) => (path.clone(), path.rsplit('/').next().unwrap_or(&path).to_owned()),
+                _ => unreachable!("part() returns parts and files"),
+            };
+            spec.subtitle = subtitle(project, &id, &title);
+            spec.title = title;
+        }
         ("cost", _) | ("build", _) => return Err(Failure::new("unsupported", format!("the {kind} view is not answered by this build"))),
         _ => return Err(bad(format!("a {kind} view needs a name"))),
     }

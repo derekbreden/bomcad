@@ -175,8 +175,7 @@ private struct CheckRow: View {
                 .accessibilityHidden(true)
         }
         .padding(.vertical, Spacing.xxs)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Shows this check")
+        .openingRow(check.title, value: [check.state.title, detail].filter { !$0.isEmpty }.joined(separator: ", "), hint: "Shows this check")
     }
 
     private var detail: String {

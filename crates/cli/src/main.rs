@@ -248,6 +248,7 @@ impl Invocation {
             &self.start,
             self.units.as_deref(),
             self.up.as_deref(),
+            self.config.as_deref(),
         )
     }
 }
@@ -317,7 +318,7 @@ fn check(
     started: Instant,
 ) -> (Value, i32) {
     let fail = |e: anyhow::Error| (failure(&e, started), 2);
-    let project = match project::Project::find(&context.start) {
+    let project = match project::Project::find(&context.start, context.config.as_deref()) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -653,6 +654,7 @@ fn run() -> Result<i32> {
                 &context.start,
                 context.units.as_deref(),
                 context.up.as_deref(),
+                context.config.as_deref(),
             )?;
             let units = request.get("units").cloned();
             let up = request.get("up").cloned();

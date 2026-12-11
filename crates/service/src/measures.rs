@@ -220,11 +220,11 @@ pub(crate) fn choices(service: &Service, request: &Request) -> Reply {
     let mut solids: Vec<&str> = (0..names.len()).filter(|i| !mine.contains(i)).map(|i| names[i].as_str()).collect();
     solids.sort_unstable();
     solids.dedup();
-    let parts: Vec<&str> = first.iter().map(String::as_str).filter(|s| project.part(s).is_some()).collect();
+    let parts: Vec<String> = first.iter().filter_map(|s| views::side_id(&project, s)).collect();
     let fits: Vec<Value> = project
         .fits
         .iter()
-        .filter(|f| f.id == name || f.a.iter().chain(&f.b).any(|s| parts.contains(&s.as_str()) || side.contains(s)))
+        .filter(|f| f.id == name || f.a.iter().chain(&f.b).any(|s| views::side_id(&project, s).is_some_and(|id| parts.contains(&id)) || side.contains(s)))
         .map(|f| views::fit_choice(service, handle, f))
         .collect();
     Ok(json!({

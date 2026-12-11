@@ -1,3 +1,4 @@
+import AppKit
 import Design
 import Engine
 import Stage
@@ -212,7 +213,8 @@ struct RampKey: View {
 }
 
 /// Print: hands the sliced file to the person's chosen app, or a printer sender, or a slicer. Its
-/// menu lists the others and Reveal in Finder.
+/// menu opens the file once in one of the others, reveals it in Finder, and leads to Settings ›
+/// Printing, where the choice is made.
 struct PrintButton: View {
     let file: URL
     @AppStorage(PrintTargets.choiceKey) private var chosen = ""
@@ -224,13 +226,12 @@ struct PrintButton: View {
             if let main = PrintTargets.main(of: installed, chosen: chosen) {
                 Menu {
                     ForEach(PrintTargets.others(of: installed, chosen: chosen)) { target in
-                        Button("Open in \(target.name)") {
-                            chosen = target.bundleID
-                            open(in: target)
-                        }
+                        Button("Open in \(target.name)") { open(in: target) }
                     }
                     Divider()
                     Button("Reveal in Finder") { PrintTargets.reveal(file) }
+                    Divider()
+                    Button("Printing Settings…", action: Self.showPrintingSettings)
                 } label: {
                     Label("Print", systemImage: "printer")
                 } primaryAction: {
@@ -241,6 +242,8 @@ struct PrintButton: View {
                 Menu {
                     Text("No app on this Mac prints or slices this file")
                     Button("Reveal in Finder") { PrintTargets.reveal(file) }
+                    Divider()
+                    Button("Printing Settings…", action: Self.showPrintingSettings)
                 } label: {
                     Label("Print", systemImage: "printer")
                 }
@@ -254,6 +257,11 @@ struct PrintButton: View {
         .alert(failure ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         }
+    }
+
+    /// Settings › Printing, by `showPrintingSettings:` up the responder chain.
+    private static func showPrintingSettings() {
+        NSApp.sendAction(Selector(("showPrintingSettings:")), to: nil, from: nil)
     }
 
     private func open(in target: PrintTarget) {

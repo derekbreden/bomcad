@@ -14,10 +14,11 @@ import { LineSegmentsGeometry } from "./vendor/three/addons/LineSegmentsGeometry
 import { LineMaterial } from "./vendor/three/addons/LineMaterial.js";
 import { decodeSceneFile, sceneBounds, triangleCount } from "./scene-file.js";
 import { sha256Hex } from "./digest.js";
-import { classifyEdge, classifyFace, faceAtTriangle, vec } from "./fit.js";
+import { classifyEdge, classifyFace, faceAtTriangle, facePick, vec } from "./fit.js";
+import { regionIndex, regionAt, regionKind, faceWords, ranges } from "./regions.js";
 import { solidEdges } from "./edges.js";
 import { buildChunks, raycastSolid, nearestTriangle } from "./surface.js";
-import { formatPicks, parsePicks, scoreFace, scoreEdge, MATCH_TOLERANCE } from "./pick-text.js";
+import { formatPicks, parsePicks, scoreFace, scoreEdge, fnum, MATCH_TOLERANCE } from "./pick-text.js";
 
 const EDGE_PICK_PX = 8;
 const ACCENT = new THREE.Color(0x2f7cf6);
@@ -617,8 +618,11 @@ class BomcadViewer extends HTMLElement {
     } else if (target?.face >= 0) {
       this.hoverMarks.add(this.#faceOverlay(target.solid, target.face, HOVER, 0.35));
       this.#tip(`${target.solid.name} · face ${target.face} · ${this.#faceKind(target.solid, target.face).kind}`, x - rect.left, y - rect.top);
+    } else if (target?.region) {
+      this.hoverMarks.add(this.#rangesOverlay(target.solid, ranges(target.region.triangles), HOVER, 0.35));
+      this.#tip(`${target.solid.name} · ${faceWords(target.region.kind, fnum)}`, x - rect.left, y - rect.top);
     } else if (target) {
-      this.#tip(`${target.solid.name} · no CAD faces, a click gives a point`, x - rect.left, y - rect.top);
+      this.#tip(`${target.solid.name} · a click gives a point`, x - rect.left, y - rect.top);
     } else this.#tip("", 0, 0);
     this.#dirty();
   }
@@ -673,15 +677,23 @@ class BomcadViewer extends HTMLElement {
   // --- picking faces and edges ---
 
   // What lies under the screen point in pick mode: the nearest edge chain within EDGE_PICK_PX
-  // that no surface hides, else the CAD face under the cursor, else a point on a solid that
-  // states no faces.
+  // that no surface hides, else the CAD face under the cursor, else, on a solid that states no
+  // faces, the face-like region under it (regions.js), as the app selects it.
   #pickTarget(x, y) {
     const hit = this.#hitAt(x, y);
     const edge = this.#edgeAt(x, y);
     if (edge && !this.#occluded(edge.point, edge.solid)) return edge;
     if (!hit) return null;
     const face = faceAtTriangle(hit.solid.data.faces, hit.triangle);
-    return { solid: hit.solid, triangle: hit.triangle, face, point: hit.point };
+    const region = face < 0 && !hit.solid.data.faces.length ? this.#region(hit.solid, hit.triangle, hit.point) : null;
+    return { solid: hit.solid, triangle: hit.triangle, face, region, point: hit.point };
+  }
+
+  // The region of triangle `t` on a solid that states no faces: {triangles, kind}.
+  #region(s, t, point) {
+    s.regionIndex ??= regionIndex(s.data.positions, s.data.indices);
+    const triangles = regionAt(s.regionIndex, t);
+    return { triangles, kind: regionKind(s.data.positions, s.data.indices, triangles, point) };
   }
 
   #edgeAt(x, y) {
@@ -809,6 +821,10 @@ class BomcadViewer extends HTMLElement {
       sources = this.#sources(s, face);
       if (sources) picks.push({ kind: "sources", records: sources });
       this.marks.add(this.#faceOverlay(s, face, PICKED, 0.45));
+    } else if (target.region) {
+      pick = facePick(target.region.kind);
+      picks.push(pick);
+      this.marks.add(this.#rangesOverlay(s, ranges(target.region.triangles), PICKED, 0.45));
     } else {
       pick = { kind: "click", point: arr(target.point) };
     }
@@ -1012,6 +1028,8 @@ class BomcadViewer extends HTMLElement {
       solids.add(s?.index ?? -1);
       for (const p of points) { box.expandByPoint(p); targets.push(p); }
     };
+    const click = picks.find((p) => p.kind === "click");
+    const clicked = click ? v3(click.point) : null;
     for (const pick of picks) {
       const line = pick.text ? `${pick.kind} "${pick.text}"` : pick.kind;
       if (pick.kind === "click") {
@@ -1035,7 +1053,8 @@ class BomcadViewer extends HTMLElement {
         }
         if (!best) { missing.push(line); continue; }
         const face = faceAtTriangle(best.s.data.faces, best.triangle);
-        const overlay = face >= 0 ? this.#faceOverlay(best.s, face, PICKED, 0.5) : this.#rangesOverlay(best.s, [[best.triangle, best.triangle]], PICKED, 0.6);
+        const triangles = face >= 0 ? null : best.s.data.faces.length ? [[best.triangle, best.triangle]] : ranges(this.#region(best.s, best.triangle, p).triangles);
+        const overlay = face >= 0 ? this.#faceOverlay(best.s, face, PICKED, 0.5) : this.#rangesOverlay(best.s, triangles, PICKED, 0.6);
         this.marks.add(overlay);
         this.marks.add(this.#dots([p], 0x22c55e));
         mark(best.s, [p, ...overlayPoints(overlay)]);
@@ -1047,7 +1066,22 @@ class BomcadViewer extends HTMLElement {
             if (score <= MATCH_TOLERANCE && (!best || score < best.score)) best = { s, f, score };
           }
         }
-        if (!best) { missing.push(line); continue; }
+        if (!best) {
+          // A solid that states no faces: the region at the point the pick was made, as the app
+          // lights it.
+          const at = clicked ?? (pick.thru ? v3(pick.thru) : pick.near ? v3(pick.near) : null);
+          let near = null;
+          for (const s of at ? pool : []) {
+            if (s.data.faces.length || !s.box.clone().expandByScalar(1).containsPoint(at)) continue;
+            const hit = nearestTriangle(at, s.data.positions, s.data.indices, s.chunks, near ? near.distance : 1);
+            if (hit) near = { ...hit, s };
+          }
+          if (!near) { missing.push(line); continue; }
+          const overlay = this.#rangesOverlay(near.s, ranges(this.#region(near.s, near.triangle, at).triangles), PICKED, 0.5);
+          this.marks.add(overlay);
+          mark(near.s, overlayPoints(overlay));
+          continue;
+        }
         const overlay = this.#faceOverlay(best.s, best.f, PICKED, 0.5);
         this.marks.add(overlay);
         mark(best.s, overlayPoints(overlay));
@@ -1145,12 +1179,6 @@ function edgePick(edge) {
     case "circle": return { kind: "circle", d: edge.radius * 2, center: arr(edge.center), axis: arr(edge.axis), circumference: edge.length };
     default: return { kind: "curve", a: arr(edge.a), b: arr(edge.b), length: edge.length };
   }
-}
-
-function facePick(face) {
-  if (face.kind === "plane") return { kind: "plane", n: arr(face.n), thru: arr(face.thru) };
-  if (face.kind === "cylinder") return { kind: "cylinder", r: face.r, axis: arr(face.axis), dir: arr(face.dir) };
-  return { kind: "curved", near: arr(face.near) };
 }
 
 function edgeWords(edge) {

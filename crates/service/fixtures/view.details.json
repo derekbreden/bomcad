@@ -7,7 +7,7 @@
         "rows": [
           {
             "label": "Kind",
-            "value": "fixed"
+            "value": "Fixed"
           },
           {
             "label": "Meant",
@@ -15,7 +15,7 @@
           },
           {
             "label": "Pull",
-            "value": "1, 0, 0"
+            "value": "+X"
           },
           {
             "label": "Scene",
@@ -68,11 +68,8 @@
             "value": "100 mm"
           },
           {
-            "label": "Summary",
-            "value": "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for at least 100.00 mm, as far as it was tested."
-          },
-          {
             "label": "Measured at",
+            "time": "2026-12-11T18:51:48Z",
             "value": "2025-12-10 09:30 UTC"
           },
           {

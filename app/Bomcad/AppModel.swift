@@ -258,6 +258,20 @@ final class AppModel {
         return url
     }
 
+    /// The recent projects whose folders are still there: one deleted, or moved to the Trash, is
+    /// left out.
+    func existingRecent() -> [FolderGrant] {
+        bookmarks.recent.filter { grant in
+            var stale = false
+            guard
+                let url = try? URL(
+                    resolvingBookmarkData: grant.bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting], relativeTo: nil,
+                    bookmarkDataIsStale: &stale)
+            else { return false }
+            return !url.path(percentEncoded: false).contains("/.Trash/")
+        }
+    }
+
     /// Access to a folder through the grant that covers it, when it can be had without asking.
     func lease(for root: String) -> FolderLease? {
         guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else { return nil }
@@ -332,7 +346,8 @@ final class AppModel {
     }
 
     /// Launched with `-ephemeralWindows YES`, as the scripted pass of the app is: no tabs are
-    /// restored at launch and none are saved for the next.
+    /// restored at launch and none are saved for the next, and the folders it opens are not
+    /// added to the recent projects.
     private let ephemeral = UserDefaults.standard.bool(forKey: "ephemeralWindows")
 
     /// Notes that tabs or windows changed, so their state is saved soon.
@@ -435,6 +450,7 @@ final class AppModel {
     }
 
     private func saveBookmarks() {
+        guard !ephemeral else { return }
         if let data = try? JSONEncoder().encode(bookmarks) { UserDefaults.standard.set(data, forKey: Self.bookmarksKey) }
     }
 }

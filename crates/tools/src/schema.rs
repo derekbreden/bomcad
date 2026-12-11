@@ -44,7 +44,7 @@ fn up() -> Value {
 }
 
 fn model() -> Value {
-    text("The model to read: a part id, alias or model file from the project root. Default: the project's scene (scene in bomcad.toml, else the first root part's model). Example: \"PM-0003\" or \"cad/bracket.stl\".")
+    text("The model to read: a part (id, name or alias) or a model file (path from the project root, with or without its extension, or its bare name); see reference topic links, How a NAME is found. Default: the project's scene (scene in bomcad.toml, else the first root part's model). Example: \"PM-0003\" or \"cad/bracket.stl\".")
 }
 
 fn object(properties: Vec<(&str, Value)>, required: &[&str]) -> Value {
@@ -63,7 +63,7 @@ fn view_properties() -> Vec<(&'static str, Value)> {
         ("project", project()),
         ("scene", scene()),
         ("view", json!({ "enum": ["3d", "print", "fit", "check", "change", "guide", "parts"], "description": "What the view shows. 3d: a model, live. print: a sliced file's toolpaths, layer by layer. fit: two parts where they meet, with clearance colours. check: one check and its evidence, or every check. change: a recorded change before and after, or the list. guide: a PDF guide, or the shelf. parts: the catalog." })),
-        ("name", text("What the view shows. 3d and print: a part id, alias, or file from the root (print also takes a sliced file). fit: a [[fit]] id, or two solids as \"A+B\". check: a check id. change: a change id. guide: a PDF from the root. Not used by parts. With scene it defaults to that file.")),
+        ("name", text("What the view shows. 3d and print: a part (id, name or alias), a [scenes] name, or a model file (path from the root, with or without its extension, or its bare name); print also takes a sliced file. fit: a [[fit]] id, or two solids as \"A+B\". check: a check id. change: a change id. guide: a PDF from the root. Not used by parts. With scene it defaults to that file.")),
         ("camera", json!({ "enum": ["front", "back", "left", "right", "top", "bottom", "iso"], "description": "A named camera (+Z up, -Y front)." })),
         ("cam", point("The direction from the target to the camera, [x, y, z]. Example: [1, -1, 0.6].")),
         ("up", point("The camera's up direction, [x, y, z]. Default [0, 0, 1].")),
@@ -142,7 +142,7 @@ pub(crate) fn tools() -> Vec<Tool> {
              used in, its print, fits and documents, and any keys the catalog adds. Returns the link to each view it \
              has. Example: {\"project\": \"/path/to/pump-mount\", \"name\": \"PM-0003\"}.",
             object(
-                vec![("project", project()), ("name", text("A part id, an alias, or a file from the project root. Example: \"PM-0003\" or \"bracket\"."))],
+                vec![("project", project()), ("name", text("A part (id, name or alias) or a file (path from the project root, with or without its model extension, or its bare name). Example: \"PM-0003\", \"Bracket\" or \"cad/bracket\"."))],
                 &["project", "name"],
             ),
         )
@@ -158,7 +158,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             object(
                 vec![
                     ("project", project()),
-                    ("name", text("The assembly: a part id or alias. Default: the project's products. Example: \"PM-0001\".")),
+                    ("name", text("The assembly: a part id, name or alias. Default: the project's products. Example: \"PM-0001\".")),
                     ("quantity", count("How many of the assembly to build. Default 1.")),
                     ("tree", json!({ "type": "boolean", "description": "Keep the nesting of sub-assemblies instead of rolling them up. Default false." })),
                 ],
@@ -171,8 +171,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "link",
             "Make the link to a view, to hand to the person: they open it in the bomcad app when they choose, as often \
              as they like, and it shows the files as they are then. A link never opens anything by itself, and this \
-             tool changes nothing on screen. 3d, print and fit need a name; check, change and guide take one or none; \
-             parts takes none. The other arguments set the camera and how each solid is drawn, as in the app. \
+             tool changes nothing on screen. 3d, print and fit need a name. A name is optional for check, change, guide and parts. \
+             Use parts with a name for a catalog record. The other arguments set the camera and how each solid is drawn, as in the app. \
              Example: {\"project\": \"/path/to/pump-mount\", \"view\": \"3d\", \"name\": \"PM-0001\", \"camera\": \"iso\", \"highlight\": [\"bracket\"]}.",
             object(view_properties(), &["view"]),
         )
@@ -244,7 +244,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             object(
                 vec![
                     ("project", project()),
-                    ("name", text("The part or model file that changed: a part id, alias, or file from the project root. Example: \"PM-0003\" or \"cad/bracket.stl\".")),
+                    ("name", text("The part or model file that changed: a part (id, name or alias) or a model file (path from the project root, with or without its extension, or its bare name). Example: \"PM-0003\" or \"cad/bracket.stl\".")),
                     ("was", text("The version to compare with: \"previous\" (default), or the first digits of a version's digest.")),
                     ("mode", json!({ "enum": ["difference", "wipe", "flip"], "description": "How the link's view shows the two versions. Default difference." })),
                     ("picture", json!({ "type": "boolean", "description": "Return the compare view as a PNG with the summary and link in its caption, instead of the summary as JSON." })),
@@ -265,7 +265,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 vec![
                     ("project", project()),
                     ("fit", text("A [[fit]] id from bomcad.toml. Example: \"pump-on-bracket\".")),
-                    ("a", text("Instead of fit: the first side, a part id or solid globs separated by commas. Example: \"PM-0004\" or \"pump\".")),
+                    ("a", text("Instead of fit: the first side, a part (id, name or alias) or solid globs separated by commas. Example: \"PM-0004\" or \"pump\".")),
                     ("b", text("Instead of fit: the second side. Example: \"bracket\".")),
                 ],
                 &["project"],

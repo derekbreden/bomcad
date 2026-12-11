@@ -19,7 +19,7 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
 <article>
 <h1 id="a-project-folder">A project folder</h1>
 <p>A project is a folder, usually a git checkout. bomcad reads the files already in it. Nothing
@@ -61,7 +61,7 @@ id = "bench-valve"              # names the project in links; default: the folde
 viewer = "https://example.org/viewer"   # the web viewer `bomcad pick link` opens picks in
 
 scene = "assembly"              # the scene CLI commands measure when none is named
-[scenes]                        # short names for model files
+[scenes]                        # short names for model files, taken wherever a name is
 assembly = "cad/assembly.glb"
 manifold = { path = "cad/manifold.stl", units = "mm", up = "z" }
 
@@ -142,7 +142,7 @@ path as its id.</p>
 <tr><td><code>parts[].name</code></td><td>text</td><td>Required. What a parts list prints.</td></tr>
 <tr><td><code>parts[].description</code></td><td>text</td><td>A longer line.</td></tr>
 <tr><td><code>parts[].kind</code></td><td><code>assembly</code> <code>made</code> <code>bought</code> <code>tool</code></td><td>Required. <code>assembly</code>: put together from its <code>bom</code>. <code>made</code>: made from stock here or to order. <code>bought</code>: bought as is. <code>tool</code>: used to make or test, not part of the product. Any other kind is kept as <code>other</code>, and reported.</td></tr>
-<tr><td><code>parts[].aliases</code></td><td>texts</td><td>Other names a search or a link may use.</td></tr>
+<tr><td><code>parts[].aliases</code></td><td>texts</td><td>Other names a search, a link, a request or a command may use.</td></tr>
 <tr><td><code>parts[].models[]</code></td><td></td><td>The files that draw it. The first is the one shown.</td></tr>
 <tr><td><code>models[].file</code></td><td>path</td><td>A model file.</td></tr>
 <tr><td><code>models[].solids</code></td><td>globs</td><td>Which solids of that file are this part. Default: all.</td></tr>
@@ -182,6 +182,14 @@ reported and left out.</p>
 <tr><td><code>manufacturer_number</code></td><td><code>maker_number</code></td></tr>
 </tbody>
 </table></div>
+<h2 id="names"><a class="anchor" href="#names">Names</a></h2>
+<p>Wherever bomcad takes a name (a link, a request, a tool, a fit's side, <code>--scene</code>), one lookup
+finds it, in this order: a part's <code>id</code> (exactly, else ignoring case), a file path from the
+root, a <code>[scenes]</code> name, a part's <code>name</code> or <code>aliases</code> (ignoring case and runs of spaces), a
+model's path without its extension (<code>cad/bracket</code>), a model's bare file name (<code>bracket.stl</code> or
+<code>bracket</code>). A name two things answer to at the first rule that matches is refused, listing
+both; a name nothing answers to is refused with the nearest names. The rules in full:
+<a href="../links/#how-a-name-is-found">How a <code>NAME</code> is found</a>.</p>
 <h2 id="prints-printsjson"><a class="anchor" href="#prints-printsjson">Prints (<code>prints.json</code>)</a></h2>
 <p>An object keyed by part id:</p>
 <pre><code class="language-json">{
@@ -210,10 +218,12 @@ note = "Honed bore"</code></pre>
 to -0.01, <code>clear</code> 0.5 and up. A fit passes when the least clearance measured between <code>a</code> and
 <code>b</code> lies in the range and, when <code>travel</code> is given, <code>a</code> can move that far along <code>pull</code> without
 cutting into anything.</p>
-<p>A fit's <code>id</code> holds no <code>/</code>, <code>+</code> or space. <code>a</code> and <code>b</code> are text (one part id, or solid globs
-separated by commas) or a list of globs. A side that is a part id stands for that part's
-solids in the fit's scene: its model's <code>solids</code> when the scene is its model (all of them when
-it names none), else the <code>solids</code> of the bom entries that name it in the parts that scene draws.</p>
+<p>A fit's <code>id</code> holds no <code>/</code>, <code>+</code> or space. <code>a</code> and <code>b</code> are text (one part, or solid globs
+separated by commas) or a list of globs. A side that is one name the lookup (see Names) finds a
+part by stands for that part's solids in the fit's scene: its model's <code>solids</code> when the scene
+is its model (all of them when it names none), else the <code>solids</code> of the bom entries that name
+it in the parts that scene draws. A part found by its name or a file name that has no solids in
+the scene leaves the side as a solid glob, since a solid may share its name.</p>
 <p>Any two solids can also be compared without a <code>[[fit]]</code>: that is the <code>fit/A+B</code> link, meant to be
 <code>clear</code>, in <code>scene</code>, else the first root's model.</p>
 <h2 id="checks"><a class="anchor" href="#checks">Checks</a></h2>

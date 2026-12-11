@@ -3,7 +3,7 @@ import Engine
 import Foundation
 
 /// The views whose `name` is a part `part.details` describes.
-let partViews: Set<String> = ["3d", "print"]
+let partViews: Set<String> = ["3d", "print", "parts"]
 
 /// The part `part.details` describes for `view`, if any.
 func partName(for view: ViewSpec) -> String? {
@@ -14,7 +14,7 @@ func partName(for view: ViewSpec) -> String? {
 struct ShownDetails: Hashable {
     var title: String
     var subtitle: String?
-    /// The part or model whose picture heads the details.
+    /// The catalog item, when this is a part or model.
     var picture: Item?
     /// As the engine gave them; `shownSections` makes them what is shown.
     var sections: [PartDetails.Section]
@@ -32,6 +32,8 @@ enum DetailRow: Hashable {
     case value(label: String, String)
     case links(label: String, [PartDetails.Link], more: String?)
     case copy(label: String, String)
+    /// Code, such as a digest, set in monospaced type.
+    case code(label: String, String)
 
     /// The row, or nil when it has nothing in it.
     init?(_ row: PartDetails.Row) {
@@ -39,8 +41,12 @@ enum DetailRow: Hashable {
             self = .links(label: row.label, links, more: row.value.flatMap { $0.isEmpty ? nil : $0 })
         } else if let copy = row.copy, !copy.isEmpty {
             self = .copy(label: row.label, copy)
+        } else if let time = row.time, let date = moment(time) {
+            self = .value(label: row.label, personTime(date, lead: row.lead))
+        } else if let value = row.value, !value.isEmpty, row.code == true {
+            self = .code(label: row.label, value)
         } else if let value = row.value, !value.isEmpty {
-            self = .value(label: row.label, value)
+            self = .value(label: row.label, counted.contains(row.label) ? grouped(value) : value)
         } else {
             return nil
         }
@@ -48,7 +54,7 @@ enum DetailRow: Hashable {
 
     var label: String {
         switch self {
-        case .value(let label, _), .links(let label, _, _), .copy(let label, _): label
+        case .value(let label, _), .links(let label, _, _), .copy(let label, _), .code(let label, _): label
         }
     }
 }
@@ -87,7 +93,47 @@ private func renamedGroup(_ row: DetailRow) -> DetailRow {
     case .value(_, let value): return .value(label: name, value)
     case .links(_, let links, let more): return .links(label: name, links, more: more)
     case .copy(_, let text): return .copy(label: name, text)
+    case .code(_, let text): return .code(label: name, text)
     }
+}
+
+/// An ISO 8601 moment: with its zone, or without one in the person's own zone (as a slicer
+/// writes it), or a date alone.
+func moment(_ text: String) -> Date? {
+    let zoned = ISO8601DateFormatter()
+    if let date = zoned.date(from: text) { return date }
+    let local = ISO8601DateFormatter()
+    local.timeZone = .current
+    local.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate, .withColonSeparatorInTime]
+    return local.date(from: text) ?? changeDate(text)
+}
+
+/// Rows whose value is a count, written with the person's digit grouping.
+private let counted: Set<String> = ["Triangles", "Layers", "Solids", "Pages", "Parts"]
+
+/// A whole number with the person's digit grouping (`9,345,678`); anything else as it is.
+func grouped(_ value: String) -> String {
+    guard let number = Int(value) else { return value }
+    return number.formatted(.number.grouping(.automatic))
+}
+
+/// A moment in the person's own date and time format: medium date and short time, "Today" and
+/// "Yesterday" where the system says so; after `lead` when given ("The version read today at
+/// 12:00 PM").
+func personTime(_ date: Date, lead: String?, locale: Locale = .current, timeZone: TimeZone = .current) -> String {
+    let formatter = DateFormatter()
+    formatter.locale = locale
+    formatter.timeZone = timeZone
+    formatter.dateStyle = .medium
+    formatter.timeStyle = .short
+    formatter.doesRelativeDateFormatting = true
+    var text = formatter.string(from: date)
+    guard let lead else { return text }
+    formatter.doesRelativeDateFormatting = false
+    if text != formatter.string(from: date), let first = text.first {
+        text = first.lowercased() + text.dropFirst()
+    }
+    return "\(lead) \(text)"
 }
 
 /// The whole pick text of what is selected: the stage's selection, or else the view's `pick`
@@ -180,4 +226,32 @@ func changeSections(_ change: ChangesList.Change) -> [PartDetails.Section] {
                 rows: [.init(label: "Parts", links: change.parts.map { .init(title: $0, view: ViewSpec(view: "3d", name: $0)) })]))
     }
     return sections
+}
+
+/// Keep the inspector focused on the active selection and the assembly's actual contents.
+/// The part heading already presents its identity.
+func inspectorSections(_ sections: [DetailSection], item: Item?) -> [DetailSection] {
+    var result = [DetailSection]()
+    for section in sections {
+        switch section.title {
+        case "Selection":
+            result.insert(section, at: 0)
+        case "Identity" where item != nil:
+            let rows = section.rows.filter { !["Name", "Kind", "Description", "Id"].contains($0.label) }
+            if !rows.isEmpty { result.append(DetailSection(title: "Part details", rows: rows)) }
+        case "Contains and used in":
+            for row in section.rows { result.append(DetailSection(title: row.label, rows: [row])) }
+        case "Model":
+            let rows = section.rows.filter { $0.label != "File" } + section.rows.filter { $0.label == "File" }
+            result.append(DetailSection(title: section.title, rows: rows))
+        default:
+            result.append(section)
+        }
+    }
+    return result.filter { $0.title != "Groups" } + result.filter { $0.title == "Groups" }
+}
+
+func componentLabel(_ text: String) -> (title: String, quantity: String?) {
+    guard let divider = text.range(of: " × "), Double(text[..<divider.lowerBound]) != nil else { return (text, nil) }
+    return (String(text[divider.upperBound...]), String(text[..<divider.lowerBound]))
 }

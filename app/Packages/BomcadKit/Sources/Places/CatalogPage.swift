@@ -113,6 +113,7 @@ struct CatalogPage: View {
         do {
             let list: PartsList = try await requests.current.call("parts.list", ["project": requests.project])
             sections = .loaded(list.sections)
+            thumbs?.redrawChanged(list.sections.flatMap(\.items))
         } catch is CancellationError {
         } catch {
             if sections.value == nil { sections = .failed(EngineError(error)) }
@@ -148,14 +149,14 @@ private struct PartTile: View {
     let item: Item
     let thumbs: Thumbs?
 
-    private var view: ViewSpec { ViewSpec(view: item.views.first ?? "3d", name: item.name) }
+    private var view: ViewSpec { item.defaultView }
 
     var body: some View {
         Button {
             open(view, in: tab, ClickIntent.current)
         } label: {
             VStack(alignment: .leading, spacing: Spacing.xs) {
-                ThumbnailTile(path: thumbs?.path(for: item), version: thumbs?.version(for: item) ?? 0, label: item.title)
+                PartImage(item: item, path: thumbs?.path(for: item), version: thumbs?.version(for: item) ?? 0)
                     .overlay(alignment: .topTrailing) {
                         HStack(spacing: Spacing.xs) {
                             if item.marks?.failing == true {
@@ -246,6 +247,8 @@ final class Thumbs {
     private var versions: [String: Int] = [:]
     @ObservationIgnored private var wanted: [String] = []
     @ObservationIgnored private var asked: Set<String> = []
+    /// The items whose tiles are on screen now.
+    @ObservationIgnored private var visible: Set<String> = []
     @ObservationIgnored private var inFlight = 0
     @ObservationIgnored private var unavailable = false
     private static let atOnce = 3
@@ -259,14 +262,30 @@ final class Thumbs {
     func version(for item: Item) -> Int { versions[item.name] ?? 0 }
 
     func want(_ item: Item) {
-        guard path(for: item) == nil, !unavailable, !asked.contains(item.name) else { return }
-        wanted.removeAll { $0 == item.name }
-        wanted.append(item.name)
-        pump()
+        visible.insert(item.name)
+        guard !item.views.isEmpty, path(for: item) == nil else { return }
+        ask(item.name)
     }
 
     func unwant(_ item: Item) {
+        visible.remove(item.name)
         wanted.removeAll { $0 == item.name }
+    }
+
+    /// After the list is read again: the tiles on screen whose model changed (the engine has no
+    /// picture of it as it is now) are drawn again, the picture of the file as it was shown
+    /// until the new one comes. A tile that stays on screen is never told it appeared again.
+    func redrawChanged(_ items: [Item]) {
+        for item in items where item.thumb == nil && visible.contains(item.name) && !item.views.isEmpty {
+            ask(item.name)
+        }
+    }
+
+    private func ask(_ name: String) {
+        guard !unavailable, !asked.contains(name) else { return }
+        wanted.removeAll { $0 == name }
+        wanted.append(name)
+        pump()
     }
 
     func ready(_ name: String, path: String) {

@@ -356,7 +356,7 @@ fn subjects(result: &Value) -> Vec<String> {
 /// The link to the view a scene command showed: the scene from its project's folder (the
 /// nearest `bomcad.toml`'s, else the scene's own), with what the command was about.
 pub fn scene_link(context: &Invocation, spec: &project::SceneSpec, op: &str, request: &Value, result: &Value) -> Result<String> {
-    let found = project::Project::find(&context.start)?;
+    let found = project::Project::find(&context.start, context.config.as_deref())?;
     let root = match &found {
         Some(p) => p.dir().canonicalize()?,
         None => spec.path.parent().context("a scene has a folder")?.to_path_buf(),

@@ -20,7 +20,7 @@ public enum PartsLayout: String, CaseIterable, Sendable {
 
 /// View › Parts as Tiles / as List.
 public struct PartsLayoutCommands: Commands {
-    @AppStorage(PartsLayout.storageKey) private var layout: PartsLayout = .grid
+    @AppStorage(PartsLayout.storageKey) private var layout: PartsLayout = .list
 
     public init() {}
 
@@ -37,7 +37,7 @@ public struct PartsLayoutCommands: Commands {
 /// The parts of the project, as tiles or as a list.
 struct PartsPlace: View {
     let model: CatalogModel
-    @AppStorage(PartsLayout.storageKey) private var layout: PartsLayout = .grid
+    @AppStorage(PartsLayout.storageKey) private var layout: PartsLayout = .list
 
     var body: some View {
         switch model.parts {
@@ -54,10 +54,7 @@ struct PartsPlace: View {
                     ContentUnavailableView.search(text: model.query)
                 }
             } else {
-                switch layout {
-                case .grid: PartsGrid(model: model, sections: shown)
-                case .list: PartsRows(model: model, sections: shown)
-                }
+                PartsGrid(model: model, sections: shown, list: layout == .list)
             }
         }
     }
@@ -66,18 +63,27 @@ struct PartsPlace: View {
 private struct PartsGrid: View {
     let model: CatalogModel
     let sections: [ShownSection]
+    let list: Bool
 
     var body: some View {
         let items = Dictionary(sections.flatMap(\.items).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         TileGrid(
             sections: sections.map { TileSection(title: $0.title, names: $0.items.map(\.name)) },
             selected: selectedName(for: model.tab.current, in: .parts),
-            minimumWidth: 96,
+            minimumWidth: 96, list: list,
             activate: { name, intent in items[name].map { model.activate($0, intent) } },
             menu: { name in items[name].map { PartMenu(model: model, item: $0) } },
             tile: { name, selected in
                 if let item = items[name] {
-                    PartTile(item: item, path: model.thumbPath(for: item), version: model.thumbVersions[name, default: 0], selected: selected)
+                    let path = model.thumbPath(for: item)
+                    let version = model.thumbVersions[name, default: 0]
+                    Group {
+                        if list {
+                            PartRow(item: item, path: path, version: version, selected: selected)
+                        } else {
+                            PartTile(item: item, path: path, version: version, selected: selected)
+                        }
+                    }
                         .onAppear { model.want(item) }
                         .onDisappear { model.unwant(item) }
                 }
@@ -93,11 +99,11 @@ private struct PartTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
-            ThumbnailTile(path: path, version: version, label: item.title)
+            PartImage(item: item, path: path, version: version)
                 .overlay {
                     if selected {
                         RoundedRectangle(cornerRadius: Radius.thumbnail)
-                            .strokeBorder(.tint, lineWidth: 3)
+                            .strokeBorder(Palette.marine, lineWidth: 2)
                     }
                 }
             Text(item.title)
@@ -117,57 +123,51 @@ private struct PartTile: View {
                 }
             }
         }
-        .accessibilityElement(children: .combine)
+        .openingRow(item.title, value: partValue(item))
     }
 }
 
-private struct PartsRows: View {
-    let model: CatalogModel
-    let sections: [ShownSection]
-
-    var body: some View {
-        let items = Dictionary(sections.flatMap(\.items).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-        List(selection: model.selection(in: .parts) { name in items[name].map { model.view(for: $0) } }) {
-            ForEach(sections) { section in
-                Section(section.title) {
-                    ForEach(section.items) { item in
-                        PartRow(item: item, path: model.thumbPath(for: item), version: model.thumbVersions[item.name, default: 0])
-                            .tag(item.name)
-                            .onMiddleClick { model.activate(item, .openTab) }
-                            .onAppear { model.want(item) }
-                            .onDisappear { model.unwant(item) }
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .contextMenu(forSelectionType: String.self) { names in
-            if let item = names.first.flatMap({ items[$0] }) { PartMenu(model: model, item: item) }
-        } primaryAction: { names in
-            for item in names.compactMap({ items[$0] }) { model.activate(item, .openTab) }
-        }
-    }
+/// What VoiceOver says of a part after its name: its id, and its marks.
+private func partValue(_ item: Item) -> String {
+    [item.subtitle, item.marks?.print == true ? "has a print" : nil, item.marks?.failing == true ? "a check fails" : nil]
+        .compactMap { $0 }.joined(separator: ", ")
 }
 
 private struct PartRow: View {
     let item: Item
     let path: String?
     let version: Int
+    let selected: Bool
+    @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: Spacing.s) {
-            ThumbnailTile(path: path, version: version, label: item.title, cornerRadius: Radius.smallThumbnail)
-                .frame(width: 40)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(item.title).lineLimit(1)
+        HStack(spacing: 10) {
+            PartImage(item: item, path: path, version: version, compact: true)
+                .frame(width: 42, height: 32)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title)
+                    .font(.body.weight(selected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 if let subtitle = item.subtitle {
-                    Text(subtitle).idRole(beside: .body).lineLimit(1).truncationMode(.middle)
+                    Text(subtitle)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
             Spacer(minLength: 0)
             PartMarks(item: item)
         }
-        .accessibilityElement(children: .combine)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .foregroundStyle(selected ? Color.white : Color.primary)
+        .background(selected ? Palette.enamel : Color.primary.opacity(hovering ? 0.06 : 0), in: .rect(cornerRadius: 9))
+        .contentShape(.rect)
+        .onHover { hovering = $0 }
+        .help([item.title, item.subtitle].compactMap { $0 }.joined(separator: " · "))
+        .openingRow(item.title, value: partValue(item))
     }
 }
 

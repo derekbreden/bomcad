@@ -12,7 +12,7 @@ public struct DetailsView: View {
     }
 
     public var body: some View {
-        Inspector(tab: tab).id(tab.id)
+        Inspector(tab: tab, record: false).id(tab.id)
     }
 }
 
@@ -32,8 +32,20 @@ private struct Shown: Hashable {
     var spec: ViewSpec { ViewSpec(view: view, name: name, options: versions) }
 }
 
+/// The body of a catalog record, also available for parts with no model or print.
+public struct CatalogRecord: View {
+    private let tab: TabModel
+
+    public init(tab: TabModel) { self.tab = tab }
+
+    public var body: some View {
+        Inspector(tab: tab, record: true).id(tab.id)
+    }
+}
+
 private struct Inspector: View {
     let tab: TabModel
+    let record: Bool
     @Environment(\.requests) private var environmentRequests
     @State private var details: Loadable<ShownDetails> = .loading
     @State private var loadedFor: Shown?
@@ -55,7 +67,10 @@ private struct Inspector: View {
                     Task { await load(shown, keepShown: false) }
                 }
             case .loaded(let details):
-                DetailsContent(tab: tab, details: details, sections: shownSections(details.sections, pick: pickText(stage: tab.pick, view: tab.current)))
+                let projectOnly = !record && shown.view == "parts" && shown.name != nil
+                let info = projectOnly ? ShownDetails(title: tab.project.name, subtitle: nil, picture: nil, sections: projectSections(tab.project)) : details
+                DetailsContent(tab: tab, details: info, record: record)
+                    .id(shown)
             }
         }
         .task(id: shown) { await load(shown, keepShown: shown == loadedFor) }
@@ -155,49 +170,72 @@ private struct ProjectNotice: Decodable, Sendable {
 private struct DetailsContent: View {
     let tab: TabModel
     let details: ShownDetails
-    let sections: [DetailSection]
-    @Environment(\.requests) private var environmentRequests
-    @State private var drawnThumb: String?
+    let record: Bool
 
     var body: some View {
+        let pick = pickText(stage: tab.pick, view: tab.current)
+        let sections = shownSections(details.sections, pick: pick)
+        let content = inspectorSections(sections, item: details.picture)
         ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.l) {
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    if let item = details.picture {
-                        ThumbnailTile(path: item.thumb ?? drawnThumb, label: item.title)
-                            .padding(.bottom, Spacing.s)
-                            .task(id: item.name) { await drawThumb(item) }
-                    }
-                    Text(details.title)
-                        .titleRole()
-                        .accessibilityAddTraits(.isHeader)
-                    if let subtitle = details.subtitle, subtitle != details.title {
-                        Text(subtitle)
-                            .idRole(beside: .title3)
-                            .textSelection(.enabled)
-                    }
+            VStack(alignment: .leading, spacing: record ? 22 : 15) {
+                heading
+                if record, let item = details.picture, !item.views.isEmpty {
+                    Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
                 }
-                ForEach(sections) { section in
+                ForEach(content) { section in
                     Divider()
                     DetailSectionView(tab: tab, section: section)
                 }
             }
-            .padding(Spacing.l)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(record ? 30 : 18)
+            .frame(maxWidth: record ? 560 : .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
+        .scrollBounceBehavior(.basedOnSize)
     }
-}
 
-extension DetailsContent {
-    /// Asks the engine to draw the part's picture when the details came without one.
-    private func drawThumb(_ item: Item) async {
-        drawnThumb = nil
-        guard item.thumb == nil else { return }
-        let requests = environmentRequests ?? .engine(tab.engine)
-        let reply = try? await requests.call(
-            "thumb", ["project": .string(tab.project.project), "name": .string(item.name), "px": .number(640)],
-            as: Thumb.self)
-        drawnThumb = reply?.path
+    @ViewBuilder private var heading: some View {
+        if let item = details.picture {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: item.kindSymbol)
+                        .font(.system(size: record ? 20 : 16, weight: .medium))
+                        .foregroundStyle(Palette.marine)
+                    Text(item.kindLabel)
+                        .font(.system(size: 14, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if item.name != item.title {
+                        Text(item.name)
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .help(item.name)
+                    }
+                }
+                if record {
+                    Text(item.title)
+                        .font(.largeTitle.weight(.semibold))
+                        .textSelection(.enabled)
+                }
+                if let description = details.sections.first(where: { $0.title == "Identity" })?.rows.first(where: { $0.label == "Description" })?.value,
+                   description != item.title {
+                    Text(description)
+                        .font(record ? .title3 : .callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else {
+            Text(details.title)
+                .titleRole()
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+        }
     }
 }
 
@@ -206,63 +244,134 @@ private struct DetailSectionView: View {
     let section: DetailSection
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
+        VStack(alignment: .leading, spacing: 9) {
             Text(section.title)
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Spacing.s, verticalSpacing: Spacing.s) {
-                ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
-                    switch row {
-                    case .value(let label, let value):
-                        KeyValueRow(label, value: value)
-                    case .links(let label, let links, let more):
-                        KeyValueRow(label) {
-                            VStack(alignment: .leading, spacing: Spacing.xs) {
-                                ForEach(Array(links.enumerated()), id: \.offset) { _, link in
-                                    LinkButton(tab: tab, link: link)
-                                }
-                                if let more {
-                                    Text(more).foregroundStyle(.secondary)
-                                }
-                            }
+            ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
+                switch row {
+                case .value(let label, let value):
+                    Fact(label: label, value: value, code: false)
+                case .code(let label, let value):
+                    Fact(label: label, value: value, code: true)
+                case .links(let label, let links, let more):
+                    VStack(alignment: .leading, spacing: 2) {
+                        if label != section.title && label != "Open" && !(section.title == "Documents" && label == "Guides") {
+                            Text(label).font(.callout).foregroundStyle(.secondary)
                         }
-                    case .copy(let label, let text):
-                        KeyValueRow(label) {
-                            VStack(alignment: .leading, spacing: Spacing.xs) {
-                                Text(text)
-                                    .font(.callout.monospaced())
-                                    .fixedSize(horizontal: false, vertical: true)
-                                CopyButton("Copy \(label)", text: text)
-                                    .buttonStyle(.borderless)
-                                    .controlSize(.small)
-                            }
+                        ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                            LinkButton(tab: tab, link: link, component: label == "Contains")
                         }
+                        if let more { Text(more).foregroundStyle(.secondary) }
                     }
+                case .copy(let label, let text):
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(label).foregroundStyle(.secondary)
+                        Spacer()
+                        CopyButton("Copy \(label)", text: text)
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
+                    }
+                    Text(text)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// A link to another view: a click shows it in this tab, ⌘-click and middle-click open a new tab.
+private struct Fact: View {
+    let label: String
+    let value: String
+    let code: Bool
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(label).foregroundStyle(.secondary).fixedSize()
+                Spacer(minLength: 0)
+                fact.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).foregroundStyle(.secondary)
+                fact.fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.callout)
+    }
+
+    private var fact: some View {
+        Text(value)
+            .font(code ? .callout.monospaced() : .callout.monospacedDigit())
+            .textSelection(.enabled)
+    }
+}
+
 private struct LinkButton: View {
     let tab: TabModel
     let link: PartDetails.Link
+    let component: Bool
+    @State private var hovering = false
 
     var body: some View {
-        Button(link.title) {
+        let parts = component ? componentLabel(link.title) : (title: link.title, quantity: nil)
+        Button {
             switch ClickIntent.current {
             case .show: tab.show(link.view)
             case .openTab: tab.openTab(link.view)
             }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .frame(width: 16)
+                    .foregroundStyle(Palette.marine)
+                Text(parts.title)
+                    .font(.callout)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if let quantity = parts.quantity {
+                    Text("×\(quantity)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 5)
+            .contentShape(.rect)
+            .background {
+                if hovering {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Palette.marine.opacity(0.09))
+                        .padding(.horizontal, -5)
+                }
+            }
         }
-        .buttonStyle(.link)
-        .multilineTextAlignment(.leading)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .onMiddleClick { tab.openTab(link.view) }
         .contextMenu {
             Button("Open in New Tab") { tab.openTab(link.view) }
             Button("Copy Link") { tab.copyLink(link.view) }
         }
+        .accessibilityLabel(link.title)
         .accessibilityAction(named: "Open in New Tab") { tab.openTab(link.view) }
+    }
+
+    private var icon: String {
+        switch link.view.view {
+        case "guide": "doc.text"
+        case "fit": "arrow.left.and.right"
+        case "print": "printer"
+        case "check": "checkmark.circle"
+        case "parts": "shippingbox"
+        default: "cube"
+        }
     }
 }

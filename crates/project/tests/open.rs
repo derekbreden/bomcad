@@ -155,7 +155,7 @@ fn the_manifest_names_the_catalog_and_its_base() {
     assert!(matches!(project.find("hw/cad/leg.step"), Found::Part(p) if p.id == "B-2"));
     assert!(matches!(project.find("hw/cad/leg.step.mesh"), Found::Part(p) if p.id == "B-2"));
     assert!(matches!(project.find("leg"), Found::Part(p) if p.id == "B-2"));
-    assert!(matches!(project.find("post"), Found::Ambiguous(ref parts) if parts.len() == 2));
+    assert!(matches!(project.find("post"), Found::Ambiguous(ref a) if a.matches == ["B-2", "B-3"]));
     assert!(matches!(project.find("hw/prints/foot.gcode.3mf"), Found::Part(p) if p.id == "B-3"));
     assert_eq!(project.find("prints.json"), Found::File("prints.json".into()));
     assert_eq!(project.find("lge"), Found::Nothing);

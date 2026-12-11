@@ -58,21 +58,39 @@ second `#`.
 | `guide` | a document's path, or none | A guide or drawing, or the shelf of them. |
 | `cost` | none | What a unit costs and what the next units need. |
 | `build` | a part, or none | What stock covers for building that part. |
-| `parts` | none | The catalog. |
+| `parts` | a part or file, or none | The catalog record for one item, or the whole catalog. |
 
-`3d`, `print` and `fit` need a `NAME`; `cost` and `parts` take none. A fit between two solids
+`3d`, `print` and `fit` need a `NAME`. Omit it for `cost`. A fit between two solids
 is `A+B`, each side non-empty.
 
 ### How a `NAME` is found
 
-In this order, and the first that exists wins:
+One lookup finds every name bomcad takes: a link's `NAME`, a request's or a tool's `name`, a
+fit's sides, a command's `--scene`. The rules are tried in this order, and the first that
+finds exactly one thing wins:
 
-1. A part's `id` in the catalog, exactly.
-2. A file path from the project root (`cad/bracket.step`).
-3. A part's alias, when exactly one part has it.
+1. A part's `id`, exactly; else ignoring ASCII case, when exactly one id matches.
+2. A file path from the project root, exactly (`cad/bracket.stl`).
+3. A scene's name in `bomcad.toml`'s `[scenes]`.
+4. A part's name or alias, ignoring case and runs of spaces (`soda machine` finds a part named
+   `Soda Machine`), when exactly one part has it. A file no catalog part names has no name here.
+5. A file path from the root without its model extension (`cad/bracket` for
+   `cad/bracket.stl`), when exactly one model has it.
+6. A file's bare name, with or without its extension (`bracket.stl`, `bracket`), when exactly
+   one model file in the project has it.
 
-A name that finds nothing opens a tab that says so and shows the name; a reader never
-substitutes a near match.
+A model and the `.mesh` converted from it (`x.step` and `x.step.mesh`) are one model, the
+source file, in rules 5 and 6; so are two files of one part. A file a part names finds that
+part. A rule that matches more than one thing stops the lookup there: the name is ambiguous,
+and the refusal lists what it matched (ids for parts, paths for files). A name that finds
+nothing is refused with up to five of the nearest names, best first: the same text ignoring
+case or the same path without its extension, then names that hold it, then the nearest by
+spelling. A reader never substitutes a near match, and a writer keeps the name as it was given.
+
+The lookup reads indexes built when the project is read, so it reads no folder; only a path
+none of them holds is looked for on the disk.
+
+A name that finds nothing opens a tab that says so and shows the name.
 
 ## Options
 

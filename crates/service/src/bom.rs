@@ -1,6 +1,6 @@
 //! `bom`: the bill of materials of an assembly, rolled up through its sub-assemblies, or as the
 //! tree it is.
-use crate::{Failure, Reply, Request, Service, bad, not_found};
+use crate::{Reply, Request, Service, bad, not_found};
 use bomcad_project::{Found, Kind, Part, Project};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -88,11 +88,10 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         Some(_) => return Err(bad("tree must be true or false")),
     };
     let of: Vec<&Part> = match request.text_or("name")? {
-        Some(name) => match project.find(name) {
+        Some(name) => match crate::views::part(&project, name)? {
             Found::Part(p) if assembly(p) => vec![p],
             Found::Part(p) => return Err(bad(format!("{} has no bom: it is a {} part", p.id, p.kind.name())).hint("name an assembly; bomcad parts lists them")),
-            Found::Ambiguous(parts) => return Err(ambiguous(name, &parts)),
-            _ => return Err(not_found(format!("no part named {name:?}")).hint("bomcad parts lists every part")),
+            _ => return Err(bad(format!("{name:?} is a file, not a part with a bom")).hint("name an assembly; bomcad parts lists them")),
         },
         None => products(&project),
     };
@@ -140,9 +139,4 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         groups.entry("tools").or_default().push(line);
     }
     Ok(json!({ "of": assemblies, "make": groups["make"], "buy": groups["buy"], "tools": groups["tools"], "other": groups["other"], "view": { "view": "parts" } }))
-}
-
-/// A name more than one part answers to.
-fn ambiguous(name: &str, parts: &[&Part]) -> Failure {
-    Failure::new("ambiguous", format!("{name:?} is an alias of {}", parts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", "))).hint("name one by its id")
 }

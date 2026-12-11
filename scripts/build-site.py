@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the reference pages of bomcad.com (docs/reference/) from the repository's Markdown.
+"""Build the reference pages and sync the web viewer, sample scene and Mac artwork.
 
     python3 scripts/build-site.py
 
@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
+BRAND = ROOT / "app/Brand"
 REPO = "https://github.com/derekbreden/bomcad"
 
 # slug, source, title in the index, one line on what it holds
@@ -34,7 +35,7 @@ PAGES = [
 # sample's assembly beside it.
 VIEWER = ROOT / "web/viewer"
 VIEWER_FILES = [
-    "bomcad-viewer.js", "scene-file.js", "digest.js", "fit.js", "edges.js", "edges-worker.js", "surface.js", "pick-text.js",
+    "bomcad-viewer.js", "scene-file.js", "digest.js", "fit.js", "edges.js", "edges-worker.js", "surface.js", "regions.js", "pick-text.js",
     "vendor/three/LICENSE", "vendor/three/three.module.js", "vendor/three/three.core.js",
     "vendor/three/addons/TrackballControls.js", "vendor/three/addons/RoomEnvironment.js",
     "vendor/three/addons/LineSegments2.js", "vendor/three/addons/LineSegmentsGeometry.js", "vendor/three/addons/LineMaterial.js",
@@ -49,7 +50,7 @@ WORDMARK = (
 
 
 def wordmark():
-    source = (ROOT / "app/Brand/wordmark.svg").read_text()
+    source = (BRAND / "wordmark.svg").read_text()
     group = source[source.index("<g fill") : source.rindex("</g>") + 4]
     return WORDMARK.format(paths=group.replace('fill="#1F2629"', 'fill="currentColor"').replace("\n", ""))
 
@@ -370,7 +371,7 @@ def reference_index():
     )
     main = f"""<main id="content" class="reference">
 <h1>Reference</h1>
-<p class="lead">The formats and tools bomcad is built on, as plain pages. Each is a file in the repository, rendered; when they differ, the file wins. An agent connected to bomcad can read the project, rules, links and picks formats through the <code>reference</code> tool.</p>
+<p class="lead">Explore project files, geometry tools and the links you can share with your agent. The <code>reference</code> tool gives connected agents the formats for projects, rules, links and picks.</p>
 <ul class="index">
 {rows}
 </ul>
@@ -387,7 +388,15 @@ def main():
         folder.mkdir(exist_ok=True)
         (folder / "index.html").write_text(reference_page(slug_name, source, label, summary))
     print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")
+    copy_brand()
     copy_viewer()
+
+
+def copy_brand():
+    out = DOCS / "brand"
+    out.mkdir(exist_ok=True)
+    for name in ("mark.svg", "favicon-32.png", "favicon-180.png", "previews/icon-128.png"):
+        shutil.copyfile(BRAND / name, out / Path(name).name)
 
 
 def copy_viewer():

@@ -34,7 +34,7 @@ and open <code>/web/viewer/demo.html?src=../../examples/scenes/tube-collar.mesh<
 <h2 id="files-to-copy"><a class="anchor" href="#files-to-copy">Files to copy</a></h2>
 <p>Copy the whole <code>web/viewer/</code> directory except <code>tests/</code>, <code>demo.html</code> and this file:</p>
 <pre><code>bomcad-viewer.js  scene-file.js  digest.js  fit.js  edges.js  edges-worker.js
-surface.js  pick-text.js  vendor/three/</code></pre>
+surface.js  regions.js  pick-text.js  vendor/three/</code></pre>
 <p><code>vendor/three/</code> holds three.js 0.187.0 from npm, with its <code>LICENSE</code> (MIT): <code>three.module.js</code> and
 <code>three.core.js</code> unchanged, and five addons (<code>TrackballControls</code>, <code>RoomEnvironment</code>,
 <code>LineSegments2</code>, <code>LineSegmentsGeometry</code>, <code>LineMaterial</code>) whose <code>from 'three'</code> import is rewritten
@@ -84,10 +84,14 @@ face: cylinder · r=3.340 · axis x=0.000 y=15.000 z=0.000 · dir x=0.000 y=1.00
 sources: hardware/…/tube_collar.rs:64 · cylinder · via cut at hardware/…/tube_collar.rs:64
 click: x=-2.551 y=1.322 z=-2.154</code></pre>
 <p>A face reads as a plane, a cylinder or a curved surface; an edge as straight, an arc, a circle
-or a curve; a solid without faces gives a click point. An edge pick also states the two faces it
+or a curve. On a solid that states no faces (an STL or a plain mesh) a face is the region under
+the cursor, as the Mac app selects it: the flat region within 1° of the triangle's normal and
+0.05 mm of its plane, or, when that is a single facet, the smooth region up to 30° creases; its
+plane passes through the point clicked. An edge pick also states the two faces it
 divides, each with its source records. The text is copied to the clipboard when the page allows
 it, and always sent in the <code>pick</code> event.</p>
-<p><code>find</code> reads the same text back: plane and cylinder faces, edges, circles, <code>face:</code> points,
+<p><code>find</code> reads the same text back: plane and cylinder faces (on a solid without faces, the region
+at the pick's click point), edges, circles, <code>face:</code> points,
 <code>click:</code> points and <code>box:</code> lines are matched against the geometry within 0.5 mm, lit, framed,
 and every solid standing between the camera and them turns to x-ray. <code>solid:</code> lines narrow the
 search to those bodies.</p>
@@ -132,7 +136,8 @@ where no worker can start. The SHA-256 uses Web Crypto on secure origins (HTTPS,
 <h2 id="tests"><a class="anchor" href="#tests">Tests</a></h2>
 <pre><code>node --test web/viewer/tests/</code></pre>
 <p>Scene file decoding and every refusal, the pick text against the shared fixture byte for byte
-and read back, and the fitting functions on geometry built in the tests.</p>
+and read back, the fitting functions on geometry built in the tests, and the regions of clicks
+on the sample against <code>crates/render/fixtures/regions.json</code>, which the app's own test writes.</p>
 <p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/web/viewer/README.md"><code>web/viewer/README.md</code></a>, rendered.</p>
 </article>
 </main>

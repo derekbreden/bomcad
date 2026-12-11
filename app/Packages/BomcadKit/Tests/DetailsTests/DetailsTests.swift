@@ -82,3 +82,20 @@ private func details() throws -> PartDetails {
     let sections = shownSections(reply.sections, pick: nil)
     #expect(sections.map(\.title).contains("Groups"))
 }
+
+@Test func momentsAreWrittenInThePersonsFormat() throws {
+    let utc = TimeZone(identifier: "UTC")!
+    let locale = Locale(identifier: "en_US")
+    let zoned = try #require(moment("2025-06-03T09:30:00Z"))
+    let written = personTime(zoned, lead: nil, locale: locale, timeZone: utc).replacingOccurrences(of: "\u{202F}", with: " ")
+    #expect(written == "Jun 3, 2025 at 9:30 AM", "\(written)")
+    let local = try #require(moment("2026-12-11T08:53:48"))
+    #expect(Calendar.current.component(.hour, from: local) == 8, "a time without a zone is the person's own")
+    #expect(moment("2026-12-10") != nil)
+    let now = Date()
+    #expect(personTime(now, lead: "The version read", locale: locale).hasPrefix("The version read today at "))
+    let row = try #require(DetailRow(PartDetails.Row(label: "Digest", value: "e4838ab3f975", code: true)))
+    #expect(row == .code(label: "Digest", "e4838ab3f975"))
+    #expect(DetailRow(PartDetails.Row(label: "Triangles", value: "9345678")) == .value(label: "Triangles", grouped("9345678")))
+    #expect(grouped("PM-0001") == "PM-0001")
+}

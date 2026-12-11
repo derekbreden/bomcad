@@ -1,7 +1,8 @@
 //! What lies under a click on one solid, read off its own triangles: where a ray meets it, the
 //! CAD face that point is on and what kind of face that is (plane, cylinder or curved), and the
 //! feature-edge chains near it and what kind of edge each is (straight, arc, circle or curve).
-//! The kinds are read as the web viewer reads them (`web/viewer/fit.js`), so both write the
+//! The kinds and regions are read as the web viewer reads them (`web/viewer/fit.js` and
+//! `web/viewer/regions.js`, pinned by `fixtures/regions.json`), so both write the
 //! same pick text for the same click.
 
 use bomcad_pick::Pick;

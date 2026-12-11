@@ -55,7 +55,7 @@ private struct CheckRow: View {
                 }
             }
         }
-        .accessibilityElement(children: .combine)
+        .openingRow(check.title, value: [check.state.title, value].compactMap { $0 }.joined(separator: ", "), hint: "Shows this check")
     }
 
     private var value: String? {
@@ -128,7 +128,15 @@ private struct ChangeRow: View {
                 .foregroundStyle(.secondary)
             }
         }
-        .accessibilityElement(children: .combine)
+        .openingRow(title, value: when, hint: "Shows this change")
+    }
+
+    /// When the change was, as the row says it.
+    private var when: String? {
+        switch entry {
+        case .onDisk: "Just now"
+        case .recorded(let change): changeDate(change.date)?.formatted(.dateTime.month(.abbreviated).day().hour().minute()) ?? change.date
+        }
     }
 
     @ViewBuilder private var pictures: some View {
@@ -143,7 +151,8 @@ private struct ChangeRow: View {
                     path: model.thumbPath(forName: name), version: model.thumbVersions[name, default: 0], label: "Now",
                     cornerRadius: Radius.smallThumbnail
                 )
-                .onAppear { model.want(name: name) }
+                // A row that stays listed after the file changes again is asked anew.
+                .task(id: disk.modified) { model.want(name: name) }
             }
         case .recorded(let change):
             let pair = picturePairs(of: change).first
@@ -222,7 +231,7 @@ private struct GuideTile: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .accessibilityElement(children: .combine)
+        .openingRow(guide.title, value: guide.pages.map { $0 == 1 ? "1 page" : "\($0) pages" }, hint: "Shows this guide")
     }
 }
 

@@ -34,6 +34,12 @@ units = "mm"                      # mm, cm, m, in, ft: overrides the file's own
 up = "z"                          # y or z
 ```
 
+A `--scene` that is neither a `[scenes]` name nor a file from the working directory is looked
+up in the project, read with the manifest `--config` gives when it gives one, as every name is
+([`LINKS.md`](../link/LINKS.md#how-a-name-is-found)): a
+part's id or name draws its first model, and `pump-mount`, `cad/pump-mount` or `Pump mount`
+all find the sample's assembly. A name it cannot find, or finds twice, is an error that says so.
+
 `--units` and `--up` override both. `--root DIR` looks for `bomcad.toml` from `DIR` instead of
 the working directory. `bomcad.toml` may say more about the project
 ([`PROJECT.md`](../project/PROJECT.md)); a command refuses one with any problem, naming its line. Replies print the scene path relative to the directory holding
@@ -847,8 +853,9 @@ Tools
 
 `bomcad link VIEW [NAME] [KEY=VALUE…]` prints the link to a view; `bomcad reference links` gives
 every view and option. Options are the link's keys, written without percent-encoding. Inside a
-project the name is looked up first (a name that finds nothing is an error with the nearest
-names), and the link gets `in` and the project's `id`. A key no link knows is kept, as links keep
+project the name is looked up first ([how](../link/LINKS.md#how-a-name-is-found): a name that
+finds nothing is an error with the nearest names, one that finds two things an error naming
+both) and written as given, and the link gets `in` and the project's `id`. A key no link knows is kept, as links keep
 it, with a warning on stderr naming the nearest key. Inside a project the link is also checked
 against what the app can show, with a warning on stderr and the link still written: a layer,
 plate or time past the print's, and a solid named in `only`, `hide`, `xray`, `ghost`,

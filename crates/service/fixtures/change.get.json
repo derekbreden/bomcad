@@ -15,6 +15,13 @@
         "caption": "The bracket foot, 3 mm before and 4 mm after",
         "label": "1",
         "number": 1
+      },
+      {
+        "after": "/path/to/project/changes/2026-12-10-0930-thicker-foot/2-after.png",
+        "before": "/path/to/project/changes/2026-12-10-0930-thicker-foot/2-before.png",
+        "caption": "The foot from the side, close: 3 mm before, 4 mm after, on the 5 mm base plate",
+        "label": "2",
+        "number": 2
       }
     ],
     "parts": [
@@ -22,7 +29,9 @@
     ],
     "pictures": [
       "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-after.png",
-      "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-before.png"
+      "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-before.png",
+      "/path/to/project/changes/2026-12-10-0930-thicker-foot/2-after.png",
+      "/path/to/project/changes/2026-12-10-0930-thicker-foot/2-before.png"
     ],
     "title": "Bracket foot thickened to 4 mm",
     "view": {
@@ -40,6 +49,27 @@
         "pair": 1,
         "size": "480x360",
         "stage": true
+      },
+      {
+        "cam": [
+          0,
+          -1,
+          0
+        ],
+        "caption": "The foot from the side, close: 3 mm before, 4 mm after, on the 5 mm base plate",
+        "hide": [
+          "pump",
+          "cover"
+        ],
+        "pair": 2,
+        "size": "480x360",
+        "span": 8,
+        "stage": true,
+        "target": [
+          16,
+          30,
+          7.5
+        ]
       }
     ]
   }

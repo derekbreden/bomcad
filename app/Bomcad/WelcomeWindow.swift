@@ -114,7 +114,7 @@ struct RecentProjects: View {
     private var app: AppModel { AppModel.shared }
 
     var body: some View {
-        let recent = app.bookmarks.recent
+        let recent = app.existingRecent()
         Group {
             if recent.isEmpty {
                 ContentUnavailableView("No recent projects", systemImage: "clock", description: Text("Folders you open appear here."))

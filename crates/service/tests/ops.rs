@@ -478,10 +478,13 @@ fn changes_guides_and_refresh() {
     assert!(Path::new(change["pairs"][0]["before"].as_str().unwrap()).is_file());
     assert!(Path::new(change["pairs"][0]["after"].as_str().unwrap()).is_file());
     let dir = root.join("changes/2026-12-10-0930-thicker-foot");
-    assert_eq!(change["pictures"], json!([dir.join("1-after.png"), dir.join("1-before.png")]));
+    assert_eq!(change["pictures"], json!([dir.join("1-after.png"), dir.join("1-before.png"), dir.join("2-after.png"), dir.join("2-before.png")]));
     assert_eq!(
         change["pairs"],
-        json!([{"label": "1", "number": 1, "caption": "The bracket foot, 3 mm before and 4 mm after", "before": dir.join("1-before.png"), "after": dir.join("1-after.png")}])
+        json!([
+            {"label": "1", "number": 1, "caption": "The bracket foot, 3 mm before and 4 mm after", "before": dir.join("1-before.png"), "after": dir.join("1-after.png")},
+            {"label": "2", "number": 2, "caption": "The foot from the side, close: 3 mm before, 4 mm after, on the 5 mm base plate", "before": dir.join("2-before.png"), "after": dir.join("2-after.png")}
+        ])
     );
     let reply = e.reply(json!({"op": "change.get", "project": p, "id": "2026-12-10-0930-thicker-foot"}));
     e.fixture("change.get", &reply, &root);
@@ -631,7 +634,7 @@ fn details_answer_for_every_view() {
     let fit = &reply["result"];
     assert_eq!(fit["title"], "Pump bolted to the bracket");
     let shown = section(fit, "Fit");
-    assert_eq!((value(shown, "Kind"), value(shown, "Meant"), value(shown, "Pull")), ("fixed", "0.05 mm to 0.3 mm", "1, 0, 0"));
+    assert_eq!((value(shown, "Kind"), value(shown, "Meant"), value(shown, "Pull")), ("Fixed", "0.05 mm to 0.3 mm", "+X"));
     let sides = &section(fit, "Sides")["rows"];
     assert_eq!((sides[0]["label"].as_str(), sides[0]["links"][0]["title"].as_str()), (Some("Moves"), Some("Pump")));
     assert_eq!(sides[1]["links"][0]["view"], json!({"view": "3d", "name": "PM-0003"}));
@@ -665,7 +668,9 @@ fn details_answer_for_every_view() {
     assert_eq!(value(section(&alone, "Fit"), "Against"), "Nothing yet: choose what to check this part against.");
     assert_eq!(alone["item"]["name"], "PM-0002");
     let change = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "change", "name": "2026-12-10-0930-thicker-foot"}}));
-    assert_eq!(value(section(&change, "Change"), "Pictures"), "1 pairs");
+    assert_eq!(value(section(&change, "Change"), "Pictures"), "2 pairs");
+    let date = section(&change, "Change")["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Date").unwrap().clone();
+    assert_eq!(date["time"], date["value"], "a change's date is a moment the app writes in the person's format");
     let details = e.ask(json!({"op": "part.details", "project": p, "name": "PM-0003"}));
     assert_eq!(details["item"]["name"], "PM-0003", "part.details still answers");
 }
@@ -877,6 +882,9 @@ fn an_earlier_version_is_kept_and_compared() {
     assert!(earlier["stage"]["scene"]["file"].as_str().unwrap().starts_with(e.cache.join("history").to_str().unwrap()), "{earlier}");
     let details = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "3d", "name": "PM-0003", "compare": "wipe"}}));
     assert!(value(section(&details, "Compare"), "Summary").starts_with("1 solid changed shape (bracket):"), "{details}");
+    assert_eq!(value(section(&details, "Compare"), "Digest"), &before[..12]);
+    let against = section(&details, "Compare")["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Against").unwrap().clone();
+    assert_eq!((against["lead"].as_str(), against["time"].as_str().map(|t| t.ends_with('Z'))), (Some("The version read"), Some(true)), "{against}");
     let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "PM-0003", "px": 64, "was": "previous"}));
     assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
 }

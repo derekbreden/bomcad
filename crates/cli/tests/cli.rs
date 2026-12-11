@@ -202,7 +202,7 @@ fn the_project_file_and_environment_choose_the_scene() {
         json_of(&out)["error"]
             .as_str()
             .unwrap()
-            .contains("neither a file nor a scene alias (main)")
+            .contains("neither a file nor a name in the project; its scenes are main")
     );
     let out = bomcad(
         &std::env::temp_dir(),
@@ -574,7 +574,7 @@ fn open_prints_what_a_project_holds() {
     assert_eq!(lines[0], format!("Pump mount (pump-mount) · {}", pump.display()));
     assert_eq!(lines[1], "places: parts, checks, changes, guides");
     assert_eq!(lines[2], "parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1");
-    assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in "), "{text}");
+    assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 16 · read in "), "{text}");
     assert_eq!(lines[4], "catalog: parts.json");
     assert!(lines[5].starts_with("checks: "), "{text}");
     assert_eq!(lines[6], "problems in its files: none");
@@ -641,6 +641,14 @@ fn link_writes_and_checks_a_view() {
     assert_eq!(out.status.code(), Some(1));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.starts_with("error: no part or file named \"PM-0099\" (nearest: PM-0001"), "{said}");
+    for name in ["Bracket", "cad/bracket", "cad/pump-mount", "pump-mount", "assembly"] {
+        let out = bomcad(&pump, &["--no-daemon", "--direct", "link", "3d", name]);
+        assert_eq!(text_of(&out), format!("bomcad:3d/{name}?in={root}&project=pump-mount\n"), "the name is found and kept as given");
+    }
+    let out = bomcad(&pump, &["--no-daemon", "-s", "pump-mount", "info"]);
+    assert!(text_of(&out).starts_with("cad/pump-mount.mesh"), "-s takes any name the project finds");
+    let out = bomcad(&pump, &["--no-daemon", "-s", "Bracket", "info"]);
+    assert!(text_of(&out).starts_with("cad/bracket.stl"), "{}", text_of(&out));
     let out = bomcad(&pump, &["--no-daemon", "--json", "link", "3d", "PM-0003", "layer=2"]);
     assert_eq!(json_of(&out)["error"], "layer is an option of print views, not 3d");
     let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0003", "camra=front"]);

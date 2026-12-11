@@ -25,6 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let model else { return }
         // The agent connection the person left on comes back on without a window asking for it.
         _ = AgentsModel.shared(for: model.engine)
+        #if DEBUG
+        if let proof = UserDefaults.standard.string(forKey: "studioProof") {
+            Task { await StudioProof.render(model, proof: proof) }
+            return
+        }
+        #endif
         model.restoreWindows()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             if !model.hasProjectWindows, !model.isOpeningSomething { WelcomeWindowController.shared.showWindow(nil) }
@@ -89,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func showAgentsSettings(_ sender: Any?) { SettingsWindowController.shared.show(.agents) }
 
+    @objc func showPrintingSettings(_ sender: Any?) { SettingsWindowController.shared.show(.printing) }
+
     @objc func setPartsLayout(_ sender: NSMenuItem) {
         guard let layout = sender.representedObject as? String else { return }
         UserDefaults.standard.set(layout, forKey: Preferences.partsLayout)
@@ -102,7 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(setPartsLayout(_:)) {
-            let layout = UserDefaults.standard.string(forKey: Preferences.partsLayout) ?? "grid"
+            let layout = UserDefaults.standard.string(forKey: Preferences.partsLayout) ?? "list"
             menuItem.state = (menuItem.representedObject as? String) == layout ? .on : .off
         }
         if menuItem.action == #selector(clearRecentProjects(_:)) {

@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Settings › Printing: the app Print hands a sliced file to, the same choice as Print's menu.
+/// Settings › Printing: the app Print hands a sliced file to. Print's menu opens a file in the
+/// others once and leaves this choice as it is.
 public struct PrintSettingsView: View {
     @AppStorage(PrintTargets.choiceKey) private var chosen = ""
     @State private var installed: [PrintTarget] = []
@@ -15,7 +16,7 @@ public struct PrintSettingsView: View {
                         Text(target.name).tag(target.bundleID)
                     }
                 }
-                Text("Print opens a sliced file in this app. Its menu opens the file in the others.")
+                Text("Print opens a sliced file in this app. Print's menu opens a file in another app once, without changing this.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {

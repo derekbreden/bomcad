@@ -16,7 +16,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     let slot = TabSlot()
     private var pendingView: ViewSpec?
     private var pendingHistory: TabModel.History
-    private let split = NSSplitViewController()
+    private let split = ProjectSplitViewController()
     private var navigation: NSToolbarItemGroup?
     private var modeGroup: NSToolbarItemGroup?
     private var modes: [String] = []
@@ -39,7 +39,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
             backing: .buffered, defer: true)
         window.tabbingMode = .preferred
         window.tabbingIdentifier = "project:" + session.root.path(percentEncoded: false)
-        window.toolbarStyle = .unified
+        window.toolbarStyle = .unifiedCompact
         window.isRestorable = false
         window.minSize = NSSize(width: 760, height: 480)
         window.title = session.folderName
@@ -82,16 +82,16 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
             return controller
         }
         let sidebar = NSSplitViewItem(sidebarWithViewController: host(SidebarPane(slot: slot)))
-        sidebar.minimumThickness = 264
+        sidebar.minimumThickness = 238
         sidebar.maximumThickness = 420
-        sidebar.preferredThicknessFraction = 0.21
+        sidebar.preferredThicknessFraction = 0.215
 
         let content = NSSplitViewItem(viewController: host(ContentPane(slot: slot)))
         content.automaticallyAdjustsSafeAreaInsets = true
         content.minimumThickness = 360
 
         let inspector = NSSplitViewItem(inspectorWithViewController: host(InspectorPane(slot: slot)))
-        inspector.minimumThickness = 240
+        inspector.minimumThickness = 268
         inspector.maximumThickness = 420
 
         split.splitViewItems = [sidebar, content, inspector]
@@ -148,7 +148,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         slot.phase = .ready(tab)
         watching?.cancel()
         watching = Task { [weak self] in
-            for await _ in Observations({ (tab.current, tab.canGoBack, tab.canGoForward) }) {
+            for await _ in Observations({ (tab.current.view, tab.current.name, tab.canGoBack, tab.canGoForward) }) {
                 self?.tabDidChange()
             }
         }
@@ -210,8 +210,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         let view = tab.current
         let title = readableTitle ?? resolved?.title ?? ViewTitles.placeholder(for: view)
         setTitle(title)
-        window.subtitle = resolved?.subtitle
-            ?? [view.name == title ? nil : view.name, tab.project.name].compactMap(\.self).joined(separator: " · ")
+        window.subtitle = ""
 
         if let navigation, navigation.subitems.count == 2 {
             navigation.subitems[0].isEnabled = tab.canGoBack
@@ -447,7 +446,7 @@ extension ProjectWindowController: NSMenuItemValidation {
 extension ProjectWindowController: NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            .toggleSidebar, .sidebarTrackingSeparator, .navigation, .mode, .flexibleSpace, .share,
+            .flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator, .navigation, .mode, .flexibleSpace, .share,
             .inspectorTrackingSeparator, .flexibleSpace, .toggleInspector,
         ]
     }
@@ -545,13 +544,50 @@ enum Place {
 
     static func symbol(of place: String) -> String {
         switch place {
-        case "parts": "square.grid.2x2"
+        case "parts": "cube"
         case "checks": "checkmark.circle"
-        case "changes": "arrow.left.arrow.right"
+        case "changes": "clock.arrow.circlepath"
         case "guides": "book"
         case "cost": "dollarsign.circle"
         case "build": "hammer"
         default: "circle"
         }
+    }
+}
+
+/// The window's columns: sidebar, content and Details. Opening Details makes room for it, so
+/// the button always shows something: the window widens when the screen has room, else the
+/// sidebar steps aside, and comes back when Details closes.
+final class ProjectSplitViewController: NSSplitViewController {
+    /// The sidebar was hidden to make room for Details.
+    private var hidSidebar = false
+
+    override func toggleInspector(_ sender: Any?) {
+        guard splitViewItems.count == 3, let window = view.window else { return super.toggleInspector(sender) }
+        let (sidebar, content, inspector) = (splitViewItems[0], splitViewItems[1], splitViewItems[2])
+        guard inspector.isCollapsed else {
+            super.toggleInspector(sender)
+            if hidSidebar {
+                hidSidebar = false
+                sidebar.animator().isCollapsed = false
+            }
+            return
+        }
+        let dividers = splitView.dividerThickness * 2
+        let sidebarWidth = sidebar.isCollapsed ? 0 : sidebar.viewController.view.frame.width
+        let missing = sidebarWidth + content.minimumThickness + inspector.minimumThickness + dividers - view.bounds.width
+        if missing > 0 {
+            let screen = window.screen?.visibleFrame ?? .zero
+            var frame = window.frame
+            frame.size.width += missing
+            if frame.maxX > screen.maxX { frame.origin.x = max(screen.minX, screen.maxX - frame.width) }
+            if frame.width <= screen.width {
+                window.setFrame(frame, display: true, animate: true)
+            } else if !sidebar.isCollapsed {
+                hidSidebar = true
+                sidebar.animator().isCollapsed = true
+            }
+        }
+        super.toggleInspector(sender)
     }
 }

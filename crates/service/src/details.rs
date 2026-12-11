@@ -2,7 +2,7 @@
 //! fit's are its two sides, kind, range meant, what was measured, pull and travel; a check's are
 //! its statement, what was measured against what was meant, and when; a print's are the slice's
 //! summary, then its part's.
-use crate::parts::{links, row, sections, sections_json};
+use crate::parts::{links, row, sections, sections_json, timed};
 use crate::{Failure, Reply, Request, Service, bad, checks, measures, views};
 use bomcad_project::{Found, Project};
 use serde_json::{Map, Value, json};
@@ -22,6 +22,25 @@ pub(crate) fn duration(seconds: f64) -> String {
         (0, m, s) => format!("{m} min {s:02} s"),
         (h, m, _) => format!("{h} h {m:02} min"),
     }
+}
+
+/// `text` with a capital first letter, as a value a person reads starts.
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+/// A direction as a person reads it: `+X` along an axis, else its components.
+fn direction(p: [f64; 3]) -> String {
+    let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+    if length > 0.0 {
+        for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            if (p[k].abs() / length - 1.0).abs() < 1e-6 {
+                return format!("{}{axis}", if p[k] > 0.0 { "+" } else { "−" });
+            }
+        }
+    }
+    p.iter().map(|v| bomcad_link::fixed(*v, 4)).collect::<Vec<_>>().join(", ")
 }
 
 /// Seconds since 1970 as a date and time in UTC: `2026-12-11 14:03 UTC`.
@@ -64,12 +83,13 @@ fn state_words(state: &str) -> &'static str {
 
 /// A fit side as a row: links to the parts it names, else its solid globs.
 fn side_row(project: &Project, label: &str, side: &[String]) -> Value {
-    match side {
-        [one] if project.part(one).is_some() => {
-            let part = project.part(one).expect("checked");
-            links(label, vec![(part.name.clone(), json!({ "view": "3d", "name": part.id }))])
-        }
-        _ => row(label, side.join(", ")),
+    let part = match side {
+        [one] => views::side_id(project, one).and_then(|id| project.part(&id)),
+        _ => None,
+    };
+    match part {
+        Some(part) => links(label, vec![(part.name.clone(), json!({ "view": "3d", "name": part.id }))]),
+        None => row(label, side.join(", ")),
     }
 }
 
@@ -82,7 +102,7 @@ fn check_rows(check: &Value) -> Vec<Value> {
     }
     rows.push(row("Meant", text("meant").unwrap_or_default()));
     if let Some(at) = check["at"].as_f64() {
-        rows.push(row("Measured at", when(at)));
+        rows.push(timed("Measured at", when(at), iso(at), None));
     }
     if let Some(reason) = text("reason") {
         rows.push(row("Why not", reason));
@@ -111,14 +131,14 @@ fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, 
     };
     let mut fit = Vec::new();
     if let Some(kind) = &sides.kind {
-        fit.push(row("Kind", kind.clone()));
+        fit.push(row("Kind", capital(kind)));
     }
     if let Some([lo, hi]) = sides.meant {
         fit.push(row("Meant", if hi.is_finite() { format!("{} to {}", mm(lo), mm(hi)) } else { format!("{} or more", mm(lo)) }));
     } else {
         fit.push(row("Meant", format!("{} or more (clear)", mm(0.5))));
     }
-    fit.push(row("Pull", sides.pull.map_or("found from the geometry".to_owned(), |p| p.iter().map(|v| bomcad_link::fixed(*v, 4)).collect::<Vec<_>>().join(", "))));
+    fit.push(row("Pull", sides.pull.map_or("found from the geometry".to_owned(), direction)));
     if let Some(t) = sides.travel {
         fit.push(row("Travel meant", mm(t)));
     }
@@ -150,14 +170,11 @@ fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, 
                     if let Some(free) = e["travel_free_mm"].as_f64() {
                         measured.push(row("Travel free", mm(free)));
                     }
-                    if let Some(summary) = check["measured"].as_str() {
-                        measured.push(row("Summary", summary));
-                    }
                     if let Some(reason) = check["reason"].as_str() {
                         measured.push(row("Why not", reason));
                     }
                     if let Some(at) = check["at"].as_f64() {
-                        measured.push(row("Measured at", when(at)));
+                        measured.push(timed("Measured at", when(at), iso(at), None));
                     }
                 }
                 None => measured.push(row("State", if state == Some(json!("measuring")) { "Being measured" } else { "Not measured yet" })),
@@ -193,16 +210,19 @@ fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     if let Some(nozzle) = summary["nozzle"].as_f64() {
         rows.push(row("Nozzle", mm(nozzle)));
     }
-    for (label, key) in [("Printer", "printer"), ("Slicer", "slicer"), ("Sliced", "sliced_at")] {
+    for (label, key) in [("Printer", "printer"), ("Slicer", "slicer")] {
         if let Some(text) = summary[key].as_str() {
             rows.push(row(label, text));
         }
     }
+    if let Some(at) = summary["sliced_at"].as_str() {
+        rows.push(timed("Sliced", at, at, None));
+    }
     if let Some(said) = summary["slice"]["said"].as_str() {
-        rows.push(row("Slice", said));
+        rows.push(row("Slice", capital(said)));
     }
     if let Some(next) = summary["slice"]["next"].as_str() {
-        rows.push(row("Next", next));
+        rows.push(row("Next", capital(next)));
     }
     rows
 }
@@ -218,6 +238,9 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
     let mut item = Value::Null;
     let mut found: Sections = Vec::new();
     match (kind, name) {
+        ("parts", Some(name)) => {
+            (item, found) = sections(service, handle, &project, name)?;
+        }
         ("3d", Some(name)) => {
             found.extend(crate::versions::details(service, &project, view));
             let picks: Vec<&str> = view["pick"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -265,13 +288,14 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
             if let Some(change) = project.changes.iter().find(|c| c.id == id) {
                 let mut rows = vec![row("Title", change.title.clone())];
                 if let Some(date) = &change.date {
-                    rows.push(row("Date", date.clone()));
+                    rows.push(timed("Date", date.clone(), date.clone(), None));
                 }
                 if let Some(commit) = &change.commit {
                     rows.push(row("Commit", commit.clone()));
                 }
-                rows.push(row("Pictures", format!("{} pairs", change.pairs.len())));
-                let parts: Vec<(String, Value)> = change.parts.iter().map(|p| (project.part(p).map_or(p.clone(), |p| p.name.clone()), json!({ "view": "3d", "name": p }))).collect();
+                let pairs = change.pairs.len();
+                rows.push(row("Pictures", format!("{pairs} {}", if pairs == 1 { "pair" } else { "pairs" })));
+                let parts: Vec<(String, Value)> = change.parts.iter().map(|p| (project.part(p).map_or(p.clone(), |p| p.name.clone()), crate::parts::shown_as(&project, p))).collect();
                 if !parts.is_empty() {
                     rows.push(links("Parts", parts));
                 }
@@ -287,7 +311,7 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
                 if let Some(pages) = crate::projects::pages(&project.path(&guide.file)) {
                     rows.push(row("Pages", pages.to_string()));
                 }
-                let parts: Vec<(String, Value)> = guide.parts.iter().map(|p| (project.part(p).map_or(p.clone(), |p| p.name.clone()), json!({ "view": "3d", "name": p }))).collect();
+                let parts: Vec<(String, Value)> = guide.parts.iter().map(|p| (project.part(p).map_or(p.clone(), |p| p.name.clone()), crate::parts::shown_as(&project, p))).collect();
                 if !parts.is_empty() {
                     rows.push(links("Parts", parts));
                 }
@@ -316,5 +340,12 @@ mod tests {
         assert_eq!(when(1_765_359_000.0), "2025-12-10 09:30 UTC");
         assert_eq!(when(951_782_400.0), "2000-02-29 00:00 UTC");
         assert_eq!(iso(1_765_359_005.0), "2025-12-10T09:30:05Z");
+        assert_eq!(direction([1.0, 0.0, 0.0]), "+X");
+        assert_eq!(direction([0.0, 0.0, -2.0]), "−Z");
+        assert_eq!(direction([1.0, 1.0, 0.0]), "1, 1, 0");
+        assert_eq!(crate::parts::file_size(1), "1 byte");
+        assert_eq!(crate::parts::file_size(950), "950 bytes");
+        assert_eq!(crate::parts::file_size(12_400), "12 KB");
+        assert_eq!(crate::parts::file_size(1_234_567), "1.2 MB");
     }
 }

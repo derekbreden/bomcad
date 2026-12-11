@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod changes;
 pub mod config;
 pub mod json;
+pub mod names;
 pub mod rules;
 mod toml_lines;
 pub mod walk;
@@ -22,6 +23,7 @@ use std::{
 };
 pub use changes::Change;
 pub use config::{Config, Fit, FitKind};
+pub use names::{Ambiguity, Names, Rule};
 pub use walk::{Index, Stamp};
 pub use watch::Watch;
 
@@ -233,6 +235,8 @@ pub struct Project {
     pub took: Duration,
     /// What this reading depended on, to tell whether the folder changed since.
     pub watch: Watch,
+    /// What [`Project::find`] reads, built from this reading.
+    pub names: Names,
 }
 
 /// What a name in a link finds.
@@ -241,8 +245,8 @@ pub enum Found<'a> {
     Part(&'a Part),
     /// A file of the project no part names, from the root.
     File(String),
-    /// An alias more than one part has.
-    Ambiguous(Vec<&'a Part>),
+    /// A name the first rule that matched it matched more than one thing by.
+    Ambiguous(Ambiguity),
     Nothing,
 }
 
@@ -350,6 +354,7 @@ impl Project {
             problems,
             took: Duration::ZERO,
             watch: Watch::default(),
+            names: Names::default(),
         };
         project.read_parts();
         project.read_prints();
@@ -363,6 +368,7 @@ impl Project {
         }
         project.read_guides();
         project.check_gltf_units();
+        project.names = Names::of(&project);
         project.watch = Watch::of(&project, &config_path, began);
         project.took = started.elapsed();
         Ok(project)
@@ -828,29 +834,20 @@ impl Project {
         self.parts.iter().find(|p| p.id == id)
     }
 
-    /// What a link's name finds: a part's id, then a file path, then an alias one part has.
+    /// What a name finds, by the rules of [`names`]: a part's id, a file path, a `[scenes]`
+    /// name, a part's name or alias, a model's path without its extension, a model's file name.
     pub fn find(&self, name: &str) -> Found<'_> {
-        if let Some(part) = self.part(name) {
-            return Found::Part(part);
-        }
-        if let Some(path) = join("", name) {
-            let owner = |f: &dyn Fn(&Part) -> bool| self.parts.iter().filter(|p| !p.other).find(|p| f(p)).or_else(|| self.parts.iter().find(|p| f(p)));
-            if let Some(part) = owner(&|p: &Part| p.models.first().is_some_and(|m| m.file == path || m.read == path)) {
-                return Found::Part(part);
-            }
-            if let Some(part) = owner(&|p: &Part| p.prints.iter().any(|r| r.file == path) || p.models.iter().any(|m| m.file == path || m.read == path)) {
-                return Found::Part(part);
-            }
-            if self.root.join(&path).is_file() {
-                return Found::File(path);
-            }
-        }
-        let aliased: Vec<&Part> = self.parts.iter().filter(|p| p.aliases.iter().any(|a| a == name)).collect();
-        match aliased.len() {
-            0 => Found::Nothing,
-            1 => Found::Part(aliased[0]),
-            _ => Found::Ambiguous(aliased),
-        }
+        self.names.find(self, name).0
+    }
+
+    /// What a name finds, and the rule that found it.
+    pub fn lookup(&self, name: &str) -> (Found<'_>, Option<Rule>) {
+        self.names.find(self, name)
+    }
+
+    /// Up to five names of the project near `name`, best first, for a refusal's hint.
+    pub fn nearest(&self, name: &str) -> Vec<String> {
+        self.names.nearest(self, name)
     }
 
     /// The parts whose bom names `id`.

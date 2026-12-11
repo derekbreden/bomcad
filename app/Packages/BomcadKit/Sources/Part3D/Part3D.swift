@@ -51,9 +51,12 @@ struct Part3DOverlay: View {
             }
             .padding(Spacing.l)
             .frame(maxWidth: .infinity)
-            UpdatedCapsule(tab: tab, model: model, options: options)
-                .padding(Spacing.l)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            // While comparing, the comparison says what changed, and its capsule holds the top.
+            if options.comparing == nil {
+                UpdatedCapsule(tab: tab, model: model, options: options)
+                    .padding(Spacing.l)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
             ViewCube(model: model)
                 .padding(Spacing.l)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)

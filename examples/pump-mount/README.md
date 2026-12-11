@@ -1,8 +1,9 @@
 # pump-mount: a sample project with a catalog
 
 A pump bolted to an L-bracket on a base plate, under a cover. It holds one of each thing a
-project folder can hold ([`PROJECT.md`](../../crates/project/PROJECT.md)), and it is the app's
-built-in sample (**Open the Sample**).
+project folder can hold ([`PROJECT.md`](https://github.com/derekbreden/bomcad/blob/main/crates/project/PROJECT.md)), and it is the app's
+built-in sample (**Open the Sample**). The formats it uses are also printed by `bomcad reference`,
+and by the app's `reference` tool for a connected agent.
 
 | File | What |
 | --- | --- |
@@ -12,7 +13,7 @@ built-in sample (**Open the Sample**).
 | [`cad/bracket.stl`](cad/bracket.stl) | The bracket alone. |
 | [`prints/bracket.gcode.3mf`](prints/bracket.gcode.3mf) | The bracket sliced by Bambu Studio standing on its foot: 0.28 mm layers, PETG, walls and 15% infill. |
 | [`bomcad.rules.toml`](bomcad.rules.toml) | Three rules: a clearance, no interference, and a trial move. |
-| [`changes/`](changes) | One recorded change with before and after pictures. |
+| [`changes/`](changes) | One recorded change with two pairs of before and after pictures. |
 | [`docs/assembly.pdf`](docs/assembly.pdf) | A one-page assembly guide, with its facts in `assembly.pdf.json`. |
 
 World frame: millimetres, +Z up; the base plate's lower corner is the origin.
@@ -45,7 +46,7 @@ says it was sliced from an older model and how to slice it again.
 The print is a real slice of `cad/bracket.stl` by Bambu Studio 02.08.02.61's command line, with
 its stock profiles `Bambu Lab A1 mini 0.4 nozzle`, `0.28mm Extra Draft @BBL A1M` and `Bambu PETG
 Basic @BBL A1M 0.4 nozzle` on the Textured PEI Plate, made as
-[`PRINT.md`](../../crates/print/PRINT.md#test-file) makes the print crate's test file: each
+[`PRINT.md`](https://github.com/derekbreden/bomcad/blob/main/crates/print/PRINT.md#test-file) makes the print crate's test file: each
 preset merged with its parents into one file, the plate set with `"curr_bed_type": "Textured PEI
 Plate"` in the process file, then, in a scratch folder with an empty data folder:
 
@@ -56,6 +57,8 @@ BambuStudio --datadir "$PWD/data" \
   --outputdir "$PWD/out" --export-3mf bracket.gcode.3mf bracket.stl
 ```
 
-The change's pictures are drawn from the assembly before and after it in the app's studio look,
-from the thumbnails' camera, with `bomcad-render SCENE OUT.png --stage --cam 1,-1.25,0.8 --size
-480x360`; `python3 pump_mount.py --before before.mesh` writes the assembly as it was before.
+The change's pictures are drawn from the assembly before and after it in the app's studio look:
+pair 1 from the thumbnails' camera, with `bomcad -s SCENE render OUT.png --stage --cam 1,-1.25,0.8
+--size 480x360`, and pair 2 close on the foot from the side, with `--cam 0,-1,0 --target 16,30,7.5
+--span 8 --hide pump,cover` in place of the camera; `python3 pump_mount.py --before before.mesh`
+writes the assembly as it was before.

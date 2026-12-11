@@ -57,6 +57,18 @@ final class Driver {
         self.out = out
     }
 
+    /// Mouse and key events withheld because another app held the front, for the step to say so.
+    var withheld = 0
+
+    /// Whether this app is in front, after asking it to come forward.
+    func ownsFront() -> Bool {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+        activate()
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+        withheld += 1
+        return false
+    }
+
     /// The number a mouse down and its mouse up share.
     nonisolated(unsafe) static var eventNumber = 1000
 
@@ -108,6 +120,9 @@ final class Driver {
     // MARK: Events posted to the app
 
     func post(_ type: CGEventType, at point: CGPoint, button: CGMouseButton = .left, clicks: Int = 1) {
+        // An event through the session goes to whatever is in front: only to this app, never to
+        // another the person (or anything else) has brought forward meanwhile.
+        guard ownsFront() else { return }
         let source = CGEventSource(stateID: .privateState)
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else { return }
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
@@ -150,6 +165,7 @@ final class Driver {
 
     /// Presses a key with modifiers, through the login session to the app in front.
     func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) {
+        guard ownsFront() else { return }
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .privateState), virtualKey: code, keyDown: down) else { continue }
             event.flags = flags
@@ -238,6 +254,27 @@ struct Pixels {
         let (r, g, b) = c
         let hi = max(r, g, b), lo = min(r, g, b)
         return hi >= 56 && hi < 140 && hi - lo < 40 && b >= r
+    }
+
+    /// The share of pixels in `rect` that differ from the rect's most common colour by more than
+    /// `step` in all three channels together: near 0 for a flat placeholder, more for a picture.
+    func varied(in rect: CGRect, step: Int = 60) -> Double {
+        let x0 = max(0, Int(rect.minX)), x1 = min(width, Int(rect.maxX))
+        let y0 = max(0, Int(rect.minY)), y1 = min(height, Int(rect.maxY))
+        guard x0 < x1, y0 < y1 else { return 0 }
+        var counts: [Int: Int] = [:]
+        var samples: [(Int, Int, Int)] = []
+        for y in stride(from: y0, to: y1, by: 2) {
+            for x in stride(from: x0, to: x1, by: 2) {
+                let c = rgb(x, y)
+                samples.append(c)
+                counts[(c.0 / 16) << 8 | (c.1 / 16) << 4 | (c.2 / 16), default: 0] += 1
+            }
+        }
+        guard let common = counts.max(by: { $0.value < $1.value })?.key else { return 0 }
+        let base = ((common >> 8 & 15) * 16 + 8, (common >> 4 & 15) * 16 + 8, (common & 15) * 16 + 8)
+        let off = samples.filter { abs($0.0 - base.0) + abs($0.1 - base.1) + abs($0.2 - base.2) > step }.count
+        return Double(off) / Double(max(samples.count, 1))
     }
 
     /// The box of pixels in `rect` (capture pixels) that are not the studio, and how many there are.

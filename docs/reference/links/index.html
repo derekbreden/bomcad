@@ -75,12 +75,28 @@ second <code>#</code>.</p>
 <p><code>3d</code>, <code>print</code> and <code>fit</code> need a <code>NAME</code>; <code>cost</code> and <code>parts</code> take none. A fit between two solids
 is <code>A+B</code>, each side non-empty.</p>
 <h3 id="how-a-name-is-found"><a class="anchor" href="#how-a-name-is-found">How a <code>NAME</code> is found</a></h3>
-<p>In this order, and the first that exists wins:</p>
-<ol><li>A part's <code>id</code> in the catalog, exactly.</li>
-<li>A file path from the project root (<code>cad/bracket.step</code>).</li>
-<li>A part's alias, when exactly one part has it.</li></ol>
-<p>A name that finds nothing opens a tab that says so and shows the name; a reader never
-substitutes a near match.</p>
+<p>One lookup finds every name bomcad takes: a link's <code>NAME</code>, a request's or a tool's <code>name</code>, a
+fit's sides, a command's <code>--scene</code>. The rules are tried in this order, and the first that
+finds exactly one thing wins:</p>
+<ol><li>A part's <code>id</code>, exactly; else ignoring ASCII case, when exactly one id matches.</li>
+<li>A file path from the project root, exactly (<code>cad/bracket.stl</code>).</li>
+<li>A scene's name in <code>bomcad.toml</code>'s <code>[scenes]</code>.</li>
+<li>A part's name or alias, ignoring case and runs of spaces (<code>soda machine</code> finds a part named
+<code>Soda Machine</code>), when exactly one part has it. A file no catalog part names has no name here.</li>
+<li>A file path from the root without its model extension (<code>cad/bracket</code> for
+<code>cad/bracket.stl</code>), when exactly one model has it.</li>
+<li>A file's bare name, with or without its extension (<code>bracket.stl</code>, <code>bracket</code>), when exactly
+one model file in the project has it.</li></ol>
+<p>A model and the <code>.mesh</code> converted from it (<code>x.step</code> and <code>x.step.mesh</code>) are one model, the
+source file, in rules 5 and 6; so are two files of one part. A file a part names finds that
+part. A rule that matches more than one thing stops the lookup there: the name is ambiguous,
+and the refusal lists what it matched (ids for parts, paths for files). A name that finds
+nothing is refused with up to five of the nearest names, best first: the same text ignoring
+case or the same path without its extension, then names that hold it, then the nearest by
+spelling. A reader never substitutes a near match, and a writer keeps the name as it was given.</p>
+<p>The lookup reads indexes built when the project is read, so it reads no folder; only a path
+none of them holds is looked for on the disk.</p>
+<p>A name that finds nothing opens a tab that says so and shows the name.</p>
 <h2 id="options"><a class="anchor" href="#options">Options</a></h2>
 <p>Every option is optional and each key appears at most once, except <code>pick</code>; an empty value is
 refused. An option of one view on another (<code>layer</code> on a <code>3d</code> link) is refused. Unknown keys are

@@ -446,12 +446,14 @@ public struct StageView: NSViewRepresentable {
     public func makeNSView(context: Context) -> StageLayerView {
         let view = StageLayerView(model: model)
         view.scrollPans = scrollPans
+        view.dark = context.environment.colorScheme == .dark
         view.backdrop = backdrop
         return view
     }
 
     public func updateNSView(_ view: StageLayerView, context: Context) {
         view.scrollPans = scrollPans
+        view.dark = context.environment.colorScheme == .dark
         view.backdrop = backdrop
     }
 
@@ -564,6 +566,9 @@ public final class StageLayerView: NSView {
     /// selects nothing.
     private var activating = false
     private var occlusion: NSObjectProtocol?
+    /// What clears the hover outline and label when the pointer can no longer be over the
+    /// stage for the person: the window stops being key, or the app stops being active.
+    private var leaving: [NSObjectProtocol] = []
     /// Where and when the last click that was not a drag ended, in the view's points: a second
     /// click is a double-click only close to it.
     private var lastClick: (at: NSPoint, time: TimeInterval)?
@@ -573,6 +578,9 @@ public final class StageLayerView: NSView {
     /// stage is the whole studio.
     public var backdrop: CGRect? {
         didSet { if backdrop != oldValue { placeBackdrop() } }
+    }
+    fileprivate var dark = false {
+        didSet { if dark != oldValue { placeBackdrop() } }
     }
 
     /// A drag shorter than this, in points, is a click.
@@ -617,6 +625,7 @@ public final class StageLayerView: NSView {
         super.viewDidMoveToWindow()
         if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
         occlusion = nil
+        forgetLeaving()
         guard let window else {
             driver.setHidden(true)
             return
@@ -638,8 +647,21 @@ public final class StageLayerView: NSView {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateVisibility() }
         }
+        let center = NotificationCenter.default
+        let clear: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.model.hover(at: nil) }
+        }
+        leaving = [
+            center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main, using: clear),
+            center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main, using: clear),
+        ]
         updateVisibility()
         resized()
+    }
+
+    private func forgetLeaving() {
+        for observer in leaving { NotificationCenter.default.removeObserver(observer) }
+        leaving = []
     }
 
     private func updateVisibility() {
@@ -651,6 +673,7 @@ public final class StageLayerView: NSView {
         driver.stop()
         if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
         occlusion = nil
+        forgetLeaving()
         model.onChange = nil
     }
 
@@ -683,7 +706,7 @@ public final class StageLayerView: NSView {
         guard let handle else { return }
         let scale = Double(self.scale)
         let frame: [Double] = backdrop.map { [$0.minX * scale, $0.minY * scale, $0.width * scale, $0.height * scale] } ?? [0, 0, 0, 0]
-        let command: [String: Any] = ["do": "backdrop", "frame": frame]
+        let command: [String: Any] = ["do": "backdrop", "frame": frame, "dark": dark]
         guard let data = try? JSONSerialization.data(withJSONObject: command) else { return }
         _ = handle.command(String(decoding: data, as: UTF8.self))
         driver.wake()

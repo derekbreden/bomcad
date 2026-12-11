@@ -5,11 +5,16 @@
 // to that process.
 //
 //   swift run -c release AppPass --app <Bomcad.app> --out <folder> [--bomcad <bomcad command>]
-//       [--large <project folder>] [--print-press] [--only "step name,step name"]
+//       [--large <project folder>] [--print-press | --print-press-in "<app name>"]
+//       [--agent-check "<command>"] [--only "step name,step name"]
 //
 // It launches its own instance of the app with `-ephemeralWindows YES` (no tabs restored, none
-// saved), puts the person's clipboard and the agent switch back as they were, never presses
-// Print unless `--print-press` is given, and quits the instance by its pid. Each step prints one
+// saved), puts the person's clipboard and the agent switch back as they were, and quits the
+// instance by its pid. Print is pressed only when asked: `--print-press` presses the button
+// itself, `--print-press-in` chooses "Open in <app name>" from its menu; neither presses while
+// the app it would hand the file to is already running, and the app a press starts is quit by
+// its pid. `--agent-check` runs a command while the agent connection is on, with the
+// connection's address, token and the sample's folder in its environment alone. Each step prints one
 // line, `PASS|FAIL|SKIP NN step: why`, and leaves its window captures in the folder. The caller
 // must be trusted for accessibility; if it is not, the pass says so and stops.
 
@@ -25,6 +30,8 @@ struct Options {
     var bomcad = "target/release/bomcad"
     var large: String?
     var printPress = false
+    var printPressIn: String?
+    var agentCheck: String?
     /// `--only "name,name"`: run only the steps of these names (their numbers stay as in a whole pass).
     var only: Set<String>?
 
@@ -37,6 +44,8 @@ struct Options {
             case "--bomcad": bomcad = rest.next() ?? bomcad
             case "--large": large = rest.next()
             case "--print-press": printPress = true
+            case "--print-press-in": printPressIn = rest.next()
+            case "--agent-check": agentCheck = rest.next()
             case "--only": only = Set((rest.next() ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
             case "--dump": _ = rest.next()
             default: FileHandle.standardError.write(Data("ignoring \(key)\n".utf8))
@@ -93,8 +102,10 @@ final class Pass {
         step += 1
         if let only = options.only, !only.contains(name) { return }
         guard driver.running else { return report("FAIL", name, "the app is no longer running") }
+        let withheld = driver.withheld
         let (outcome, why) = body()
-        report(outcome, name, why)
+        let lost = driver.withheld - withheld
+        report(outcome, name, why + (lost > 0 ? " [\(lost) mouse or key events withheld: another app held the front]" : ""))
     }
 
     func capture(_ name: String, _ window: AX? = nil) -> CGImage? {
@@ -196,15 +207,31 @@ final class Pass {
 
     /// The items of a place's own list: wide rows and buttons in the content column, right of the
     /// sidebar and below the toolbar.
-    func contentItems(_ window: AX) -> [(element: AX, name: String)] {
+    /// `within`, when given, is the list to read (cheaper than the whole window); `edges`, the
+    /// content column's, so a long list's pages are read without measuring the window again.
+    func contentItems(_ window: AX, within list: AX? = nil, edges: (left: CGFloat, right: CGFloat, top: CGFloat)? = nil) -> [(element: AX, name: String)] {
         guard let frame = window.frame else { return [] }
-        let all = window.all()
-        let left = all.first { $0.role == kAXSplitterRole }?.frame?.minX ?? frame.minX + 280
-        return all.compactMap { e in
-            guard [kAXRowRole, kAXButtonRole].contains(e.role), let f = e.frame, f.minX >= left - 1, f.minY > frame.minY + 80, f.width > 120, f.height > 20, f.height < 400 else { return nil }
-            let words = e.name.isEmpty ? (e.all(depth: 4).dropFirst().lazy.map { $0.text.isEmpty ? $0.name : $0.text }.first { !$0.isEmpty } ?? "") : e.name
+        let all = (list ?? window).all()
+        let (left, right, top) = edges ?? { let (l, r) = columnEdges(window); return (l, r, clearArea(window)?.minY ?? frame.minY + 80) }()
+
+        // Rows and tiles of the content column (not the sidebar's, not Details'), each once: an
+        // element inside one already taken (a row's own button) is that item again.
+        let found: [(element: AX, name: String)] = all.compactMap { e in
+            guard [kAXRowRole, kAXButtonRole].contains(e.role), let f = e.frame, f.minX >= left - 1, f.maxX <= right + 1, f.minY >= top - 1,
+                f.width > 120, f.height >= 36, f.height < 400
+            else { return nil }
+            // Its name and value together tell two items with one title apart.
+            let said = { (x: AX) in [x.name, x.text].filter { !$0.isEmpty }.joined(separator: ", ") }
+            let words = e.name.isEmpty ? (e.all(depth: 4).dropFirst().lazy.map(said).first { !$0.isEmpty } ?? "") : said(e)
             return words.isEmpty ? nil : (e, words)
         }.sorted { ($0.element.role == kAXRowRole ? 0 : 1) < ($1.element.role == kAXRowRole ? 0 : 1) }
+        var kept: [(element: AX, name: String)] = []
+        for item in found {
+            guard let f = item.element.frame else { continue }
+            if kept.contains(where: { $0.element.frame.map { $0.insetBy(dx: -1, dy: -1).contains(f) } == true }) { continue }
+            kept.append(item)
+        }
+        return kept.sorted { ($0.element.frame?.minY ?? 0, $0.element.frame?.minX ?? 0) < ($1.element.frame?.minY ?? 0, $1.element.frame?.minX ?? 0) }
     }
 
     /// Details' column: the inspector's text, as the accessibility API gives it.
@@ -263,7 +290,10 @@ if let index = CommandLine.arguments.firstIndex(of: "--dump"), index + 1 < Comma
         print(String(repeating: " ", count: depth) + "\(e.role) “\(e.name)” \(e.text.prefix(50)) [\(f)]")
         for c in e.children { dump(c, depth + 1) }
     }
-    if let w = driver.frontWindow { dump(w, 0) }
+    if let w = driver.frontWindow {
+        dump(w, 0)
+        print("content items:", pass.contentItems(w).map(\.name), "columns:", pass.columnEdges(w))
+    }
     driver.quit()
     if let savedWindowsBytes { try? savedWindowsBytes.write(to: savedWindows) }
     exit(0)
@@ -283,6 +313,194 @@ appUnderTest = driver.pid
 signal(SIGINT) { _ in
     kill(appUnderTest, SIGTERM)
     exit(130)
+}
+
+/// One MCP tool call over the app's loopback connection, as an agent app makes it after the
+/// handshake: the answer's text, or what went wrong.
+func mcpCall(port: String, token: String, tool: String, arguments: [String: Any]) -> String {
+    func post(_ body: [String: Any], session: String?) -> (Int, [String: Any], String?) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mcp")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let session {
+            request.setValue(session, forHTTPHeaderField: "Mcp-Session-Id")
+            request.setValue("2025-06-18", forHTTPHeaderField: "MCP-Protocol-Version")
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        var result: (Int, [String: Any], String?) = (-1, [:], nil)
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            let http = response as? HTTPURLResponse
+            result = (http?.statusCode ?? -1, (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:], http?.value(forHTTPHeaderField: "Mcp-Session-Id"))
+            done.signal()
+        }.resume()
+        _ = done.wait(timeout: .now() + 30)
+        return result
+    }
+    let (status, _, session) = post(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-06-18", "capabilities": [:], "clientInfo": ["name": "app-pass", "version": "1"]]], session: nil)
+    guard status == 200, let session else { return "the handshake answered \(status)" }
+    _ = post(["jsonrpc": "2.0", "method": "notifications/initialized"], session: session)
+    let (called, reply, _) = post(["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": tool, "arguments": arguments]], session: session)
+    let result = reply["result"] as? [String: Any]
+    let text = (result?["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: " ")
+    if !text.isEmpty { return (result?["isError"] as? Bool == true ? "an error: " : "") + text }
+    return "status \(called): \((reply["error"] as? [String: Any])?["message"] as? String ?? "no text")"
+}
+
+/// The engine's answer to a `bomcad` command with `--json`: its result.
+func engine(_ arguments: [String]) -> [String: Any] {
+    let (text, _) = run(options.bomcad, ["--no-daemon"] + arguments)
+    let reply = ((try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]) ?? [:]
+    return reply["result"] as? [String: Any] ?? reply
+}
+
+/// The parts of a project, as the sidebar lists them: name, title, views and marks.
+func parts(of root: String) -> [[String: Any]] {
+    (engine(["--root", root, "parts", "--json"])["sections"] as? [[String: Any]] ?? []).flatMap { $0["items"] as? [[String: Any]] ?? [] }
+}
+
+/// Whether every sidebar tile of a part with a model that is on screen shows its picture rather
+/// than the placeholder, within `seconds`.
+func sidebarPictures(_ window: AX, root: String, within seconds: Double = 3) -> (ok: Bool, said: String) {
+    let modelled = Set(parts(of: root).filter { ($0["views"] as? [String] ?? []).contains("3d") }.compactMap { $0["title"] as? String })
+    var placeholders: [String] = []
+    var pictures = 0
+    let deadline = Date().addingTimeInterval(seconds)
+    repeat {
+        placeholders = []
+        pictures = 0
+        guard let frame = window.frame, let image = driver.capture(window, String(format: "%02d-pictures", pass.step)), let pixels = Pixels(image),
+            let list = window.all(depth: 6).first(where: { $0.role == kAXScrollAreaRole && ($0.frame?.minX ?? 0) <= frame.minX + 1 })?.frame
+        else { return (false, "no sidebar list") }
+        let scale = CGFloat(image.width) / frame.width
+        let tiles = list.isEmpty ? [] : window.all(depth: 8).filter { $0.role == kAXButtonRole && modelled.contains($0.name) && $0.frame.map { list.contains($0) } == true }
+        for tile in tiles {
+            guard let f = tile.frame else { continue }
+            // The picture is the tile's top: as wide as the tile, three quarters as tall.
+            let picture = CGRect(x: (f.minX - frame.minX + 4) * scale, y: (f.minY - frame.minY + 4) * scale, width: (f.width - 8) * scale, height: (f.width * 0.75 - 8) * scale)
+            if pixels.varied(in: picture) > 0.06 { pictures += 1 } else { placeholders.append(tile.name) }
+        }
+        if placeholders.isEmpty && pictures > 0 { break }
+        pause(0.5)
+    } while Date() < deadline
+    let said = "\(pictures) tiles on screen show their picture" + (placeholders.isEmpty ? "" : "; still a placeholder after \(Int(seconds)) s: \(placeholders.joined(separator: ", "))")
+    return (placeholders.isEmpty && pictures > 0, said)
+}
+
+/// A place's page against the engine's count of it, and one of its items opened.
+func placeStep(_ place: String, counted expected: Int, onDisk: Int? = nil) -> (String, String) {
+    guard pressMenu(pass.pid, ["Go", place]) else { return ("FAIL", "Go › \(place) is not enabled") }
+    pause(2.5)
+    guard let window = driver.frontWindow else { return ("FAIL", "no window") }
+    // Long lists show only the rows on screen: scroll the content through and gather them all.
+    var rows = pass.contentItems(window)
+    wait(8) {
+        rows = pass.contentItems(window)
+        return place == "Checks" || !rows.isEmpty
+    }
+    _ = pass.capture(place.lowercased(), window)
+    var names = rows.map(\.name)
+    let (left, right) = pass.columnEdges(window)
+    let list = window.all(depth: 8).filter { $0.role == kAXScrollAreaRole && ($0.frame.map { $0.minX >= left - 1 && $0.maxX <= right + 1 } ?? false) }
+        .max { ($0.frame?.height ?? 0) < ($1.frame?.height ?? 0) }
+    if let list, let bar = list.value(kAXVerticalScrollBarAttribute).map({ AX(element: $0 as! AXUIElement) }), (bar.frame?.height ?? 0) > 0 {
+        // Each item once, by its words under the shelf heading above it (a heading scrolled
+        // away carries over from the page before), so equal titles on two shelves count twice.
+        let edges = (left, right, pass.clearArea(window)?.minY ?? 0)
+        bar.set(kAXValueAttribute, NSNumber(value: 0))
+        pause(0.3)
+        names = []
+        // Covers with one title on one shelf are told apart only by how many show at once.
+        var most: [String: Int] = [:]
+        var shelf = ""
+        for step in 0...250 {
+            if step > 0 {
+                bar.set(kAXValueAttribute, NSNumber(value: Double(step) / 250))
+                pause(0.25)
+            }
+            let headings = list.all().filter { $0.role == "AXHeading" }.compactMap { h in h.frame.map { (h.name.isEmpty ? h.text : h.name, $0.minY) } }.sorted { $0.1 < $1.1 }
+            let items = pass.contentItems(window, within: list, edges: edges)
+            var current = shelf
+            var here: [String: Int] = [:]
+            for item in items {
+                let y = item.element.frame?.minY ?? 0
+                current = headings.last { $0.1 <= y }?.0 ?? shelf
+                let key = current + " › " + item.name
+                here[key, default: 0] += 1
+                if here[key]! > most[key, default: 0] {
+                    most[key] = here[key]!
+                    names.append(item.name)
+                }
+            }
+            if let last = headings.last?.0 { shelf = last } else { shelf = current }
+        }
+        bar.set(kAXValueAttribute, NSNumber(value: 0))
+        pause(0.5)
+        rows = pass.contentItems(window)
+    }
+    let shown: Int
+    switch place {
+    case "Checks":
+        // “All 8 checks pass.” or “24 checks fail; the other 94 pass.”: every count it names.
+        let summary = window.all().map { $0.text.isEmpty ? $0.name : $0.text }.first { $0.contains("check") && $0.rangeOfCharacter(from: .decimalDigits) != nil } ?? ""
+        let numbers = summary.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+        shown = numbers.isEmpty ? -1 : numbers.reduce(0, +)
+    case "Changes":
+        shown = names.filter { !$0.contains("Just now") }.count
+    default:
+        shown = names.count
+    }
+    var said = "the engine counts \(expected), the page shows \(shown)"
+    // Items with the same words (covers of one title on one shelf) read alike to accessibility,
+    // so a list that holds some can be counted only up to them.
+    let alike = names.count - Set(names).count
+    if shown != expected && !(alike > 0 && shown < expected) {
+        return ("FAIL", said + "; items: \(names.prefix(6))")
+    }
+    if shown != expected {
+        said += " (\(alike) items read the same as another, so \(expected - shown) more may be among them: an accessibility client cannot tell equal covers apart)"
+    }
+    if let onDisk {
+        // Model files changed on disk come first, as "Just now", each with its two pictures.
+        let fresh = rows.filter { $0.name.contains("Just now") }
+        said += "; \(fresh.count) changed on disk (\(onDisk) model files changed)"
+        if fresh.count != onDisk { return ("FAIL", said) }
+        if let image = pass.capture(place.lowercased() + "-on-disk", window), let pixels = Pixels(image), let frame = window.frame {
+            let scale = CGFloat(image.width) / frame.width
+            let flat = fresh.filter { row in
+                guard let f = row.element.frame else { return true }
+                let thumbs = CGRect(x: (f.minX - frame.minX + 8) * scale, y: (f.minY - frame.minY + 8) * scale, width: (f.height - 16) * 1.33 * 2 * scale, height: (f.height - 16) * scale)
+                return pixels.varied(in: thumbs) < 0.04
+            }
+            if !flat.isEmpty { return ("FAIL", said + "; shown with a placeholder: \(flat.map { $0.name.prefix(40) })") }
+        }
+    }
+    // An item, not the list's summary or a section's heading.
+    let items = rows.filter { item in
+        !item.name.contains("Just now") && (item.element.frame?.height ?? 0) >= 40
+            && !item.element.all(depth: 4).contains { $0.name == "Run Again" }
+    }
+    guard let (row, rowName) = items.first ?? rows.first else { return ("FAIL", said + "; no item to open") }
+    let titleBefore = driver.frontWindow?.title
+    if !row.press(), let f = row.frame {
+        driver.click(CGPoint(x: f.midX, y: f.midY))
+        if driver.frontWindow?.title == titleBefore { pause(0.3); driver.click(CGPoint(x: f.midX, y: f.midY), clicks: 2) }
+    }
+    pause(2)
+    said += "; opening “\(rowName.prefix(40))” shows “\(driver.frontWindow?.title ?? "?")”"
+    if driver.frontWindow?.title == titleBefore { return ("FAIL", said + " (nothing opened)") }
+    _ = pass.capture(place.lowercased() + "-item", driver.frontWindow)
+    return ("PASS", said)
+}
+
+/// The engine's counts of a project's checks, changes and guides.
+func placeCounts(_ root: String) -> [(String, Int)] {
+    let project = engine(["project", "--json", root])
+    let counts = project["counts"] as? [String: Any] ?? [:]
+    let standing = project["standing"] as? [String: Any] ?? [:]
+    return [("Checks", standing["checks"] as? Int ?? -1), ("Changes", counts["changes"] as? Int ?? -1), ("Guides", counts["guides"] as? Int ?? -1)]
 }
 
 // MARK: 1. Welcome
@@ -330,7 +548,9 @@ pass.run("assembly in 3D") {
         return seen.drawn
     }
     guard seen.drawn else { return ("FAIL", "the stage is not drawn: \(seen.why)") }
-    return (seen.inside ? "PASS" : "FAIL", seen.inside ? "drawn and framed whole: \(seen.why)" : "drawn but runs out of the clear area: \(seen.why)")
+    let pictures = sidebarPictures(window, root: sampleRoot)
+    let ok = seen.inside && pictures.ok
+    return (ok ? "PASS" : "FAIL", (seen.inside ? "drawn and framed whole: \(seen.why)" : "drawn but runs out of the clear area: \(seen.why)") + "; sidebar: \(pictures.said)")
 }
 
 // MARK: 3. Select on the stage, Details, and an outside read
@@ -484,55 +704,8 @@ pass.run("Fit mode") {
 
 // MARK: 8. Checks, Changes and Guides
 
-let project = (try? JSONSerialization.jsonObject(with: Data(run(options.bomcad, ["--no-daemon", "project", "--json", sampleRoot]).0.utf8)) as? [String: Any]) ?? [:]
-let counts = ((project["result"] as? [String: Any])?["counts"] as? [String: Any]) ?? [:]
-let standing = ((project["result"] as? [String: Any])?["standing"] as? [String: Any]) ?? [:]
-for (place, key, opens) in [("Checks", "rules", "check/"), ("Changes", "changes", "change/"), ("Guides", "guides", "guide/")] {
-    pass.run(place) {
-        guard pressMenu(pass.pid, ["Go", place]) else { return ("FAIL", "Go › \(place) is not enabled") }
-        pause(2.5)
-        guard let window = driver.frontWindow else { return ("FAIL", "no window") }
-        _ = pass.capture(place.lowercased(), window)
-        let rows = pass.contentItems(window)
-        let names = rows.map(\.name)
-        let expected: Int
-        let shown: Int
-        switch key {
-        case "rules":
-            expected = (standing["checks"] as? Int) ?? -1
-            let summary = window.all().map { $0.text.isEmpty ? $0.name : $0.text }.first { $0.contains("check") && $0.rangeOfCharacter(from: .decimalDigits) != nil } ?? ""
-            shown = Int(summary.components(separatedBy: CharacterSet.decimalDigits.inverted).first { !$0.isEmpty } ?? "") ?? -1
-        case "changes":
-            expected = (counts[key] as? Int) ?? -1
-            shown = names.filter { !$0.contains("Just now") }.count
-        default:
-            expected = (counts[key] as? Int) ?? -1
-            shown = rows.count
-        }
-        var said = "the engine counts \(expected), the page shows \(shown)"
-        if shown != expected { return ("FAIL", said + "; items: \(names.prefix(6))") }
-        // An item, not the list's summary or a section's heading.
-        let items = rows.filter { item in
-            !item.name.contains("Just now") && (item.element.frame?.height ?? 0) >= 40
-                && !item.element.all(depth: 4).contains { $0.name == "Run Again" }
-        }
-        if let (row, rowName) = items.first ?? rows.first {
-            let titleBefore = driver.frontWindow?.title
-            if !row.press(), let f = row.frame {
-                driver.activate()
-                driver.click(CGPoint(x: f.midX, y: f.midY))
-                if driver.frontWindow?.title == titleBefore { pause(0.3); driver.click(CGPoint(x: f.midX, y: f.midY), clicks: 2) }
-            }
-            pause(2)
-            said += "; opening “\(rowName.prefix(40))” shows “\(driver.frontWindow?.title ?? "?")”"
-            if driver.frontWindow?.title == titleBefore { return ("FAIL", said + " (nothing opened)") }
-            _ = pass.capture(place.lowercased() + "-item", driver.frontWindow)
-        } else {
-            return ("FAIL", said + "; no item to open")
-        }
-        _ = opens
-        return ("PASS", said)
-    }
+for (place, expected) in placeCounts(sampleRoot) {
+    pass.run(place) { placeStep(place, counted: expected) }
 }
 
 // MARK: 9. Window sizes
@@ -568,6 +741,28 @@ pass.run("window sizes") {
     pass.setSidebar(shown: true)
     pass.setDetails(shown: true)
     return (problems.isEmpty ? "PASS" : "FAIL", problems.isEmpty ? "drawn and inside at \(seen.count) sizes" : problems.joined(separator: "; "))
+}
+
+pass.run("Details at the smallest size") {
+    guard let window = show("3d/PM-0001", titled: "Pump mount") else { return ("FAIL", "the assembly's tab did not open") }
+    window.setPosition(CGPoint(x: 40, y: 60))
+    window.setSize(CGSize(width: 100, height: 100))
+    pass.setSidebar(shown: true)
+    if pass.columns().details { pressMenu(pass.pid, ["View", "Show Details"]); pause(1) }
+    guard let details = pass.button("Inspector") ?? pass.button("Details") else { return ("FAIL", "no Details button in the toolbar") }
+    details.press()
+    pause(1.5)
+    _ = pass.capture("smallest-details", window)
+    let size = window.frame.map { "\(Int($0.width))×\(Int($0.height))" } ?? "?"
+    let (sidebar, shown) = pass.columns()
+    let inside = window.frame.map { frame in
+        window.all(depth: 8).contains { $0.role == kAXScrollAreaRole && ($0.frame.map { $0.minX > frame.midX && frame.contains($0) && $0.width > 100 } ?? false) }
+    } ?? false
+    window.setSize(CGSize(width: 1280, height: 800))
+    pass.setSidebar(shown: true)
+    pass.setDetails(shown: true)
+    let ok = shown && inside && sidebar
+    return (ok ? "PASS" : "FAIL", "at \(size) with the sidebar \(sidebar ? "shown" : "hidden"), the Details button (named “\(details.name)”) \(shown && inside ? "shows Details inside the window" : "leaves Details off screen")")
 }
 
 // MARK: 10. Settings
@@ -621,8 +816,33 @@ pass.run("Settings and Agents") {
     }
     let with = post(token)
     let without = post(nil)
-    let ok = with == 200 && without == 401
-    return (ok ? "PASS" : "FAIL", "panes \(said.joined(separator: ", ")) shown; with the token the connection answered \(with), without it \(without); the switch goes back \(wasOn ? "on" : "off")")
+    var ok = with == 200 && without == 401
+    var lines = ["panes \(said.joined(separator: ", ")) shown; with the token the connection answered \(with), without it \(without)"]
+    // A folder the person has not opened in Bomcad: the agent is told what to do.
+    let stranger = options.out.appending(path: "not-opened")
+    try? FileManager.default.createDirectory(at: stranger, withIntermediateDirectories: true)
+    let answer = mcpCall(port: port, token: token, tool: "project", arguments: ["project": stranger.path])
+    lines.append("a project call on a folder not opened in Bomcad answered: “\(answer)”")
+    if let command = options.agentCheck {
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/bin/sh")
+        check.arguments = ["-c", command]
+        var environment = ProcessInfo.processInfo.environment
+        environment["BOMCAD_MCP_URL"] = "http://127.0.0.1:\(port)/mcp"
+        environment["BOMCAD_MCP_TOKEN"] = token
+        environment["BOMCAD_CHECK_PROJECT"] = sampleRoot
+        check.environment = environment
+        let out = Pipe()
+        check.standardOutput = out
+        check.standardError = out
+        try? check.run()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).replacingOccurrences(of: token, with: "<token>")
+        check.waitUntilExit()
+        lines.append("the agent check exited \(check.terminationStatus):\n    " + text.split(separator: "\n").joined(separator: "\n    "))
+        if check.terminationStatus != 0 { ok = false }
+    }
+    lines.append("the switch goes back \(wasOn ? "on" : "off")")
+    return (ok ? "PASS" : "FAIL", lines.joined(separator: "; "))
 }
 if let settings = driver.ax.windows.first(where: { ["General", "Printing", "Agents"].contains($0.title) }) {
     settings.first { $0.subrole == kAXCloseButtonSubrole }?.press()
@@ -659,45 +879,52 @@ pass.run("light and dark") {
 
 pass.run("large project") {
     guard let folder = options.large else { return ("SKIP", "no --large folder given") }
+    let project = engine(["project", "--json", folder])
+    let projectName = project["name"] as? String ?? URL(fileURLWithPath: folder).lastPathComponent
+    // The project's own main view: the scene its bomcad.toml names when that file is there, else
+    // its first product.
+    let toml = (try? String(contentsOfFile: folder + "/bomcad.toml", encoding: .utf8)) ?? ""
+    func value(_ key: String, in text: Substring) -> String? {
+        text.split(separator: "\n").first { $0.trimmingCharacters(in: .whitespaces).hasPrefix(key + " ") || $0.trimmingCharacters(in: .whitespaces).hasPrefix(key + "=") }
+            .flatMap { $0.split(separator: "=", maxSplits: 1).last }.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \"")) }
+    }
+    let sceneAlias = value("scene", in: toml[...])
+    let scenePath = sceneAlias.flatMap { alias in toml.range(of: "[scenes]").flatMap { value(alias, in: toml[$0.upperBound...]) } }
+    let all = parts(of: folder)
+    let name: String
+    var said: [String] = []
+    if let scenePath, FileManager.default.fileExists(atPath: folder + "/" + scenePath) {
+        name = scenePath
+        said.append("the scene bomcad.toml names, \(scenePath)")
+    } else if let first = all.first?["name"] as? String {
+        name = first
+        said.append("the first product, \(first)" + (scenePath.map { " (the scene bomcad.toml names, \($0), is not on disk)" } ?? ""))
+    } else {
+        return ("FAIL", "the engine lists no parts in \(folder)")
+    }
     wait(20) { !driver.ax.windows.isEmpty }
     pause(2)
-    var refused: [String] = []
-    var window: AX?
-    // The assembly by its name without an extension, as the lead's link names it, then by its file.
-    for name in ["hardware/manifold-layout/enclosure-assembly", "hardware/manifold-layout/enclosure-assembly.step.mesh"] {
-        driver.open(link: "bomcad:3d/\(name)?in=\(folder)")
+    let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+    func open(_ body: String) -> AX? {
+        driver.open(link: "bomcad:\(body)\(body.contains("?") ? "&" : "?")in=\(folder)")
+        var window: AX?
         var chooser: AX?
-        window = nil
-        wait(30) {
+        wait(40) {
             chooser = driver.ax.windows.first { $0.subrole == kAXDialogSubrole || $0.title.contains("Choose") || $0.title == "Open" }
-            // The file's tab, or the tab of the part whose model it is.
-            let shows = { (w: AX) in w.title.contains("enclosure-assembly") || (name.hasSuffix(".mesh") && w.title.contains("Home Soda Machine")) }
-            window = driver.frontWindow.flatMap { shows($0) ? $0 : nil } ?? driver.ax.windows.first(where: shows)
+            window = driver.frontWindow.flatMap { $0.title.hasSuffix(projectName) ? $0 : nil }
             return window != nil || chooser != nil
         }
-        if let chooser {
-            chooser.first { $0.role == kAXButtonRole && $0.name == "Cancel" }?.press()
-            return ("SKIP", "the app asked for the folder, so it holds no access to it")
-        }
-        guard let shown = window else { return ("FAIL", "the link opened no tab within 30 s (windows: \(driver.ax.windows.map(\.title)))") }
-        pause(3)
-        if let said = shown.all().first(where: { $0.role == kAXStaticTextRole && $0.text.hasPrefix("Couldn't show") }) {
-            let why = shown.all().filter { $0.role == kAXStaticTextRole }.map(\.text).first { $0.contains("no part or file") } ?? said.text
-            refused.append("3d/\(name): \(why)")
-            _ = pass.capture("large-refused", shown)
-            window = nil
-            continue
-        }
-        break
+        if let chooser { chooser.first { $0.role == kAXButtonRole && $0.name == "Cancel" }?.press(); return nil }
+        return window
     }
-    guard let window else { return ("FAIL", refused.joined(separator: "; ")) }
+    guard let window = open("3d/\(encoded)") else { return ("SKIP", "the app holds no access to \(folder) (it asked for the folder) or opened no tab") }
     var seen = (drawn: false, inside: false, why: "")
-    let loaded = wait(180) {
+    guard wait(180, {
         seen = pass.stageDrawn(pass.capture("large", window), window: window)
         return seen.drawn
-    }
-    guard loaded, let stage = pass.clearStage(window) else { return ("FAIL", "the model was not drawn within 3 minutes: \(seen.why)") }
-    driver.activate()
+    }), let stage = pass.clearStage(window) else { return ("FAIL", said.joined(separator: "; ") + "; not drawn within 3 minutes: \(seen.why)") }
+    said.append("“\(window.title)” drawn: \(seen.why)")
+    var ok = true
     driver.drag(from: CGPoint(x: stage.midX, y: stage.midY), by: CGSize(width: 120, height: 30))
     pause(1.5)
     let image = pass.capture("large-orbited", window)
@@ -706,9 +933,59 @@ pass.run("large project") {
     let selected = pass.button("Copy Pick") != nil
     let count = AX.readWhole(pass.pid)
     _ = pass.capture("large-selected", window)
-    guard driver.running else { return ("FAIL", "the app quit while its tree was read") }
-    let refusedFirst = refused.isEmpty ? "" : "refused first: \(refused.joined(separator: "; ")); then "
-    return (selected && refused.isEmpty ? "PASS" : "FAIL", "\(refusedFirst)“\(window.title)”: \(seen.why); orbited; \(selected ? "a click selected" : "a click selected nothing"); \(count) elements read; \(driver.footprint())")
+    guard driver.running else { return ("FAIL", said.joined(separator: "; ") + "; the app quit while its tree was read") }
+    said.append("orbited; \(selected ? "a click selected" : "a click selected nothing"); \(count) elements read")
+    if !selected { ok = false }
+    let pictures = sidebarPictures(window, root: folder)
+    said.append("sidebar: \(pictures.said)")
+    if !pictures.ok { ok = false }
+    // The first part with a print, in Print, its layer moved.
+    if let printed = all.first(where: { ($0["marks"] as? [String: Any])?["print"] as? Bool == true })?["name"] as? String,
+        let printWindow = open("print/\(printed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? printed)")
+    {
+        var drawn = (drawn: false, inside: false, why: "")
+        wait(120) {
+            drawn = pass.stageDrawn(pass.capture("large-print", printWindow), window: printWindow)
+            return drawn.drawn && pass.element({ $0.role == kAXSliderRole && $0.name == "Layer" }) != nil
+        }
+        let layer = pass.element { $0.role == kAXSliderRole && $0.name == "Layer" }
+        let from = layer?.number ?? -1
+        layer?.set(kAXValueAttribute, NSNumber(value: max(1, (from / 2).rounded())))
+        pause(1.5)
+        let to = pass.element { $0.role == kAXSliderRole && $0.name == "Layer" }?.number ?? from
+        _ = pass.capture("large-print-layer", printWindow)
+        said.append("\(printed) in Print: \(drawn.drawn ? "drawn" : "not drawn"), layer \(Int(from)) → \(Int(to))")
+        if !drawn.drawn || to == from { ok = false }
+    } else {
+        said.append("no part with a print opened in Print")
+        ok = false
+    }
+    for (place, expected) in placeCounts(folder) {
+        let (outcome, why) = placeStep(place, counted: expected)
+        said.append("\(place): \(why)")
+        if outcome != "PASS" { ok = false }
+    }
+    let footprint = driver.footprint()
+    // The same view in light and in dark.
+    for appearance in ["light", "dark"] {
+        guard let other = try? Driver(app: options.app, arguments: ["-ephemeralWindows", "YES", "-ApplePersistenceIgnoreState", "YES", "-appearance", appearance], out: options.out) else { continue }
+        defer { other.quit() }
+        wait(20) { !other.ax.windows.isEmpty }
+        pause(2)
+        other.open(link: "bomcad:3d/\(encoded)?in=\(folder)")
+        var shown: AX?
+        wait(40) {
+            shown = other.frontWindow.flatMap { $0.title.hasSuffix(projectName) ? $0 : nil }
+            return shown != nil
+        }
+        guard let shown else { said.append("the \(appearance) instance opened no tab"); ok = false; continue }
+        let lit = wait(180) {
+            Pixels(other.capture(shown, String(format: "%02d-large-%@", pass.step, appearance))).map { _ in pass.stageDrawn(other.capture(shown, String(format: "%02d-large-%@", pass.step, appearance)), window: shown).drawn } ?? false
+        }
+        said.append("\(appearance): \(lit ? "captured" : "not drawn")")
+    }
+    said.append(footprint)
+    return (ok ? "PASS" : "FAIL", said.joined(separator: "; "))
 }
 
 // MARK: 13. The whole loop: a copy of the sample, changed by its script as an agent would
@@ -737,8 +1014,16 @@ pass.run("whole loop") {
     let fields = panel.all(depth: 14).filter { $0.role == kAXTextFieldRole || $0.role == kAXComboBoxRole }
     guard let goTo = fields.last(where: { $0.text != "pump-mount" }) ?? fields.last else { return ("FAIL", "the save panel's go-to field did not appear") }
     goTo.set(kAXValueAttribute, folder.path as CFString)
-    driver.key(36)
-    pause(1.5)
+    // Return takes the folder; another app taking the front can swallow it, so it is pressed
+    // again until the go-to field has gone.
+    AXUIElementPerformAction(goTo.element, kAXConfirmAction as CFString)
+    for _ in 0..<5 {
+        pause(1)
+        if !panel.all(depth: 14).contains(where: { ($0.role == kAXTextFieldRole || $0.role == kAXComboBoxRole) && $0.text == folder.path }) { break }
+        driver.activate()
+        driver.key(36)
+    }
+    pause(1)
     let sampleWindows = Set(driver.windowList().map(\.number))
     guard let save = panel.first(where: { $0.role == kAXButtonRole && $0.name == "Save" }), save.press() else { return ("FAIL", "Save could not be pressed") }
     guard wait(20, { FileManager.default.fileExists(atPath: copy.appending(path: "pump_mount.py").path) }) else {
@@ -767,6 +1052,7 @@ pass.run("whole loop") {
     let script = copy.appending(path: "pump_mount.py")
     guard var text = try? String(contentsOf: script, encoding: .utf8), text.contains("FOOT_T = 4.0") else { return ("FAIL", "the copy's script holds no FOOT_T = 4.0") }
     text = text.replacingOccurrences(of: "FOOT_T = 4.0", with: "FOOT_T = 6.0")
+    let edited = Date()
     try? text.write(to: script, atomically: true, encoding: .utf8)
     let rebuild = Process()
     rebuild.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -840,62 +1126,85 @@ pass.run("whole loop") {
     let plain = pass.button("Wipe") == nil && pass.button("Done") == nil
     _ = pass.capture("loop-done", window)
     said.append(plain ? "Done returned to the plain view" : "Done left the compare controls")
-    // The Changes place and the print check.
-    pressMenu(pass.pid, ["Go", "Changes"])
-    pause(2.5)
-    let changes = pass.contentItems(driver.frontWindow ?? window).map(\.name)
-    _ = pass.capture("loop-changes", driver.frontWindow)
-    let changed = changes.contains { $0.contains("Just now") }
-    said.append(changed ? "Changes lists “\(changes.first { $0.contains("Just now") }!.prefix(60))”" : "Changes lists nothing changed just now")
+    // Every part's picture, drawn again for the changed models.
+    pressMenu(pass.pid, ["Go", "Parts"])
+    pause(1)
+    let pictures = sidebarPictures(driver.frontWindow ?? window, root: copy.path)
+    said.append("sidebar after the change: \(pictures.said)")
+    // The Changes place: the model files the script wrote, each with its pictures.
+    let models = ["mesh", "stl", "glb", "gltf", "obj", "3mf", "step", "stp"]
+    let written = (FileManager.default.enumerator(at: copy, includingPropertiesForKeys: [.contentModificationDateKey])?.allObjects as? [URL] ?? []).filter { url in
+        models.contains(url.pathExtension.lowercased()) && !url.path.contains("/prints/") && !url.lastPathComponent.hasSuffix(".gcode.3mf")
+            && ((try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) >= edited.addingTimeInterval(-1)
+    }
+    let recorded = placeCounts(copy.path).first { $0.0 == "Changes" }?.1 ?? -1
+    let changes = placeStep("Changes", counted: recorded, onDisk: written.count)
+    let changed = changes.0 == "PASS"
+    said.append("Changes: \(changes.1)")
     pressMenu(pass.pid, ["Go", "Checks"])
     var printCheck: String?
-    wait(30) {
+    wait(90) {
         printCheck = pass.contentItems(driver.frontWindow ?? window).map(\.name).first { $0.lowercased().contains("print") && $0.hasPrefix("Fails") }
         return printCheck != nil
     }
     _ = pass.capture("loop-checks", driver.frontWindow)
     said.append(printCheck.map { "the print check: “\($0)”" } ?? "the print check has not failed")
-    let ok = changed && printCheck != nil && plain && missing.isEmpty && unnamed == 0 && said.contains { $0.hasPrefix("the camera stayed") }
+    let ok = changed && pictures.ok && printCheck != nil && plain && missing.isEmpty && unnamed == 0 && said.contains { $0.hasPrefix("the camera stayed") }
     return (ok ? "PASS" : "FAIL", said.joined(separator: "; "))
 }
 
 // MARK: 14. Print press
 
 pass.run("Print press") {
-    guard options.printPress else { return ("SKIP", "no --print-press") }
-    guard printTargetsRunning.isEmpty else { return ("SKIP", "\(printTargetsRunning.joined(separator: ", ")) was already running when the pass began") }
+    guard options.printPress || options.printPressIn != nil else { return ("SKIP", "neither --print-press nor --print-press-in") }
+    if let name = options.printPressIn {
+        guard !printTargetsRunning.contains(name) && !NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == name }) else {
+            return ("SKIP", "\(name) was already running")
+        }
+    } else {
+        guard printTargetsRunning.isEmpty else { return ("SKIP", "\(printTargetsRunning.joined(separator: ", ")) was already running when the pass began") }
+    }
     guard let window = show("print/PM-0003", titled: "Bracket") else { return ("FAIL", "the bracket's Print tab did not open") }
     pause(3)
     guard let print = pass.element({ ($0.role == kAXMenuButtonRole || $0.role == kAXButtonRole || $0.role == kAXPopUpButtonRole) && $0.name == "Print" }) else {
         return ("FAIL", "no Print button")
     }
-    // What the button's menu offers, read and closed without choosing.
+    // What the button's menu offers; with --print-press-in, the one item chosen from it.
     AXUIElementPerformAction(print.element, kAXShowMenuAction as CFString)
     pause(1)
-    let offered = driver.ax.all(depth: 8).filter { $0.role == kAXMenuItemRole && !$0.title.isEmpty }.map(\.title)
-    driver.key(53)
-    pause(0.5)
+    let items = driver.ax.all(depth: 8).filter { $0.role == kAXMenuItemRole && !$0.title.isEmpty }
+    let offered = items.map(\.title)
     let before = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
-    print.press()
+    if let name = options.printPressIn {
+        guard let item = items.first(where: { $0.title == "Open in \(name)" }) else {
+            driver.key(53)
+            return ("FAIL", "the menu offers \(offered), not “Open in \(name)”")
+        }
+        item.press()
+    } else {
+        driver.key(53)
+        pause(0.5)
+        print.press()
+    }
     var started: NSRunningApplication?
     wait(20) {
         started = NSWorkspace.shared.runningApplications.first { !before.contains($0.processIdentifier) && $0.activationPolicy == .regular }
         return started != nil
     }
-    guard let started else { return ("FAIL", "the menu offered \(offered); pressing Print started no app") }
+    guard let started else { return ("FAIL", "the menu offered \(offered); the press started no app") }
     let pid = started.processIdentifier
     pause(8)
     let args = run("/bin/ps", ["-o", "args=", "-p", "\(pid)"]).0.trimmingCharacters(in: .whitespacesAndNewlines)
     let files = run("/usr/sbin/lsof", ["-p", "\(pid)"]).0.split(separator: "\n").filter { $0.contains(".gcode.3mf") }.map { String($0.split(separator: " ").last ?? "") }
-    let titles = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []).filter { $0[kCGWindowOwnerPID as String] as? Int32 == pid }
-    if let number = titles.first?[kCGWindowNumber as String] as? Int {
+    let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []).filter { $0[kCGWindowOwnerPID as String] as? Int32 == pid }
+    if let number = windows.first?[kCGWindowNumber as String] as? Int {
         _ = run("/usr/sbin/screencapture", ["-x", "-o", "-l\(number)", options.out.appending(path: String(format: "%02d-print-target.png", pass.step)).path])
     }
-    let names = titles.compactMap { $0[kCGWindowName as String] as? String }.filter { !$0.isEmpty }
+    let names = windows.compactMap { $0[kCGWindowName as String] as? String }.filter { !$0.isEmpty }
     kill(pid, SIGTERM)
     _ = window
     let handed = !files.isEmpty || args.contains(".gcode.3mf") || names.contains { $0.contains("bracket") }
-    return (handed ? "PASS" : "FAIL", "the menu offered \(offered); Print started \(started.localizedName ?? "?") (pid \(pid)); args “\(args.suffix(120))”; open sliced files \(files); windows \(names); quit by pid")
+    return (handed ? "PASS" : "FAIL", "the menu offered \(offered); the press started \(started.localizedName ?? "?") (pid \(pid)); args “\(args.suffix(120))”; open sliced files \(files); windows \(names); quit by pid")
 }
 
 finish()

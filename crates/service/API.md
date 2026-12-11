@@ -23,10 +23,14 @@ MCP tools and the Mac app all ask through this, so each sees the same answers.
   A folder's stamp changes when a file in it is added, removed or renamed, a file's when it is
   written in place. A file written while the project was being read makes the next request read
   it again. An op the engine does not answer is `unsupported`, its `hint` listing every op.
-- A `name` is found as a link's `NAME` is
-  ([`LINKS.md`](../link/LINKS.md)): a part's id, a file path from the root, then an alias; an
-  alias more than one part has is `ambiguous`; a name that finds nothing is `not_found`, with the
-  nearest names as its `hint`.
+- A `name`, and each side of a fit, is found as a link's `NAME` is
+  ([`LINKS.md`](../link/LINKS.md#how-a-name-is-found)): a part's id (exactly, else ignoring
+  case), a file path from the root, a `[scenes]` name, a part's name or alias (ignoring case and
+  runs of spaces), a model's path without its extension, a model's bare file name. A name the
+  first rule that matches it matches more than once is `ambiguous`, its `message` listing what
+  matched (ids for parts, paths for files); a name that finds nothing is `not_found`, with up to
+  five nearest names, best first, as its `hint`. A fit's side that finds no part, or finds one
+  by its name or file name that has no solids in the fit's scene, is solid globs.
 - Every reply's shape has an example in [`fixtures/`](fixtures) named `<op>.json` (and
   `error.json`), written by the engine's own tests from real replies against
   [`examples/pump-mount`](../../examples/pump-mount), with the project's folder written
@@ -76,9 +80,9 @@ rows:
 
 | View | `item` | Sections |
 | --- | --- | --- |
-| `3d` | the part's | **Compare** for a view with `compare` (Summary, Against, Changed, Added, Removed, Volume added, Volume removed or Volume, Moved up to, Size, Size before: `compare.summary` in words), or **Version** for one with `was` alone (Read, Digest); **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
+| `3d` | the part's | **Compare** for a view with `compare` (Summary, Shape, Against with its Digest, Changed, Added, Removed, Volume added, Volume removed or Volume, Moved up to, Size, Size before: `compare.summary` in words), or **Version** for one with `was` alone (Read, Digest); **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
 | `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced: the slice's summary, the file's own time when the archive states none; Slice: whether it is of the model as it is now, in words; Next: what to do when it is not), then the part's sections but its own Print |
-| `fit` | the part's, for `fit/<part>` | **Fit** (Kind, Meant, Pull, Travel meant, Scene; for a part with no declared fit only Against), **Sides** (Moves and Against: links to the parts, else the solid globs), **Measured** (State, Least clearance, Interference, Travel free, Summary, Why not, Measured at, and a link to the check; for two solids with no declared fit, "Measured on the stage") |
+| `fit` | the part's, for `fit/<part>` | **Fit** (Kind, Meant, Pull, Travel meant, Scene; for a part with no declared fit only Against), **Sides** (Moves and Against: links to the parts, else the solid globs), **Measured** (State, Least clearance, Interference, Travel free, Why not, Measured at, and a link to the check; for two solids with no declared fit, "Measured on the stage") |
 | `check/<id>` | | **Check** (Statement, Kind, State, Measured, Meant, Measured at, Why not, Found: the evidence as lines, Evidence: a link that draws it) |
 | `check` | | **Checks**: how many pass, fail, are measuring and are not measured |
 | `change/<id>` | | **Change** (Title, Date, Commit, Pictures, Parts) |
@@ -110,7 +114,13 @@ Item = {
 Row = { "label": "Size", "value": "120 × 64 × 40 mm" }
     | { "label": "Used in", "links": [{ "title": "Bench valve module", "view": View }] }
     | { "label": "Pick", "copy": "…pick text…" }
+    | { "label": "Sliced", "value": "2026-12-11T08:53:48", "time": "2026-12-11T08:53:48", "lead"?: "The version read" }
+    | { "label": "Digest", "value": "e4838ab3f975", "code": true }
 ```
+
+A row with `time` is a moment: `value` is how an agent reads it, `time` the same moment in ISO
+8601 (with its zone when it is known), which the app writes in the person's own date and time
+format, after `lead` when there is one. A row with `code` holds code, such as a digest.
 
 ## Views and links
 

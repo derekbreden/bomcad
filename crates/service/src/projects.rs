@@ -147,7 +147,11 @@ pub(crate) fn reread(service: &Service, handle: &str, paths: &[String]) -> Reply
     let disk = on_disk(service, &after);
     service.with_open(handle, |o| {
         o.project = Arc::new(after);
-        o.on_disk.extend(disk);
+        // A file seen to change again stays one entry, as it is now.
+        for entry in disk {
+            o.on_disk.retain(|e| e["file"] != entry["file"]);
+            o.on_disk.push(entry);
+        }
     })?;
     if !found.is_empty() {
         service.emit(&json!({ "event": "project.changed", "project": handle, "changed": found }));

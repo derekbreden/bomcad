@@ -47,6 +47,10 @@ machine = "cad/assembly.step.mesh"  # paths are relative to this file
 path = "cad/faucet.glb"
 units = "mm"                      # mm, cm, m, in, ft: overrides the file's own
 up = "z"                          # y or z</code></pre>
+<p>A <code>--scene</code> that is neither a <code>[scenes]</code> name nor a file from the working directory is looked
+up in the project as every name is (<a href="../links/#how-a-name-is-found"><code>LINKS.md</code></a>): a
+part's id or name draws its first model, and <code>pump-mount</code>, <code>cad/pump-mount</code> or <code>Pump mount</code>
+all find the sample's assembly. A name it cannot find, or finds twice, is an error that says so.</p>
 <p><code>--units</code> and <code>--up</code> override both. <code>--root DIR</code> looks for <code>bomcad.toml</code> from <code>DIR</code> instead of
 the working directory. <code>bomcad.toml</code> may say more about the project
 (<a href="../projects/"><code>PROJECT.md</code></a>); a command refuses one with any problem, naming its line. Replies print the scene path relative to the directory holding
@@ -715,8 +719,9 @@ Tools
 <h2 id="link"><a class="anchor" href="#link">link</a></h2>
 <p><code>bomcad link VIEW [NAME] [KEY=VALUE…]</code> prints the link to a view; <code>bomcad reference links</code> gives
 every view and option. Options are the link's keys, written without percent-encoding. Inside a
-project the name is looked up first (a name that finds nothing is an error with the nearest
-names), and the link gets <code>in</code> and the project's <code>id</code>. A key no link knows is kept, as links keep
+project the name is looked up first (<a href="../links/#how-a-name-is-found">how</a>: a name that
+finds nothing is an error with the nearest names, one that finds two things an error naming
+both) and written as given, and the link gets <code>in</code> and the project's <code>id</code>. A key no link knows is kept, as links keep
 it, with a warning on stderr naming the nearest key. Inside a project the link is also checked
 against what the app can show, with a warning on stderr and the link still written: a layer,
 plate or time past the print's, and a solid named in <code>only</code>, <code>hide</code>, <code>xray</code>, <code>ghost</code>,

@@ -115,6 +115,11 @@ public struct ProjectInfo: Decodable, Hashable, Sendable {
     public let problems: [Problem]
     /// How many of each thing the project holds.
     public let counts: Counts?
+    public let standing: Standing?
+
+    public struct Standing: Decodable, Hashable, Sendable {
+        public let checks: Int
+    }
 
     public init(project: String, id: String, name: String, root: String, places: [String], problems: [Problem] = [], counts: Counts? = nil) {
         self.project = project
@@ -124,6 +129,7 @@ public struct ProjectInfo: Decodable, Hashable, Sendable {
         self.places = places
         self.problems = problems
         self.counts = counts
+        self.standing = nil
     }
 
     public struct Counts: Decodable, Hashable, Sendable {
@@ -171,6 +177,10 @@ public struct Item: Decodable, Hashable, Sendable, Identifiable {
 
     public var id: String { name }
 
+    public var defaultView: ViewSpec {
+        ViewSpec(view: views.first ?? "parts", name: name)
+    }
+
     public struct Marks: Decodable, Hashable, Sendable {
         public let print: Bool?
         public let failing: Bool?
@@ -210,12 +220,24 @@ public struct PartDetails: Decodable, Hashable, Sendable {
         public let value: String?
         public let links: [Link]?
         public let copy: String?
+        /// The value as a moment, ISO 8601, for the person's own date and time format.
+        public let time: String?
+        /// Words before the moment, such as "The version read".
+        public let lead: String?
+        /// The value is code, such as a digest.
+        public let code: Bool?
 
-        public init(label: String, value: String? = nil, links: [Link]? = nil, copy: String? = nil) {
+        public init(
+            label: String, value: String? = nil, links: [Link]? = nil, copy: String? = nil, time: String? = nil, lead: String? = nil,
+            code: Bool? = nil
+        ) {
             self.label = label
             self.value = value
             self.links = links
             self.copy = copy
+            self.time = time
+            self.lead = lead
+            self.code = code
         }
     }
 

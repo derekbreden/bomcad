@@ -114,10 +114,18 @@ export function isStraight(points, tol = STRAIGHT_TOL_MM) {
 // points ring it at one radius (Kåsa least-squares circle in the axis-normal plane); otherwise
 // {kind: "curved", near}.
 export function classifyFace(pos, nrm, idx, first, last) {
+  const stride = Math.max(1, Math.ceil((last - first + 1) / 300));
+  const sample = [];
+  for (let t = first; t <= last; t += stride) sample.push(t);
+  return classifyTriangles(pos, nrm, idx, sample);
+}
+
+// classifyFace over the triangles of `sample`, reading the vertex normals `nrm`, or the
+// triangles' own normals when `nrm` is null.
+export function classifyTriangles(pos, nrm, idx, sample) {
   const seen = new Set();
   const pts = [], nrms = [];
-  const stride = Math.max(1, Math.ceil((last - first + 1) / 300));
-  for (let t = first; t <= last; t += stride) {
+  for (const t of sample) {
     for (let k = 0; k < 3; k++) {
       const v = idx[t * 3 + k];
       if (seen.has(v)) continue;
@@ -134,7 +142,7 @@ export function classifyFace(pos, nrm, idx, first, last) {
   if (pts.length) centroid = scale(centroid, 1 / pts.length);
   if (pts.length < 3) return { kind: "curved", near: centroid };
   if (!nrms.length) {
-    for (let t = first; t <= last; t += stride) {
+    for (const t of sample) {
       const a = at(pos, idx[t * 3]), b = at(pos, idx[t * 3 + 1]), c = at(pos, idx[t * 3 + 2]);
       const n = cross(sub(b, a), sub(c, a));
       if (dot(n, n) > 1e-12) nrms.push(normalize(n));
@@ -182,6 +190,14 @@ export function classifyFace(pos, nrm, idx, first, last) {
     }
   }
   return { kind: "curved", near: centroid };
+}
+
+// A face record (classifyFace's) as the typed pick it is written as, points as [x, y, z].
+export function facePick(face) {
+  const xyz = (p) => [p.x, p.y, p.z];
+  if (face.kind === "plane") return { kind: "plane", n: xyz(face.n), thru: xyz(face.thru) };
+  if (face.kind === "cylinder") return { kind: "cylinder", r: face.r, axis: xyz(face.axis), dir: xyz(face.dir) };
+  return { kind: "curved", near: xyz(face.near) };
 }
 
 // Least-squares circle x² + y² = A·x + B·y + C; centre (A/2, B/2).

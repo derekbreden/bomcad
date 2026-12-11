@@ -2,7 +2,7 @@
 //! comparisons a stage draws: each kept in the cache by the two versions' digests, so a second
 //! look is drawn at once.
 use crate::history::{Held, PREFIX};
-use crate::parts::row;
+use crate::parts::{code, row, timed};
 use crate::{Failure, Reply, Request, SceneFile, Service, StageSpec, bad, not_found, views};
 use anyhow::Context;
 use bomcad_compare::{Change, Summary};
@@ -228,7 +228,8 @@ pub(crate) fn details(service: &Service, project: &Project, view: &Value) -> Opt
     let scene = scene_of(project, name).ok()?;
     if view.get("compare").is_none() {
         let held = service.held_version(&project.root, &scene.path, was?)?;
-        return Some(("Version".into(), vec![row("Read", crate::details::when(held.version.seen)), row("Digest", &held.version.digest[..PREFIX])]));
+        let seen = held.version.seen;
+        return Some(("Version".into(), vec![timed("Read", crate::details::when(seen), crate::details::iso(seen), None), code("Digest", &held.version.digest[..PREFIX])]));
     }
     let rows = match service.comparison(&project.root, &scene, was.unwrap_or("previous")) {
         Ok(c) => compare_rows(&c),
@@ -247,7 +248,12 @@ fn compare_rows(c: &Compared) -> Vec<Value> {
     let s = &c.summary;
     let names = |change: Change| s.names(change).join(", ");
     let shape = if s.shape_changed { "Changed" } else if s.remeshed > 0 { "Unchanged: re-meshed" } else { "Unchanged" };
-    let mut rows = vec![row("Summary", s.words.clone()), row("Shape", shape), row("Against", against(c))];
+    let mut rows = vec![
+        row("Summary", s.words.clone()),
+        row("Shape", shape),
+        timed("Against", against(c), crate::details::iso(c.seen), Some("The version read")),
+        code("Digest", &c.before[..PREFIX]),
+    ];
     for (label, change) in [("Changed shape", Change::Changed), ("Moved", Change::Moved), ("Added", Change::Added), ("Removed", Change::Removed), ("Re-meshed", Change::Remeshed)] {
         let list = names(change);
         if !list.is_empty() {

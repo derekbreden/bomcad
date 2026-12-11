@@ -27,6 +27,8 @@ files![
     "changes/2026-12-10-0930-thicker-foot/views.json",
     "changes/2026-12-10-0930-thicker-foot/1-before.png",
     "changes/2026-12-10-0930-thicker-foot/1-after.png",
+    "changes/2026-12-10-0930-thicker-foot/2-before.png",
+    "changes/2026-12-10-0930-thicker-foot/2-after.png",
 ];
 
 /// Writes the sample under `<cache>/sample/pump-mount`, leaving files that already hold the

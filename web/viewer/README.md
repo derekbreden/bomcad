@@ -21,7 +21,7 @@ Copy the whole `web/viewer/` directory except `tests/`, `demo.html` and this fil
 
 ```
 bomcad-viewer.js  scene-file.js  digest.js  fit.js  edges.js  edges-worker.js
-surface.js  pick-text.js  vendor/three/
+surface.js  regions.js  pick-text.js  vendor/three/
 ```
 
 `vendor/three/` holds three.js 0.187.0 from npm, with its `LICENSE` (MIT): `three.module.js` and
@@ -84,11 +84,15 @@ click: x=-2.551 y=1.322 z=-2.154
 ```
 
 A face reads as a plane, a cylinder or a curved surface; an edge as straight, an arc, a circle
-or a curve; a solid without faces gives a click point. An edge pick also states the two faces it
+or a curve. On a solid that states no faces (an STL or a plain mesh) a face is the region under
+the cursor, as the Mac app selects it: the flat region within 1° of the triangle's normal and
+0.05 mm of its plane, or, when that is a single facet, the smooth region up to 30° creases; its
+plane passes through the point clicked. An edge pick also states the two faces it
 divides, each with its source records. The text is copied to the clipboard when the page allows
 it, and always sent in the `pick` event.
 
-`find` reads the same text back: plane and cylinder faces, edges, circles, `face:` points,
+`find` reads the same text back: plane and cylinder faces (on a solid without faces, the region
+at the pick's click point), edges, circles, `face:` points,
 `click:` points and `box:` lines are matched against the geometry within 0.5 mm, lit, framed,
 and every solid standing between the camera and them turns to x-ray. `solid:` lines narrow the
 search to those bodies.
@@ -141,4 +145,5 @@ node --test web/viewer/tests/
 ```
 
 Scene file decoding and every refusal, the pick text against the shared fixture byte for byte
-and read back, and the fitting functions on geometry built in the tests.
+and read back, the fitting functions on geometry built in the tests, and the regions of clicks
+on the sample against `crates/render/fixtures/regions.json`, which the app's own test writes.

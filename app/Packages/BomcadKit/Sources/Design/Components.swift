@@ -88,17 +88,44 @@ public struct GlassCapsule<Content: View>: View {
     }
 }
 
-/// One fact: a label, and its value beside it. Put rows in a `Grid` so their columns line up.
+/// One fact: a label, and its value beside it, or under it across both columns when the value
+/// is `wide` (a sentence, or more than a few lines beside the label). Put rows in a `Grid` so
+/// their columns line up.
 public struct KeyValueRow<Value: View>: View {
     private let label: String
+    private let wide: Bool
     private let value: Value
 
-    public init(_ label: String, @ViewBuilder value: () -> Value) {
+    public init(_ label: String, wide: Bool = false, @ViewBuilder value: () -> Value) {
         self.label = label
+        self.wide = wide
         self.value = value()
     }
 
+    /// Whether a value reads as prose and so goes under its label: a sentence, or longer than
+    /// about three lines of the value column at the narrowest Details pane.
+    public static func isProse(_ text: String) -> Bool {
+        text.count > 60 || text.contains("\n") || (text.contains(" ") && text.hasSuffix("."))
+    }
+
     public var body: some View {
+        if wide {
+            GridRow {
+                VStack(alignment: .leading, spacing: Spacing.xxs) {
+                    Text(label)
+                        .foregroundStyle(.secondary)
+                    value
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .gridCellColumns(2)
+            }
+        } else {
+            beside
+        }
+    }
+
+    private var beside: some View {
         GridRow(alignment: .firstTextBaseline) {
             Text(label)
                 .foregroundStyle(.secondary)
@@ -115,9 +142,10 @@ public struct KeyValueRow<Value: View>: View {
 }
 
 extension KeyValueRow where Value == KeyValueText {
-    /// A row whose value is text; digits line up and the text can be selected.
+    /// A row whose value is text; digits line up and the text can be selected. Prose goes under
+    /// its label.
     public init(_ label: String, value: String) {
-        self.init(label) { KeyValueText(value: value) }
+        self.init(label, wide: Self.isProse(value)) { KeyValueText(value: value) }
     }
 }
 
@@ -207,5 +235,18 @@ public struct CopyButton: View {
             try? await Task.sleep(for: .seconds(1.5))
             copied = false
         }
+    }
+}
+
+extension View {
+    /// A row that opens something, as VoiceOver reads it: one button named `label`, saying
+    /// `value` (such as a state and what was measured). For rows of plain text and pictures only:
+    /// no selectable text or AppKit control may sit inside.
+    public func openingRow(_ label: String, value: String? = nil, hint: String? = nil) -> some View {
+        accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(value ?? "")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(hint ?? "")
     }
 }

@@ -11,10 +11,14 @@ use std::{
 pub const PROJECT_FILE: &str = config::FILE;
 pub const RULES_FILE: &str = bomcad_project::rules::FILE;
 
-/// The project file found above a directory.
+/// The project file found above a directory, or the manifest `--config` gave.
 pub struct Project {
-    pub file: PathBuf,
     pub config: config::Config,
+    /// The project's folder: the nearest `bomcad.toml`'s, else where the search began when
+    /// `--config` names the manifest.
+    root: PathBuf,
+    /// The manifest `--config` gave, which the project is opened with.
+    given: Option<PathBuf>,
 }
 
 /// One scene to load: an absolute path and how to read it.
@@ -59,29 +63,38 @@ impl Project {
         start.ancestors().map(|dir| dir.join(PROJECT_FILE)).find(|file| file.is_file())
     }
 
-    /// The nearest `bomcad.toml` in `start` or a directory above it.
-    pub fn find(start: &Path) -> Result<Option<Project>> {
-        for dir in start.ancestors() {
-            let file = dir.join(PROJECT_FILE);
-            if file.is_file() {
-                let text = fs::read_to_string(&file)
-                    .with_context(|| format!("reading {}", file.display()))?;
-                let (config, problems) = config::read(&text);
-                if !problems.is_empty() {
-                    let lines: Vec<String> = problems
-                        .iter()
-                        .map(|p| format!("line {}: {}", p.line.map_or("?".into(), |l| l.to_string()), p.message))
-                        .collect();
-                    bail!("{} is not a valid project file: {}", file.display(), lines.join("; "));
-                }
-                return Ok(Some(Project { file, config }));
+    /// The nearest `bomcad.toml` in `start` or a directory above it; with `given` (`--config`,
+    /// from `start`), that manifest read for the folder of the nearest `bomcad.toml`, else
+    /// `start`.
+    pub fn find(start: &Path, given: Option<&Path>) -> Result<Option<Project>> {
+        let found = Project::find_file(start);
+        let root = |file: &Path| file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let (file, root, given) = match (given, found) {
+            (Some(given), found) => {
+                let file = start.join(given).canonicalize().with_context(|| format!("--config {} does not exist", given.display()))?;
+                let folder = found.as_deref().map_or_else(|| start.to_path_buf(), root);
+                (file.clone(), folder, Some(file))
             }
+            (None, Some(file)) => {
+                let folder = root(&file);
+                (file, folder, None)
+            }
+            (None, None) => return Ok(None),
+        };
+        let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+        let (config, problems) = config::read(&text);
+        if !problems.is_empty() {
+            let lines: Vec<String> = problems
+                .iter()
+                .map(|p| format!("line {}: {}", p.line.map_or("?".into(), |l| l.to_string()), p.message))
+                .collect();
+            bail!("{} is not a valid project file: {}", file.display(), lines.join("; "));
         }
-        Ok(None)
+        Ok(Some(Project { config, root, given }))
     }
 
     pub fn dir(&self) -> &Path {
-        self.file.parent().unwrap_or(Path::new("."))
+        &self.root
     }
 
     /// The scene an alias names, with paths taken relative to the project file.
@@ -109,17 +122,10 @@ pub fn named(project: Option<&Project>, value: &str, base: &Path) -> Result<Scen
     }
     let path = base.join(value);
     if !path.exists() {
-        let known = project.map(Project::aliases).unwrap_or_default();
-        if known.is_empty() {
-            bail!(
-                "scene {value:?} is not a file (looked for {})",
-                path.display()
-            );
+        match project {
+            Some(project) => return found(project, value),
+            None => bail!("scene {value:?} is not a file (looked for {})", path.display()),
         }
-        bail!(
-            "scene {value:?} is neither a file nor a scene alias ({})",
-            known.join(", ")
-        );
     }
     Ok(SceneSpec {
         path,
@@ -129,6 +135,31 @@ pub fn named(project: Option<&Project>, value: &str, base: &Path) -> Result<Scen
     })
 }
 
+/// The model a name finds in the project by the lookup every name goes through (a part's id, a
+/// path, a scene, a part's name or alias, a path without its extension, a file name): a part's
+/// first model, or a model file.
+fn found(project: &Project, value: &str) -> Result<SceneSpec> {
+    let options = bomcad_project::Options { config: project.given.clone() };
+    let read = bomcad_project::Project::open(project.dir(), &options).map_err(|e| anyhow::anyhow!(e))?;
+    let model = match read.find(value) {
+        bomcad_project::Found::Part(part) => match part.models.first() {
+            Some(model) => model.clone(),
+            None => bail!("scene {value:?} is part {}, which has no model", part.id),
+        },
+        bomcad_project::Found::File(path) if bomcad_project::walk::model_ext(&path).is_some() => read.model_file(&path),
+        bomcad_project::Found::File(path) => bail!("scene {value:?} is {path}, which is not a model file"),
+        bomcad_project::Found::Ambiguous(ambiguity) => bail!("scene {}; name one of them as it is listed", ambiguity.message(value)),
+        bomcad_project::Found::Nothing => {
+            let near = read.nearest(value);
+            let near = if near.is_empty() { String::new() } else { format!(" (nearest: {})", near.join(", ")) };
+            let known = project.aliases();
+            let scenes = if known.is_empty() { String::new() } else { format!("; its scenes are {}", known.join(", ")) };
+            bail!("scene {value:?} is neither a file nor a name in the project{near}{scenes}")
+        }
+    };
+    Ok(SceneSpec { path: read.path(&model.read), shown: model.file.clone(), units: model.units, up: model.up })
+}
+
 /// The scene a command measures. `explicit` is `--scene`; `start` is where the project file
 /// search begins and what relative paths are taken against.
 pub fn resolve(
@@ -136,8 +167,9 @@ pub fn resolve(
     start: &Path,
     units: Option<&str>,
     up: Option<&str>,
+    config: Option<&Path>,
 ) -> Result<SceneSpec> {
-    let project = Project::find(start)?;
+    let project = Project::find(start, config)?;
     let env = std::env::var("BOMCAD_SCENE")
         .ok()
         .filter(|v| !v.is_empty());
@@ -220,29 +252,49 @@ mod tests {
             "scene = \"main\"\n[scenes]\nmain = \"a.mesh\"\n[scenes.other]\npath = \"sub/b.glb\"\nunits = \"m\"\nup = \"y\"\n",
         )?;
         let start = dir.join("sub/deeper");
-        let spec = resolve(None, &start, None, None)?;
+        let spec = resolve(None, &start, None, None, None)?;
         assert!(spec.path.ends_with("a.mesh"));
         assert!(spec.units.is_none());
-        let other = resolve(Some("other"), &start, None, None)?;
+        let other = resolve(Some("other"), &start, None, None, None)?;
         assert!(other.path.ends_with("sub/b.glb"));
         assert_eq!(other.units, Some(Units::Metre));
         assert_eq!(other.up, Some(Up::Y));
-        let overridden = resolve(Some("other"), &start, Some("mm"), Some("z"))?;
+        let overridden = resolve(Some("other"), &start, Some("mm"), Some("z"), None)?;
         assert_eq!(overridden.units, Some(Units::Millimetre));
         assert_eq!(overridden.up, Some(Up::Z));
         assert_eq!(spec.shown, "a.mesh");
-        let by_path = resolve(Some("../b.glb"), &start, None, None)?;
+        let by_path = resolve(Some("../b.glb"), &start, None, None, None)?;
         assert!(by_path.path.ends_with("sub/b.glb"));
         assert_eq!(by_path.shown, "sub/b.glb");
-        let outside = resolve(Some("../../../outside.mesh"), &start, None, None);
+        let outside = resolve(Some("../../../outside.mesh"), &start, None, None, None);
         assert!(outside.is_err());
-        let e = resolve(Some("nothing"), &start, None, None)
+        let e = resolve(Some("nothing"), &start, None, None, None)
             .unwrap_err()
             .to_string();
         assert!(e.contains("main, other"), "{e}");
-        assert!(resolve(Some("main"), &start, Some("furlong"), None).is_err());
+        assert!(resolve(Some("main"), &start, Some("furlong"), None, None).is_err());
         fs::write(dir.join(PROJECT_FILE), "scene = \"main\"\nsurprise = 1\n")?;
-        assert!(resolve(None, &start, None, None).is_err());
+        assert!(resolve(None, &start, None, None, None).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_scene_name_is_looked_up_in_the_manifest_config_gives() -> Result<()> {
+        let dir = temp("given");
+        fs::write(dir.join("a.mesh"), b"x")?;
+        fs::write(dir.join("sub/b.glb"), b"x")?;
+        fs::write(dir.join(PROJECT_FILE), "scene = \"main\"\n[scenes]\nmain = \"a.mesh\"\n")?;
+        fs::write(dir.join("other.toml"), "[parts]\nfile = \"alt.json\"\n")?;
+        fs::write(dir.join("alt.json"), r#"{"schema": 1, "parts": [{"id": "W-1", "name": "Widget", "kind": "made", "models": [{"file": "sub/b.glb"}]}]}"#)?;
+        let start = dir.join("sub/deeper");
+        let e = resolve(Some("Widget"), &start, None, None, None).unwrap_err().to_string();
+        assert!(e.contains("neither a file nor a name in the project"), "{e}");
+        let given = resolve(Some("Widget"), &start, None, None, Some(Path::new("../../other.toml")))?;
+        assert!(given.path.ends_with("sub/b.glb"), "{}", given.path.display());
+        assert_eq!(given.shown, "sub/b.glb");
+        let by_id = resolve(Some("w-1"), &dir, None, None, Some(Path::new("other.toml")))?;
+        assert!(by_id.path.ends_with("sub/b.glb"));
         fs::remove_dir_all(dir)?;
         Ok(())
     }

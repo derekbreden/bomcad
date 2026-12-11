@@ -30,9 +30,14 @@ final class CatalogModel {
     /// How many times each item's picture was redrawn, so a picture redrawn at the same path is
     /// read again.
     private(set) var thumbVersions: [String: Int] = [:]
+    /// The items whose picture in `thumbs` was drawn since the project last changed: of their
+    /// models as they are now.
+    private var fresh: Set<String> = []
 
     @ObservationIgnored private var wanted: [String] = []
     @ObservationIgnored private var asked: Set<String> = []
+    /// The items whose tiles are on screen now.
+    @ObservationIgnored private var visible: Set<String> = []
     @ObservationIgnored private var inFlight = 0
     @ObservationIgnored private var thumbsUnavailable = false
     @ObservationIgnored private var loaded: Set<Place> = []
@@ -45,6 +50,16 @@ final class CatalogModel {
         self.requests = requests
         places = Place.shown(for: tab.project)
         place = Place.holding(tab.current, among: places) ?? places.first ?? .parts
+    }
+
+    func count(for place: Place) -> Int? {
+        switch place {
+        case .parts: parts.value?.reduce(0) { $0 + $1.items.count } ?? tab.project.counts?.parts
+        case .checks: checks.value?.count ?? tab.project.standing?.checks
+        case .changes: changes.value?.count ?? tab.project.counts?.changes
+        case .guides: guides.value?.count ?? tab.project.counts?.guides
+        case .cost, .build: nil
+        }
     }
 
     /// Reads the chosen place's list, once.
@@ -62,6 +77,7 @@ final class CatalogModel {
             do {
                 let list: PartsList = try await requests.call("parts.list", ["project": project])
                 parts = .loaded(list.sections)
+                redrawChanged(list.sections)
             } catch {
                 if parts.value == nil { parts = .failed(EngineError(error)) }
             }
@@ -123,13 +139,19 @@ final class CatalogModel {
         filter(parts.value ?? [], by: searchQuery, alsoMatched: engineMatches)
     }
 
+    /// The picture of an item: of its model as it is now when there is one, else the last drawn.
     func thumbPath(for item: Item) -> String? {
-        thumbs[item.name] ?? item.thumb
+        fresh.contains(item.name) ? thumbs[item.name] : item.thumb ?? thumbs[item.name]
     }
 
     /// The picture drawn so far of a part or a model file, by its name.
     func thumbPath(forName name: String) -> String? {
-        thumbs[name] ?? item(named: name)?.thumb
+        fresh.contains(name) ? thumbs[name] : item(named: name)?.thumb ?? thumbs[name]
+    }
+
+    /// Whether the picture of `name` is of its model as it is now.
+    private func current(_ name: String, listed: String?) -> Bool {
+        fresh.contains(name) || listed != nil
     }
 
     /// The title of a part, by its id, once the parts are read.
@@ -146,21 +168,37 @@ final class CatalogModel {
 
     /// A tile came on screen: its thumbnail is drawn if it is not yet.
     func want(_ item: Item) {
-        guard thumbPath(for: item) == nil else { return }
-        want(name: item.name)
+        visible.insert(item.name)
+        guard !item.views.isEmpty, !current(item.name, listed: item.thumb) else { return }
+        ask(item.name)
     }
 
     /// A picture of a part or a model file came on screen: it is drawn if it is not yet.
     func want(name: String) {
-        guard thumbs[name] == nil, !thumbsUnavailable, !asked.contains(name) else { return }
-        wanted.removeAll { $0 == name }
-        wanted.append(name)
-        pump()
+        guard !current(name, listed: item(named: name)?.thumb) else { return }
+        ask(name)
     }
 
     /// A tile went off screen before its thumbnail was asked for.
     func unwant(_ item: Item) {
+        visible.remove(item.name)
         wanted.removeAll { $0 == item.name }
+    }
+
+    /// After the list is read again: the tiles on screen whose model changed (the engine has no
+    /// picture of it as it is now) are drawn again, the picture of the file as it was shown
+    /// until the new one comes. A tile that stays on screen is never told it appeared again.
+    private func redrawChanged(_ sections: [PartsList.Section]) {
+        for item in sections.flatMap(\.items) where item.thumb == nil && visible.contains(item.name) && !item.views.isEmpty {
+            ask(item.name)
+        }
+    }
+
+    private func ask(_ name: String) {
+        guard !thumbsUnavailable, !asked.contains(name) else { return }
+        wanted.removeAll { $0 == name }
+        wanted.append(name)
+        pump()
     }
 
     private func pump() {
@@ -176,6 +214,7 @@ final class CatalogModel {
                     let reply: ThumbReply = try await requests.call(
                         "thumb", ["project": .string(tab.project.project), "name": .string(name), "px": .number(Double(Self.thumbPixels))])
                     thumbs[name] = reply.path
+                    fresh.insert(name)
                 } catch let error as EngineError where error.code == "unsupported" {
                     thumbsUnavailable = true
                     wanted.removeAll()
@@ -197,11 +236,13 @@ final class CatalogModel {
                 guard let name = notice.name, let path = notice.path else { continue }
                 ImageCache.shared.forget(path)
                 thumbs[name] = path
+                fresh.insert(name)
                 thumbVersions[name, default: 0] += 1
             case "checks.changed":
                 for place in loaded where place == .checks || place == .parts { await reload(place) }
             default:
                 asked.removeAll()
+                fresh.removeAll()
                 for place in loaded { await reload(place) }
             }
         }

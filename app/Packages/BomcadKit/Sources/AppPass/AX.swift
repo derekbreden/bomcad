@@ -137,9 +137,12 @@ func menuItem(_ pid: pid_t, _ path: [String]) -> AX? {
 
 @discardableResult
 func pressMenu(_ pid: pid_t, _ path: [String]) -> Bool {
-    // Menus answer for the key window, so the app comes forward first.
-    AX.app(pid).set(kAXFrontmostAttribute, kCFBooleanTrue)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.3))
-    guard let item = menuItem(pid, path), item.enabled else { return false }
-    return item.press()
+    // Menus answer for the key window, so the app comes forward first; another app that takes
+    // the front meanwhile is waited out a few times.
+    for _ in 0..<6 {
+        AX.app(pid).set(kAXFrontmostAttribute, kCFBooleanTrue)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        if let item = menuItem(pid, path), item.enabled { return item.press() }
+    }
+    return false
 }

@@ -46,7 +46,7 @@ id = "bench-valve"              # names the project in links; default: the folde
 viewer = "https://example.org/viewer"   # the web viewer `bomcad pick link` opens picks in
 
 scene = "assembly"              # the scene CLI commands measure when none is named
-[scenes]                        # short names for model files
+[scenes]                        # short names for model files, taken wherever a name is
 assembly = "cad/assembly.glb"
 manifold = { path = "cad/manifold.stl", units = "mm", up = "z" }
 
@@ -138,7 +138,7 @@ path as its id.
 | `parts[].name` | text | Required. What a parts list prints. |
 | `parts[].description` | text | A longer line. |
 | `parts[].kind` | `assembly` `made` `bought` `tool` | Required. `assembly`: put together from its `bom`. `made`: made from stock here or to order. `bought`: bought as is. `tool`: used to make or test, not part of the product. Any other kind is kept as `other`, and reported. |
-| `parts[].aliases` | texts | Other names a search or a link may use. |
+| `parts[].aliases` | texts | Other names a search, a link, a request or a command may use. |
 | `parts[].models[]` | | The files that draw it. The first is the one shown. |
 | `models[].file` | path | A model file. |
 | `models[].solids` | globs | Which solids of that file are this part. Default: all. |
@@ -176,6 +176,16 @@ A reader also accepts these spellings, and a writer never writes them:
 | `documents[].path` | `documents[].file` |
 | `models[].componentGroups[]` with `bodyPrefixes` | `groups[]`, each prefix `p` as the glob `p*` |
 | `manufacturer_number` | `maker_number` |
+
+## Names
+
+Wherever bomcad takes a name (a link, a request, a tool, a fit's side, `--scene`), one lookup
+finds it, in this order: a part's `id` (exactly, else ignoring case), a file path from the
+root, a `[scenes]` name, a part's `name` or `aliases` (ignoring case and runs of spaces), a
+model's path without its extension (`cad/bracket`), a model's bare file name (`bracket.stl` or
+`bracket`). A name two things answer to at the first rule that matches is refused, listing
+both; a name nothing answers to is refused with the nearest names. The rules in full:
+[How a `NAME` is found](../link/LINKS.md#how-a-name-is-found).
 
 ## Prints (`prints.json`)
 
@@ -217,10 +227,12 @@ to -0.01, `clear` 0.5 and up. A fit passes when the least clearance measured bet
 `b` lies in the range and, when `travel` is given, `a` can move that far along `pull` without
 cutting into anything.
 
-A fit's `id` holds no `/`, `+` or space. `a` and `b` are text (one part id, or solid globs
-separated by commas) or a list of globs. A side that is a part id stands for that part's
-solids in the fit's scene: its model's `solids` when the scene is its model (all of them when
-it names none), else the `solids` of the bom entries that name it in the parts that scene draws.
+A fit's `id` holds no `/`, `+` or space. `a` and `b` are text (one part, or solid globs
+separated by commas) or a list of globs. A side that is one name the lookup (see Names) finds a
+part by stands for that part's solids in the fit's scene: its model's `solids` when the scene
+is its model (all of them when it names none), else the `solids` of the bom entries that name
+it in the parts that scene draws. A part found by its name or a file name that has no solids in
+the scene leaves the side as a solid glob, since a solid may share its name.
 
 Any two solids can also be compared without a `[[fit]]`: that is the `fit/A+B` link, meant to be
 `clear`, in `scene`, else the first root's model.

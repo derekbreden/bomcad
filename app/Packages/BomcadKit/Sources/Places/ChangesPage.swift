@@ -128,8 +128,11 @@ private struct ChangeRow: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, Spacing.xxs)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Shows this change")
+        .openingRow(
+            change.title,
+            value: [changeDate(change.date)?.formatted(.dateTime.month(.abbreviated).day().year().hour().minute()) ?? change.date, change.parts.isEmpty ? nil : change.parts.joined(separator: ", ")]
+                .compactMap { $0 }.joined(separator: ", "),
+            hint: "Shows this change")
     }
 }
 
@@ -170,8 +173,9 @@ private struct OnDiskRow: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, Spacing.xxs)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint(model.previous == true ? "Compares the model with the version before" : "Shows the model in 3D")
+        .openingRow(
+            title ?? model.name ?? (model.file as NSString).lastPathComponent, value: "Just now, \(model.file)",
+            hint: model.previous == true ? "Compares the model with the version before" : "Shows the model in 3D")
     }
 }
 

@@ -92,6 +92,17 @@ fn a_dimension_changed_in_the_script_reaches_the_checks_and_the_comparison() {
     assert_eq!(s["changed"].as_u64(), Some(1), "{s}");
     assert!(s["added_mm3"].as_f64().unwrap() > 0.0, "a thicker foot adds material: {s}");
 
+    // The script run again writes the same files anew: each is still one change on disk.
+    std::thread::sleep(Duration::from_millis(1100));
+    let again = Command::new("python3").arg("-I").arg(&script).current_dir(&root).output().unwrap();
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    ask(&service, json!({"op": "project.refresh", "project": p}));
+    let listed = ask(&service, json!({"op": "changes.list", "project": p}));
+    let mut files: Vec<&str> = listed["on_disk"].as_array().unwrap().iter().filter_map(|e| e["file"].as_str()).collect();
+    files.sort_unstable();
+    assert_eq!(files, ["cad/bracket.stl", "cad/pump-mount.mesh"], "{listed}");
+    assert_eq!(listed["on_disk"][0]["previous"], true, "the bracket's earlier version is kept: {listed}");
+
     drop(service);
     let _ = std::fs::remove_dir_all(&dir);
 }
