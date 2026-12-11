@@ -31,28 +31,35 @@ final class TabSlot {
 /// The views that draw on the stage, by the `view` of a link.
 let stageModes = ["3d", "print", "fit"]
 
-/// The sidebar column: the project's header, the area's sidebar, and the agents row.
+/// The sidebar column: the area's sidebar once the project is open, and until then the
+/// project's name and the agents row by themselves.
 struct SidebarPane: View {
     let slot: TabSlot
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let tab = slot.tab {
-                SidebarView(tab: tab)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Spacer()
-            }
+        if let tab = slot.tab {
+            SidebarView(tab: tab)
+                .environment(\.projectMenuActions, menuActions)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Spacer()
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    ProjectHeader(name: slot.folderName)
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    AgentsStatusButton(engine: AppModel.shared.engine)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            ProjectHeader(name: slot.tab?.project.name ?? slot.folderName)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            AgentsStatusButton(engine: AppModel.shared.engine)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-        }
+    }
+
+    private var menuActions: ProjectMenuActions {
+        ProjectMenuActions(
+            openFolder: { AppModel.shared.chooseFolder() },
+            recent: AppModel.shared.bookmarks.recent.map { URL(fileURLWithPath: $0.path) },
+            openRecent: { AppModel.shared.openRecent(path: $0.path) })
     }
 }
 

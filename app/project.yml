@@ -43,7 +43,7 @@ targets:
         SWIFT_APPROACHABLE_CONCURRENCY: YES
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_APP_SANDBOX: YES
-        ENABLE_USER_SELECTED_FILES: readonly
+        ENABLE_USER_SELECTED_FILES: readwrite
         CODE_SIGN_ENTITLEMENTS: Bomcad/Bomcad.entitlements
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Bomcad/Info.plist
@@ -79,5 +79,5 @@ targets:
       path: Bomcad/Bomcad.entitlements
       properties:
         com.apple.security.app-sandbox: true
-        com.apple.security.files.user-selected.read-only: true
+        com.apple.security.files.user-selected.read-write: true
         com.apple.security.files.bookmarks.app-scope: true

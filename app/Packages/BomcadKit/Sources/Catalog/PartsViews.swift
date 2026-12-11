@@ -7,8 +7,8 @@ public enum PartsLayout: String, CaseIterable, Sendable {
     case grid
     case list
 
-    /// The defaults key the sidebar reads, for the View menu to write.
-    public static let storageKey = "PartsLayout"
+    /// The defaults key the sidebar reads and the View menu writes.
+    public static let storageKey = Preferences.partsLayout
 
     public var title: String {
         switch self {
