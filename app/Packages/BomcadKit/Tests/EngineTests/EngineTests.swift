@@ -1,11 +1,12 @@
-import CBomcad
+import Engine
 import Foundation
 import Testing
 
-@Test func theEngineAnswersEveryRequest() throws {
-    let engine = bc_engine_new(#"{"cache_dir":"\#(NSTemporaryDirectory())bomcad-engine-tests"}"#)
-    defer { bc_engine_free(engine) }
-    let reply = try #require(bc_call(engine, #"{"op":"nope"}"#))
-    defer { bc_free(reply) }
-    #expect(String(cString: reply).contains(#""ok":false"#))
+@Test func anUnknownRequestFailsWithTheEnginesOwnWords() async throws {
+    let engine = try Engine(cacheDirectory: FileManager.default.temporaryDirectory.appending(path: "bomcad-engine-tests"))
+    await #expect(throws: EngineError.self) {
+        let _: [String: String] = try await engine.call("nope")
+    }
+    let reply = await engine.send(#"{"op":"nope"}"#)
+    #expect(reply.contains(#""ok":false"#))
 }
