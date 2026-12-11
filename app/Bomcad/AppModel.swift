@@ -1,0 +1,371 @@
+import AppKit
+import Engine
+import os
+
+/// The app's state: the engine, the folders the person granted, and the open projects.
+@Observable
+final class AppModel {
+    /// The one model, set when the app starts.
+    private(set) static var shared: AppModel!
+
+    let engine: Engine
+    private(set) var bookmarks: BookmarkStore
+    /// Open projects by their standard root path.
+    private(set) var sessions: [String: ProjectSession] = [:]
+    /// Links and folders being worked out (parsing, waiting for the person to choose).
+    private(set) var pendingOpens = 0
+    @ObservationIgnored private let restoresWindows: Bool
+    @ObservationIgnored private var saveScheduled = false
+    @ObservationIgnored private var quitting = false
+
+    private static let bookmarksKey = "folderGrants"
+    static let log = Logger(subsystem: "com.bomcad.mac.app", category: "app")
+
+    init(restoresWindows: Bool) throws {
+        let cache = URL.cachesDirectory.appending(path: "Engine", directoryHint: .isDirectory)
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        engine = try Engine(cacheDirectory: cache, appVersion: version)
+        bookmarks = Self.loadBookmarks()
+        self.restoresWindows = restoresWindows
+        Self.shared = self
+    }
+
+    var hasProjectWindows: Bool { sessions.values.contains { !$0.windows.isEmpty } }
+    var isOpeningSomething: Bool { pendingOpens > 0 }
+
+    /// The project of the frontmost project window.
+    var frontmostSession: ProjectSession? {
+        for window in NSApp.orderedWindows {
+            if let controller = window.windowController as? ProjectWindowController { return controller.session }
+        }
+        return nil
+    }
+
+    // MARK: Opening folders
+
+    /// Asks the person for a folder and opens it.
+    func chooseFolder(suggested: String? = nil, message: String? = nil, then view: ViewSpec? = nil) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+        panel.message = message ?? "Choose a project folder. Bomcad reads only the folders you open."
+        if let suggested { panel.directoryURL = URL(fileURLWithPath: suggested, isDirectory: true) }
+        pendingOpens += 1
+        panel.begin { [self] response in
+            pendingOpens -= 1
+            guard response == .OK, let url = panel.url else { return }
+            grantAndOpen(folder: url, view: view)
+        }
+    }
+
+    /// Opens a folder the person just chose, remembering it so it can be opened again.
+    func grantAndOpen(folder url: URL, view: ViewSpec? = nil) {
+        do {
+            let bookmark = try url.bookmarkData(
+                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+            bookmarks.record(path: url.path(percentEncoded: false), bookmark: bookmark, name: url.lastPathComponent)
+            saveBookmarks()
+        } catch {
+            Self.log.error("No bookmark for \(url.path(percentEncoded: false), privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+        open(root: url, lease: FolderLease(url: url), view: view)
+    }
+
+    /// Opens a project from Open Recent or the welcome window.
+    func openRecent(path: String, view: ViewSpec? = nil) {
+        if let session = sessions[FolderPath.standard(path)] {
+            session.show(view)
+            return
+        }
+        guard let grant = bookmarks.grant(for: path) else { return }
+        guard let url = resolve(grant) else {
+            let alert = NSAlert()
+            alert.messageText = "Couldn't find “\(grant.name)”"
+            alert.informativeText = "It may have been moved, renamed or deleted. Choose the folder again to open it."
+            alert.addButton(withTitle: "Choose Folder…")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                chooseFolder(suggested: (grant.path as NSString).deletingLastPathComponent, then: view)
+            }
+            return
+        }
+        bookmarks.touch(path: url.path(percentEncoded: false))
+        saveBookmarks()
+        open(root: url, lease: FolderLease(url: url), view: view)
+    }
+
+    /// Opens a folder inside a granted folder, reading it through that grant.
+    func open(root: String, grant: String, view: ViewSpec?) {
+        let root = FolderPath.standard(root)
+        if let session = sessions[root] {
+            session.show(view)
+            return
+        }
+        guard let granted = bookmarks.grant(for: grant), let url = resolve(granted) else {
+            chooseFolder(suggested: root, then: view)
+            return
+        }
+        bookmarks.touch(path: grant)
+        saveBookmarks()
+        open(root: URL(fileURLWithPath: root, isDirectory: true), lease: FolderLease(url: url), view: view)
+    }
+
+    /// Opens the sample project the engine carries.
+    func openSample() {
+        pendingOpens += 1
+        Task {
+            defer { pendingOpens -= 1 }
+            do {
+                let sample: SampleProject = try await engine.call("project.sample")
+                open(root: URL(fileURLWithPath: sample.root, isDirectory: true), lease: nil, view: nil, isSample: true)
+            } catch {
+                presentFailure("Couldn't open the sample", error)
+            }
+        }
+    }
+
+    func forgetRecentProjects() {
+        bookmarks.forgetAll()
+        saveBookmarks()
+    }
+
+    func forgetRecent(path: String) {
+        bookmarks.forget(path: path)
+        saveBookmarks()
+    }
+
+    @discardableResult
+    private func open(root: URL, lease: FolderLease?, view: ViewSpec?, isSample: Bool = false, show: Bool = true) -> ProjectSession {
+        let key = FolderPath.standard(root.path(percentEncoded: false))
+        if let session = sessions[key] {
+            lease?.end()
+            if show { session.show(view) }
+            return session
+        }
+        let session = ProjectSession(root: URL(fileURLWithPath: key, isDirectory: true), lease: lease, isSample: isSample, app: self)
+        sessions[key] = session
+        session.start()
+        if show { session.show(view) }
+        WelcomeWindowController.shared.close()
+        return session
+    }
+
+    /// Resolves a grant's bookmark, refreshing it when the system says it is stale.
+    private func resolve(_ grant: FolderGrant) -> URL? {
+        var stale = false
+        guard
+            let url = try? URL(
+                resolvingBookmarkData: grant.bookmark, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
+                bookmarkDataIsStale: &stale)
+        else { return nil }
+        if stale {
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            if let fresh = try? url.bookmarkData(
+                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+            {
+                let path = url.path(percentEncoded: false)
+                if FolderPath.standard(path) == grant.path {
+                    bookmarks.refresh(path: grant.path, bookmark: fresh)
+                } else {
+                    bookmarks.forget(path: grant.path)
+                    bookmarks.record(path: path, bookmark: fresh, name: url.lastPathComponent)
+                }
+                saveBookmarks()
+            }
+        }
+        return url
+    }
+
+    /// Called by a session when the engine reports its project's id.
+    func note(projectID: String, root: String) {
+        bookmarks.note(projectID: projectID, for: root)
+        saveBookmarks()
+    }
+
+    /// Called by a session when its last window closed.
+    func sessionDidClose(_ session: ProjectSession) {
+        guard !quitting else { return }
+        sessions[FolderPath.standard(session.root.path(percentEncoded: false))] = nil
+        stateDidChange()
+    }
+
+    // MARK: Links
+
+    /// Opens a link from outside: a new tab, or the tab that already shows the same thing.
+    func open(link: String) {
+        pendingOpens += 1
+        Task {
+            defer { pendingOpens -= 1 }
+            do {
+                let parsed: ParsedLink = try await engine.call("link.parse", ["link": link])
+                route(parsed.view)
+            } catch {
+                presentFailure("Couldn't open the link", error)
+            }
+        }
+    }
+
+    /// Sends a link's view to the project it names (`LINKS.md`, "Which project").
+    func route(_ view: ViewSpec) {
+        let openProjects = sessions.values.map { OpenProjectRef(root: $0.root.path(percentEncoded: false), id: $0.info?.id) }
+        let destination = LinkRouting.destination(
+            for: view, open: openProjects, grants: bookmarks, frontmost: frontmostSession?.root.path(percentEncoded: false))
+        let tabView = LinkRouting.viewInProject(view)
+        switch destination {
+        case .openProject(let root):
+            sessions[root]?.show(tabView, fromLink: true)
+        case .folder(let root, let grant):
+            open(root: root, grant: grant, view: tabView)
+        case .chooseFolder(let suggested):
+            NSApp.activate()
+            let named = suggested.map { "This link was made in “\(($0 as NSString).lastPathComponent)”. " } ?? ""
+            chooseFolder(
+                suggested: suggested, message: named + "Choose the project folder to open it in. Bomcad reads only the folders you open.",
+                then: tabView)
+        }
+    }
+
+    // MARK: Restoring tabs on relaunch
+
+    private var savedStateURL: URL {
+        URL.applicationSupportDirectory.appending(path: "Windows.json")
+    }
+
+    /// Notes that tabs or windows changed, so their state is saved soon.
+    func stateDidChange() {
+        guard restoresWindows, !quitting, !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+            saveScheduled = false
+            saveWindows()
+        }
+    }
+
+    func prepareToQuit() {
+        if restoresWindows { saveWindows() }
+        quitting = true
+    }
+
+    private func saveWindows() {
+        guard restoresWindows, !quitting else { return }
+        var groups: [SavedWindows.Group] = []
+        var seen = Set<ObjectIdentifier>()
+        for window in NSApp.orderedWindows {
+            guard let controller = window.windowController as? ProjectWindowController else { continue }
+            let tabWindows = window.tabbedWindows ?? [window]
+            guard seen.insert(ObjectIdentifier(tabWindows.first ?? window)).inserted else { continue }
+            let controllers = tabWindows.compactMap { $0.windowController as? ProjectWindowController }
+            groups.append(
+                SavedWindows.Group(
+                    root: controller.session.root.path(percentEncoded: false),
+                    isSample: controller.session.isSample,
+                    frame: NSStringFromRect(window.frame),
+                    selected: controllers.firstIndex { $0.window == window.tabGroup?.selectedWindow } ?? 0,
+                    tabs: controllers.map(\.savedTab)))
+        }
+        do {
+            try FileManager.default.createDirectory(at: savedStateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(SavedWindows(groups: groups.reversed())).write(to: savedStateURL, options: .atomic)
+        } catch {
+            Self.log.error("Couldn't save the open tabs: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Reopens the windows and tabs that were open when the app last quit.
+    func restoreWindows() {
+        guard restoresWindows, let data = try? Data(contentsOf: savedStateURL),
+            let saved = try? JSONDecoder().decode(SavedWindows.self, from: data)
+        else { return }
+        for group in saved.groups where !group.tabs.isEmpty {
+            if group.isSample {
+                pendingOpens += 1
+                Task {
+                    defer { pendingOpens -= 1 }
+                    guard let sample = try? await engine.call("project.sample", as: SampleProject.self) else { return }
+                    let session = open(root: URL(fileURLWithPath: sample.root, isDirectory: true), lease: nil, view: nil, isSample: true, show: false)
+                    session.restore(group)
+                }
+                continue
+            }
+            let root = FolderPath.standard(group.root)
+            if let session = sessions[root] {
+                session.restore(group)
+                continue
+            }
+            guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else { continue }
+            let session = open(root: URL(fileURLWithPath: root, isDirectory: true), lease: FolderLease(url: url), view: nil, show: false)
+            session.restore(group)
+        }
+    }
+
+    // MARK: Saved bookmarks
+
+    private static func loadBookmarks() -> BookmarkStore {
+        guard let data = UserDefaults.standard.data(forKey: bookmarksKey),
+            let store = try? JSONDecoder().decode(BookmarkStore.self, from: data)
+        else { return BookmarkStore() }
+        return store
+    }
+
+    private func saveBookmarks() {
+        if let data = try? JSONEncoder().encode(bookmarks) { UserDefaults.standard.set(data, forKey: Self.bookmarksKey) }
+    }
+}
+
+/// The windows and tabs open when the app quit.
+struct SavedWindows: Codable {
+    var groups: [Group]
+
+    struct Group: Codable {
+        var root: String
+        var isSample: Bool
+        var frame: String
+        var selected: Int
+        var tabs: [Tab]
+    }
+
+    struct Tab: Codable {
+        var view: ViewSpec?
+        var history: TabModel.History
+    }
+}
+
+/// Access to one granted folder: started when a project opens, stopped once when it closes.
+final class FolderLease {
+    let url: URL
+    private var accessing: Bool
+
+    init(url: URL) {
+        self.url = url
+        accessing = url.startAccessingSecurityScopedResource()
+    }
+
+    func end() {
+        guard accessing else { return }
+        url.stopAccessingSecurityScopedResource()
+        accessing = false
+    }
+}
+
+/// Shows that something the person asked for failed, and why.
+func presentFailure(_ what: String, _ error: Error, in window: NSWindow? = nil) {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = what
+    alert.informativeText = describe(error)
+    var host = window ?? NSApp.keyWindow ?? NSApp.mainWindow
+    if host?.isVisible != true {
+        WelcomeWindowController.shared.showWindow(nil)
+        host = WelcomeWindowController.shared.window
+    }
+    if let host { alert.beginSheetModal(for: host) }
+}
+
+/// What went wrong, in words for the person.
+func describe(_ error: Error) -> String {
+    if let error = error as? EngineError { return error.description }
+    return error.localizedDescription
+}

@@ -26,11 +26,13 @@ let package = Package(
             ]
         ),
         .target(name: "Engine", dependencies: ["CBomcad"]),
-        .target(name: "Design"),
+        .target(name: "Design", dependencies: ["Engine"]),
         .target(name: "Stage", dependencies: ["Engine", "Design"]),
         .executableTarget(name: "StageDemo", dependencies: ["Stage", "Engine", "Design"]),
         .testTarget(name: "EngineTests", dependencies: ["Engine"]),
+        .testTarget(name: "CatalogTests", dependencies: ["Catalog", "Engine"]),
+        .testTarget(name: "DetailsTests", dependencies: ["Details", "Engine"]),
     ]
-        + areas.map { .target(name: $0, dependencies: ["Engine", "Design", "Stage"]) }
+        + areas.map { .target(name: $0, dependencies: $0 == "Catalog" ? ["Engine", "Design", "Stage", "Agents"] : ["Engine", "Design", "Stage"]) }
         + areas.map { .executableTarget(name: $0 + "Demo", dependencies: [.target(name: $0), "Engine", "Design", "Stage"]) }
 )

@@ -114,10 +114,25 @@ public struct ProjectInfo: Decodable, Hashable, Sendable {
     public let places: [String]
     public let problems: [Problem]
 
+    public init(project: String, id: String, name: String, root: String, places: [String], problems: [Problem] = []) {
+        self.project = project
+        self.id = id
+        self.name = name
+        self.root = root
+        self.places = places
+        self.problems = problems
+    }
+
     public struct Problem: Decodable, Hashable, Sendable {
         public let file: String
         public let line: Int?
         public let message: String
+
+        public init(file: String, line: Int? = nil, message: String) {
+            self.file = file
+            self.line = line
+            self.message = message
+        }
     }
 }
 

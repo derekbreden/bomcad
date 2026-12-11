@@ -1,0 +1,143 @@
+import Agents
+import Details
+import Engine
+import Catalog
+import Part3D
+import PartFit
+import PartPrint
+import Places
+import SwiftUI
+
+/// What one tab's panes show: what it is waiting for, why it failed, or the tab itself.
+@Observable
+final class TabSlot {
+    enum Phase {
+        case waiting(String)
+        case failed(EngineError)
+        case ready(TabModel)
+    }
+
+    var phase: Phase = .waiting("Opening the project…")
+    /// The project's folder name, shown before the engine answers.
+    var folderName = ""
+    @ObservationIgnored var retry: () -> Void = {}
+    @ObservationIgnored var chooseFolder: () -> Void = {}
+
+    var tab: TabModel? {
+        if case .ready(let tab) = phase { tab } else { nil }
+    }
+}
+
+/// The views that draw on the stage, by the `view` of a link.
+let stageModes = ["3d", "print", "fit"]
+
+/// The sidebar column: the project's header, the area's sidebar, and the agents row.
+struct SidebarPane: View {
+    let slot: TabSlot
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let tab = slot.tab {
+                SidebarView(tab: tab)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer()
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            ProjectHeader(name: slot.tab?.project.name ?? slot.folderName)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            AgentsStatusButton(engine: AppModel.shared.engine)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+        }
+    }
+}
+
+/// The project's name at the top of the sidebar, with its menu.
+struct ProjectHeader: View {
+    let name: String
+
+    var body: some View {
+        Menu {
+            Button("Open Folder…") { AppModel.shared.chooseFolder() }
+            let recent = AppModel.shared.bookmarks.recent
+            if !recent.isEmpty {
+                Section("Recent projects") {
+                    ForEach(recent, id: \.path) { grant in
+                        Button(grant.name) { AppModel.shared.openRecent(path: grant.path) }
+                    }
+                }
+            }
+            Divider()
+            Button("Reveal in Finder") { NSApp.sendAction(#selector(ProjectWindowController.revealProject(_:)), to: nil, from: nil) }
+        } label: {
+            Text(name)
+                .font(.headline)
+                .lineLimit(1)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .accessibilityLabel("Project \(name)")
+        .accessibilityHint("Open another folder, a recent project, or reveal this one in Finder")
+    }
+}
+
+/// The content column: the tab's view, or what it is waiting for, or why it failed.
+struct ContentPane: View {
+    let slot: TabSlot
+
+    var body: some View {
+        switch slot.phase {
+        case .waiting(let what):
+            ProgressView(what)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failed(let error):
+            ContentUnavailableView {
+                Label("Couldn't open “\(slot.folderName)”", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(error.description)
+            } actions: {
+                Button("Try Again") { slot.retry() }
+                if error.code == "unreadable" {
+                    Button("Choose Folder…") { slot.chooseFolder() }
+                }
+            }
+        case .ready(let tab):
+            TabContent(tab: tab)
+        }
+    }
+}
+
+/// Routes a tab to the area that draws its view.
+struct TabContent: View {
+    let tab: TabModel
+
+    var body: some View {
+        switch tab.current.view {
+        case "3d": Part3DView(tab: tab)
+        case "print": PartPrintView(tab: tab)
+        case "fit": PartFitView(tab: tab)
+        default: PlaceView(tab: tab)
+        }
+    }
+}
+
+/// The inspector column.
+struct InspectorPane: View {
+    let slot: TabSlot
+
+    var body: some View {
+        if let tab = slot.tab {
+            DetailsView(tab: tab)
+        } else {
+            Color.clear
+        }
+    }
+}

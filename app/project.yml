@@ -1,0 +1,83 @@
+name: Bomcad
+options:
+  bundleIdPrefix: com.bomcad.mac
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+packages:
+  BomcadKit:
+    path: Packages/BomcadKit
+
+configFiles:
+  Debug: Bomcad/Config/Bomcad.xcconfig
+  Release: Bomcad/Config/Bomcad.xcconfig
+
+targets:
+  Bomcad:
+    type: application
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Bomcad
+        excludes:
+          - Config/*.xcconfig
+          - .gitignore
+      - path: Brand/AppIcon.icon
+        type: file
+        buildPhase: resources
+    dependencies:
+      - package: BomcadKit
+        product: BomcadKit
+    settings:
+      base:
+        PRODUCT_NAME: Bomcad
+        PRODUCT_BUNDLE_IDENTIFIER: com.bomcad.mac.app
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: NO
+        SWIFT_VERSION: "6.0"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_USER_SELECTED_FILES: readonly
+        CODE_SIGN_ENTITLEMENTS: Bomcad/Bomcad.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Bomcad/Info.plist
+        COMBINE_HIDPI_IMAGES: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        DEAD_CODE_STRIPPING: YES
+    info:
+      path: Bomcad/Info.plist
+      properties:
+        CFBundleDisplayName: Bomcad
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSHumanReadableCopyright: MIT licence.
+        NSPrincipalClass: NSApplication
+        NSSupportsAutomaticTermination: false
+        NSSupportsSuddenTermination: false
+        CFBundleURLTypes:
+          - CFBundleURLName: com.bomcad.mac.app.link
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes:
+              - bomcad
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Folder
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.folder
+        NSUserActivityTypes:
+          - NSUserActivityTypeBrowsingWeb
+    entitlements:
+      path: Bomcad/Bomcad.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.user-selected.read-only: true
+        com.apple.security.files.bookmarks.app-scope: true

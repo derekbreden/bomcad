@@ -1,0 +1,43 @@
+#!/bin/sh
+# Builds Bomcad.app: the engine library, the Xcode project, then the app, into app/build.
+#
+#   scripts/build-app.sh [--debug|--release]
+#
+# Signs to run on this Mac by default. To sign with a team, set BOMCAD_TEAM_ID or put
+# DEVELOPMENT_TEAM in app/Bomcad/Config/Local.xcconfig.
+set -eu
+
+configuration=Release
+case "${1:-}" in
+    --debug) configuration=Debug ;;
+    --release | "") configuration=Release ;;
+    *)
+        echo "usage: scripts/build-app.sh [--debug|--release]" >&2
+        exit 64
+        ;;
+esac
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+for tool in cargo xcodegen xcodebuild; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-app: $tool is not on PATH; install it and run again." >&2
+        exit 69
+    fi
+done
+
+cd "$root"
+cargo build --release -j 2 -p bomcad-ffi
+
+cd "$root/app"
+xcodegen generate --quiet --spec project.yml
+
+set -- -project Bomcad.xcodeproj -scheme Bomcad -configuration "$configuration" \
+    -destination "platform=macOS,arch=arm64" -derivedDataPath "$root/app/build/DerivedData"
+if [ -n "${BOMCAD_TEAM_ID:-}" ]; then
+    set -- "$@" DEVELOPMENT_TEAM="$BOMCAD_TEAM_ID" CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development"
+fi
+
+xcodebuild "$@" -quiet build
+
+echo "$root/app/build/DerivedData/Build/Products/$configuration/Bomcad.app"

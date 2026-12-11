@@ -1,0 +1,8 @@
+// Signing for every configuration. By default the app is signed to run on this Mac only, which
+// needs no Apple account. To sign with a team, set DEVELOPMENT_TEAM in Config/Local.xcconfig
+// (git-ignored) or pass BOMCAD_TEAM_ID to scripts/build-app.sh.
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

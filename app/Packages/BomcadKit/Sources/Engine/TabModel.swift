@@ -62,4 +62,44 @@ public final class TabModel: Identifiable {
 
     /// Copies a link to `view`, or to the current view as it stands.
     public func copyLink(_ view: ViewSpec? = nil) { onCopyLink(view ?? current) }
+
+    // MARK: The stage
+
+    /// The pick text of what is selected on the stage, for Copy Pick. The stage sets it; `nil`
+    /// when nothing is selected.
+    public var pick: String?
+
+    /// The current view as the stage stands now (camera, section, layer), for Copy Link and
+    /// relaunch. The stage sets it while it is shown and clears it when it goes away.
+    @ObservationIgnored public var stageState: (@MainActor () -> ViewSpec?)?
+
+    /// The stage drawn as PNG bytes at a size in pixels, for Copy Picture, Save Picture and
+    /// snapshots. The stage sets it while it is shown and clears it when it goes away.
+    @ObservationIgnored public var stagePicture: (@MainActor (_ widthPx: Int, _ heightPx: Int) async -> Data?)?
+
+    /// The view to write into a link: the stage's state where there is one, else `current`.
+    public var viewAsItStands: ViewSpec { stageState?() ?? current }
+
+    // MARK: Relaunch
+
+    /// Where the tab has been and can go forward to: what relaunch saves.
+    public struct History: Codable, Hashable, Sendable {
+        /// Views to go back to, the most recent last.
+        public var back: [ViewSpec]
+        /// Views to go forward to, the next last.
+        public var forward: [ViewSpec]
+
+        public init(back: [ViewSpec] = [], forward: [ViewSpec] = []) {
+            self.back = back
+            self.forward = forward
+        }
+    }
+
+    public var history: History { History(back: behind, forward: ahead) }
+
+    /// Puts back the history saved from an earlier launch.
+    public func restore(_ history: History) {
+        behind = history.back
+        ahead = history.forward
+    }
 }
