@@ -167,7 +167,6 @@ private struct DetailsContent: View {
                     }
                     Text(details.title)
                         .titleRole()
-                        .textSelection(.enabled)
                         .accessibilityAddTraits(.isHeader)
                     if let subtitle = details.subtitle, subtitle != details.title {
                         Text(subtitle)
@@ -229,7 +228,6 @@ private struct DetailSectionView: View {
                             VStack(alignment: .leading, spacing: Spacing.xs) {
                                 Text(text)
                                     .font(.callout.monospaced())
-                                    .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                                 CopyButton("Copy \(label)", text: text)
                                     .buttonStyle(.borderless)

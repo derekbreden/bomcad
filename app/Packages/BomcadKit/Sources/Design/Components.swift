@@ -102,11 +102,11 @@ public struct KeyValueRow<Value: View>: View {
                 .multilineTextAlignment(.trailing)
                 .fixedSize()
                 .gridColumnAlignment(.trailing)
-                .accessibilityHidden(true)
+            // No accessibility label is laid over the value: a label override on a value that
+            // holds selectable text sends AppKit and SwiftUI asking each other for it without end.
             value
                 .fixedSize(horizontal: false, vertical: true)
                 .gridColumnAlignment(.leading)
-                .accessibilityLabel(label)
         }
     }
 }
@@ -126,7 +126,6 @@ public struct KeyValueText: View {
         Text(value)
             .numberRole()
             .textSelection(.enabled)
-            .accessibilityValue(value)
     }
 }
 
