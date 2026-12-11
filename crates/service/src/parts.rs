@@ -267,7 +267,7 @@ pub(crate) fn details(service: &Service, request: &Request) -> Reply {
 }
 
 pub(crate) fn thumb(service: &Service, request: &Request) -> Reply {
-    request.allow(&["project", "name", "px"])?;
+    request.allow(&["project", "name", "px", "was"])?;
     let handle = request.text("project")?;
     let project = service.project(handle)?;
     let name = request.text("name")?;
@@ -280,10 +280,17 @@ pub(crate) fn thumb(service: &Service, request: &Request) -> Reply {
         Found::File(_) => (views::model_of(&project, name)?, name.to_owned()),
         _ => unreachable!("part() returns parts and files"),
     };
+    let read = project.path(&model.read);
+    if let Some(was) = request.text_or("was")? {
+        let held = service.held_version(&project.root, &read, was).ok_or_else(|| not_found(format!("no earlier version of {} is kept", model.read)))?;
+        let path = service.inner.thumbs.draw(&service.inner.scenes, &held.path, None, None, &model.solids, px as u32).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
+        return Ok(json!({ "path": path }));
+    }
+    service.inner.history.remember(&project.root, &read, bomcad_io::LoadOptions { units: model.units, up: model.up });
     let path = service
         .inner
         .thumbs
-        .draw(&service.inner.scenes, &project.path(&model.read), model.units, model.up, &model.solids, px as u32)
+        .draw(&service.inner.scenes, &read, model.units, model.up, &model.solids, px as u32)
         .map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
     service.emit(&json!({ "event": "thumb.ready", "project": handle, "name": id, "path": path }));
     Ok(json!({ "path": path }))

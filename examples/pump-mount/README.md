@@ -10,7 +10,7 @@ built-in sample (**Open the Sample**).
 | [`parts.json`](parts.json) | The catalog: one assembly, three made parts, two bought parts, one tool; a bom with quantities and `solids`. |
 | [`cad/pump-mount.mesh`](cad/pump-mount.mesh) | The assembly: `base`, `bracket`, `pump`, `screw-1`, `screw-2`, `cover`. |
 | [`cad/bracket.stl`](cad/bracket.stl) | The bracket alone. |
-| [`prints/bracket.gcode`](prints/bracket.gcode) | The bracket sliced on its side, 0.3 mm layers, PETG. |
+| [`prints/bracket.gcode.3mf`](prints/bracket.gcode.3mf) | The bracket sliced by Bambu Studio standing on its foot: 0.28 mm layers, PETG, walls and 15% infill. |
 | [`bomcad.rules.toml`](bomcad.rules.toml) | Three rules: a clearance, no interference, and a trial move. |
 | [`changes/`](changes) | One recorded change with before and after pictures. |
 | [`docs/assembly.pdf`](docs/assembly.pdf) | A one-page assembly guide, with its facts in `assembly.pdf.json`. |
@@ -34,6 +34,20 @@ on the top of the upright (z 48.5).
 ```sh
 python3 pump_mount.py
 bomcad -s cad/pump-mount.obj convert cad/pump-mount.mesh && rm cad/pump-mount.obj
+```
+
+The print is a real slice of `cad/bracket.stl` by Bambu Studio 02.08.02.61's command line, with
+its stock profiles `Bambu Lab A1 mini 0.4 nozzle`, `0.28mm Extra Draft @BBL A1M` and `Bambu PETG
+Basic @BBL A1M 0.4 nozzle` on the Textured PEI Plate, made as
+[`PRINT.md`](../../crates/print/PRINT.md#test-file) makes the print crate's test file: each
+preset merged with its parents into one file, the plate set with `"curr_bed_type": "Textured PEI
+Plate"` in the process file, then, in a scratch folder with an empty data folder:
+
+```sh
+BambuStudio --datadir "$PWD/data" \
+  --load-settings "machine.json;process.json" --load-filaments "filament.json" \
+  --arrange 1 --orient 0 --ensure-on-bed --slice 0 \
+  --outputdir "$PWD/out" --export-3mf bracket.gcode.3mf bracket.stl
 ```
 
 The change's pictures are drawn from the assembly before and after it, with

@@ -72,7 +72,8 @@ A body takes the first role that names it, in this order: `hide`, `highlight`, `
 | `--tint` | A distinct hue for each solid body, handed out in name order. On with `--look`. | `... /tmp/s.png --tint` |
 | `--no-tint` | Each body in its own colour, in a look too. | `... /tmp/s.png --look --no-tint` |
 | `--edges` | Feature edges on the solid bodies too: the CAD face boundaries the scene states, else 30° creases. | `... /tmp/s.png --edges` |
-| `materials` (jobs only) | Presentation materials: `[{"names": [GLOBS], "color", "roughness", "metalness", "opacity", "side", "unlit", "tone_mapped", "depth_write", "order", "clearcoat", "clearcoat_roughness", "vertex_colors", "texture", "cap"}]`; the last matching row wins. `cap` is the colour a section's cut of those solids is filled with. | `echo '[{"out": "/tmp/m.png", "materials": [{"names": ["tube-collar-water"], "color": "#d0d0d0", "roughness": 0.3}]}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
+| `materials` (jobs only) | Presentation materials: `[{"names": [GLOBS], "color", "roughness", "metalness", "opacity", "side", "unlit", "tone_mapped", "depth_write", "order", "clearcoat", "clearcoat_roughness", "vertex_colors", "texture", "cap", "wipe"}]`; the last matching row wins. `cap` is the colour a section's cut of those solids is filled with; `wipe` (`before` or `after`) draws those solids only left or right of the job's `wipe` divider. | `echo '[{"out": "/tmp/m.png", "materials": [{"names": ["tube-collar-water"], "color": "#d0d0d0", "roughness": 0.3}]}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
+| `wipe` (jobs only) | Where a wipe's divider stands across the picture, from 0 (left) to 1. Materials with `wipe: before` are drawn left of it, those with `wipe: after` right of it, the rest on both sides: two versions of a model from one camera. | `echo '[{"out": "/tmp/w.png", "wipe": 0.5, "materials": [{"names": ["tube-collar-water"], "wipe": "before"}, {"names": ["tube-collar-water-word"], "wipe": "after"}]}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 | `moved` (jobs only) | `{"names": [GLOBS], "by": [x, y, z]}`: those solids drawn moved by the translation, mm; their boxes move with them for framing and the shadow. A pick still finds them where the file puts them. | `echo '[{"out": "/tmp/m.png", "moved": {"names": ["tube-collar-water-word"], "by": [0, 0, 20]}}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 
 A solid that states no colour is drawn in the default material table's colour
@@ -109,6 +110,13 @@ and GPU code as `bomcad render`: a stage's View (`crates/link/LINKS.md`) is a jo
 picture is `bomcad render --stage` of that job. A model's solids are uploaded once by worker
 threads and shared by every stage that shows the file (`model.rs`); a pick reads the one solid
 it lands on back from the file (`probe.rs`).
+
+`bomcad render` draws from the same models (`Renderer::on` the engine's stage): the file is read
+a solid at a time onto the GPU, shared with any stage that shows it, and let go after the picture
+unless a stage still shows it or it fits the stage's idle budget. A job with `--pick` or `--ray`
+reads the scene whole instead, since both cast through its triangles on the CPU, and so does
+`bomcad-render`, which draws in its own process. Thumbnails (`thumb.rs`) are drawn on an
+off-screen stage over the same models.
 
 ### Adding a layer
 

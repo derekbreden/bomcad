@@ -187,3 +187,16 @@ fn the_stage_draws_what_render_draws_of_the_same_view() {
     let top = &live.rgba[((W / 2) * 4) as usize..((W / 2) * 4 + 3) as usize];
     assert!(top.iter().zip([0x75u8, 0x83, 0x8b]).all(|(a, b)| a.abs_diff(b) <= 1), "{top:?}");
 }
+
+#[test]
+fn one_file_read_two_ways_is_two_models() {
+    let stage = Stage::new();
+    let plain = bomcad_io::LoadOptions::default();
+    let inches = bomcad_io::LoadOptions { units: Some(bomcad_scene::Units::Inch), up: None };
+    let first = stage.model(&bracket(), plain).unwrap();
+    assert!(Arc::ptr_eq(&first, &stage.model(&bracket(), plain).unwrap()));
+    let other = stage.model(&bracket(), inches).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert_eq!(first.digest, other.digest);
+    assert_eq!(stage.status()["models"].as_array().unwrap().len(), 2);
+}

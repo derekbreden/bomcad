@@ -474,9 +474,10 @@ impl Viewport {
                 }
                 self.changed(&mut st);
                 let pending = !st.picks.is_empty();
+                let ground = self.draw_job(&st).ground();
                 drop(st);
-                // Warm the contact shadow off the drawing thread.
-                {
+                // Warm the contact shadow off the drawing thread, when the frame draws one.
+                if ground {
                     let meta = model.meta();
                     let size = meta.bbox.size();
                     if size[0] > 0.0 && size[1] > 0.0 {
@@ -1274,6 +1275,11 @@ impl Viewport {
         self.state().auto.is_some()
     }
 
+    /// The model shown, if any.
+    pub fn model(&self) -> Option<Arc<Model>> {
+        self.state().shown.as_ref().map(|s| s.model.clone())
+    }
+
     /// Whether the model shown is still loading.
     pub fn loading(&self) -> bool {
         self.state().shown.as_ref().is_some_and(|s| matches!(s.model.progress(), Progress::Loading))
@@ -1334,6 +1340,7 @@ impl Viewport {
             layers: st.layers.clone(),
             width: w,
             height: h,
+            transparent: job.transparent,
         })
     }
 
@@ -1342,13 +1349,13 @@ impl Viewport {
         ensure!((16..=8192).contains(&width) && (16..=8192).contains(&height), "a picture is 16 to 8192 pixels a side, not {width}x{height}");
         ensure!(width as u64 * height as u64 <= MAX_PIXELS, "a {width}x{height} picture is past the {MAX_PIXELS}-pixel ceiling");
         let gpu = self.stage.gpu()?;
-        let rgba = {
+        let (rgba, transparent) = {
             let st = self.state();
             let ready = self.frame_parts(&st, width, height, false)?;
             let targets = Targets::with(&gpu, width, height, true, ready.heavy());
-            ready.read(&gpu, &targets)?
+            (ready.read(&gpu, &targets)?, ready.transparent)
         };
-        Image::from_frame(rgba, width, height, false).png()
+        Image::from_frame(rgba, width, height, transparent).png()
     }
 
     /// The model's digest and loading, and the GPU's name, for a status line.
@@ -1388,6 +1395,8 @@ struct Ready {
     layers: Vec<Arc<dyn Layer>>,
     width: u32,
     height: u32,
+    /// The frame's job asks for a real alpha channel instead of a background.
+    transparent: bool,
 }
 
 impl Ready {
@@ -1405,7 +1414,7 @@ impl Ready {
             width: self.width,
             height: self.height,
             view: self.built.view,
-            clear: [c[0], c[1], c[2], 1.0],
+            clear: if self.transparent { [0.0; 4] } else { [c[0], c[1], c[2], 1.0] },
             materials: &self.built.materials,
             textures: &[],
             draws: &self.built.draws,

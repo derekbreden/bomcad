@@ -112,7 +112,7 @@ fn every_tool_is_described_read_only_and_closed() {
     let kit = kit();
     let listed = kit.rpc("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["project", "parts", "part", "link", "picture", "measure", "fit", "print", "checks", "pick", "reference"]);
+    assert_eq!(names, ["project", "parts", "part", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]);
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
     for tool in listed.as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
@@ -325,8 +325,8 @@ fn fit_print_and_checks_answer_with_links() {
     assert!(kit.refused("fit", json!({"project": root, "fit": "pump-in-bore"})).contains("pump-on-bracket"));
 
     let print = kit.ok("print", json!({"project": root, "name": "PM-0003"}));
-    assert_eq!(print["layers"], 133);
-    assert_eq!(print["file"], "prints/bracket.gcode");
+    assert_eq!(print["layers"], 156);
+    assert_eq!(print["file"], "prints/bracket.gcode.3mf");
     assert!(link_of(&print).contains("#print/PM-0003?"));
     assert!(kit.refused("print", json!({"project": root, "name": "PM-0002"})).contains("no sliced file"));
 
@@ -442,4 +442,48 @@ fn a_folder_the_person_has_not_opened_is_refused_with_what_to_ask() {
     assert!(refused.contains("bomcad cannot read") && refused.contains("open") && refused.contains("pump-mount"), "{refused}");
     let scene = kit.refused("measure", json!({"scene": repo().join("examples/pump-mount/cad/pump-mount.mesh"), "question": "info"}));
     assert!(scene.contains("bomcad cannot read"), "{scene}");
+}
+
+#[test]
+fn compare_says_what_changed_and_draws_the_difference() {
+    let kit = kit();
+    let worktree = scratch("compare");
+    copy(&repo().join("examples/pump-mount"), &worktree);
+    let root = worktree.display().to_string();
+    kit.ok("measure", json!({"project": root, "question": "info", "model": "PM-0003"}));
+    let model = worktree.join("cad/bracket.stl");
+    let mut stl = std::fs::read(&model).unwrap();
+    let kept = (0..200).any(|_| {
+        let missing = kit.refused("compare", json!({"project": root, "name": "PM-0003"}));
+        assert!(missing.contains("no earlier version of cad/bracket.stl is kept"), "{missing}");
+        let noted = std::fs::read_dir(kit.cache.join("history")).is_ok_and(|d| d.flatten().any(|f| f.path().join("index.json").is_file()));
+        if !noted {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        noted
+    });
+    assert!(kept, "the engine keeps the version it measured");
+    // Every vertex of the bracket moves 3 mm up: the same shape, moved.
+    let count = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+    for t in 0..count {
+        for v in 0..3 {
+            let at = 84 + t * 50 + 12 + v * 12 + 8;
+            let z = f32::from_le_bytes(stl[at..at + 4].try_into().unwrap()) + 3.0;
+            stl[at..at + 4].copy_from_slice(&z.to_le_bytes());
+        }
+    }
+    std::fs::write(&model, stl).unwrap();
+    let answer = kit.ok("compare", json!({"project": root, "name": "PM-0003"}));
+    assert_eq!(answer["summary"]["changed"], 1, "{answer}");
+    assert_eq!(answer["summary"]["solids"][0]["moved_by"], json!([0.0, 0.0, 3.0]), "{answer}");
+    assert!(answer["summary"]["words"].as_str().unwrap().contains("bracket moved 3 mm without changing shape"), "{answer}");
+    assert!(link_of(&answer).contains("3d/PM-0003?") && link_of(&answer).contains("compare=difference&was="), "{answer}");
+    assert_relative(&answer, &root);
+    let drawn = kit.call("compare", json!({"project": root, "name": "PM-0003", "picture": true}));
+    assert_eq!(drawn["content"][0]["type"], "image", "{drawn}");
+    let caption = drawn["content"][1]["text"].as_str().unwrap();
+    assert!(caption.contains("compare=difference"), "{caption}");
+    let wipe = kit.call("picture", json!({"project": root, "view": "3d", "name": "PM-0003", "compare": "wipe", "width": 320, "height": 240}));
+    assert_eq!(wipe["content"][0]["type"], "image", "{wipe}");
+    let _ = std::fs::remove_dir_all(&worktree);
 }

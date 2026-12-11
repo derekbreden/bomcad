@@ -24,8 +24,8 @@ const SCALE: f64 = 2.0;
 /// The longest a view may take to load before its picture is given up.
 const LOADING: Duration = Duration::from_secs(60);
 
-/// Puts `spec` on `viewport` as the app's stage does: a print, or a fit of two sides, through its
-/// companion; anything else (a fit of one part with nothing yet to check it against included) as
+/// Puts `spec` on `viewport` as the app's stage does: a print, a fit of two sides, or a
+/// comparison of two versions, through its companion; anything else (a fit of one part with nothing yet to check it against included) as
 /// its model. `existing` is the companion the stage holds: when it already shows what `spec`
 /// names, it takes `spec`'s options and is kept. Answers the companion to hold while the view is
 /// shown, or why the view cannot be shown (an error code and what happened), with the stage's
@@ -48,6 +48,7 @@ pub fn present(
         return Ok(Some(existing));
     }
     let opened = match spec.view["view"].as_str() {
+        Some("3d") if spec.view.get("compare").is_some() => Some(bomcad_stage_compare::open(viewport, service, &spec, keep_camera)),
         Some("print") => Some(bomcad_stage_print::open(viewport, service, &spec, keep_camera)),
         Some("fit") if spec.fit.is_some() => Some(bomcad_stage_fit::open(viewport, service, &spec, keep_camera)),
         _ => None,
@@ -81,7 +82,8 @@ pub fn draw(stage: &Arc<Stage>, service: &Service, spec: StageSpec, width: u32, 
     });
     let viewport = Viewport::new(stage.clone(), None, emit);
     viewport.resize(width, height, SCALE);
-    let _companion = present(&viewport, service, None, spec, false).map_err(|(_, why)| why)?;
+    let comparing = spec.view.get("compare").is_some();
+    let companion = present(&viewport, service, None, spec, false).map_err(|(_, why)| why)?;
     let deadline = Instant::now() + LOADING;
     loop {
         let event = events
@@ -91,6 +93,13 @@ pub fn draw(stage: &Arc<Stage>, service: &Service, spec: StageSpec, width: u32, 
             continue;
         }
         match event["event"].as_str() {
+            // A comparison shows the file as it is now first, then what it came to.
+            Some("view.loaded") if comparing => {
+                let progress = companion.as_ref().and_then(|c| c.command(&json!({"do": "progress"})));
+                if !matches!(progress, Some(Ok(p)) if p["ready"] == json!(false)) {
+                    break;
+                }
+            }
             Some("view.loaded") => break,
             Some("view.failed") => return Err(event["error"]["message"].as_str().unwrap_or("the view could not be shown").to_owned()),
             _ => {}

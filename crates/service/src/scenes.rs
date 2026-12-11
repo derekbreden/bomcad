@@ -1,14 +1,15 @@
 //! The scene questions: `where`, `around`, `features`, `gap`, `overlap`, `move`, `section`,
 //! `ray`, `info`, `render`, `list` and `check`, answered from the scene store.
 use crate::{rules, store};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bomcad_query::{Prepared, Query};
+use bomcad_render::model::{Progress, Stage};
 use bomcad_scene::{Format, Scene};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Instant,
 };
 
@@ -22,14 +23,18 @@ const BOXES_READ_TOGETHER: usize = 64;
 /// What a scene request reads besides its question.
 const SCENE_FIELDS: [&str; 3] = ["scene", "units", "up"];
 
-/// The scene store and the renderer, shared by every caller.
+/// The scene store, the stage and the renderer, shared by every caller.
 ///
 /// Files are read with no lock held but their own: two callers of one file wait for one read,
 /// and a caller of another file is never held up by it. The store's lock is held only to file
 /// and find scenes, and the renderer's only to draw.
+///
+/// The stage is the process's one GPU device and the models on it, made on first use: the app's
+/// views, the agent's pictures, thumbnails and `render` all draw a file from the one model of it.
 pub struct Scenes {
     store: Mutex<store::Store>,
     turns: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
+    stage: OnceLock<Arc<Stage>>,
     renderer: Mutex<Option<bomcad_render::Renderer>>,
 }
 
@@ -39,7 +44,17 @@ fn stopped<T>(_: T) -> anyhow::Error {
 
 impl Scenes {
     pub fn new(cache_mb: u64) -> Result<Scenes> {
-        Ok(Scenes { store: Mutex::new(store::Store::new(cache_mb)?), turns: Mutex::new(BTreeMap::new()), renderer: Mutex::new(None) })
+        Ok(Scenes {
+            store: Mutex::new(store::Store::new(cache_mb)?),
+            turns: Mutex::new(BTreeMap::new()),
+            stage: OnceLock::new(),
+            renderer: Mutex::new(None),
+        })
+    }
+
+    /// The process's stage, made (and its GPU device started) on the first call.
+    pub fn stage(&self) -> Arc<Stage> {
+        self.stage.get_or_init(Stage::new).clone()
     }
 
     pub fn store(&self) -> Result<MutexGuard<'_, store::Store>> {
@@ -150,6 +165,16 @@ impl Scenes {
         let op = request["op"].as_str().context("a request needs an op")?;
         let started = Instant::now();
         let (path, options) = store::scene_of(request)?;
+        if op == "render" && request.get("jobs").is_some() {
+            ensure!(request.get("job").is_none(), "render takes job or jobs, not both");
+            return self.draw_all(&path, options, request, started);
+        }
+        if matches!(op, "render" | "list") {
+            let job: bomcad_render::job::Job = serde_json::from_value(request["job"].clone()).context("render job")?;
+            if bomcad_render::streams(&job) {
+                return self.streamed(op == "list", &path, options, &job, started);
+            }
+        }
         let (prepared, key, resident) = self.load(&path, &options, store::need(request))?;
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut result = match op {
@@ -185,7 +210,65 @@ impl Scenes {
     /// Draws one job, or lists the bodies it would draw.
     pub fn draw(&self, list: bool, scene: &Arc<Scene>, job: &bomcad_render::job::Job) -> Result<Value> {
         let mut renderer = self.renderer.lock().map_err(stopped)?;
-        let renderer = renderer.get_or_insert_with(bomcad_render::Renderer::new);
+        let renderer = renderer.get_or_insert_with(|| bomcad_render::Renderer::on(self.stage()));
         if list { renderer.list(scene, job) } else { renderer.render(scene, job) }
+    }
+
+    /// Draws every job of a `render` request's `jobs` from one reading of the file: the stage's
+    /// model when every job can be drawn from it, else the scene read whole. A job that fails
+    /// gives `{ "error" }` in its place.
+    fn draw_all(&self, path: &Path, options: bomcad_io::LoadOptions, request: &Value, started: Instant) -> Result<Value> {
+        let jobs: Vec<bomcad_render::job::Job> = serde_json::from_value(request["jobs"].clone()).context("render jobs")?;
+        let each = |drawn: Result<Value>| drawn.unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+        let (reports, load_ms, resident) = if jobs.iter().all(bomcad_render::streams) {
+            let stage = self.stage();
+            let model = stage.model(path, options)?;
+            let resident = matches!(model.progress(), Progress::Loaded { .. });
+            let drawn = match model.wait() {
+                Progress::Failed(e) => Err(anyhow!("{e}")),
+                _ => {
+                    let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let mut renderer = self.renderer.lock().map_err(stopped)?;
+                    let renderer = renderer.get_or_insert_with(|| bomcad_render::Renderer::on(stage.clone()));
+                    Ok((jobs.iter().map(|job| each(renderer.render_model(&model, job))).collect::<Vec<_>>(), load_ms))
+                }
+            };
+            stage.release(model);
+            let (reports, load_ms) = drawn?;
+            (reports, load_ms, resident)
+        } else {
+            let (prepared, key, resident) = self.load(path, &options, None)?;
+            let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let reports = jobs.iter().map(|job| each(self.draw(false, prepared.scene(), job))).collect();
+            self.store()?.evict(Some(&key));
+            (reports, load_ms, resident)
+        };
+        Ok(json!({ "reports": reports, "scene": path, "load_ms": load_ms, "resident": resident }))
+    }
+
+    /// Draws one job, or lists its bodies, from the stage's model of the file: read a solid at a
+    /// time onto the GPU, shared with any view that shows the file, and let go afterwards when no
+    /// view shows it and it is past the stage's idle budget.
+    fn streamed(&self, list: bool, path: &Path, options: bomcad_io::LoadOptions, job: &bomcad_render::job::Job, started: Instant) -> Result<Value> {
+        let stage = self.stage();
+        let model = stage.model(path, options)?;
+        let resident = matches!(model.progress(), Progress::Loaded { .. });
+        let drawn = match model.wait() {
+            Progress::Failed(e) => Err(anyhow!("{e}")),
+            _ => {
+                let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let mut renderer = self.renderer.lock().map_err(stopped)?;
+                let renderer = renderer.get_or_insert_with(|| bomcad_render::Renderer::on(stage.clone()));
+                let report = if list { renderer.list_model(&model, job) } else { renderer.render_model(&model, job) };
+                report.map(|r| (r, load_ms))
+            }
+        };
+        stage.release(model);
+        let (mut result, load_ms) = drawn?;
+        let Some(object) = result.as_object_mut() else { bail!("the renderer answered {result}") };
+        object.insert("scene".into(), json!(path));
+        object.insert("load_ms".into(), json!(load_ms));
+        object.insert("resident".into(), json!(resident));
+        Ok(result)
     }
 }

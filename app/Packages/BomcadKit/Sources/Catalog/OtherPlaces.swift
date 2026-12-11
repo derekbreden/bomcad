@@ -135,11 +135,16 @@ private struct ChangeRow: View {
         switch entry {
         case .onDisk(let disk):
             let name = disk.name ?? disk.file
-            ThumbnailTile(
-                path: model.thumbPath(forName: name), version: model.thumbVersions[name, default: 0], label: "Now",
-                cornerRadius: Radius.smallThumbnail
-            )
-            .onAppear { model.want(name: name) }
+            HStack(spacing: Spacing.xxs) {
+                if disk.previous == true {
+                    EarlierThumbnail(model: model, name: name)
+                }
+                ThumbnailTile(
+                    path: model.thumbPath(forName: name), version: model.thumbVersions[name, default: 0], label: "Now",
+                    cornerRadius: Radius.smallThumbnail
+                )
+                .onAppear { model.want(name: name) }
+            }
         case .recorded(let change):
             let pair = picturePairs(of: change).first
             HStack(spacing: Spacing.xxs) {

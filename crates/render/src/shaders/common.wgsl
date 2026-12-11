@@ -29,6 +29,8 @@ struct View {
   // Where the frame sits in the backdrop it continues: xy the offset of its top-left corner, zw
   // the backdrop's size, in pixels.
   backdrop_frame: vec4<f32>,
+  // x: a wipe's divider, in pixels from the frame's left edge.
+  wipe: vec4<f32>,
 }
 
 struct Material {
@@ -50,6 +52,13 @@ const VERTEX_COLOR: u32 = 16u;
 const NO_TONE_MAP: u32 = 32u;
 const TEXTURE: u32 = 64u;
 const MOVED: u32 = 128u;
+const WIPE_BEFORE: u32 = 256u;
+const WIPE_AFTER: u32 = 512u;
+
+// On the far side of the wipe's divider from a draw's own, at pixel column `x`.
+fn wiped(x: f32, flags: u32) -> bool {
+  return ((flags & WIPE_BEFORE) != 0u && x >= view.wipe.x) || ((flags & WIPE_AFTER) != 0u && x < view.wipe.x);
+}
 
 // Where a draw in `flags` puts a point of its solid.
 fn placed(p: vec3<f32>, flags: u32) -> vec3<f32> {

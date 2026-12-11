@@ -14,7 +14,7 @@
 //! is caught and returned as an error reply.
 use anyhow::{Context, Result, anyhow, ensure};
 use bomcad_query::{Prepared, Query};
-use bomcad_scene::Scene;
+use bomcad_scene::{Format, Scene};
 use serde_json::{Value, json};
 use std::{
     alloc::{Layout, alloc, dealloc},
@@ -23,8 +23,6 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Once},
 };
-
-pub mod payload;
 
 thread_local! {
     static SCENES: RefCell<BTreeMap<u32, Arc<Prepared>>> = const { RefCell::new(BTreeMap::new()) };
@@ -121,9 +119,20 @@ fn prepared(handle: u32) -> Result<Arc<Prepared>> {
     SCENES.with(|s| s.borrow().get(&handle).cloned()).with_context(|| format!("no open scene has handle {handle}"))
 }
 
-/// Decodes a flat scene file (`.mesh`, versions 2 and 3) and prepares it for questions.
+/// Decodes a flat scene file (`.mesh`, versions 2 and 3) with `bomcad-io`'s reader, so a file
+/// decodes to the same scene and digest in the browser as on the command line.
 pub fn open(bytes: &[u8]) -> Result<Scene> {
-    let scene = payload::decode(bytes).context("scene file")?;
+    let version = bytes
+        .get(..4)
+        .and_then(|n| bytes.get(4..4 + u32::from_le_bytes(n.try_into().ok()?) as usize))
+        .and_then(|head| serde_json::from_slice::<Value>(head).ok())
+        .and_then(|head| head["v"].as_u64());
+    ensure!(
+        version != Some(4),
+        "scene file: version 4 (a shared scene) places mesh assets kept in separate files, which a \
+         browser cannot look up; flatten it to version 3 with `bomcad convert` first"
+    );
+    let scene = bomcad_io::decode(bytes, Format::Payload, &bomcad_io::LoadOptions::default(), None).context("scene file")?;
     ensure!(!scene.solids.is_empty(), "scene file: it holds no solids");
     Ok(scene)
 }

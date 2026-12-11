@@ -97,28 +97,73 @@ pub fn fog_range(model: &Aabb, eye: DVec3) -> (f64, f64) {
 /// `width` × `height` frame with `margin` (1.04 leaves 2% clear at the tighter pair of edges).
 /// Every point is projected, so a frame never crops; `None` with no points.
 pub fn ortho_fit(points: impl IntoIterator<Item = [f64; 3]>, cam: [f64; 3], up: [f64; 3], width: u32, height: u32, margin: f64) -> Option<([f64; 3], f64)> {
-    let forward = -DVec3::from(cam).normalize_or(DVec3::Z);
-    let mut right = forward.cross(DVec3::from(up));
-    if right.length_squared() < 1e-12 {
-        right = forward.any_orthonormal_vector();
-    }
-    let right = right.normalize();
-    let screen_up = right.cross(forward);
-    let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+    let axes = Axes::new(cam, up);
+    let mut extent = Extent::EMPTY;
     for p in points {
+        extent.add(axes.project(p));
+    }
+    axes.fit(&extent, width, height, margin)
+}
+
+/// The axes a frame seen from the direction `cam` with `up` lays points out on: across the
+/// frame, up it, and into it.
+#[derive(Clone, Copy, Debug)]
+pub struct Axes {
+    right: DVec3,
+    up: DVec3,
+    forward: DVec3,
+}
+
+/// How far points reach along each of a frame's `Axes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extent {
+    pub lo: DVec3,
+    pub hi: DVec3,
+}
+
+impl Extent {
+    pub const EMPTY: Extent = Extent { lo: DVec3::splat(f64::INFINITY), hi: DVec3::splat(f64::NEG_INFINITY) };
+
+    pub fn add(&mut self, q: DVec3) {
+        self.lo = self.lo.min(q);
+        self.hi = self.hi.max(q);
+    }
+
+    pub fn union(&mut self, other: &Extent) {
+        self.lo = self.lo.min(other.lo);
+        self.hi = self.hi.max(other.hi);
+    }
+}
+
+impl Axes {
+    pub fn new(cam: [f64; 3], up: [f64; 3]) -> Axes {
+        let forward = -DVec3::from(cam).normalize_or(DVec3::Z);
+        let mut right = forward.cross(DVec3::from(up));
+        if right.length_squared() < 1e-12 {
+            right = forward.any_orthonormal_vector();
+        }
+        let right = right.normalize();
+        Axes { right, up: right.cross(forward), forward }
+    }
+
+    /// `p` along the frame's axes.
+    pub fn project(&self, p: [f64; 3]) -> DVec3 {
         let p = DVec3::from(p);
-        let q = DVec3::new(p.dot(right), p.dot(screen_up), p.dot(forward));
-        lo = lo.min(q);
-        hi = hi.max(q);
+        DVec3::new(p.dot(self.right), p.dot(self.up), p.dot(self.forward))
     }
-    if !(lo.x <= hi.x) {
-        return None;
+
+    /// `ortho_fit` of points that reach `extent` along these axes.
+    pub fn fit(&self, extent: &Extent, width: u32, height: u32, margin: f64) -> Option<([f64; 3], f64)> {
+        let Extent { lo, hi } = *extent;
+        if !(lo.x <= hi.x) {
+            return None;
+        }
+        let c = (lo + hi) / 2.0;
+        let target = self.right * c.x + self.up * c.y + self.forward * c.z;
+        let aspect = width.max(1) as f64 / height.max(1) as f64;
+        let half = ((hi.y - lo.y) / 2.0).max((hi.x - lo.x) / 2.0 / aspect).max(1e-3);
+        Some((target.to_array(), half * margin))
     }
-    let c = (lo + hi) / 2.0;
-    let target = right * c.x + screen_up * c.y + forward * c.z;
-    let aspect = width.max(1) as f64 / height.max(1) as f64;
-    let half = ((hi.y - lo.y) / 2.0).max((hi.x - lo.x) / 2.0 / aspect).max(1e-3);
-    Some((target.to_array(), half * margin))
 }
 
 impl Camera {

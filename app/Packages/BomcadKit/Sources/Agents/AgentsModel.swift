@@ -15,8 +15,15 @@ public struct SetupLine: Decodable, Sendable, Identifiable, Hashable {
     public let text: String
     /// Something the person must know, such as a restart.
     public let note: String?
+    /// The line runs the `bomcad` command, so it works only where that is installed.
+    public let needsCommand: Bool
 
     public var id: String { app }
+
+    enum CodingKeys: String, CodingKey {
+        case app, name, paste, file, text, note
+        case needsCommand = "needs_command"
+    }
 
     /// One sentence on where the text goes.
     public var whereToPaste: String {
@@ -180,7 +187,6 @@ public final class AgentsModel {
 
     @ObservationIgnored private let engine: Engine
     @ObservationIgnored private let storage: AgentsStorage
-    @ObservationIgnored private let command: String
     @ObservationIgnored private var listening: Task<Void, Never>?
     /// The work that brings the connection to what the person asked for, while it runs.
     @ObservationIgnored private var settling: Task<Void, Never>?
@@ -207,7 +213,6 @@ public final class AgentsModel {
     private init(engine: Engine, storage: AgentsStorage) {
         self.engine = engine
         self.storage = storage
-        command = Bundle.main.url(forAuxiliaryExecutable: "bomcad")?.path ?? "bomcad"
         chosenApp = storage.value(Keys.app) as? String ?? "claude-code"
         listening = Task { [weak self, engine] in
             for await event in engine.events() where event.name == "agent.request" {
@@ -223,6 +228,24 @@ public final class AgentsModel {
 
     /// The line for the chosen app.
     public var chosenLine: SetupLine? { lines.first { $0.app == chosenApp } ?? lines.first }
+
+    /// The line would fail here: it runs the `bomcad` command, which is not installed.
+    public func cannotRun(_ line: SetupLine) -> Bool { line.needsCommand && !commandInstalled }
+
+    /// The `bomcad` command is installed where agent apps look for it.
+    public private(set) var commandInstalled = false
+
+    /// How to install the `bomcad` command, for a line that needs it when it is not installed.
+    public static let installCommand = "Install the bomcad command first: in a copy of bomcad's source, run cargo install --path crates/cli."
+
+    /// The folders searched for the `bomcad` command: this app's `PATH`, and the folders a shell's
+    /// usually adds.
+    private nonisolated static func findCommand() -> Bool {
+        let home = getpwuid(getuid()).map { String(cString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
+        let path = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":").map(String.init) ?? []
+        let folders = path + ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.cargo/bin", "\(home)/.local/bin"]
+        return folders.contains { FileManager.default.isExecutableFile(atPath: "\($0)/bomcad") }
+    }
 
     private func heard(_ request: AgentRequest) {
         requestCount += 1
@@ -301,7 +324,8 @@ public final class AgentsModel {
     }
 
     private func loadLines() async {
-        guard let reply = try? await engine.call("agents.setup", ["command": command], as: SetupReply.self) else { return }
+        guard let reply = try? await engine.call("agents.setup", as: SetupReply.self) else { return }
+        commandInstalled = await Task.detached { Self.findCommand() }.value
         lines = reply.lines
     }
 

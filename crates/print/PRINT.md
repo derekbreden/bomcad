@@ -236,11 +236,13 @@ application's `Resources/profiles/BBL` folder, into one JSON file (child keys wi
 dropped). Then, with an empty data folder:
 
 ```sh
-BambuStudio --datadir data \
+BambuStudio --datadir "$PWD/data" \
   --load-settings "machine.json;process.json" --load-filaments "filament.json" \
   --arrange 1 --orient 0 --ensure-on-bed --slice 0 \
-  --outputdir out --export-3mf limit_switch.gcode.3mf limit_switch.stl
+  --outputdir "$PWD/out" --export-3mf limit_switch.gcode.3mf limit_switch.stl
 ```
+
+The folders are absolute: with a relative `--outputdir` the slice is written but the 3MF is not.
 
 (`BambuStudio` is `BambuStudio.app/Contents/MacOS/BambuStudio` on a Mac; it opens no window and
 takes about a second.)

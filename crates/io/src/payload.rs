@@ -90,6 +90,15 @@ impl Source for std::fs::File {
         }
         Ok(())
     }
+
+    /// Elsewhere (a browser build) there is no positioned read: seek, then read.
+    #[cfg(not(any(unix, windows)))]
+    fn read_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = self;
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(out)
+    }
 }
 
 /// A scene file's header, read: its solids' names and stated colours, its other keys, and how

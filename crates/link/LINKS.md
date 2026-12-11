@@ -121,6 +121,22 @@ here: `view` already names the view.
 
 Globs are comma-separated `*` and `?` patterns over whole solid names, as everywhere else.
 
+### Earlier versions (`3d`)
+
+The engine keeps the last few versions of each model file it has read
+([`API.md`](../service/API.md), `versions.list`). These options show one of them, or compare one
+with the file as it is now from the same camera.
+
+| Key | Value | Meaning |
+| --- | --- | --- |
+| `compare` | `wipe` `difference` `flip` | The file as it is now against `was`. **Wipe**: the earlier version left of a divider, the current right. **Difference**: the current version, with what was added in blue and what was removed faint in orange. **Flip**: one version at a time, swapped in place while the person holds Flip. |
+| `was` | `previous`, or 8 to 64 lowercase hex digits of a version's digest | The earlier version. Without `compare`, the view shows it by itself. With `compare` it defaults to `previous`, the version the file had before it last changed, and a writer leaves `was=previous` out. |
+| `wipe` | a share from 0 to 1 | Where the wipe's divider stands across the frame, from the left. Default `0.5`. At `0` the picture is the current version alone; at `1`, the earlier one. |
+
+The app writes the version a `compare` shows as its digest's first 12 digits, so a copied link
+keeps showing that version while the engine still holds it; once it no longer does, the link
+opens the file as it is now and says the earlier version is no longer kept.
+
 ### Print
 
 | Key | Value | Meaning |
@@ -163,8 +179,8 @@ the view it reads, so `plate=1` reads as no `plate`.
 The engine and the app carry a link as a JSON object ([`API.md`](../service/API.md)): `view`,
 `name`, and each option under its key. Globs and `pick` are arrays of text; `cam`, `up` and
 `target` arrays of three numbers; `section` is `{"at": [x, y, z], "normal": [x, y, z]}`; `clip`
-is `{"axis": "z", "lo": 0, "hi": 40}`; `edges`, `rulers` and `map` are `true` or `false`; counts, lengths
-and times are numbers; everything else is text.
+is `{"axis": "z", "lo": 0, "hi": 40}`; `edges`, `rulers` and `map` are `true` or `false`; counts, lengths,
+times and `wipe` are numbers; everything else is text.
 
 ```json
 { "view": "3d", "name": "bracket", "cam": [1, -1, 0.6], "highlight": ["motor"], "edges": false }

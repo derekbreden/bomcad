@@ -5,13 +5,11 @@ import Engine
 /// Starts the app, and hands it the folders, links and web pages the system opens in it.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: AppModel?
-    private let snapshot = SnapshotRequest(arguments: CommandLine.arguments)
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = true
-        if let appearance = snapshot?.appearance { NSApp.appearance = appearance }
         do {
-            model = try AppModel(restoresWindows: snapshot == nil)
+            model = try AppModel()
             NSApp.mainMenu = MainMenu.make()
         } catch {
             let alert = NSAlert()
@@ -24,10 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let model else { return }
-        if let snapshot {
-            snapshot.run(model: model)
-            return
-        }
         // The agent connection the person left on comes back on without a window asking for it.
         _ = AgentsModel.shared(for: model.engine)
         model.restoreWindows()

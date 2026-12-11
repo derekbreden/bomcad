@@ -20,11 +20,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The camera direction of every parts-list thumbnail (`bomcad-service`'s `thumbs::CAMERA`).
-const CAMERA: [f64; 3] = [1.0, -1.25, 0.8];
+/// The camera direction of every parts-list thumbnail.
+const CAMERA: [f64; 3] = bomcad_render::thumb::CAMERA;
 /// The parts list's orthographic margin over the model's own extent in the frame
 /// ([`bomcad_render::camera::ortho_fit`], which the parts list's thumbnails use too).
-const MARGIN: f64 = 1.04;
+const MARGIN: f64 = bomcad_render::thumb::MARGIN;
 /// The most a drawing may take, in megabytes: about half the 1,324 MB macOS 26 lets a Quick Look
 /// extension use on an 8 GB Mac.
 const BUDGET_MB: f64 = 700.0;

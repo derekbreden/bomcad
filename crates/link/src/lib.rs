@@ -75,6 +75,10 @@ enum Kind {
     /// A whole number from 1, with its default.
     Count(Option<u64>),
     Seconds,
+    /// `previous`, or the first 8 to 64 lowercase hex digits of a version's digest.
+    Version,
+    /// A share of the frame's width from 0 to 1, with its default.
+    Share(f64),
 }
 
 struct Opt {
@@ -108,6 +112,9 @@ const OPTIONS: &[Opt] = &[
     Opt { key: "edges", kind: Kind::Switch(true), views: MODEL },
     Opt { key: "rulers", kind: Kind::Switch(false), views: MODEL },
     Opt { key: "pick", kind: Kind::Picks, views: MODEL },
+    Opt { key: "compare", kind: Kind::Choice(&["wipe", "difference", "flip"], None), views: &["3d"] },
+    Opt { key: "was", kind: Kind::Version, views: &["3d"] },
+    Opt { key: "wipe", kind: Kind::Share(0.5), views: &["3d"] },
     Opt { key: "plate", kind: Kind::Count(Some(1)), views: &["print"] },
     Opt { key: "layer", kind: Kind::Count(None), views: &["print"] },
     Opt { key: "time", kind: Kind::Seconds, views: &["print"] },
@@ -212,6 +219,25 @@ fn numbers<const N: usize>(text: &str, key: &str, shape: &str) -> Result<[f64; N
     Ok(out)
 }
 
+fn version(text: &str, key: &str) -> Result<String, Refused> {
+    let digits = (8..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if text == "previous" || digits {
+        Ok(text.to_owned())
+    } else {
+        refuse(format!("{key} must be previous, or 8 to 64 lowercase hex digits of a version's digest"))
+    }
+}
+
+fn share(v: f64, key: &str) -> Result<f64, Refused> {
+    if (0.0..=1.0).contains(&v) { Ok(v) } else { refuse(format!("{key} must be from 0 to 1")) }
+}
+
+/// Against the version before is what `compare` means by itself, so `was=previous` beside it
+/// is left out.
+fn was_default(object: &Map<String, Value>) -> bool {
+    object.contains_key("compare") && object.get("was").and_then(Value::as_str) == Some("previous")
+}
+
 fn count(text: &str, key: &str) -> Result<u64, Refused> {
     match text.parse::<u64>() {
         Ok(n) if n >= 1 && text.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
@@ -307,6 +333,14 @@ fn read_value(opt: &Opt, text: &str) -> Result<Option<Value>, Refused> {
             let v = decimal(text)?;
             if v < 0.0 {
                 return refuse(format!("{key} must be 0 or more seconds"));
+            }
+            number(v)
+        }
+        Kind::Version => json!(version(text, key)?),
+        Kind::Share(default) => {
+            let v = share(decimal(text)?, key)?;
+            if v == default {
+                return Ok(None);
             }
             number(v)
         }
@@ -423,6 +457,14 @@ fn write_value(opt: &Opt, value: &Value) -> Result<Option<String>, Refused> {
             let v = json_number(value, key)?;
             if v < 0.0 {
                 return refuse(format!("{key} must be 0 or more seconds"));
+            }
+            fixed(v, 3)
+        }
+        Kind::Version => version(text("previous, or hex digits of a version's digest")?, key)?,
+        Kind::Share(default) => {
+            let v = share(json_number(value, key)?, key)?;
+            if v == default {
+                return Ok(None);
             }
             fixed(v, 3)
         }
@@ -552,6 +594,9 @@ pub fn parse(link: &str) -> Result<Value, Refused> {
         check_picks(&picks)?;
         out.insert("pick".into(), json!(picks));
     }
+    if was_default(&out) {
+        out.remove("was");
+    }
     Ok(Value::Object(out))
 }
 
@@ -579,6 +624,9 @@ pub fn format(view: &Value, carrier: Carrier) -> Result<String, Refused> {
     for opt in OPTIONS {
         let Some(value) = object.get(opt.key) else { continue };
         check_owner(opt, kind)?;
+        if opt.key == "was" && was_default(object) {
+            continue;
+        }
         if let Kind::Picks = opt.kind {
             let lines: Option<Vec<String>> = value.as_array().filter(|a| !a.is_empty()).and_then(|a| a.iter().map(|l| l.as_str().map(str::to_owned)).collect());
             let Some(lines) = lines else { return refuse("pick must be a list of pick lines") };

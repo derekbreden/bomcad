@@ -193,7 +193,11 @@ pub(crate) fn changes(service: &Service, request: &Request) -> Reply {
     request.allow(&["project"])?;
     let handle = request.text("project")?;
     let project = service.project(handle)?;
-    let on_disk = service.with_open(handle, |o| o.on_disk.clone())?;
+    let mut on_disk = service.with_open(handle, |o| o.on_disk.clone())?;
+    for entry in &mut on_disk {
+        let file = entry["file"].as_str().unwrap_or_default().to_owned();
+        entry["previous"] = json!(crate::versions::has_previous(service, &project, &file));
+    }
     Ok(json!({
         "changes": project.changes.iter().map(|c| change_json(&project, c, false)).collect::<Vec<_>>(),
         "on_disk": on_disk,

@@ -7,9 +7,9 @@ use bomcad_mcp::ToolResult;
 use serde_json::{Map, Value, json};
 
 /// The keys of a View that are options, in the order `LINKS.md` lists them.
-pub(crate) const OPTIONS: [&str; 23] = [
+pub(crate) const OPTIONS: [&str; 26] = [
     "camera", "cam", "up", "target", "distance", "span", "only", "hide", "xray", "ghost", "highlight", "select", "section", "clip",
-    "edges", "pick", "plate", "layer", "time", "color", "pose", "map", "page",
+    "edges", "pick", "compare", "was", "wipe", "plate", "layer", "time", "color", "pose", "map", "page",
 ];
 
 /// A view the arguments name, checked against the project, with the place it is in.

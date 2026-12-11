@@ -6,6 +6,7 @@
 mod checks;
 mod details;
 mod digests;
+pub mod history;
 mod measures;
 mod parts;
 mod projects;
@@ -14,9 +15,11 @@ mod sample;
 pub mod scenes;
 pub mod store;
 mod thumbs;
+mod versions;
 mod views;
 
 pub use measures::{FitInputs, meant_of};
+pub use versions::Compared;
 
 use anyhow::Result;
 use bomcad_project::Project;
@@ -217,6 +220,8 @@ pub(crate) struct Inner {
     thumbs: thumbs::Thumbs,
     results: checks::Results,
     measurer: Arc<checks::Measurer>,
+    history: Arc<history::History>,
+    comparisons: versions::Comparisons,
 }
 
 /// The engine behind every request. Cheap to clone; every clone is the same engine.
@@ -252,6 +257,8 @@ impl Service {
         Ok(Service {
             inner: Arc::new(Inner {
                 thumbs: thumbs::Thumbs::new(&cache_dir, digests.clone()),
+                history: Arc::new(history::History::new(&cache_dir, digests.clone())),
+                comparisons: Default::default(),
                 results: checks::Results::new(&cache_dir),
                 digests,
                 cache_dir,
@@ -266,6 +273,12 @@ impl Service {
 
     pub fn cache_dir(&self) -> &Path {
         &self.inner.cache_dir
+    }
+
+    /// The engine's stage: its GPU device and the models on it, which every view, picture and
+    /// thumbnail of the engine shares. Made on the first call.
+    pub fn stage(&self) -> Arc<bomcad_render::model::Stage> {
+        self.inner.scenes.stage()
     }
 
     /// Answers one request. The reply is always a JSON object with `ok`.
@@ -309,6 +322,8 @@ impl Service {
             "checks.list" => checks::list(self, &request, false),
             "check.run" => checks::list(self, &request, true),
             "changes.list" => projects::changes(self, &request),
+            "versions.list" => versions::list(self, &request),
+            "compare.summary" => versions::summary(self, &request),
             "change.get" => projects::change(self, &request),
             "guides.list" => projects::guides(self, &request),
             "ping" => {
@@ -334,7 +349,11 @@ impl Service {
     /// What the scene store and the renderer hold.
     pub fn scene_status(&self) -> Value {
         match self.inner.scenes.store() {
-            Ok(store) => json!({ "cache": store.status(), "render": self.inner.scenes.render_status() }),
+            Ok(store) => json!({
+                "cache": store.status(),
+                "render": self.inner.scenes.render_status(),
+                "thumbs": { "drawn": self.inner.thumbs.drawn() },
+            }),
             Err(_) => json!({ "error": "the scene store stopped after a failure" }),
         }
     }
@@ -347,7 +366,8 @@ impl Service {
         match request.op {
             "info" => (),
             "check" => allowed.push("rules"),
-            "render" | "list" => allowed.push("job"),
+            "render" => allowed.extend(["job", "jobs"]),
+            "list" => allowed.push("job"),
             _ => allowed.clear(),
         }
         if !allowed.is_empty() {
@@ -360,7 +380,9 @@ impl Service {
                 }
                 let open = self.project(&handle)?;
                 let model = views::model_of(&open, &name)?;
-                fields.insert("scene".into(), json!(open.path(&model.read)));
+                let read = open.path(&model.read);
+                self.inner.history.remember(&open.root, &read, bomcad_io::LoadOptions { units: model.units, up: model.up });
+                fields.insert("scene".into(), json!(read));
                 if let (Some(units), false) = (model.units, fields.contains_key("units")) {
                     fields.insert("units".into(), json!(units.name()));
                 }
@@ -406,7 +428,7 @@ impl Service {
     /// What a stage draws for `view` (a View as `API.md` describes) of an open project.
     pub fn resolve_stage(&self, project: &str, view: &Value) -> Result<StageSpec> {
         let open = self.project(project)?;
-        Ok(views::stage(&open, view)?)
+        Ok(versions::resolved(self, &open, views::stage(&open, view)?)?)
     }
 
     /// The open project behind a handle.

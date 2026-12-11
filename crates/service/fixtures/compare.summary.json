@@ -1,0 +1,60 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "computed": 1,
+    "file": "cad/bracket.stl",
+    "ms": 1.0,
+    "summary": {
+      "added": 0,
+      "added_mm3": 3480.0000000000005,
+      "changed": 1,
+      "moved_mm": 2.0,
+      "removed": 0,
+      "removed_mm3": 0.0,
+      "same": 0,
+      "size_after": [
+        42.0,
+        40.0,
+        43.5
+      ],
+      "size_before": [
+        40.0,
+        40.0,
+        43.5
+      ],
+      "solids": [
+        {
+          "added_mm3": 3480.0000000000005,
+          "change": "changed",
+          "closed": true,
+          "moved_by": null,
+          "moved_mm": 2.0,
+          "name": "bracket",
+          "removed_mm3": 0.0,
+          "size_after": [
+            42.0,
+            40.0,
+            43.5
+          ],
+          "size_before": [
+            40.0,
+            40.0,
+            43.5
+          ]
+        }
+      ],
+      "words": "1 solid changed: 3,480.0 mm³ added, 0.0 mm³ removed. Surfaces moved up to 2 mm. Size 42 × 40 × 43.5 mm, was 40 × 40 × 43.5 mm."
+    },
+    "view": {
+      "compare": "difference",
+      "name": "PM-0003",
+      "view": "3d",
+      "was": "f44445f4f947"
+    },
+    "was": {
+      "digest": "f44445f4f947731da342626417d5c0d5b8b6d680bed073fc8939df60c3ebc784",
+      "seen": 1765359000.0
+    }
+  }
+}

@@ -42,6 +42,11 @@ public enum Palette {
     public static let clearanceMeant = Swatch(hex: 0x30A46C)
     public static let clearanceLoose = Swatch(hex: 0x8DA4EF)
 
+    /// Two versions of a model compared: what was added, and what was removed. Blue against
+    /// orange, so they tell apart without red against green.
+    public static let compareAdded = Swatch(hex: 0x38BDF8)
+    public static let compareRemoved = Swatch(hex: 0xFB7C45)
+
     /// State: passes, fails, needs a look, could not be measured.
     public static let pass = Color.green
     public static let fail = Color.red

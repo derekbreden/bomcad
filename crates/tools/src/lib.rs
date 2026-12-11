@@ -6,6 +6,7 @@
 //! shows. [`TOOLS.md`](../TOOLS.md) lists them.
 
 mod answers;
+mod compare;
 mod pick;
 pub mod picture;
 mod place;
@@ -27,6 +28,7 @@ bomcad answers questions about a hardware project on this Mac, and makes links t
 
 - A project is a folder: pass its absolute path as `project`. A git worktree is a project of its own, so answers are about the files in that worktree. `scene` takes one model file instead. Paths in replies are from the project root. Lengths are millimetres, volumes mm³, in the world frame with +Z up.
 - To show the person something, hand them the `link` from a reply (or make one with `link`) instead of describing the view in words. A link never opens anything by itself: the person opens it when they choose, as often as they like, and it shows the files as they are then. `picture` lets you see a view as the app draws it.
+- After you change a model file, `compare` says what changed since the version the app last read (solids changed, added or removed; volume added and removed; how far surfaces moved) and hands back the link to the compare view; `picture` draws it.
 - The person points back by pasting a pick: lines such as `face: plane · n x=0.000 y=0.000 z=1.000 · thru x=… y=… z=…` or `click: x=… y=… z=…`, often after `file:` and `solid:` lines. Pass the whole text to `pick`: it names the solid, the face, where it lies and, when the file records it, what made that face.
 - A project is described by `bomcad.toml` (name, id, the default `scene`, `[scenes]`, `[[fit]]`s), the catalog `parts.json` (parts with id, name, kind, models, bom, prints, documents) and `bomcad.rules.toml` (gap, overlap and move rules). Nothing has to exist for bomcad to read a folder. `reference` returns each format in full, so you can write these files.
 - No tool changes a file or what the app shows.";
@@ -91,6 +93,7 @@ impl ToolSet for Tools {
             "link" => answers::link(self, arguments),
             "picture" => picture::tool(self, arguments),
             "measure" => answers::measure(self, arguments),
+            "compare" => compare::tool(self, arguments),
             "fit" => answers::fit(self, arguments),
             "print" => answers::print(self, arguments),
             "checks" => answers::checks(self, arguments),

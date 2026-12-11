@@ -157,10 +157,12 @@ fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, 
     Ok(vec![("Fit".into(), fit), ("Sides".into(), sides_rows), ("Measured".into(), measured)])
 }
 
-fn print_rows(summary: &Value) -> Vec<Value> {
+/// The print section, its file from the project's root.
+fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     let mut rows = Vec::new();
     if let Some(file) = summary["file"].as_str() {
-        rows.push(row("File", file));
+        let path = std::path::Path::new(file);
+        rows.push(row("File", path.strip_prefix(root).unwrap_or(path).display().to_string()));
     }
     rows.push(row("Plate", format!("{} of {}", summary["plate"], summary["plates"])));
     if let Some(layers) = summary["layers"].as_u64() {
@@ -202,6 +204,7 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
     let mut found: Sections = Vec::new();
     match (kind, name) {
         ("3d", Some(name)) => {
+            found.extend(crate::versions::details(service, &project, view));
             let picks: Vec<&str> = view["pick"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !picks.is_empty() {
                 found.push(("Selection".into(), vec![json!({ "label": "Pick", "copy": picks.join("\n") })]));
@@ -213,7 +216,7 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         ("print", Some(name)) => {
             let plate = view["plate"].as_u64().map(|p| p as u32);
             match measures::summary(&project, name, plate) {
-                Ok(summary) => found.push(("Print".into(), print_rows(&summary))),
+                Ok(summary) => found.push(("Print".into(), print_rows(&summary, &project.root))),
                 Err(e) => found.push(("Print".into(), vec![row("Could not read", e.to_string())])),
             }
             if let Ok(Found::Part(_)) = views::part(&project, name) {

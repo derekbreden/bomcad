@@ -15,14 +15,13 @@ final class AppModel {
     private(set) var sessions: [String: ProjectSession] = [:]
     /// Links and folders being worked out (parsing, waiting for the person to choose).
     private(set) var pendingOpens = 0
-    @ObservationIgnored private let restoresWindows: Bool
     @ObservationIgnored private var saveScheduled = false
     @ObservationIgnored private var quitting = false
 
     private static let bookmarksKey = "folderGrants"
     static let log = Logger(subsystem: "com.bomcad.mac.app", category: "app")
 
-    init(restoresWindows: Bool) throws {
+    init() throws {
         let cache = URL.cachesDirectory.appending(path: "Engine", directoryHint: .isDirectory)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         engine = try Engine(cacheDirectory: cache, appVersion: version)
@@ -32,7 +31,6 @@ final class AppModel {
             Self.log.error("STEP files cannot be read: \(error, privacy: .public)")
         }
         bookmarks = Self.loadBookmarks()
-        self.restoresWindows = restoresWindows
         Self.shared = self
     }
 
@@ -288,7 +286,7 @@ final class AppModel {
 
     /// Notes that tabs or windows changed, so their state is saved soon.
     func stateDidChange() {
-        guard restoresWindows, !quitting, !saveScheduled else { return }
+        guard !quitting, !saveScheduled else { return }
         saveScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
             saveScheduled = false
@@ -297,12 +295,12 @@ final class AppModel {
     }
 
     func prepareToQuit() {
-        if restoresWindows { saveWindows() }
+        saveWindows()
         quitting = true
     }
 
     private func saveWindows() {
-        guard restoresWindows, !quitting else { return }
+        guard !quitting else { return }
         var groups: [SavedWindows.Group] = []
         var seen = Set<ObjectIdentifier>()
         for window in NSApp.orderedWindows {
@@ -328,7 +326,7 @@ final class AppModel {
 
     /// Reopens the windows and tabs that were open when the app last quit.
     func restoreWindows() {
-        guard restoresWindows, let data = try? Data(contentsOf: savedStateURL),
+        guard let data = try? Data(contentsOf: savedStateURL),
             let saved = try? JSONDecoder().decode(SavedWindows.self, from: data)
         else { return }
         for group in saved.groups where !group.tabs.isEmpty {

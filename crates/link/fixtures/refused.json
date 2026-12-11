@@ -49,5 +49,8 @@
   {"link": "bomcad:print/bracket?color=red", "reason": "color must be one of type, height, speed, filament"},
   {"link": "bomcad:3d/bracket?in=projects/bench", "reason": "in must be an absolute folder path"},
   {"link": "bomcad:3d/bracket?pick=hello", "reason": "pick is not pick text: line 1: not a pick line (a pick line starts with `label:`): hello"},
-  {"link": "bomcad:3d/bracket?pick=solid:%20a%0Asolid:%20b", "reason": "a pick value is one line of pick text, not \"solid: a\\nsolid: b\""}
+  {"link": "bomcad:3d/bracket?pick=solid:%20a%0Asolid:%20b", "reason": "a pick value is one line of pick text, not \"solid: a\\nsolid: b\""},
+  {"link": "bomcad:3d/bracket?was=last", "reason": "was must be previous, or 8 to 64 lowercase hex digits of a version's digest"},
+  {"link": "bomcad:3d/bracket?compare=wipe&wipe=1.5", "reason": "wipe must be from 0 to 1"},
+  {"link": "bomcad:fit/spool-in-bore?compare=difference", "reason": "compare is an option of 3d views, not fit"}
 ]

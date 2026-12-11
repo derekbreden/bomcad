@@ -1,7 +1,7 @@
 //! Pictures through the service: `bomcad render` and the pictures of failed rules. The daemon
 //! keeps one renderer warm, so its device, pipelines and last scenes outlive a single call.
 use crate::{Invocation, ask, daemon::Client, project::SceneSpec, with_scene};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use bomcad_render::{cli::RenderArgs, job::Job};
 use serde_json::{Value, json};
 use std::{
@@ -31,6 +31,24 @@ fn draw(client: &Client, spec: &SceneSpec, job: &Job, list: bool) -> Result<Valu
         );
     }
     Ok(response["result"].clone())
+}
+
+/// Draw every job through the service in one request, so the file is read once: each job's
+/// report, or why it failed.
+fn draw_all(client: &Client, spec: &SceneSpec, jobs: &[Job]) -> Result<Vec<Result<Value, String>>> {
+    let response = ask(client, spec, &with_scene(spec, json!({"op": "render", "jobs": jobs})))?;
+    if response["ok"] != true {
+        bail!("{}", response["error"].as_str().unwrap_or("the renderer failed"));
+    }
+    Ok(response["result"]["reports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|report| match report["error"].as_str() {
+            Some(e) => Err(e.replace(&*spec.path.to_string_lossy(), &spec.shown)),
+            None => Ok(report.clone()),
+        })
+        .collect())
 }
 
 /// `bomcad render`: every picture the flags and `--jobs` ask for, through the service.
@@ -66,9 +84,9 @@ pub fn command(
     }
     let (mut reports, mut text, mut failed) = (Vec::new(), Vec::new(), Vec::new());
     let mut digest = Value::Null;
-    for job in jobs {
-        let job = anchored(job, &context.start);
-        match draw(client, &spec, &job, false) {
+    let jobs: Vec<Job> = jobs.into_iter().map(|job| anchored(job, &context.start)).collect();
+    for (job, drawn) in jobs.iter().zip(draw_all(client, &spec, &jobs)?) {
+        match drawn {
             Ok(mut report) => {
                 digest = report["digest"].clone();
                 text.extend(report["text"].as_array().cloned().unwrap_or_default());
@@ -80,7 +98,7 @@ pub fn command(
                 reports.push(report);
             }
             Err(e) => failed.push(format!(
-                "{}: {e:#}",
+                "{}: {e}",
                 job.out
                     .as_deref()
                     .map_or("picture".into(), |p| p.display().to_string())
@@ -124,6 +142,7 @@ pub fn pictures(client: &Client, spec: &SceneSpec, result: &Value, dir: &Path) -
         return json!({"error": format!("creating {}: {e}", dir.display())});
     }
     let mut drawn = Vec::new();
+    let mut jobs = Vec::new();
     for (i, rule) in result["rules"].as_array().into_iter().flatten().enumerate() {
         if rule["status"] != "fail" {
             continue;
@@ -145,13 +164,25 @@ pub fn pictures(client: &Client, spec: &SceneSpec, result: &Value, dir: &Path) -
         if let ([a, b], Some("gap")) = (&names[..], rule["kind"].as_str()) {
             job["gap"] = json!([format!("{a},{b}")]);
         }
-        let outcome = serde_json::from_value::<Job>(job)
-            .context("picture job")
-            .and_then(|job| draw(client, spec, &job, false));
-        drawn.push(match outcome {
-            Ok(_) => json!({"rule": rule["name"], "png": out}),
-            Err(e) => json!({"rule": rule["name"], "error": format!("{e:#}")}),
-        });
+        match serde_json::from_value::<Job>(job) {
+            Ok(job) => jobs.push((rule["name"].clone(), out, job)),
+            Err(e) => drawn.push(json!({"rule": rule["name"], "error": format!("picture job: {e}")})),
+        }
+    }
+    if jobs.is_empty() {
+        return json!(drawn);
+    }
+    let only: Vec<Job> = jobs.iter().map(|(_, _, job)| job.clone()).collect();
+    match draw_all(client, spec, &only) {
+        Ok(outcomes) => {
+            for ((rule, out, _), outcome) in jobs.into_iter().zip(outcomes) {
+                drawn.push(match outcome {
+                    Ok(_) => json!({"rule": rule, "png": out}),
+                    Err(e) => json!({"rule": rule, "error": e}),
+                });
+            }
+        }
+        Err(e) => drawn.extend(jobs.into_iter().map(|(rule, _, _)| json!({"rule": rule, "error": format!("{e:#}")}))),
     }
     json!(drawn)
 }

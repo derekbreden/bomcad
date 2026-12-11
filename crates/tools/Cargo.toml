@@ -19,6 +19,7 @@ bomcad-scene.workspace = true
 bomcad-render.workspace = true
 bomcad-stage-print.workspace = true
 bomcad-stage-fit.workspace = true
+bomcad-stage-compare.workspace = true
 
 [dev-dependencies]
 png = "0.18.1"

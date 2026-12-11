@@ -68,7 +68,7 @@ struct SelectionCapsule: View {
                     .frame(maxWidth: 260)
                 Divider().frame(height: 18)
                 CopyButton("Copy Pick", text: selection.pick)
-                    .help("Copy Pick (⌘C)")
+                    .help("Copy Pick (⌥⌘C)")
                 Button("Isolate", systemImage: "circle.dashed.inset.filled") { options.isolate(selection.solid) }
                     .help("Show \(selection.solid) by itself")
                 Button("Hide", systemImage: "eye.slash") {

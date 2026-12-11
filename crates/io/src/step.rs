@@ -125,16 +125,27 @@ fn scratch(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!(".{stem}.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
+/// Where the cache under `dir` keeps the conversion of STEP bytes whose digest is `digest`.
+fn conversion_path(converter: &dyn StepConverter, dir: &Path, digest: &str) -> Result<PathBuf> {
+    let version = converter.version()?;
+    let key = format!("{:x}", Sha256::digest(format!("{digest}|{version}").as_bytes()));
+    Ok(dir.join("step").join(format!("{}.mesh", &key[..32])))
+}
+
+/// The kept conversion of STEP bytes whose SHA-256 is `digest`, when the cache holds one: a flat
+/// scene file another keeper of the same scene can link to rather than copy.
+pub fn kept_conversion(digest: &str) -> Option<PathBuf> {
+    let (converter, cache) = host();
+    let path = conversion_path(converter.as_ref(), &cache?, digest).ok()?;
+    path.is_file().then_some(path)
+}
+
 /// The flat scene file for STEP bytes whose digest is `digest`, read from `step` (a file holding
 /// those bytes): from the cache when it holds them, else converted now.
 fn flat(step: &Path, digest: &str) -> Result<Vec<u8>> {
     let (converter, cache) = host();
     let cached = match &cache {
-        Some(dir) => {
-            let version = converter.version()?;
-            let key = format!("{:x}", Sha256::digest(format!("{digest}|{version}").as_bytes()));
-            Some(dir.join("step").join(format!("{}.mesh", &key[..32])))
-        }
+        Some(dir) => Some(conversion_path(converter.as_ref(), dir, digest)?),
         None => None,
     };
     let kept = || {

@@ -689,20 +689,6 @@ public final class StageLayerView: NSView {
         driver.wake()
     }
 
-    /// Runs `run` with a picture of the stage laid over the Metal layer, which a bitmap of the
-    /// window cannot read: what a snapshot of the window draws.
-    public func withPicture<T>(_ run: () -> T) async -> T {
-        let scale = self.scale
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        guard size.width >= 16, size.height >= 16, let data = await model.png(size: size), let image = NSImage(data: data) else { return run() }
-        let shown = NSImageView(frame: bounds)
-        shown.image = image
-        shown.imageScaling = .scaleAxesIndependently
-        addSubview(shown)
-        defer { shown.removeFromSuperview() }
-        return run()
-    }
-
     /// A point in the view, in the layer's pixels from its top-left corner.
     private func pixels(_ event: NSEvent) -> CGPoint {
         let p = convert(event.locationInWindow, from: nil)

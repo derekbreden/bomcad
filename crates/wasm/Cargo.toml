@@ -13,8 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+bomcad-io = { path = "../io", default-features = false }
 bomcad-scene.workspace = true
 bomcad-query.workspace = true

@@ -57,7 +57,12 @@ public struct AgentsSettingsView: View {
                             Text(line.name).tag(line.app)
                         }
                     }
-                    if let line = model.chosenLine {
+                    if let line = model.chosenLine, model.cannotRun(line) {
+                        Label(AgentsModel.installCommand, systemImage: "terminal")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let line = model.chosenLine {
                         Text(line.text)
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)
@@ -143,10 +148,11 @@ public struct AgentsPopover: View {
             HStack {
                 Menu("Copy Setup Line") {
                     ForEach(model.lines) { line in
-                        Button(line.name) {
+                        Button(model.cannotRun(line) ? "\(line.name) (install the bomcad command first)" : line.name) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(line.text, forType: .string)
                         }
+                        .disabled(model.cannotRun(line))
                     }
                 }
                 .fixedSize()

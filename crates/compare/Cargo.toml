@@ -1,0 +1,18 @@
+[package]
+name = "bomcad-compare"
+description = "What changed between two versions of a model: solid by solid, in volume and distance."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+parry3d-f64.workspace = true
+bomcad-scene.workspace = true
+bomcad-manifold.workspace = true

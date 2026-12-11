@@ -54,6 +54,8 @@ pub struct SetupLine {
     pub text: String,
     /// One sentence on anything the person must know, such as a restart.
     pub note: Option<&'static str>,
+    /// The line runs the `bomcad` command, so it works only where that is installed.
+    pub needs_command: bool,
 }
 
 /// The server name every app is given.
@@ -62,7 +64,7 @@ pub const NAME: &str = "bomcad";
 /// What to paste into each agent app to reach the loopback server on `port` with `token`.
 ///
 /// Claude Desktop starts only command-line servers from its configuration file, so its entry
-/// runs `command` (the absolute path of the `bomcad` executable) over stdio instead.
+/// runs `command` (the `bomcad` command, by name or path) over stdio instead.
 pub fn setup_lines(port: u16, token: &str, command: &str) -> Vec<SetupLine> {
     let url = format!("http://127.0.0.1:{port}/mcp");
     let url_with_token = format!("http://127.0.0.1:{port}/{token}/mcp");
@@ -100,10 +102,11 @@ pub fn setup_lines(port: u16, token: &str, command: &str) -> Vec<SetupLine> {
                         "{{\n  \"mcpServers\": {{\n    \"{NAME}\": {{\n      \"command\": {},\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}",
                         serde_json::Value::String(command.to_owned())
                     ),
-                    Some("Quit and reopen Claude Desktop after saving the file."),
+                    Some("It needs the bomcad command installed; quit and reopen Claude Desktop after saving the file."),
                 ),
             };
-            SetupLine { app, paste, text, note }
+            let needs_command = app == AgentApp::ClaudeDesktop;
+            SetupLine { app, paste, text, note, needs_command }
         })
         .collect()
 }
@@ -114,11 +117,12 @@ mod tests {
 
     #[test]
     fn every_app_gets_a_line_with_the_port_and_token() {
-        let lines = setup_lines(48123, "0123456789abcdef0123456789abcdef", "/Applications/Bomcad.app/Contents/MacOS/bomcad");
+        let lines = setup_lines(48123, "0123456789abcdef0123456789abcdef", "bomcad");
         assert_eq!(lines.len(), AgentApp::ALL.len());
         for line in &lines {
+            assert_eq!(line.needs_command, line.app == AgentApp::ClaudeDesktop);
             if line.app == AgentApp::ClaudeDesktop {
-                assert!(line.text.contains("\"/Applications/Bomcad.app/Contents/MacOS/bomcad\""));
+                assert!(line.text.contains("\"command\": \"bomcad\""), "{}", line.text);
             } else {
                 assert!(line.text.contains("127.0.0.1:48123"), "{}", line.text);
                 assert!(line.text.contains("0123456789abcdef0123456789abcdef"), "{}", line.text);

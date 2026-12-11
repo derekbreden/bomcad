@@ -47,7 +47,7 @@ problem has none.
 | `parts.list` | `project`, `query` (optional) | `{ "sections": [{ "title", "items": [Item] }] }` |
 | `part.details` | `project`, `name` | `{ "item": Item, "sections": [{ "title", "rows": [Row] }] }` |
 | `view.details` | `project`, `view` | `{ "title", "subtitle", "item"?: Item, "sections": [{ "title", "rows": [Row] }] }`: the details pane for any view (below). |
-| `thumb` | `project`, `name`, `px` (the long side, 16 to 2048) | `{ "path" }`: a PNG in the cache, drawn if it was not there. |
+| `thumb` | `project`, `name`, `px` (the long side, 16 to 2048), `was` (optional: `previous` or a digest's first digits) | `{ "path" }`: a PNG in the cache, drawn if it was not there. With `was`, the thumbnail of that kept version of the model ([Versions](#versions)), raising no event. |
 
 `parts.list` gives the roots first under **Products**, then, with a catalog, **Assemblies**,
 **Made**, **Bought**, **Tools**, **Other kinds** and **Other files**; without one, a section
@@ -68,7 +68,7 @@ rows:
 
 | View | `item` | Sections |
 | --- | --- | --- |
-| `3d` | the part's | **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
+| `3d` | the part's | **Compare** for a view with `compare` (Summary, Against, Changed, Added, Removed, Volume added, Volume removed or Volume, Moved up to, Size, Size before: `compare.summary` in words), or **Version** for one with `was` alone (Read, Digest); **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
 | `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced, Stale: the slice's summary), then the part's sections but its own Print |
 | `fit` | the part's, for `fit/<part>` | **Fit** (Kind, Meant, Pull, Travel meant, Scene; for a part with no declared fit only Against), **Sides** (Moves and Against: links to the parts, else the solid globs), **Measured** (State, Least clearance, Interference, Travel free, Summary, Why not, Measured at, and a link to the check; for two solids with no declared fit, "Measured on the stage") |
 | `check/<id>` | | **Check** (Statement, Kind, State, Measured, Meant, Measured at, Why not, Found: the evidence as lines, Evidence: a link that draws it) |
@@ -82,7 +82,9 @@ time in UTC (`2026-12-11 14:03 UTC`).
 `thumb` draws the part's solids of its first model, `px` × ¾`px`, on a transparent background
 with feature edges, from the direction 1, -1.25, 0.8, orthographic and framed so every point of
 those solids falls inside the picture with 4% to spare at its tighter edges (as Finder's
-thumbnails are framed), one at a time on a low-priority thread.
+thumbnails are framed), one at a time on a low-priority thread. It is drawn from the engine's one
+model of the file, which every view of it shares: a file a view shows is not read again, and a
+large file no view shows is let go once its thumbnail is drawn.
 Thumbnails are kept by the model file's digest, the solids, the size and the look. When one is
 drawn the engine raises `{ "event": "thumb.ready", "project", "name", "path" }`; an Item's
 `thumb` is set once one has been drawn for the file as it is now.
@@ -114,7 +116,13 @@ numbers are numbers.
 | `link.format` | `view`, `carrier` (`web` or `direct`; default `web`) | `{ "link" }` |
 | `view.resolve` | `project`, `view` | What a stage needs to draw it: `{ "title", "subtitle", "stage": { "scene": { "file", "units", "up" }, "solids": [...], "print": { "file", "plate" }, "fit": { "a": [...], "b": [...], "pull", "meant": [lo, hi] } }, "view", "fits"? }` |
 
-`view.resolve` refuses a view `link.format` would refuse. `stage` is `null` for a view with
+`view.resolve` refuses a view `link.format` would refuse. A `3d` view with `was` and no `compare`
+resolves to the kept scene of that version (`scene.file` in the cache, `units` and `up` `null`),
+its `view.was` the version's digest's first 12 digits, its subtitle ending "as it was" and when
+it was read; a version not kept is `not_found`. With `compare`, `scene` stays the file as it is
+now and `view.was` names the version compared against when one is kept; when none is, the view
+resolves as it is and the stage says the earlier version is no longer kept. Resolving a view
+notes the model file it reads as that file's current version. `stage` is `null` for a view with
 nothing to draw (`check`, `change`, `guide`, `parts`); `cost` and `build` are `unsupported`.
 `title` is what a tab shows: a part's name, a fit's name, a check's statement (the title
 `checks.list` gives it; a check that does not exist is `not_found`), a change's or a guide's
@@ -153,7 +161,7 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 | `print.targets` | | `unsupported`: the app finds what on the Mac can print or slice. |
 | `fit.measure` | `project`, `fit` (a fit's id, or a part with a declared fit) or `a` and `b` (part ids or solid globs) | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "reasons", "view": View, "report" }`: `report` is the [fit crate's](../fit) whole report. |
 | `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name", "state" }] }`. `fits` comes first in what the app offers: the declared fits that name the same part, each with the state its check last had (`pass`, `fail`, `measuring` or `unmeasured`). `side` is what the name's part (`A`, the fit's `a`, or the part named) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first. Of a flat scene file only the side and the solids whose boxes come within 25 mm of it are read. |
-| `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "label", "number", "caption", "before", "after" }], "pictures", "view" }], "on_disk": [{ "file", "name", "modified" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project. A pair is `<label>-before` and `<label>-after` ([`PROJECT.md`](../project/PROJECT.md)), in the order `views.json` lists them, with its `caption` (else `null`); `number` is the label's leading number, else `null`; `before` or `after` is `null` when that picture is missing. `pictures` is every picture in the change's folder whose name ends in `-before` or `-after`, sorted by name. |
+| `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "label", "number", "caption", "before", "after" }], "pictures", "view" }], "on_disk": [{ "file", "name", "modified", "previous" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project; `previous` is `true` when an earlier version of that file is kept, so it can be compared. A pair is `<label>-before` and `<label>-after` ([`PROJECT.md`](../project/PROJECT.md)), in the order `views.json` lists them, with its `caption` (else `null`); `number` is the label's leading number, else `null`; `before` or `after` is `null` when that picture is missing. `pictures` is every picture in the change's folder whose name ends in `-before` or `-after`, sorted by name. |
 | `change.get` | `project`, `id` | One change as above, with `body` (the prose), `views` (`views.json`), `more` and `dir`. |
 | `guides.list` | `project` | `{ "guides": [{ "name", "title", "summary", "pages", "section", "parts": [...], "path", "modified", "more", "view" }] }`: `pages` is `null` when the PDF's page objects are packed out of sight; the app draws covers. `section` is the shelf a guide is shown on: its folder from the root, two folders deep at most, or the project's name for a guide at the root. |
 | `cost.summary`, `build.plan` | `project`, ... | `unsupported` by this build. |
@@ -178,6 +186,34 @@ run, the solids the rule names), a print check's `print`, a fit's `fit`, and a s
 model in `3d` with the solids left over lit. The catalog check has none.
 A check that could not be measured is `unmeasured` with its `reason`, and is never a pass.
 
+## Versions
+
+When the engine reads a model file to show it (`view.resolve`, and the stages and pictures built
+on it), to draw its thumbnail (`thumb`) or to measure it (a scene question with `project` and
+`name`), it notes the file's bytes as that file's current version, on a low-priority thread.
+When the file later changes, the version it had becomes its previous one. Each version is kept
+as a flat scene file in the cache's `history` folder (a version 2 or 3 `.mesh` as it is; a
+converted STEP file linked from the STEP cache, not copied; any other file read and written by
+the scene writer), keyed by the file's path and digest, with an index per project listing each
+file's last six versions, newest first. The versions of every project are kept under
+`HISTORY_BYTES` (1 GiB): past it the oldest go first, never a file's current version or the one
+before it.
+
+| op | Request | Result |
+| --- | --- | --- |
+| `versions.list` | `project`, `name` (a part, or a model file from the root) | `{ "file", "versions": [{ "digest", "seen", "size", "current" }], "previous" }`: the versions kept of the model the name draws, newest first. `seen` is when the engine first read those bytes, seconds from 1970; `size` the file's bytes; `current` whether they are the file's bytes now. `previous` is the digest `was=previous` names, or `null`. |
+| `compare.summary` | `project`, `name`, `was` (optional: `previous`, the default, or a digest's first digits) | `{ "file", "was": { "digest", "seen" }, "summary": { "same", "changed", "added", "removed", "solids": [{ "name", "change", "closed", "added_mm3", "removed_mm3", "moved_mm", "moved_by", "size_before", "size_after" }], "added_mm3", "removed_mm3", "moved_mm", "size_before", "size_after", "words" }, "computed", "ms", "view" }`: the file as it is now against that version, measured now unless already kept. A version not kept is `not_found`. |
+
+Solids are matched by name. A solid whose triangles are the same in both versions is counted in
+`same` and nothing is computed for it; `computed` counts the solids compared. `change` is
+`changed`, `added` or `removed`. A solid closed in both versions is split with the boolean engine
+into what it kept, gained and lost: `added_mm3` and `removed_mm3` are those volumes. One that is
+open in either is measured by distance alone and its volumes are `null`, as are the totals then.
+`moved_mm` is the farthest any vertex of one version lies from the other's surface; `moved_by`
+is the translation when a solid moved whole without changing shape. Sizes are the boxes' sides
+in mm. `words` says it in one or two sentences. `view` is the `3d` view of the difference.
+Comparisons are kept in the cache by both versions' digests, the last twelve made.
+
 ## The agent connection (the Mac app only)
 
 The app turns on its loopback MCP server for agents through `bc_call`, with these requests
@@ -188,7 +224,7 @@ The app turns on its loopback MCP server for agents through `bc_call`, with thes
 | `agents.start` | `port` (0 lets the system choose), `token`, `next_free` (optional: when `port` is taken, try the next 20) | `{ "on": true, "port", "requests", "since" }`: `port` is the one bound. A port another app holds is the error `port_in_use`. |
 | `agents.stop` | | `{ "on": false }` |
 | `agents.status` | | `{ "on", "port", "requests", "since" }`: `requests` counts tool calls since the server started; `since` is seconds from 1970. |
-| `agents.setup` | `port`, `token`, `command` (all optional: the running server's, and `bomcad`) | `{ "lines": [{ "app", "name", "paste": "command" \| "file", "file", "text", "note" }] }`, one per agent app. |
+| `agents.setup` | `port`, `token`, `command` (all optional: the running server's, and `bomcad`) | `{ "lines": [{ "app", "name", "paste": "command" \| "file", "file", "text", "note", "needs_command" }] }`, one per agent app; `needs_command` is `true` for a line that runs the `bomcad` command. |
 
 Each tool call raises `{ "event": "agent.request", "tool", "at", "ms", "ok" }`, never its
 arguments. The server answers about a folder only inside a project the app has open.

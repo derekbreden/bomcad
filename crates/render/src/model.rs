@@ -1,8 +1,9 @@
 //! Models for live stages: one file's solids on the GPU, uploaded as worker threads read them, and
-//! shared by every view that shows the file. A model is keyed by the file's digest; its solids
-//! by their index in the file. Nothing of a solid's triangles stays on the CPU once it is
+//! shared by every view that shows the file read the same way. A model is keyed by the file's
+//! digest and the units and up axis it is read with; its solids by their index in the file. Nothing of a solid's triangles stays on the CPU once it is
 //! uploaded: a pick reads the one solid it needs back from the file.
 
+use crate::camera::Extent;
 use crate::gpu::{Gpu, SolidArrays, SolidBuffers};
 use crate::probe::Probe;
 use crate::scene::{Aabb, Body, EdgeWork, Mesh, Scene, VertexAux, feature_edges_into};
@@ -66,18 +67,19 @@ impl Stage {
         self.gpu.0.lock().ok()?.as_ref()?.as_ref().ok().cloned()
     }
 
-    /// The model of `path`, loading on worker threads if no view has shown that file's bytes
-    /// yet. Reads the file once to digest it; returns before any solid is read.
+    /// The model of `path` read with `options`, loading on worker threads if no view has shown
+    /// that file's bytes read that way yet. Reads the file once to digest it; returns before any
+    /// solid is read.
     pub fn model(self: &Arc<Stage>, path: &Path, options: LoadOptions) -> Result<Arc<Model>> {
         let stream = bomcad_io::stream(path, &options)?;
         let digest = stream.digest().to_owned();
         let tick = self.tick.fetch_add(1, Ordering::Relaxed) as u64;
         let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = models.iter_mut().find(|(m, _)| m.digest == digest && !m.failed()) {
+        if let Some(entry) = models.iter_mut().find(|(m, _)| m.digest == digest && m.options == options && !m.failed()) {
             entry.1 = tick;
             return Ok(entry.0.clone());
         }
-        let model = Model::open(self.clone(), stream)?;
+        let model = Model::open(self.clone(), stream, options)?;
         models.push((model.clone(), tick));
         Stage::evict(&mut models, None);
         Ok(model)
@@ -102,6 +104,14 @@ impl Stage {
             models[oldest].0.cancel.store(true, Ordering::Relaxed);
             models.remove(oldest);
         }
+    }
+
+    /// Lets go of `model`, held by a picture rather than by a view, and of any model no view
+    /// shows past the idle budget.
+    pub fn release(&self, model: Arc<Model>) {
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        drop(model);
+        Stage::evict(&mut models, None);
     }
 
     /// What the stage holds: each model, its solids and its bytes on the GPU.
@@ -164,14 +174,21 @@ struct Edges {
 /// One file's solids on the GPU, as they arrive.
 pub struct Model {
     pub digest: String,
+    /// How the file is read: the units and up axis it does not state.
+    pub options: LoadOptions,
     pub path: PathBuf,
     stage: Weak<Stage>,
     /// The file, read a solid at a time.
     stream: Stream,
     /// The scene's solids and bodies, their boxes filled in as each arrives; no arrays.
     meta: RwLock<Scene>,
+    /// The file's own facts beside its solids (its title, its source), as its outline gives them.
+    about: RwLock<Value>,
+    /// How far each solid reaches seen from the thumbnail camera, filled in as each arrives.
+    seen: RwLock<Vec<Extent>>,
     solids: RwLock<Vec<Option<Arc<SolidBuffers>>>>,
     progress: Mutex<Progress>,
+    ended: Condvar,
     watchers: Mutex<Vec<(u64, Watcher)>>,
     cancel: AtomicBool,
     bytes: AtomicUsize,
@@ -222,15 +239,19 @@ fn outline(digest: &str, names: &[String], colors: &[Option<[f64; 3]>]) -> Scene
 }
 
 impl Model {
-    fn open(stage: Arc<Stage>, stream: Stream) -> Result<Arc<Model>> {
+    fn open(stage: Arc<Stage>, stream: Stream, options: LoadOptions) -> Result<Arc<Model>> {
         let model = Arc::new(Model {
             meta: RwLock::new(outline(stream.digest(), &[], &[])),
+            about: RwLock::new(Value::Null),
+            seen: RwLock::new(Vec::new()),
             solids: RwLock::new(Vec::new()),
             digest: stream.digest().to_owned(),
+            options,
             path: stream.path().to_owned(),
             stage: Arc::downgrade(&stage),
             stream,
             progress: Mutex::new(Progress::Loading),
+            ended: Condvar::new(),
             watchers: Mutex::new(Vec::new()),
             cancel: AtomicBool::new(false),
             bytes: AtomicUsize::new(0),
@@ -280,6 +301,34 @@ impl Model {
         self.solids.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The file's own facts beside its solids, as its outline gives them; null until it is read.
+    pub fn about(&self) -> Value {
+        self.about.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// How far the solids whose names `keep` takes reach along `thumb::axes()`, every vertex
+    /// counted: what `camera::ortho_fit` over their points would see.
+    pub fn seen(&self, keep: impl Fn(&str) -> bool) -> Extent {
+        let meta = self.meta();
+        let seen = self.seen.read().unwrap_or_else(|e| e.into_inner());
+        let mut extent = Extent::EMPTY;
+        for (mesh, e) in meta.meshes.iter().zip(seen.iter()) {
+            if keep(&mesh.name) {
+                extent.union(e);
+            }
+        }
+        extent
+    }
+
+    /// Waits until loading ends, and says how.
+    pub fn wait(&self) -> Progress {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        while *progress == Progress::Loading {
+            progress = self.ended.wait(progress).unwrap_or_else(|e| e.into_inner());
+        }
+        progress.clone()
+    }
+
     /// `watcher` hears every solid that arrives and how loading ends, until `unwatch(id)`. A
     /// model that has already ended tells it at once.
     pub fn watch(&self, id: u64, watcher: impl Fn(&News) + Send + Sync + 'static) {
@@ -324,6 +373,8 @@ impl Model {
             let gpu = &gpu;
             let listed = self.stream.outline()?;
             *self.meta.write().unwrap_or_else(|e| e.into_inner()) = outline(&self.digest, &listed.names, &listed.colors);
+            *self.about.write().unwrap_or_else(|e| e.into_inner()) = listed.meta;
+            *self.seen.write().unwrap_or_else(|e| e.into_inner()) = vec![Extent::EMPTY; listed.names.len()];
             *self.solids.write().unwrap_or_else(|e| e.into_inner()) = vec![None; listed.names.len()];
             let groups = self.stream.groups()?;
             self.each(groups.len(), |g, Scratch { solid, edges }| {
@@ -342,6 +393,7 @@ impl Model {
                 News::Failed(message)
             }
         };
+        self.ended.notify_all();
         self.tell(&news);
     }
 
@@ -403,8 +455,15 @@ impl Model {
             aux: aux.as_deref(),
         });
         let mut bbox = Aabb::EMPTY;
+        let mut seen = Extent::EMPTY;
+        let axes = crate::thumb::axes();
         for p in &solid.positions {
-            bbox.add_point(p.map(f64::from));
+            let p = p.map(f64::from);
+            bbox.add_point(p);
+            seen.add(axes.project(p));
+        }
+        if let Some(e) = self.seen.write().unwrap_or_else(|e| e.into_inner()).get_mut(i) {
+            *e = seen;
         }
         {
             let mut meta = self.meta.write().unwrap_or_else(|e| e.into_inner());

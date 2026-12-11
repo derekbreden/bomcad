@@ -21,4 +21,5 @@ bomcad-project.workspace = true
 bomcad-link.workspace = true
 bomcad-fit.workspace = true
 bomcad-print.workspace = true
+bomcad-compare.workspace = true
 libc = "0.2"

@@ -106,6 +106,8 @@ enum MainMenu {
         menu.addItem(item("Back", #selector(ProjectWindowController.goBack(_:)), "["))
         menu.addItem(item("Forward", #selector(ProjectWindowController.goForward(_:)), "]"))
         menu.addItem(.separator())
+        menu.addItem(item("Compare with Previous Version", #selector(ProjectWindowController.compareWithPrevious(_:)), "p", [.command, .option]))
+        menu.addItem(.separator())
         return menu
     }
 

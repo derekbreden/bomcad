@@ -85,7 +85,7 @@ fn vs_line(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
   let m = materials[in.slot];
-  if (clipped(in.world)) {
+  if (clipped(in.world) || wiped(in.clip.x, m.flags.x)) {
     discard;
   }
   var color = srgb(tone_map(m.color.rgb));

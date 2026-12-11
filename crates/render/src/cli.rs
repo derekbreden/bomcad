@@ -227,6 +227,7 @@ impl RenderArgs {
             stage: self.stage,
             materials: Vec::new(),
             moved: None,
+            wipe: None,
             clip: each::<Clip>("clip", &self.clip)?,
             section: one::<Section>("section", &self.section)?,
             look: self.look,

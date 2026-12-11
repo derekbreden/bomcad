@@ -29,6 +29,9 @@ struct Part3DOverlay: View {
     var body: some View {
         ZStack {
             StageMarks(model: model, options: options)
+            if options.comparing != nil {
+                CompareOverlay(tab: tab, model: model, options: options)
+            }
             VStack(spacing: Spacing.s) {
                 if finding {
                     FindPanel(model: model) { finding = false }
@@ -41,11 +44,14 @@ struct Part3DOverlay: View {
                 if options.section != nil {
                     SectionCapsule(options: options)
                 }
+                if options.comparing != nil {
+                    CompareCapsule(model: model, options: options)
+                }
                 ControlsCapsule(model: model, options: options)
             }
             .padding(Spacing.l)
             .frame(maxWidth: .infinity)
-            UpdatedCapsule(model: model)
+            UpdatedCapsule(tab: tab, model: model, options: options)
                 .padding(Spacing.l)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             ViewCube(model: model)
@@ -57,6 +63,7 @@ struct Part3DOverlay: View {
         }
         .animation(.snappy, value: finding)
         .animation(.snappy, value: model.selection)
+        .animation(.snappy, value: options.comparing)
         .background {
             Button("Find") { finding.toggle() }
                 .keyboardShortcut("f", modifiers: .command)
@@ -84,18 +91,30 @@ private struct HoverLabel: View {
     }
 }
 
-/// "Updated just now", for a minute after the file changed on disk and the model reloaded.
+/// "Updated just now", for a minute after the file changed on disk and the model reloaded, with
+/// Compare when the engine keeps the version the file had before.
 private struct UpdatedCapsule: View {
+    let tab: TabModel
     let model: StageModel
+    let options: ViewOptions
     @State private var showing = false
+    @State private var comparable = false
 
     var body: some View {
         ZStack {
             Color.clear.frame(width: 0, height: 0)
             if showing {
                 GlassCapsule {
-                    Label("Updated just now", systemImage: "arrow.clockwise")
-                        .font(.callout)
+                    HStack(spacing: Spacing.m) {
+                        Label("Updated just now", systemImage: "arrow.clockwise")
+                            .font(.callout)
+                        if comparable, options.comparing == nil {
+                            Divider().frame(height: 16)
+                            Button("Compare") { options.compare(.difference) }
+                                .buttonStyle(.borderless)
+                                .help("Compare with the version before (⌥⌘P)")
+                        }
+                    }
                 }
                 .transition(.opacity)
             }
@@ -106,6 +125,7 @@ private struct UpdatedCapsule: View {
             let left = 60 - Date().timeIntervalSince(at)
             guard left > 0 else { return }
             showing = true
+            comparable = await hasPreviousVersion(tab)
             AccessibilityNotification.Announcement("Model updated").post()
             try? await Task.sleep(for: .seconds(left))
             if !Task.isCancelled { showing = false }

@@ -136,12 +136,12 @@ pub fn parts_command(client: &Client, context: &Invocation, query: Option<&str>)
         }
         return Ok(Printed { text, code: 0 });
     }
-    let width = items.iter().filter_map(|i| i["name"].as_str()).map(|n| n.chars().count()).max().unwrap_or(0);
+    let width = items.iter().filter_map(|i| i["name"].as_str()).map(|n| n.chars().count()).max().unwrap_or(0).min(ID_WIDTH);
     let mut text = String::new();
     for section in &sections {
         text += &format!("{}\n", section["title"].as_str().unwrap_or(""));
         for item in section["items"].as_array().into_iter().flatten() {
-            let name = item["name"].as_str().unwrap_or("");
+            let name = shorten_middle(item["name"].as_str().unwrap_or(""), ID_WIDTH);
             let views: Vec<&str> = item["views"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let title = if item["title"] == item["name"] { String::new() } else { item["title"].as_str().unwrap_or("").to_owned() };
             let line = format!("  {name:<width$}  {:<9} {:<12} {title}", item["kind"].as_str().unwrap_or(""), views.join(" "));
@@ -153,6 +153,21 @@ pub fn parts_command(client: &Client, context: &Invocation, query: Option<&str>)
         text += "no parts\n";
     }
     Ok(Printed { text, code: 0 })
+}
+
+/// The widest the parts list's id column grows.
+const ID_WIDTH: usize = 32;
+
+/// `text` cut to `width` characters by putting `…` in place of its middle.
+fn shorten_middle(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_owned();
+    }
+    let tail = (width - 1) / 2;
+    let head = width - 1 - tail;
+    let chars: Vec<char> = text.chars().collect();
+    chars[..head].iter().chain(std::iter::once(&'…')).chain(&chars[count - tail..]).collect()
 }
 
 /// `bomcad link VIEW [NAME] [KEY=VALUE…]`: the link, checked against the project when there is one.
@@ -334,4 +349,17 @@ pub fn render_link(context: &Invocation, spec: &project::SceneSpec, job: &bomcad
     }
     let carrier = if context.direct { Carrier::Direct } else { Carrier::Web };
     bomcad_link::format(&parsed, carrier).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten_middle;
+
+    #[test]
+    fn long_ids_lose_their_middle() {
+        assert_eq!(shorten_middle("BVM-0002", 32), "BVM-0002");
+        let short = shorten_middle("models/brackets/left/bracket-with-a-long-name.step", 32);
+        assert_eq!(short, "models/brackets/…-long-name.step");
+        assert_eq!(short.chars().count(), 32);
+    }
 }

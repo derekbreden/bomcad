@@ -1,0 +1,22 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "file": "cad/bracket.stl",
+    "previous": "f44445f4f947731da342626417d5c0d5b8b6d680bed073fc8939df60c3ebc784",
+    "versions": [
+      {
+        "current": true,
+        "digest": "6f708bde5fb801bcf0674fd0fed3a1e41aa0a1004fe300cd1eb496c9a39d1ce6",
+        "seen": 1765359000.0,
+        "size": 1084
+      },
+      {
+        "current": false,
+        "digest": "f44445f4f947731da342626417d5c0d5b8b6d680bed073fc8939df60c3ebc784",
+        "seen": 1765359000.0,
+        "size": 1084
+      }
+    ]
+  }
+}

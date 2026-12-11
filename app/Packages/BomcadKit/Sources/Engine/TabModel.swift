@@ -75,8 +75,8 @@ public final class TabModel: Identifiable {
     /// relaunch. The stage sets it while it is shown and clears it when it goes away.
     @ObservationIgnored public var stageState: (@MainActor () -> ViewSpec?)?
 
-    /// The stage drawn as PNG bytes at a size in pixels, for Copy Picture, Save Picture and
-    /// snapshots. The stage sets it while it is shown and clears it when it goes away.
+    /// The stage drawn as PNG bytes at a size in pixels, for Copy Picture and Save Picture.
+    /// The stage sets it while it is shown and clears it when it goes away.
     @ObservationIgnored public var stagePicture: (@MainActor (_ widthPx: Int, _ heightPx: Int) async -> Data?)?
 
     /// The view to write into a link: the stage's state where there is one and it stands on

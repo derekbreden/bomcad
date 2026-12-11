@@ -299,7 +299,7 @@ pub(crate) fn resolve(service: &Service, request: &Request) -> Reply {
     let handle = request.text("project")?;
     let project = service.project(handle)?;
     let view = request.get("view").ok_or_else(|| bad("view.resolve needs view"))?;
-    let mut out = stage_json(&stage(&project, view)?);
+    let mut out = stage_json(&crate::versions::resolved(service, &project, stage(&project, view)?)?);
     if let (Some("fit"), Some(name)) = (view["view"].as_str(), view["name"].as_str()) {
         if let (None, false, Found::Part(part)) = (project.fits.iter().find(|f| f.id == name), name.contains('+'), project.find(name)) {
             out["fits"] = json!(fits_naming(&project, &part.id).iter().map(|f| fit_choice(service, handle, f)).collect::<Vec<_>>());

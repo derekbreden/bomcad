@@ -495,7 +495,12 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                 Some(c) => parse_color(c)?.map(srgb_to_linear),
                 None => base,
             };
-            let mut flags = cut;
+            let mut flags = cut | match spec.wipe {
+                Some(crate::job::Wipe::Before) => flag::WIPE_BEFORE,
+                Some(crate::job::Wipe::After) => flag::WIPE_AFTER,
+                None => 0,
+            };
+            let wipe = flags & (flag::WIPE_BEFORE | flag::WIPE_AFTER);
             if spec.unlit { flags |= flag::UNLIT; }
             if !spec.tone_mapped { flags |= flag::NO_TONE_MAP; }
             if spec.vertex_colors { flags |= flag::VERTEX_COLOR; }
@@ -536,14 +541,13 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                     Some(c) => parse_color(c)?.map(srgb_to_linear),
                     None => lerp(color, hex_linear(SECTION_TINT), SECTION_MIX),
                 };
-                let slot = materials.slot(surface(cap, 1.0, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::BACK_ONLY));
+                let slot = materials.slot(surface(cap, 1.0, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::BACK_ONLY | wipe));
                 opaque.push((spec.order, 1, slot, z, mi, Draw::Cap { mesh: mi, slot }));
             }
             if job.edges || job.framing() == Framing::Look || preset.edges {
                 let color = if preset.edges && !job.edges { edge_shade(color) } else { color };
-                let draw = edges(&mut materials, color);
-                let Draw::Lines { slot, .. } = draw else { unreachable!() };
-                opaque.push((spec.order, 2, slot, z, mi, draw));
+                let slot = materials.slot(line(color, 1.0, EDGE_WIDTH, flag::NO_FOG | wipe));
+                opaque.push((spec.order, 2, slot, z, mi, Draw::Lines { mesh: mi, slot }));
             }
             if lit[body] {
                 let slot = materials.slot(line(amber, SELECT_EDGE_OPACITY, SELECT_EDGE_WIDTH, 0));
@@ -722,6 +726,7 @@ fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], pre
         counts: [clips.len() as u32, 0, 0, 2 * job.clip.len() as u32],
         moved: job.moved.as_ref().map_or([0.0; 4], |m| [m.by[0] as f32, m.by[1] as f32, m.by[2] as f32, 0.0]),
         backdrop_frame: [0.0, 0.0, camera.width as f32, camera.height as f32],
+        wipe: [job.wipe.map_or(0.0, |w| (w.clamp(0.0, 1.0) * camera.width as f64) as f32), 0.0, 0.0, 0.0],
     }
 }
 

@@ -439,7 +439,7 @@ bomcad -s examples/bracket/bracket.mesh ray --origin 77 40 100 --direction 0 0 -
 
 ## render
 
-Draws the scene on the GPU (Metal on a Mac, Vulkan elsewhere) and writes a PNG, through the daemon's warm renderer. `--look` frames the solid set with a hue per body, labels, legend, grid and scale bar; `--only`, `--xray`, `--highlight`, `--near`, `--section`, `--views` and the other flags are listed by `bomcad render --help`. `--list` names every body and its box without drawing. The report says what was drawn and from where.
+Draws the scene on the GPU (Metal on a Mac, Vulkan elsewhere) and writes a PNG, through the daemon's warm renderer. The file is read a solid at a time onto the GPU and let go after the picture, so a large assembly costs about what showing it does; `--pick` and `--ray` read the scene whole. `--look` frames the solid set with a hue per body, labels, legend, grid and scale bar; `--only`, `--xray`, `--highlight`, `--near`, `--section`, `--views` and the other flags are listed by `bomcad render --help`. `--list` names every body and its box without drawing. Every picture of `--jobs` is drawn from one reading of the file, as one `render` request whose `jobs` holds them all. The report says what was drawn and from where.
 
 ```sh
 bomcad -s examples/bracket/bracket.mesh render /tmp/bracket.png --look --view iso
@@ -807,7 +807,8 @@ A problem reads `  FILE:LINE KEY: message`, as `  parts.json:4 bom: part a lists
 The project's parts in the sections of the app's sidebar: the roots first, then by kind with a
 catalog or by folder without one. `QUERY` keeps the parts whose id, name, description, alias,
 maker number or model file holds it, ignoring case. Each line is the name a link uses, the
-kind, the views it has, and its title.
+kind, the views it has, and its title; a name longer than 32 characters is shown with `…` in
+place of its middle (`--json` gives it whole).
 
 ```sh
 bomcad --root examples/pump-mount parts screw

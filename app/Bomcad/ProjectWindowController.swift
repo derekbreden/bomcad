@@ -427,6 +427,7 @@ extension ProjectWindowController: NSMenuItemValidation {
             item.state = Place.view(of: place) == tab.current.view ? .on : .off
             return tab.project.places.contains(place)
         case #selector(copy(_:)), #selector(copyPick(_:)): return tab?.pick != nil
+        case #selector(compareWithPrevious(_:)): return tab.map { PreviousVersions.of($0).held() } ?? false
         case #selector(copyLink(_:)), #selector(copyPicture(_:)), #selector(savePicture(_:)), #selector(openQuickly(_:)):
             return tab != nil
         case #selector(toggleDetails(_:)):

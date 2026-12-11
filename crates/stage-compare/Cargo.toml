@@ -1,0 +1,28 @@
+[package]
+name = "bomcad-stage-compare"
+description = "Two versions of a model on one stage: a wipe, the difference, and flip."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+bomcad-render.workspace = true
+bomcad-service.workspace = true
+bomcad-compare.workspace = true
+bomcad-io.workspace = true
+bomcad-scene.workspace = true
+bytemuck = { version = "1.25.2", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "std", "parking_lot"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl", "std", "parking_lot"] }
+
+[dev-dependencies]
+bomcad-scene.workspace = true

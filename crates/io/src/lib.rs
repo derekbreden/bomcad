@@ -17,15 +17,16 @@ mod shared;
 mod step;
 mod stl;
 mod stream;
+#[cfg(feature = "threemf")]
 mod threemf;
 
-pub use step::{NodeConverter, StepConverter, set_step_converter};
+pub use step::{NodeConverter, StepConverter, kept_conversion, set_step_converter};
 pub use cache::{STEP_CACHE_BYTES, trim_step_cache};
 pub use gltf::unstated_extent as unstated_gltf_extent;
 pub use stream::{Stream, digest_file, stream};
 
 /// How to read a file whose units or up axis the file does not state.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LoadOptions {
     /// Overrides the format's default unit (glTF: metres; everything else: millimetres).
     pub units: Option<Units>,
@@ -74,7 +75,10 @@ pub fn decode(bytes: &[u8], format: Format, options: &LoadOptions, origin: Optio
         Format::Payload => payload::decode(bytes, origin)?,
         Format::Glb | Format::Gltf => gltf::decode(bytes, format, options, origin)?,
         Format::Stl => stl::decode(bytes, options, origin)?,
+        #[cfg(feature = "threemf")]
         Format::ThreeMf => threemf::decode(bytes, options)?,
+        #[cfg(not(feature = "threemf"))]
+        Format::ThreeMf => bail!("this build does not read 3MF files"),
         Format::Obj => obj::decode(bytes, options, origin)?,
         Format::Step => step::decode(bytes, options, origin)?,
     };
@@ -302,6 +306,7 @@ pub(crate) fn unique_names(names: Vec<String>) -> Vec<String> {
 }
 
 /// sRGB channel in 0..=1 to linear.
+#[cfg(feature = "threemf")]
 pub(crate) fn srgb_to_linear(c: f64) -> f64 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }

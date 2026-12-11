@@ -86,15 +86,33 @@ fn a_sliced_file_shows_the_slicers_picture_and_its_stated_facts() {
     assert_eq!(found["line"], "40 layers · 4 min 46 s · 0.65 g filament");
 }
 
+/// A plain G-code file with no picture: `layers` layers of 0.3 mm, each a 20 mm square's wall.
+fn square_gcode(layers: usize) -> String {
+    let mut lines = vec![";FLAVOR:Marlin".to_owned(), "G28".into(), "G90".into(), "M83".into()];
+    for layer in 0..layers {
+        lines.push(format!(";LAYER:{layer}"));
+        lines.push(format!("G1 Z{:.2} F3000", (layer + 1) as f64 * 0.3));
+        lines.push(";TYPE:WALL-OUTER".into());
+        lines.push("G0 X100 Y100 F9000".into());
+        for (x, y) in [(120, 100), (120, 120), (100, 120), (100, 100)] {
+            lines.push(format!("G1 X{x} Y{y} E0.8 F1800"));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 #[test]
 fn a_sliced_file_with_no_picture_is_outlined() {
-    let path = repo("examples/pump-mount/prints/bracket.gcode");
+    let file = std::env::temp_dir().join(format!("bomcad-quicklook-{}.gcode", std::process::id()));
+    std::fs::write(&file, square_gcode(30)).unwrap();
+    let path = file.to_string_lossy().into_owned();
     let (rgba, w, h) = picture(&path, 128, 128).expect("an outline");
     assert_eq!((w, h), (128, 128));
     assert_eq!(alpha(&rgba, w, 0, 0), 0);
     assert!(rgba.chunks_exact(4).filter(|p| p[3] == 255).count() > 100);
     let found = facts(&path);
-    assert_eq!(found["layers"], 133, "{found}");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(found["layers"], 30, "{found}");
 }
 
 #[test]

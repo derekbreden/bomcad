@@ -20,7 +20,7 @@ files![
     "pump_mount.py",
     "cad/pump-mount.mesh",
     "cad/bracket.stl",
-    "prints/bracket.gcode",
+    "prints/bracket.gcode.3mf",
     "docs/assembly.pdf",
     "docs/assembly.pdf.json",
     "changes/2026-12-10-0930-thicker-foot/entry.md",

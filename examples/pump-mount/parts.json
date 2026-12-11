@@ -29,11 +29,11 @@
     {
       "id": "PM-0003",
       "name": "Bracket",
-      "description": "L-bracket, PETG, printed on its side",
+      "description": "L-bracket, PETG, printed standing on its foot",
       "kind": "made",
       "aliases": ["bracket"],
       "models": [{ "file": "cad/bracket.stl" }],
-      "prints": [{ "file": "prints/bracket.gcode" }],
+      "prints": [{ "file": "prints/bracket.gcode.3mf" }],
       "documents": [{ "title": "Assembly guide", "file": "docs/assembly.pdf" }]
     },
     {

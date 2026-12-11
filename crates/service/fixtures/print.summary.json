@@ -2,61 +2,111 @@
   "elapsed_ms": 1.0,
   "ok": true,
   "result": {
-    "bed": null,
-    "build_volume": {
+    "bed": {
+      "height": 180.0,
       "max": [
-        130.0,
-        131.75,
-        39.9
+        180.0,
+        180.0
       ],
       "min": [
-        90.0,
-        88.25,
-        0.3
+        0.0,
+        0.0
       ]
     },
-    "dialect": "cura",
+    "build_volume": {
+      "max": [
+        109.79,
+        109.79,
+        43.6
+      ],
+      "min": [
+        70.21,
+        70.21,
+        0.2
+      ]
+    },
+    "dialect": "bambu_studio",
     "features": [
       {
-        "grams": 3.718124649717574,
-        "seconds": 744.6134826540947,
+        "grams": 1.719506999014183,
+        "seconds": 620.415210723877,
         "type": "outer_wall"
       },
       {
+        "grams": 1.7813514863305,
+        "seconds": 583.9242210388184,
+        "type": "inner_wall"
+      },
+      {
+        "grams": 1.853672930505719,
+        "seconds": 538.2736358642578,
+        "type": "infill"
+      },
+      {
+        "grams": 2.024631526798601,
+        "seconds": 169.8915786743164,
+        "type": "solid_infill"
+      },
+      {
+        "grams": 0.5096728554012812,
+        "seconds": 45.0360107421875,
+        "type": "top_surface"
+      },
+      {
+        "grams": 0.34402758690322655,
+        "seconds": 53.63679313659668,
+        "type": "bottom_surface"
+      },
+      {
+        "grams": 0.4877879472675621,
+        "seconds": 66.09664916992188,
+        "type": "bridge"
+      },
+      {
         "grams": 0.0,
-        "seconds": 10.671612560749054,
+        "seconds": 108.05510723590851,
         "type": "travel"
+      },
+      {
+        "grams": 0.0,
+        "seconds": 11.324115753173828,
+        "type": "wipe"
+      },
+      {
+        "grams": 0.0901980703276757,
+        "seconds": 14.346677660942078,
+        "type": "custom"
       }
     ],
     "filament": [
       {
-        "color": null,
-        "grams": 3.718124649717574,
+        "color": "#00AE42",
+        "grams": 8.81,
         "material": "PETG",
-        "metres": 1.2466262899999974,
-        "source": "computed",
+        "metres": 2.93,
+        "source": "stated",
         "tool": 0
       }
     ],
-    "file": "/path/to/project/prints/bracket.gcode",
-    "first_layer_seconds": 6.48078028857708,
-    "grams": 3.718124649717574,
-    "layers": 133,
-    "marks": 0,
-    "moves": 936,
+    "file": "/path/to/project/prints/bracket.gcode.3mf",
+    "first_layer_seconds": 60.84163284301758,
+    "grams": 8.81,
+    "layers": 156,
+    "marks": 135,
+    "moves": 9507,
     "nozzle": 0.4,
-    "planner_seconds": 755.2850952148438,
+    "planner_seconds": 2216.33642578125,
     "plate": 1,
     "plates": 1,
-    "playback_seconds": 755.2850952148438,
-    "printer": null,
-    "seconds": 755.2850952148438,
-    "seconds_source": "planner",
-    "sliced_at": null,
-    "slicer": "pump_mount.py",
+    "playback_seconds": 2211.0,
+    "printer": "Bambu Lab A1 mini",
+    "seconds": 2211.0,
+    "seconds_source": "plate",
+    "sliced_at": "2026-12-11T08:53:48",
+    "slicer": "BambuStudio 02.08.02.61",
     "stale": false,
     "stale_marks": false,
-    "stated_layers": 133,
+    "stated_layers": 156,
     "time_disagreement": null,
     "time_scale": null
   }

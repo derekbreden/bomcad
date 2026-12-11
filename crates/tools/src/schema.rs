@@ -93,6 +93,9 @@ fn view_properties() -> Vec<(&'static str, Value)> {
         ))),
         ("edges", json!({ "type": "boolean", "description": "Feature edges on (default) or off." })),
         ("pick", json!({ "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "description": "Geometry to light and frame: pick lines, one per item, as the pick tool reads them. Example: [\"face: x=50.000 y=30.000 z=5.000\"]." })),
+        ("compare", json!({ "enum": ["difference", "wipe", "flip"], "description": "3d: the model as it is now against an earlier version (was, default the version before its last change), from the same camera. difference: what was added in blue, what was removed faint orange. wipe: the earlier version left of a divider, the current right. flip: one version at a time." })),
+        ("was", text("3d: an earlier version of the model the engine keeps: \"previous\" (the version before the file last changed) or the first digits of a version's digest, as compare's reply gives it. Without compare, the view shows that version by itself.")),
+        ("wipe", json!({ "type": "number", "minimum": 0, "maximum": 1, "description": "3d with compare wipe: where the divider stands across the picture, from 0 (left) to 1. Default 0.5." })),
         ("plate", count("print: which plate of a sliced file, from 1.")),
         ("layer", count("print: the layer shown, from 1.")),
         ("time", json!({ "type": "number", "minimum": 0, "description": "print: the moment shown, in seconds from the start; wins over layer." })),
@@ -205,6 +208,28 @@ pub(crate) fn tools() -> Vec<Tool> {
             ),
         )
         .title("Measure a model")
+        .annotations(reads),
+        Tool::new(
+            "compare",
+            "What changed in a model since an earlier version: the engine keeps each model file's last few versions as it \
+             reads them, so after you change a file this says what changed since the version the app last read. Solids \
+             are matched by name: which changed, were added or were removed, the volume added and removed in mm³ (closed \
+             solids; an open surface is measured by distance alone), the farthest any surface moved in mm, and the size \
+             before and after, in numbers and in words. Returns the link to the compare view for the person; picture: \
+             true returns that view drawn as the app draws it instead (difference by default: added in blue, removed \
+             faint orange). Example: {\"project\": \"/path/to/pump-mount\", \"name\": \"PM-0003\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("name", text("The part or model file that changed: a part id, alias, or file from the project root. Example: \"PM-0003\" or \"cad/bracket.stl\".")),
+                    ("was", text("The version to compare with: \"previous\" (default), or the first digits of a version's digest.")),
+                    ("mode", json!({ "enum": ["difference", "wipe", "flip"], "description": "How the link's view shows the two versions. Default difference." })),
+                    ("picture", json!({ "type": "boolean", "description": "Return the compare view as a PNG with the summary and link in its caption, instead of the summary as JSON." })),
+                ],
+                &["project", "name"],
+            ),
+        )
+        .title("What changed in a model")
         .annotations(reads),
         Tool::new(
             "fit",

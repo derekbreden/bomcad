@@ -51,6 +51,10 @@ pub mod flag {
     pub const TEXTURE: u32 = 64;
     /// Drawn moved by the frame's `moved` translation.
     pub const MOVED: u32 = 128;
+    /// Drawn only left of the frame's `wipe` divider.
+    pub const WIPE_BEFORE: u32 = 256;
+    /// Drawn only right of the frame's `wipe` divider.
+    pub const WIPE_AFTER: u32 = 512;
 }
 
 /// shaders/common.wgsl `View`.
@@ -76,6 +80,8 @@ pub struct ViewUniform {
     /// Where the frame sits in the backdrop it continues: the offset of its top-left corner and
     /// the backdrop's size, in pixels.
     pub backdrop_frame: [f32; 4],
+    /// x: a wipe's divider, in pixels from the frame's left edge.
+    pub wipe: [f32; 4],
 }
 
 /// shaders/common.wgsl `Material`.

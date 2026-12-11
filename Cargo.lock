@@ -202,6 +202,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bomcad-compare"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bomcad-manifold",
+ "bomcad-scene",
+ "parry3d-f64",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "bomcad-ffi"
 version = "0.1.0"
 dependencies = [
@@ -353,6 +366,7 @@ name = "bomcad-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-compare",
  "bomcad-fit",
  "bomcad-io",
  "bomcad-link",
@@ -365,6 +379,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "bomcad-stage-compare"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bomcad-compare",
+ "bomcad-io",
+ "bomcad-render",
+ "bomcad-scene",
+ "bomcad-service",
+ "bytemuck",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -407,6 +436,7 @@ dependencies = [
  "bomcad-render",
  "bomcad-scene",
  "bomcad-service",
+ "bomcad-stage-compare",
  "bomcad-stage-fit",
  "bomcad-stage-print",
  "png",
@@ -418,11 +448,10 @@ name = "bomcad-wasm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-io",
  "bomcad-query",
  "bomcad-scene",
- "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

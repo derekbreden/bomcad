@@ -9,7 +9,7 @@
 //! | `agents.start` | `port` (0 lets the system choose), `token`, `next_free` (optional: when `port` is taken, try the next 20) | `{ "on": true, "port", "requests", "since" }`: `port` is the one bound. A port in use is `port_in_use`. |
 //! | `agents.stop` | | `{ "on": false }` |
 //! | `agents.status` | | `{ "on", "port", "requests", "since" }`: `requests` counts tool calls since the server started; `since` is seconds from 1970. |
-//! | `agents.setup` | `port`, `token`, `command` (all optional: the running server's, and `bomcad`) | `{ "lines": [{ "app", "name", "paste": "command" \| "file", "file", "text", "note" }] }`, one per agent app. |
+//! | `agents.setup` | `port`, `token`, `command` (all optional: the running server's, and `bomcad`) | `{ "lines": [{ "app", "name", "paste": "command" \| "file", "file", "text", "note", "needs_command" }] }`, one per agent app; `needs_command` is `true` for a line that runs the `bomcad` command. |
 //!
 //! Each tool call raises `{ "event": "agent.request", "tool", "at", "ms", "ok" }`: never its
 //! arguments. The server answers about a folder only when it lies inside a project the app has
@@ -232,7 +232,7 @@ impl Agents {
                     Paste::Command => ("command", Value::Null),
                     Paste::ConfigFile(file) => ("file", json!(file)),
                 };
-                json!({ "app": app_id(line.app), "name": line.app.name(), "paste": paste, "file": file, "text": line.text, "note": line.note })
+                json!({ "app": app_id(line.app), "name": line.app.name(), "paste": paste, "file": file, "text": line.text, "note": line.note, "needs_command": line.needs_command })
             })
             .collect();
         Ok(json!({ "lines": lines }))
@@ -330,9 +330,12 @@ mod tests {
         let port = started["result"]["port"].as_u64().unwrap() as u16;
         assert!(port > 0);
 
-        let setup = call(engine, json!({"op": "agents.setup", "command": "/usr/local/bin/bomcad"}));
+        let setup = call(engine, json!({"op": "agents.setup"}));
         let lines = setup["result"]["lines"].as_array().unwrap();
         assert_eq!(lines.len(), 7);
+        let desktop = lines.iter().find(|l| l["app"] == "claude-desktop").unwrap();
+        assert_eq!(desktop["needs_command"], true);
+        assert!(desktop["text"].as_str().unwrap().contains("\"command\": \"bomcad\""), "{desktop}");
         assert_eq!(lines[0]["app"], "claude-code");
         assert!(lines[0]["text"].as_str().unwrap().contains(&format!("127.0.0.1:{port}/mcp")));
         assert!(lines.iter().any(|l| l["paste"] == "file" && l["file"].is_string()));

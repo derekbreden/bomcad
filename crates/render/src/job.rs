@@ -41,6 +41,16 @@ pub struct Surface {
     /// What a section's cut of these solids is filled with; by default their colour most of the
     /// way to a steel blue-grey.
     pub cap: Option<String>,
+    /// The side of the job's `wipe` divider these solids are drawn on.
+    pub wipe: Option<Wipe>,
+}
+
+/// A side of a wipe's divider: the earlier version left of it, the current right.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Wipe {
+    Before,
+    After,
 }
 
 impl Default for Surface {
@@ -61,6 +71,7 @@ impl Default for Surface {
             clearcoat: 0.0,
             clearcoat_roughness: 0.0,
             cap: None,
+            wipe: None,
         }
     }
 }
@@ -454,6 +465,9 @@ pub struct Job {
     pub materials: Vec<Surface>,
     /// Solids drawn moved from where the file puts them. JSON only.
     pub moved: Option<Moved>,
+    /// Where a wipe's divider stands across the frame, from 0 (left) to 1: materials with a
+    /// `wipe` side are drawn only on their side of it. JSON only.
+    pub wipe: Option<f64>,
 
     /// Keep only geometry inside each band; cut faces are left open.
     #[serde(deserialize_with = "some")]
@@ -534,6 +548,7 @@ impl Default for Job {
             stage: false,
             materials: Vec::new(),
             moved: None,
+            wipe: None,
             clip: Vec::new(),
             section: None,
             look: false,

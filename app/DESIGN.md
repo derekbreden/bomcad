@@ -86,13 +86,17 @@ The model fills the content area edge to edge, under the toolbar's glass.
 
 - **Bottom centre**: Select (Part, Face, Edge), then Section, X-ray, Edges, Rulers.
 - **Hover** outlines what a click would pick. **Click** selects it in the selection colour and
-  shows it in Details. A capsule appears above the controls: the name, **Copy Pick** (⌘C),
-  Isolate, Hide, Frame. Escape clears.
+  shows it in Details. A capsule appears above the controls: the name, **Copy Pick** (⌥⌘C,
+  and ⌘C when nothing else takes Copy), Isolate, Hide, Frame. Escape clears.
 - **Section** puts a plane through the model with a handle to drag along its normal; X, Y, Z
   and Flip sit beside it. Cut faces are capped.
 - **Find** (⌘F) lists the model's solids as you type; Return frames and selects.
 - **When the file changes**: the model updates where it stands. A capsule at the top leading
-  corner says "Updated just now".
+  corner says "Updated just now", with **Compare** when the engine keeps the version before.
+- **Compare** (View › Compare with Previous Version, ⌥⌘P) shows the earlier version and the
+  current one from the same camera: **Wipe** (a divider to drag, earlier on the left),
+  **Difference** (what was added in blue, what was removed faint orange) and **Flip** (hold, or
+  ⌥⌘B, to see the earlier version in place); **Done** goes back. Details says what changed.
 
 ### Print
 
@@ -134,7 +138,7 @@ Documents; More.
 ## Colour and type
 
 - Interface: system colours and materials only; the accent is the person's system accent.
-- Stage selection: amber `#FFB224`. Fit: part A `#4C9AFF`, part B `#F25FAE`. Clearance:
+- Stage selection: amber `#FFB224`. Compare: added `#38BDF8`, removed `#FB7C45`. Fit: part A `#4C9AFF`, part B `#F25FAE`. Clearance:
   cutting in `#E5484D`, tight `#F5A524`, as meant `#30A46C`, loose `#8DA4EF`.
 - State: system green, red, orange and secondary label.
 - Type: the system font. Numbers that line up use monospaced digits; ids use the monospaced

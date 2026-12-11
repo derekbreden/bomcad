@@ -16,17 +16,20 @@ public struct DetailsView: View {
     }
 }
 
-/// What a view is, for the inspector: its kind and name, whatever its camera or options.
+/// What a view is, for the inspector: its kind and name, and the earlier version it shows or
+/// compares with, whatever its camera or other options.
 private struct Shown: Hashable {
     let view: String
     let name: String?
+    let versions: [String: JSONValue]
 
     init(_ view: ViewSpec) {
         self.view = view.view
         name = view.name
+        versions = view.options.filter { ["compare", "was"].contains($0.key) }
     }
 
-    var spec: ViewSpec { ViewSpec(view: view, name: name) }
+    var spec: ViewSpec { ViewSpec(view: view, name: name, options: versions) }
 }
 
 private struct Inspector: View {

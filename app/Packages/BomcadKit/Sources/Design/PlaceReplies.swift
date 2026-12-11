@@ -141,15 +141,21 @@ public struct ChangesList: Decodable, Hashable, Sendable {
         public let name: String?
         /// Seconds since 1970.
         public let modified: Double?
+        /// Whether the engine keeps the version the file had before, so the two can be compared.
+        public let previous: Bool?
 
-        public init(file: String, name: String? = nil, modified: Double? = nil) {
+        public init(file: String, name: String? = nil, modified: Double? = nil, previous: Bool? = nil) {
             self.file = file
             self.name = name
             self.modified = modified
+            self.previous = previous
         }
 
         public var id: String { file }
-        public var shownView: ViewSpec { ViewSpec(view: "3d", name: name ?? file) }
+        /// The model, compared with the version before when that is kept.
+        public var shownView: ViewSpec {
+            ViewSpec(view: "3d", name: name ?? file, options: previous == true ? ["compare": .string("difference")] : [:])
+        }
     }
 }
 

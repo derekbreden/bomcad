@@ -69,5 +69,11 @@
    "link": "https://bomcad.com/open#print/BVM-0005?edges=0&color=filament", "direct": "bomcad:print/BVM-0005?edges=0&color=filament"},
   {"name": "every 3d option at once", "view": {"view": "3d", "name": "BVM-0001", "in": "/Volumes/work/bench-valve", "project": "bench-valve", "camera": "iso", "cam": [1, -1.25, 0.8], "up": [0, 0, 1], "target": [0, 0, 10], "distance": 300, "span": 45.5, "only": ["a*"], "hide": ["b"], "xray": ["c"], "ghost": ["d"], "highlight": ["e"], "select": ["f"], "section": {"at": [0, 0, 10], "normal": [0, 0, 1]}, "clip": {"axis": "x", "lo": -5, "hi": 5.25}, "edges": false, "pick": ["solid: e"]},
    "link": "https://bomcad.com/open#3d/BVM-0001?in=/Volumes/work/bench-valve&project=bench-valve&camera=iso&cam=1,-1.25,0.8&up=0,0,1&target=0,0,10&distance=300&span=45.5&only=a*&hide=b&xray=c&ghost=d&highlight=e&select=f&section=0,0,10:0,0,1&clip=x:-5,5.25&edges=0&pick=solid:%20e",
-   "direct": "bomcad:3d/BVM-0001?in=/Volumes/work/bench-valve&project=bench-valve&camera=iso&cam=1,-1.25,0.8&up=0,0,1&target=0,0,10&distance=300&span=45.5&only=a*&hide=b&xray=c&ghost=d&highlight=e&select=f&section=0,0,10:0,0,1&clip=x:-5,5.25&edges=0&pick=solid:%20e"}
+   "direct": "bomcad:3d/BVM-0001?in=/Volumes/work/bench-valve&project=bench-valve&camera=iso&cam=1,-1.25,0.8&up=0,0,1&target=0,0,10&distance=300&span=45.5&only=a*&hide=b&xray=c&ghost=d&highlight=e&select=f&section=0,0,10:0,0,1&clip=x:-5,5.25&edges=0&pick=solid:%20e"},
+  {"name": "an earlier version by itself", "view": {"view": "3d", "name": "bracket", "was": "previous"},
+   "link": "https://bomcad.com/open#3d/bracket?was=previous", "direct": "bomcad:3d/bracket?was=previous"},
+  {"name": "the difference from the version before", "view": {"view": "3d", "name": "bracket", "compare": "difference"},
+   "link": "https://bomcad.com/open#3d/bracket?compare=difference", "direct": "bomcad:3d/bracket?compare=difference"},
+  {"name": "a wipe against one version, the divider moved", "view": {"view": "3d", "name": "cad/bracket.stl", "cam": [1, -1, 0.6], "compare": "wipe", "was": "3f9a0c21b4d7", "wipe": 0.25},
+   "link": "https://bomcad.com/open#3d/cad/bracket.stl?cam=1,-1,0.6&compare=wipe&was=3f9a0c21b4d7&wipe=0.25", "direct": "bomcad:3d/cad/bracket.stl?cam=1,-1,0.6&compare=wipe&was=3f9a0c21b4d7&wipe=0.25"}
 ]

@@ -100,7 +100,7 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
         match Service::new(&cache_dir) {
             Ok(service) => {
                 let gate = Arc::new(Gate { open: RwLock::new(true), service: service.clone() });
-                Box::into_raw(Box::new(BCEngine { service, stage: Stage::new(), gate, agents: agents::Agents::default() }))
+                Box::into_raw(Box::new(BCEngine { stage: service.stage(), service, gate, agents: agents::Agents::default() }))
             }
             Err(_) => std::ptr::null_mut(),
         }

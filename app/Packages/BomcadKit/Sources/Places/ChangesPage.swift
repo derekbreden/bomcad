@@ -42,7 +42,7 @@ struct ChangesPage: View {
             if !list.onDisk.isEmpty {
                 Section("Just now") {
                     ForEach(list.onDisk) { model in
-                        OnDiskRow(model: model, title: model.name.flatMap { titles[$0] })
+                        OnDiskRow(model: model, title: model.name.flatMap { titles[$0] }, requests: requests)
                             .tag("disk:" + model.file)
                             .onMiddleClick { tab.openTab(model.shownView) }
                     }
@@ -133,19 +133,28 @@ private struct ChangeRow: View {
     }
 }
 
-/// A model that changed on disk since the app last looked.
+/// A model that changed on disk since the app last looked: before and after when the engine
+/// kept the version before, which the row then opens compared.
 private struct OnDiskRow: View {
     let model: ChangesList.ModelOnDisk
     let title: String?
+    let requests: PageRequests
 
     var body: some View {
         HStack(spacing: Spacing.m) {
-            Image(systemName: "cube")
-                .font(.title2.weight(.light))
-                .foregroundStyle(.secondary)
-                .frame(width: 2 * 96 + Spacing.xxs, height: 72)
-                .background(.fill.quaternary, in: .rect(cornerRadius: Radius.smallThumbnail))
-                .accessibilityHidden(true)
+            Group {
+                if model.previous == true {
+                    VersionPictures(requests: requests, name: model.name ?? model.file)
+                } else {
+                    Image(systemName: "cube")
+                        .font(.title2.weight(.light))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.fill.quaternary, in: .rect(cornerRadius: Radius.smallThumbnail))
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: 2 * 96 + Spacing.xxs, height: 72)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text(title ?? model.name ?? (model.file as NSString).lastPathComponent)
                 HStack(spacing: Spacing.s) {
@@ -162,7 +171,7 @@ private struct OnDiskRow: View {
         }
         .padding(.vertical, Spacing.xxs)
         .accessibilityElement(children: .combine)
-        .accessibilityHint("Shows the model in 3D")
+        .accessibilityHint(model.previous == true ? "Compares the model with the version before" : "Shows the model in 3D")
     }
 }
 

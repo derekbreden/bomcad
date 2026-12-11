@@ -195,7 +195,7 @@ fn fs_surface(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 
   let m = materials[in.slot];
   let flags = m.flags.x;
-  if (clipped(in.world)) {
+  if (clipped(in.world) || wiped(in.clip.x, flags)) {
     discard;
   }
   if ((flags & FRONT_ONLY) != 0u && !front) {

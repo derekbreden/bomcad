@@ -268,7 +268,7 @@ fn views_resolve_to_what_a_stage_draws() {
     assert_eq!(base["stage"]["solids"], json!(["base"]));
     assert_eq!((base["view"]["cam"].clone(), base["view"]["edges"].clone()), (json!([0, -1, 0]), json!(true)));
     let print = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "print", "name": "bracket", "layer": 3}}));
-    assert_eq!(print["stage"]["print"], json!({"file": root.join("prints/bracket.gcode"), "plate": 1}));
+    assert_eq!(print["stage"]["print"], json!({"file": root.join("prints/bracket.gcode.3mf"), "plate": 1}));
     assert_eq!(print["stage"]["scene"]["file"], json!(root.join("cad/bracket.stl")));
     assert_eq!((print["view"]["layer"].as_u64(), print["view"]["color"].as_str()), (Some(3), Some("type")));
     let check = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "rule:pump-clears-the-cover-by-1-mm"}}));
@@ -432,8 +432,9 @@ fn fits_and_prints_are_measured_from_their_files() {
     let reply = e.reply(json!({"op": "print.summary", "project": p, "name": "PM-0003"}));
     e.fixture("print.summary", &reply, &root);
     let print = &reply["result"];
-    assert_eq!((print["layers"].as_u64(), print["plate"].as_u64(), print["stale"].as_bool()), (Some(133), Some(1), Some(false)), "40 mm at 0.3 mm a layer");
-    assert_eq!(print["file"], json!(root.join("prints/bracket.gcode")));
+    assert_eq!((print["layers"].as_u64(), print["plate"].as_u64(), print["stale"].as_bool()), (Some(156), Some(1), Some(false)), "the bracket in 0.28 mm layers");
+    assert_eq!(print["file"], json!(root.join("prints/bracket.gcode.3mf")));
+    assert_eq!(print["slicer"], "BambuStudio 02.08.02.61", "a real slice");
     assert_eq!(print["filament"][0]["material"], "PETG");
     assert_eq!(e.fail(json!({"op": "print.summary", "project": p, "name": "PM-0004"}))["code"], "not_found");
 }
@@ -621,7 +622,8 @@ fn details_answer_for_every_view() {
 
     let print = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "print", "name": "PM-0003"}}));
     let summary = section(&print, "Print");
-    assert_eq!((value(summary, "Layers"), value(summary, "Time"), value(summary, "Material")), ("133", "12 min 35 s", "PETG"));
+    assert_eq!((value(summary, "Layers"), value(summary, "Time"), value(summary, "Material")), ("156", "36 min 51 s", "PETG"));
+    assert_eq!(value(summary, "File"), "prints/bracket.gcode.3mf", "a path in the details is from the project's root");
     assert_eq!(print["item"]["name"], "PM-0003");
     assert_eq!(print["sections"].as_array().unwrap().iter().filter(|s| s["title"] == "Print").count(), 1, "the summary stands for the part's print section");
 
@@ -753,5 +755,98 @@ fn a_gltf_s_stated_unit_reaches_links_thumbnails_and_measures() {
     let info = e.ask(json!({"op": "info", "project": p, "name": "bracket"}));
     assert!((info["bounds_mm"][1][0].as_f64().unwrap() - 120.0).abs() < 1e-3, "120 mm long, not 120 m: {info}");
     let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "bracket", "px": 64}));
+    assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
+}
+
+/// `reply` with the times a version was read and a comparison took made the same on every run.
+fn steady(mut reply: Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                for (key, v) in map.iter_mut() {
+                    match key.as_str() {
+                        "seen" if v.is_number() => *v = json!(1765359000.0),
+                        "ms" if v.is_number() => *v = json!(1.0),
+                        _ => walk(v),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(walk),
+            _ => (),
+        }
+    }
+    walk(&mut reply);
+    reply
+}
+
+/// The versions the engine keeps of a part's model, once it has noted at least `n`.
+fn versions(e: &Engine, p: &str, name: &str, n: usize) -> Value {
+    for _ in 0..400 {
+        let reply = e.reply(json!({"op": "versions.list", "project": p, "name": name}));
+        if reply["result"]["versions"].as_array().is_some_and(|v| v.len() >= n) {
+            return reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the engine did not keep {n} versions of {name}");
+}
+
+/// `stl` (a binary STL) with every vertex at its largest x moved `by` mm further along x.
+fn stretched(stl: &[u8], by: f32) -> Vec<u8> {
+    let mut out = stl.to_vec();
+    let count = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+    let x_at = |t: usize, v: usize| 84 + t * 50 + 12 + v * 12;
+    let read = |at: usize| f32::from_le_bytes(stl[at..at + 4].try_into().unwrap());
+    let most = (0..count).flat_map(|t| (0..3).map(move |v| (t, v))).map(|(t, v)| read(x_at(t, v))).fold(f32::MIN, f32::max);
+    for t in 0..count {
+        for v in 0..3 {
+            if read(x_at(t, v)) == most {
+                out[x_at(t, v)..x_at(t, v) + 4].copy_from_slice(&(most + by).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn an_earlier_version_is_kept_and_compared() {
+    let e = engine();
+    let (root, p) = e.sample();
+    e.ask(json!({"op": "info", "project": p, "name": "PM-0003"}));
+    let first = versions(&e, &p, "PM-0003", 1)["result"].clone();
+    assert_eq!(first["file"], "cad/bracket.stl");
+    assert_eq!(first["previous"], Value::Null);
+    let missing = e.fail(json!({"op": "compare.summary", "project": p, "name": "PM-0003"}));
+    assert_eq!(missing["message"], "no earlier version of cad/bracket.stl is kept");
+
+    let model = root.join("cad/bracket.stl");
+    std::fs::write(&model, stretched(&std::fs::read(&model).unwrap(), 2.0)).unwrap();
+    e.ask(json!({"op": "project.refresh", "project": p, "paths": [model]}));
+    let changes = e.ask(json!({"op": "changes.list", "project": p}));
+    assert_eq!(changes["on_disk"][0]["file"], "cad/bracket.stl");
+    assert_eq!(changes["on_disk"][0]["previous"], true);
+
+    let resolved = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "3d", "name": "PM-0003", "compare": "difference"}}));
+    let before = first["versions"][0]["digest"].as_str().unwrap();
+    assert_eq!(resolved["view"]["was"], &before[..12]);
+    let listed = versions(&e, &p, "PM-0003", 2);
+    e.fixture("versions.list", &steady(listed.clone()), &root);
+    assert_eq!(listed["result"]["versions"][1]["digest"], before);
+    assert_eq!(listed["result"]["versions"][0]["current"], true);
+    assert_eq!(listed["result"]["previous"], before);
+
+    let summary = e.reply(json!({"op": "compare.summary", "project": p, "name": "PM-0003"}));
+    e.fixture("compare.summary", &steady(summary.clone()), &root);
+    let s = &summary["result"]["summary"];
+    assert_eq!((s["changed"].as_u64(), s["same"].as_u64()), (Some(1), Some(0)), "{s}");
+    assert!(s["added_mm3"].as_f64().unwrap() > 0.0 && s["removed_mm3"].as_f64().unwrap().abs() < 1e-6, "{s}");
+    assert!((s["moved_mm"].as_f64().unwrap() - 2.0).abs() < 1e-4, "{s}");
+    assert_eq!(summary["result"]["view"], json!({"view": "3d", "name": "PM-0003", "compare": "difference", "was": &before[..12]}));
+
+    let earlier = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "3d", "name": "PM-0003", "was": "previous"}}));
+    assert!(earlier["stage"]["scene"]["file"].as_str().unwrap().starts_with(e.cache.join("history").to_str().unwrap()), "{earlier}");
+    let details = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "3d", "name": "PM-0003", "compare": "wipe"}}));
+    assert!(value(section(&details, "Compare"), "Summary").starts_with("1 solid changed:"), "{details}");
+    let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "PM-0003", "px": 64, "was": "previous"}));
     assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
 }

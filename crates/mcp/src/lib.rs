@@ -10,7 +10,7 @@
 //! let server = Server::new("bomcad", "0.1.0", tools).expect("a valid tool set");
 //! server.on_activity(|call| eprintln!("{} {:?} ok={}", call.tool, call.took, call.ok));
 //! let http = HttpServer::start(server.clone(), HttpConfig { port: 0, token: generate_token()?, limits: Limits::default() })?;
-//! let lines = setup_lines(http.port(), "<the token>", "/path/to/bomcad");
+//! let lines = setup_lines(http.port(), "<the token>", "bomcad");
 //! http.stop();
 //! # Ok(()) }
 //! ```

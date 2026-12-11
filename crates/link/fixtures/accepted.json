@@ -14,5 +14,7 @@
   {"name": "the plus of a fit encoded", "link": "bomcad:fit/motor%2Bcover", "view": {"view": "fit", "name": "motor+cover"}, "canonical": "https://bomcad.com/open#fit/motor+cover"},
   {"name": "numbers with zeros and a bare point", "link": "bomcad:3d/bracket?cam=1.000,-1.0,0.60&distance=.5", "view": {"view": "3d", "name": "bracket", "cam": [1, -1, 0.6], "distance": 0.5}, "canonical": "https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&distance=0.5"},
   {"name": "a raw space", "link": "bomcad:3d/a b", "view": {"view": "3d", "name": "a b"}, "canonical": "https://bomcad.com/open#3d/a%20b"},
-  {"name": "a long direction, rounded on writing", "link": "bomcad:3d/bracket?cam=0.57735,-0.57735,0.57735", "view": {"view": "3d", "name": "bracket", "cam": [0.57735, -0.57735, 0.57735]}, "canonical": "https://bomcad.com/open#3d/bracket?cam=0.5774,-0.5774,0.5774"}
+  {"name": "a long direction, rounded on writing", "link": "bomcad:3d/bracket?cam=0.57735,-0.57735,0.57735", "view": {"view": "3d", "name": "bracket", "cam": [0.57735, -0.57735, 0.57735]}, "canonical": "https://bomcad.com/open#3d/bracket?cam=0.5774,-0.5774,0.5774"},
+  {"name": "compare against the version before, said outright", "link": "bomcad:3d/bracket?compare=flip&was=previous", "view": {"view": "3d", "name": "bracket", "compare": "flip"}, "canonical": "https://bomcad.com/open#3d/bracket?compare=flip"},
+  {"name": "the wipe's divider in the middle", "link": "bomcad:3d/bracket?compare=wipe&wipe=0.500", "view": {"view": "3d", "name": "bracket", "compare": "wipe"}, "canonical": "https://bomcad.com/open#3d/bracket?compare=wipe"}
 ]
