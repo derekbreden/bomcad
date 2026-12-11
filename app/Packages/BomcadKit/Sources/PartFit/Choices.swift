@@ -160,23 +160,25 @@ struct SolidList: View {
     }
 }
 
-/// A part with no declared fit: asks which solid to check it against.
+/// A part with no declared fit, shown by itself: asks which solid to check it against.
 struct FitChooser: View {
     let tab: TabModel
     let part: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.m) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
             Text("Check \(part) against…")
-                .titleRole()
-            Text("No fit is named \(part). Choose a solid to see how the two meet, the nearest first.")
+                .font(.headline)
+            Text("No fit is declared for \(part). Choose a solid to see how the two meet, the nearest first.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             SolidList(tab: tab, part: part) {}
+                .frame(height: 320)
                 .clipShape(.rect(cornerRadius: Radius.selection))
-                .overlay(RoundedRectangle(cornerRadius: Radius.selection).strokeBorder(.separator))
         }
-        .padding(Spacing.xl)
-        .frame(maxWidth: 520, maxHeight: .infinity, alignment: .topLeading)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(Spacing.m)
+        .frame(width: 340)
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.selection + Spacing.xs))
     }
 }

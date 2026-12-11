@@ -721,6 +721,7 @@ fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], pre
         // clip_planes puts the bands first; the shadow is cut by those and not by a section.
         counts: [clips.len() as u32, 0, 0, 2 * job.clip.len() as u32],
         moved: job.moved.as_ref().map_or([0.0; 4], |m| [m.by[0] as f32, m.by[1] as f32, m.by[2] as f32, 0.0]),
+        backdrop_frame: [0.0, 0.0, camera.width as f32, camera.height as f32],
     }
 }
 

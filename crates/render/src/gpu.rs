@@ -73,6 +73,9 @@ pub struct ViewUniform {
     pub counts: [u32; 4],
     /// The translation `flag::MOVED` draws move by, mm.
     pub moved: [f32; 4],
+    /// Where the frame sits in the backdrop it continues: the offset of its top-left corner and
+    /// the backdrop's size, in pixels.
+    pub backdrop_frame: [f32; 4],
 }
 
 /// shaders/common.wgsl `Material`.

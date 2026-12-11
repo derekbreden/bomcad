@@ -39,6 +39,7 @@ final class PrintPlayback {
         listening = Task { [weak self] in
             for await event in events {
                 guard let self else { return }
+                guard self.stage.owns(event) else { continue }
                 switch event.name {
                 case "print.loading": await self.readProgress()
                 case "print.time": self.readState()

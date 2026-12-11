@@ -11,16 +11,9 @@ struct ControlsCapsule: View {
     var body: some View {
         GlassCapsule {
             HStack(spacing: Spacing.m) {
-                Picker("Select", selection: $model.mode) {
-                    Text("Part").tag(PickMode.part)
-                    Text("Face").tag(PickMode.face)
-                    Text("Edge").tag(PickMode.edge)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("What a click selects")
-                .accessibilityLabel("Select")
+                StageSegments(
+                    "Select", help: "What a click selects", selection: $model.mode,
+                    choices: [(.part, "Part"), (.face, "Face"), (.edge, "Edge")])
 
                 Divider().frame(height: 18)
 
@@ -52,9 +45,7 @@ struct ControlsCapsule: View {
         Toggle(isOn: Binding(get: isOn, set: set)) {
             Label(title, systemImage: systemImage)
         }
-        .toggleStyle(.button)
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
+        .toggleStyle(StageToolStyle())
         .keyboardShortcut(key, modifiers: [.command, .option])
         .help("\(title) (⌥⌘\(String(key.character).uppercased()))")
         .accessibilityLabel(title)
@@ -75,7 +66,6 @@ struct SelectionCapsule: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: 260)
-                    .textSelection(.enabled)
                 Divider().frame(height: 18)
                 CopyButton("Copy Pick", text: selection.pick)
                     .help("Copy Pick (⌘C)")
@@ -111,16 +101,10 @@ struct SectionCapsule: View {
                 Text("Section")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Picker("Axis", selection: Binding(get: { options.section?.axis }, set: { if let axis = $0 { options.setSectionAxis(axis) } })) {
-                    ForEach(SectionAxis.allCases) { axis in
-                        Text(axis.title).tag(Optional(axis))
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("The axis the section cuts across")
-                .accessibilityLabel("Section axis")
+                StageSegments(
+                    "Section axis", help: "The axis the section cuts across",
+                    selection: Binding(get: { options.section?.axis }, set: { if let axis = $0 { options.setSectionAxis(axis) } }),
+                    choices: SectionAxis.allCases.map { (Optional($0), $0.title) })
                 Button("Flip", systemImage: "arrow.left.arrow.right") { options.flipSection() }
                     .buttonStyle(.borderless)
                     .help("Keep the other side")

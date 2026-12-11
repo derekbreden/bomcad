@@ -1,6 +1,6 @@
 //! Finder's view of one file: a picture at an exact size and a line of facts, with no engine and
 //! no window, for the Quick Look extensions. A model is drawn from the parts list's camera
-//! direction, orthographic and framed so every vertex fits, in the stage's colours on a clear
+//! direction, orthographic and framed as the parts list frames it, in the stage's colours on a clear
 //! background with its contact shadow. A sliced file shows the slicer's own plate picture, read without its G-code, or for a
 //! small file with no picture, the toolpath's outline.
 //!
@@ -22,7 +22,8 @@ use std::{
 
 /// The camera direction of every parts-list thumbnail (`bomcad-service`'s `thumbs::CAMERA`).
 const CAMERA: [f64; 3] = [1.0, -1.25, 0.8];
-/// The parts list's orthographic margin, here over the model's own extent in the frame.
+/// The parts list's orthographic margin over the model's own extent in the frame
+/// ([`bomcad_render::camera::ortho_fit`], which the parts list's thumbnails use too).
 const MARGIN: f64 = 1.04;
 /// The most a drawing may take, in megabytes: about half the 1,324 MB macOS 26 lets a Quick Look
 /// extension use on an 8 GB Mac.
@@ -186,7 +187,8 @@ fn model_picture(path: &Path, width: u32, height: u32) -> Result<Option<Image>> 
     let up = (64.0 / width.min(height) as f64).max(1.0);
     let (w, h) = ((width as f64 * up).round() as u32, (height as f64 * up).round() as u32);
     let out = std::env::temp_dir().join(format!("bomcad-quicklook-{}-{:?}.png", std::process::id(), std::thread::current().id()));
-    let (target, span) = framing(&scene, w, h);
+    let points = scene.solids.iter().flat_map(|s| &s.positions).map(|p| p.map(f64::from));
+    let (target, span) = bomcad_render::camera::ortho_fit(points, CAMERA, [0.0, 0.0, 1.0], w, h, MARGIN).unwrap_or(([0.0; 3], 1.0));
     let job: bomcad_render::job::Job = serde_json::from_value(json!({
         "size": format!("{w}x{h}"),
         "stage": true,
@@ -213,27 +215,6 @@ fn basis() -> ([f64; 3], [f64; 3], [f64; 3]) {
     let forward = normalise([-CAMERA[0], -CAMERA[1], -CAMERA[2]]);
     let right = normalise(cross(forward, [0.0, 0.0, 1.0]));
     (forward, right, cross(right, forward))
-}
-
-/// The point looked at and the orthographic half-height that fit every vertex of the scene
-/// inside a `width` × `height` frame with the parts list's margin, whatever the frame's shape.
-fn framing(scene: &bomcad_scene::Scene, width: u32, height: u32) -> ([f64; 3], f64) {
-    let (forward, right, up) = basis();
-    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for p in scene.solids.iter().flat_map(|s| &s.positions) {
-        let p = p.map(f64::from);
-        for (k, v) in [dot(p, right), dot(p, up), dot(p, forward)].into_iter().enumerate() {
-            lo[k] = lo[k].min(v);
-            hi[k] = hi[k].max(v);
-        }
-    }
-    if lo[0] > hi[0] {
-        return ([0.0; 3], 1.0);
-    }
-    let centre: [f64; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
-    let target = std::array::from_fn(|k| right[k] * centre[0] + up[k] * centre[1] + forward[k] * centre[2]);
-    let half = ((hi[1] - lo[1]) / 2.0).max((hi[0] - lo[0]) / 2.0 * height as f64 / width as f64).max(0.5);
-    (target, half * MARGIN)
 }
 
 /// The contact shadow reaches past a frame fitted to the model; where it meets the frame's edge it

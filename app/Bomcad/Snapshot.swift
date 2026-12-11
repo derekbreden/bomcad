@@ -1,5 +1,6 @@
 import AppKit
 import Engine
+import Stage
 
 /// `Bomcad --snapshot <out.png|-> [--size 1440x900] [--open <folder or link>]… [--tabs N]
 /// [--appearance light|dark] [--after 2.0]`: opens as usual, waits, writes a PNG of the front
@@ -97,22 +98,17 @@ struct SnapshotRequest {
         }
     }
 
-    /// The window drawn in-process, frame and toolbar included, with the stage's own picture
-    /// laid underneath the content column so a Metal stage shows through.
+    /// The window drawn in-process, frame and toolbar included, with a picture of the stage
+    /// laid over its Metal layer, which a bitmap of the window cannot read.
     static func png(of window: NSWindow) async -> Data? {
         guard let frame = window.contentView?.superview else { return nil }
         let scale = window.backingScaleFactor
         let bounds = frame.bounds
         guard let windowRep = frame.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        frame.cacheDisplay(in: bounds, to: windowRep)
-
-        var stage: (NSImage, NSRect)?
-        if let controller = window.windowController as? ProjectWindowController, let content = controller.contentView,
-            let tab = controller.tab, stageModes.contains(tab.current.view), let draw = tab.stagePicture,
-            let data = await draw(Int(content.bounds.width * scale), Int(content.bounds.height * scale)),
-            let image = NSImage(data: data)
-        {
-            stage = (image, content.convert(content.bounds, to: frame))
+        if let stage = window.contentView?.first(StageLayerView.self) {
+            await stage.withPicture { frame.cacheDisplay(in: bounds, to: windowRep) }
+        } else {
+            frame.cacheDisplay(in: bounds, to: windowRep)
         }
 
         let width = Int(bounds.width * scale)
@@ -129,7 +125,6 @@ struct SnapshotRequest {
             NSColor.windowBackgroundColor.setFill()
             bounds.fill()
         }
-        if let (image, rect) = stage { image.draw(in: rect) }
         windowRep.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         if let sheet = window.attachedSheet, let sheetFrame = sheet.contentView?.superview,
             let sheetRep = sheetFrame.bitmapImageRepForCachingDisplay(in: sheetFrame.bounds)
@@ -142,5 +137,16 @@ struct SnapshotRequest {
         }
         NSGraphicsContext.restoreGraphicsState()
         return canvas.representation(using: .png, properties: [:])
+    }
+}
+
+extension NSView {
+    /// The first view of type `T` here or below, depth first.
+    func first<T: NSView>(_ type: T.Type) -> T? {
+        if let me = self as? T { return me }
+        for view in subviews {
+            if let found = view.first(type) { return found }
+        }
+        return nil
     }
 }

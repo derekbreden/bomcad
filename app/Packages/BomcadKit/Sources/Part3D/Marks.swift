@@ -4,7 +4,7 @@ import SwiftUI
 import simd
 
 /// Marks drawn over the model and moving with it: the rulers and the section's handle. Laid
-/// edge to edge over the stage, as the stage is.
+/// over exactly the area the stage draws in.
 struct StageMarks: View {
     let model: StageModel
     let options: ViewOptions

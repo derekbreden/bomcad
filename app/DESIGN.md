@@ -92,8 +92,7 @@ The model fills the content area edge to edge, under the toolbar's glass.
   and Flip sit beside it. Cut faces are capped.
 - **Find** (⌘F) lists the model's solids as you type; Return frames and selects.
 - **When the file changes**: the model updates where it stands. A capsule at the top leading
-  corner says "Updated just now" with **Compare**, which wipes between before and after from
-  the same camera and tints what was added and what was removed.
+  corner says "Updated just now".
 
 ### Print
 

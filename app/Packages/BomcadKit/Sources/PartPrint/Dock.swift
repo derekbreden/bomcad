@@ -1,5 +1,6 @@
 import Design
 import Engine
+import Stage
 import SwiftUI
 
 /// The glass bar along the bottom: Play, the timeline, elapsed and total time, speed; colour by;
@@ -22,10 +23,7 @@ struct PrintDock: View {
                 .controlSize(.large)
                 .help(playback.playing ? "Pause (Space)" : "Play (Space)")
 
-                Slider(value: Binding(get: { playback.time }, set: { playback.seek(seconds: $0) }), in: 0...max(info.seconds, 1))
-                    .controlSize(.small)
-                    .accessibilityLabel("Time")
-                    .accessibilityValue("\(PrintFormat.clock(playback.time)) of \(PrintFormat.clock(info.seconds))")
+                SystemSlider(name: "Time", value: playback.time, range: 0...max(info.seconds, 1)) { playback.seek(seconds: $0) }
 
                 Text("\(PrintFormat.clock(playback.time)) / \(PrintFormat.clock(info.seconds))")
                     .numberRole()
@@ -42,21 +40,13 @@ struct PrintDock: View {
                 .labelsHidden()
                 .fixedSize()
                 .help("Playback speed: seconds of printing each second")
-                .accessibilityLabel("Speed")
             }
 
             HStack(spacing: Spacing.m) {
-                Picker("Color by", selection: Binding(get: { playback.coloring }, set: { playback.color(by: $0) })) {
-                    Text("Type").tag("type")
-                    Text("Height").tag("height")
-                    Text("Speed").tag("speed")
-                    Text("Filament").tag("filament")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("What the toolpath colours mean")
-                .accessibilityLabel("Color by")
+                StageSegments(
+                    "Color by", help: "What the toolpath colours mean",
+                    selection: Binding(get: { playback.coloring }, set: { playback.color(by: $0) }),
+                    choices: [("type", "Type"), ("height", "Height"), ("speed", "Speed"), ("filament", "Filament")])
 
                 Divider().frame(height: 18)
 

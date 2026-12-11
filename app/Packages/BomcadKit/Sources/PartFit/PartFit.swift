@@ -4,91 +4,83 @@ import Stage
 import SwiftUI
 
 /// Two parts where they meet: the clearance colours, seated and apart, a section through the
-/// tightest point, and a readout of what was measured.
+/// tightest point, and a readout of what was measured. A part named by itself opens on its first
+/// declared fit; a part with none is shown alone, with a list of what to check it against.
 public struct PartFitView: View {
     private let tab: TabModel
-    @State private var opening: Opening = .checking
-
-    /// Whether the tab's view names a fit the engine can show, or a part to choose a fit for.
-    enum Opening: Equatable {
-        case checking
-        case fit
-        case choose(part: String)
-    }
 
     public init(tab: TabModel) {
         self.tab = tab
     }
 
     public var body: some View {
-        Group {
-            switch opening {
-            case .checking:
-                Color.clear
-            case .fit:
-                TabStage(tab: tab) { model in
-                    FitOverlay(tab: tab, stage: model)
-                }
-            case .choose(let part):
-                FitChooser(tab: tab, part: part)
-            }
+        TabStage(tab: tab) { model in
+            FitOverlay(tab: tab, stage: model)
         }
-        .task(id: tab.current.name) { opening = await open() }
+    }
+}
+
+/// What `view.resolve` says of a fit view: whether it shows a fit of two sides, and, for a part
+/// named by itself, the fits declared for it.
+struct FitResolution: Decodable, Equatable, Sendable {
+    struct Stage: Decodable, Equatable, Sendable {
+        let fit: JSONValue?
     }
 
-    /// A fit's id or `A+B` opens on the stage; a part with no fit of that name asks what to
-    /// check it against.
-    private func open() async -> Opening {
-        guard let name = tab.current.name, !name.contains("+") else { return .fit }
-        do {
-            let _: JSONValue = try await tab.engine.call(
-                "view.resolve", ["project": tab.project.project, "view": ["view": "fit", "name": name]])
-            return .fit
-        } catch let error as EngineError where error.code == "not_found" && error.message.hasPrefix("no fit named") {
-            return .choose(part: name)
-        } catch {
-            return .fit
-        }
-    }
+    let stage: Stage?
+    let fits: [FitChoices.Named]?
+
+    /// Whether the stage shows two sides meeting, rather than one part by itself.
+    var showsFit: Bool { stage?.fit.map { $0 != .null } ?? false }
 }
 
 /// Everything floating over a fit's stage.
 struct FitOverlay: View {
     let tab: TabModel
     let stage: StageModel
+    @State private var resolution: FitResolution?
     @State private var report: FitReport?
     @State private var refused: String?
 
     var body: some View {
         ZStack {
-            ReadoutPanel(tab: tab, report: report, frameTightest: { await send(["do": "frame", "on": "tightest"]) })
-                .padding(Spacing.l)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            VStack(spacing: Spacing.s) {
-                Spacer(minLength: 0)
-                if let refused {
-                    GlassCapsule { Text(refused).font(.callout) }
-                        .transition(.opacity)
+            if let resolution, !resolution.showsFit, let part = tab.current.name {
+                FitChooser(tab: tab, part: part)
+                    .padding(Spacing.l)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ReadoutPanel(tab: tab, report: report, frameTightest: { await send(["do": "frame", "on": "tightest"]) })
+                    .padding(Spacing.l)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                VStack(spacing: Spacing.s) {
+                    Spacer(minLength: 0)
+                    if let refused {
+                        GlassCapsule { Text(refused).font(.callout) }
+                            .transition(.opacity)
+                    }
+                    FitControls(report: report, send: send)
                 }
-                FitControls(report: report, send: send)
+                .padding(Spacing.l)
+                .frame(maxWidth: .infinity)
             }
-            .padding(Spacing.l)
-            .frame(maxWidth: .infinity)
         }
         .animation(.snappy, value: refused)
         .task(id: tab.current.name) { await follow() }
     }
 
     /// Keeps the readout current: asks while the measurement runs, then whenever the engine says
-    /// the fit changed (a file saved, a pose chosen).
+    /// the fit changed (a file saved, a pose chosen). A part shown by itself has no readout.
     private func follow() async {
         let events = tab.engine.events()
+        resolution = try? await tab.engine.call(
+            "view.resolve", ["project": tab.project.project, "view": ["view": "fit", "name": tab.current.name ?? ""]], as: FitResolution.self)
+        guard resolution?.showsFit != false else { return }
         await refresh()
         while !Task.isCancelled, report == nil || report?.status == "measuring" {
             try? await Task.sleep(for: .milliseconds(250))
             await refresh()
         }
-        for await event in events where event.name == "fit.changed" {
+        for await event in events where event.name == "fit.changed" && stage.owns(event) {
             await refresh()
         }
     }
@@ -126,16 +118,11 @@ struct FitControls: View {
     var body: some View {
         GlassCapsule {
             HStack(spacing: Spacing.m) {
-                Picker("Pose", selection: Binding(get: { report?.pose ?? "seated" }, set: { pose in Task { await send(["do": "pose", "pose": pose]) } })) {
-                    Text("Seated").tag("seated")
-                    Text("Apart").tag("apart")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
+                StageSegments(
+                    "Pose", help: report?.apart?.available == false ? (report?.apart?.why ?? "") : "Draw the part out along its pull, or back in place",
+                    selection: Binding(get: { report?.pose ?? "seated" }, set: { pose in Task { await send(["do": "pose", "pose": pose]) } }),
+                    choices: [("seated", "Seated"), ("apart", "Apart")])
                 .disabled(report?.apart?.available != true && report?.pose != "apart")
-                .help(report?.apart?.available == false ? (report?.apart?.why ?? "") : "Draw the part out along its pull, or back in place")
-                .accessibilityLabel("Pose")
 
                 Divider().frame(height: 18)
 
@@ -163,9 +150,7 @@ struct FitControls: View {
                 Toggle(isOn: Binding(get: { report?.map ?? true }, set: { on in Task { await send(["do": "map", "on": on]) } })) {
                     Label("Clearance colours", systemImage: "paintpalette")
                 }
-                .toggleStyle(.button)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
+                .toggleStyle(StageToolStyle())
                 .help("Clearance colours on the surfaces that meet")
                 .accessibilityLabel("Clearance colours")
             }

@@ -248,48 +248,17 @@ fn sliced(path: &str) -> bool {
     lower.ends_with(".gcode") || lower.ends_with(".gcode.3mf")
 }
 
-/// Shows a resolved view: a print or a fit through its companion, anything else as its model.
+/// Shows a resolved view as `bomcad_tools::picture::present` does, holding its companion.
 fn present(viewport: &Arc<Viewport>, service: &Service, companion: &Held, spec: StageSpec, keep_camera: bool) {
-    if held(companion).is_some_and(|existing| existing.retarget(&spec)) {
-        return;
-    }
-    let opened = match spec.view["view"].as_str() {
-        Some("print") => Some(bomcad_stage_print::open(viewport, service, &spec, keep_camera)),
-        Some("fit") => Some(bomcad_stage_fit::open(viewport, service, &spec, keep_camera)),
-        _ => None,
-    };
-    match opened {
-        Some(Ok(opened)) => hold(companion, Some(opened)),
-        Some(Err(e)) => {
+    match bomcad_tools::picture::present(viewport, service, held(companion), spec, keep_camera) {
+        Ok(kept) => hold(companion, kept),
+        Err((code, why)) => {
             hold(companion, None);
-            viewport.set_layers(Vec::new());
-            viewport.show_failed("unsupported", &format!("{e:#}"));
-        }
-        None => {
-            hold(companion, None);
-            viewport.set_layers(Vec::new());
-            match spec.scene {
-                Some(scene) => viewport.show(Show {
-                    // Picks name the file from the project's root, so they read the same on any Mac.
-                    label: spec.view["in"]
-                        .as_str()
-                        .and_then(|root| scene.path.strip_prefix(root).ok())
-                        .unwrap_or(&scene.path)
-                        .display()
-                        .to_string(),
-                    path: scene.path,
-                    options: options(scene.units, scene.up),
-                    view: spec.view,
-                    solids: spec.solids,
-                    keep_camera,
-                }),
-                None => viewport.show_failed("no_model", &format!("{} has no model to show on a 3D stage", spec.title)),
-            }
+            viewport.show_failed(code, &why);
         }
     }
 }
 
-/// The load options a scene file states.
 fn options(units: Option<bomcad_scene::Units>, up: Option<bomcad_scene::Up>) -> LoadOptions {
     LoadOptions { units, up }
 }

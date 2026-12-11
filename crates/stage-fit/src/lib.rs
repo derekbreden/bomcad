@@ -40,8 +40,6 @@ const CAMERA_KEYS: [&str; 6] = ["camera", "cam", "up", "target", "distance", "sp
 const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// The tag at the tightest point, in points high.
 const TAG_PT: f64 = 20.0;
-/// The meeting region is framed at least this share of both parts' size across.
-const LEAST_FRAME_SHARE: f64 = 0.6;
 /// The clearance map reaches this share of the band the meeting region was gathered in.
 const MAP_SHARE: f64 = 0.8;
 /// Apart draws the meeting surfaces at least this share of their width apart.
@@ -417,8 +415,8 @@ impl Fit {
             picture.generation += 1;
         }
         self.sync(false);
-        if frame {
-            self.frame_meeting();
+        if frame && self.viewport.untouched() {
+            self.frame_parts_across();
         }
         self.tell();
     }
@@ -452,34 +450,21 @@ impl Fit {
         self.viewport.redraw();
     }
 
-    /// Turns the camera to the meeting region, looking across the pull so the gap shows.
-    fn frame_meeting(&self) {
+    /// Turns the camera to both parts whole, looking across the pull so the gap shows.
+    fn frame_parts_across(&self) {
         let Some(m) = self.lock().measured.clone() else { return };
-        let mut region = m.region_a;
-        region.union(&m.region_b);
         let mut parts = m.a_box;
         parts.union(&m.b_box);
-        if region.is_empty() {
-            region = parts;
+        if !parts.is_empty() {
+            let _ = self.viewport.frame_box(parts, Some(across(&m.report)));
         }
-        let least = parts.max_dim() * LEAST_FRAME_SHARE;
-        let grow = ((least - region.max_dim()) / 2.0).max(0.0);
-        for k in 0..3 {
-            region.min[k] -= grow;
-            region.max[k] += grow;
-        }
-        let _ = self.viewport.frame_box(region, Some(across(&m.report)));
     }
 
-    /// Moves the camera only if the meeting surfaces would leave the frame once `a` is at `by`.
+    /// Moves the camera only if either part would leave the frame once `a` is at `by`.
     fn keep_in_frame(&self, m: &Measured, by: [f64; 3]) {
         let Some(camera) = self.viewport.camera() else { return };
-        let mut seen = moved(&m.region_a, by);
-        seen.union(&m.region_b);
-        if seen.is_empty() {
-            seen = moved(&m.a_box, by);
-            seen.union(&m.b_box);
-        }
+        let mut seen = moved(&m.a_box, by);
+        seen.union(&m.b_box);
         let inside = (0..8).all(|i| {
             let p = DVec3::from(std::array::from_fn(|k| if i >> k & 1 == 1 { seen.max[k] } else { seen.min[k] }));
             let (x, y, z) = camera.to_screen(p);

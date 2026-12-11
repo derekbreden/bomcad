@@ -28,7 +28,8 @@ each stage took, and the scene's digest.
 | `--trim` | Crop to what differs from the background, then fit the long side inside 1600 px. | `... /tmp/s.png --trim` |
 | `--no-ground` | No contact shadow under the model. | `... /tmp/s.png --no-ground` |
 | `--no-fog` | No fade with distance. | `... /tmp/s.png --no-fog` |
-| `--stage` | The app's stage: a slate gradient (`#75838B` at the top centre, `#66737A`, `#4F5B62` at the edges) unless `--bg` is given, feature edges on every solid a shade off its colour, the selection in `#FFB224`, the fade toward the slate. | `... /tmp/s.png --stage --select tube-collar-water-word` |
+| `--stage` | The app's stage: a slate gradient (`#75838B` at the top centre, `#66737A`, `#4F5B62` at the edges) unless `--bg` is given, feature edges on every solid a shade off its colour, the selection in `#FFB224`, the fade toward the slate, and a soft contact shadow (0.4 of the picture look's darkness; `--no-ground` still turns it off). | `... /tmp/s.png --stage --select tube-collar-water-word` |
+| `no-edges` (jobs only) | `true`: no feature edges, even where `--stage` draws them. A View's `edges: false` becomes this. | `echo '[{"out": "/tmp/n.png", "stage": true, "no-edges": true}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 
 ## Camera
 

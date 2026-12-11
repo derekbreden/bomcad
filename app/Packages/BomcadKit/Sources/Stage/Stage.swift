@@ -137,6 +137,8 @@ public final class StageModel {
     public nonisolated let meter = FrameMeter()
 
     @ObservationIgnored var handle: StageHandle?
+    /// Counts the shows: what a click, a hover or a pick found for an earlier show is let go.
+    @ObservationIgnored private var shows = 0
     /// Commands reach the engine one at a time, in the order they were given.
     @ObservationIgnored private let commands = DispatchQueue(label: "bomcad stage commands", qos: .userInitiated)
     /// The last show, to show again when the stage moves to a new layer.
@@ -153,6 +155,15 @@ public final class StageModel {
 
     public init(engine: Engine) {
         self.engine = engine
+    }
+
+    /// The engine's id for the view the stage draws now: the `view` its events carry.
+    public var viewID: UInt64? { handle?.id }
+
+    /// Whether `event` is this stage's own, rather than another stage's.
+    public func owns(_ event: EngineEvent) -> Bool {
+        guard let id = viewID, let object = try? JSONSerialization.jsonObject(with: event.json) as? [String: Any] else { return false }
+        return (object["view"] as? NSNumber)?.uint64Value == id
     }
 
     /// Starts hearing the engine's events: once, on the first show.
@@ -248,13 +259,16 @@ public final class StageModel {
 
     private func show(_ request: [String: Any], keepSelection: Bool = false) {
         listen()
+        shows += 1
         shown = request
         isLoading = true
         isReadingStep = false
         failure = nil
         reloading = false
         if !keepSelection { selection = nil }
+        hovering?.cancel()
         hoverLabel = nil
+        settling?.cancel()
         view?.show(request)
         onChange?()
     }
@@ -360,10 +374,13 @@ public final class StageModel {
         return await Task.detached { view.png(width: w, height: h) }.value
     }
 
-    /// Selects what is under `point`, or clears the selection over empty space.
+    /// Selects what is under `point`, or clears the selection over empty space. The camera stays
+    /// where it is.
     public func click(at point: CGPoint) async {
         let mode = self.mode
+        let show = shows
         let found = await pick(at: point, mode: mode)
+        guard show == shows else { return }
         guard let found else {
             await clearSelection()
             return
@@ -401,11 +418,12 @@ public final class StageModel {
         }
         let mode = self.mode
         mode.rawValue.withCString { bc_view_hover(view.pointer, point.x, point.y, $0) }
+        let show = shows
         hovering = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, let self else { return }
             let found = await self.pick(at: point, mode: mode)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, show == self.shows else { return }
             self.hoverLabel = found?.label
         }
     }
@@ -415,20 +433,26 @@ public final class StageModel {
 /// describes.
 public struct StageView: NSViewRepresentable {
     private let model: StageModel
+    private let backdrop: CGRect?
     @AppStorage(Preferences.scrollPans) private var scrollPans = false
 
-    public init(model: StageModel) {
+    /// `backdrop` is the studio the stage sits in, in points from the stage's own top-left
+    /// corner, when it reaches past the stage; the stage's backdrop continues it.
+    public init(model: StageModel, backdrop: CGRect? = nil) {
         self.model = model
+        self.backdrop = backdrop
     }
 
     public func makeNSView(context: Context) -> StageLayerView {
         let view = StageLayerView(model: model)
         view.scrollPans = scrollPans
+        view.backdrop = backdrop
         return view
     }
 
     public func updateNSView(_ view: StageLayerView, context: Context) {
         view.scrollPans = scrollPans
+        view.backdrop = backdrop
     }
 
     public static func dismantleNSView(_ view: StageLayerView, coordinator: ()) {
@@ -527,7 +551,8 @@ final class DisplayDriver: NSObject, @unchecked Sendable {
 
 /// The view behind `StageView`: backed by a `CAMetalLayer` the engine draws into.
 public final class StageLayerView: NSView {
-    private let model: StageModel
+    /// What the stage shows and what the person has done to it.
+    public let model: StageModel
     private let driver: DisplayDriver
     private var handle: StageHandle?
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
@@ -539,8 +564,16 @@ public final class StageLayerView: NSView {
     /// selects nothing.
     private var activating = false
     private var occlusion: NSObjectProtocol?
+    /// Where and when the last click that was not a drag ended, in the view's points: a second
+    /// click is a double-click only close to it.
+    private var lastClick: (at: NSPoint, time: TimeInterval)?
     /// Two-finger scrolling pans instead of zooming.
     public var scrollPans = false
+    /// The studio the stage sits in, from the view's top-left corner, in points; `nil` when the
+    /// stage is the whole studio.
+    public var backdrop: CGRect? {
+        didSet { if backdrop != oldValue { placeBackdrop() } }
+    }
 
     /// A drag shorter than this, in points, is a click.
     private static let clickSlop: CGFloat = 3
@@ -568,6 +601,7 @@ public final class StageLayerView: NSView {
         let layer = CAMetalLayer()
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
+        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.isOpaque = true
         layer.contentsGravity = .topLeft
         layer.needsDisplayOnBoundsChange = false
@@ -639,7 +673,34 @@ public final class StageLayerView: NSView {
         let width = max(0, Int((bounds.width * scale).rounded()))
         let height = max(0, Int((bounds.height * scale).rounded()))
         bc_view_resize(handle.pointer, UInt32(width), UInt32(height), Double(scale))
+        placeBackdrop()
         driver.wake()
+    }
+
+    /// Tells the engine where the stage sits in its studio, so the backdrop runs on across the
+    /// edge without a seam.
+    private func placeBackdrop() {
+        guard let handle else { return }
+        let scale = Double(self.scale)
+        let frame: [Double] = backdrop.map { [$0.minX * scale, $0.minY * scale, $0.width * scale, $0.height * scale] } ?? [0, 0, 0, 0]
+        let command: [String: Any] = ["do": "backdrop", "frame": frame]
+        guard let data = try? JSONSerialization.data(withJSONObject: command) else { return }
+        _ = handle.command(String(decoding: data, as: UTF8.self))
+        driver.wake()
+    }
+
+    /// Runs `run` with a picture of the stage laid over the Metal layer, which a bitmap of the
+    /// window cannot read: what a snapshot of the window draws.
+    public func withPicture<T>(_ run: () -> T) async -> T {
+        let scale = self.scale
+        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        guard size.width >= 16, size.height >= 16, let data = await model.png(size: size), let image = NSImage(data: data) else { return run() }
+        let shown = NSImageView(frame: bounds)
+        shown.image = image
+        shown.imageScaling = .scaleAxesIndependently
+        addSubview(shown)
+        defer { shown.removeFromSuperview() }
+        return run()
     }
 
     /// A point in the view, in the layer's pixels from its top-left corner.
@@ -717,9 +778,18 @@ public final class StageLayerView: NSView {
 
     public override func mouseUp(with event: NSEvent) {
         defer { pressed = nil }
-        guard pressed != nil, !dragged, !activating else { return }
+        guard let pressed else { return }
+        guard !dragged, !activating else {
+            lastClick = nil
+            return
+        }
         let at = pixels(event)
-        if event.clickCount >= 2 {
+        // A double-click is a second click soon after a click (not a drag) near the same place.
+        let double = event.clickCount >= 2 && lastClick.map {
+            event.timestamp - $0.time <= NSEvent.doubleClickInterval && hypot(pressed.x - $0.at.x, pressed.y - $0.at.y) <= Self.clickSlop * 2
+        } == true
+        lastClick = double ? nil : (pressed, event.timestamp)
+        if double {
             Task { await model.frame(at: at) }
         } else {
             Task { await model.click(at: at) }

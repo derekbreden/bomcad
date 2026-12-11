@@ -22,6 +22,7 @@ final class TabSlot {
     var folderName = ""
     @ObservationIgnored var retry: () -> Void = {}
     @ObservationIgnored var chooseFolder: () -> Void = {}
+    @ObservationIgnored var close: () -> Void = {}
 
     var tab: TabModel? {
         if case .ready(let tab) = phase { tab } else { nil }
@@ -115,6 +116,7 @@ struct ContentPane: View {
                 if error.code == "unreadable" {
                     Button("Choose Folder…") { slot.chooseFolder() }
                 }
+                Button("Close Tab") { slot.close() }
             }
         case .ready(let tab):
             TabContent(tab: tab)

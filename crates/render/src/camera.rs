@@ -92,6 +92,35 @@ pub fn fog_range(model: &Aabb, eye: DVec3) -> (f64, f64) {
     ((distance - radius).max(0.0) + beyond, distance + radius * 3.0 + beyond)
 }
 
+/// The point to look at and the orthographic half-height that frame `points` seen from the
+/// direction `cam` with `up` (the up a three.js camera has), so every point falls inside a
+/// `width` × `height` frame with `margin` (1.04 leaves 2% clear at the tighter pair of edges).
+/// Every point is projected, so a frame never crops; `None` with no points.
+pub fn ortho_fit(points: impl IntoIterator<Item = [f64; 3]>, cam: [f64; 3], up: [f64; 3], width: u32, height: u32, margin: f64) -> Option<([f64; 3], f64)> {
+    let forward = -DVec3::from(cam).normalize_or(DVec3::Z);
+    let mut right = forward.cross(DVec3::from(up));
+    if right.length_squared() < 1e-12 {
+        right = forward.any_orthonormal_vector();
+    }
+    let right = right.normalize();
+    let screen_up = right.cross(forward);
+    let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+    for p in points {
+        let p = DVec3::from(p);
+        let q = DVec3::new(p.dot(right), p.dot(screen_up), p.dot(forward));
+        lo = lo.min(q);
+        hi = hi.max(q);
+    }
+    if !(lo.x <= hi.x) {
+        return None;
+    }
+    let c = (lo + hi) / 2.0;
+    let target = right * c.x + screen_up * c.y + forward * c.z;
+    let aspect = width.max(1) as f64 / height.max(1) as f64;
+    let half = ((hi.y - lo.y) / 2.0).max((hi.x - lo.x) / 2.0 / aspect).max(1e-3);
+    Some((target.to_array(), half * margin))
+}
+
 impl Camera {
     /// Frame `subject` for `job`; the depth planes are fitted to `whole`, everything in the frame.
     pub fn frame(job: &Job, subject: &Aabb, whole: &Aabb, fog_box: &Aabb, width: u32, height: u32) -> Camera {
@@ -133,6 +162,32 @@ impl Camera {
         };
         c.update();
         c
+    }
+
+    /// `frame`, standing back just far enough that every corner of `subject` falls inside the
+    /// middle `fill` of the frame's width and height (0.8 leaves a tenth of the frame clear on each
+    /// side), whatever the frame's shape. A job that sets its own distance or span keeps it.
+    pub fn fit(job: &Job, subject: &Aabb, whole: &Aabb, fog_box: &Aabb, width: u32, height: u32, fill: f64) -> Camera {
+        let first = Camera::frame(job, subject, whole, fog_box, width, height);
+        if job.distance.is_some() || job.span.is_some() || subject.is_empty() || !(fill > 0.0) {
+            return first;
+        }
+        let aspect = first.aspect().max(1e-6);
+        let corners = (0..8).map(|i| {
+            let p = DVec3::from(std::array::from_fn::<f64, 3, _>(|k| if i >> k & 1 == 1 { subject.max[k] } else { subject.min[k] }));
+            first.view.transform_vector3(p - first.target)
+        });
+        let least = subject.max_dim().max(1e-3) * 1e-3;
+        let mut job = job.clone();
+        if first.ortho {
+            let half = corners.fold(0.0_f64, |h, v| h.max(v.y.abs()).max(v.x.abs() / aspect));
+            job.span = Some((half / fill).max(least));
+        } else {
+            let f = 1.0 / (FOV_Y_DEG.to_radians() / 2.0).tan();
+            let distance = corners.fold(0.0_f64, |d, v| d.max(v.z + f * (v.x.abs() / aspect).max(v.y.abs()) / fill));
+            job.distance = Some(distance.max(least));
+        }
+        Camera::frame(&job, subject, whole, fog_box, width, height)
     }
 
     pub fn update(&mut self) {
@@ -267,6 +322,26 @@ mod tests {
         // A posed perspective picture keeps the fog of the default framing.
         let posed = Camera::frame(&Job::default(), &b, &b, &b, 1600, 1200);
         assert_eq!(posed.fog, (b.max_dim() * 2.5 - b.radius(), b.max_dim() * 2.5 + b.radius() * 3.0));
+    }
+
+    #[test]
+    fn a_fitted_box_fills_the_middle_of_any_frame() {
+        let mut job = Job::default();
+        job.cam = Some(crate::job::Vec3([1.0, -1.0, 1.0]));
+        let b = Aabb { min: [0.0; 3], max: [300.0, 40.0, 60.0] };
+        for (w, h) in [(1600, 1200), (600, 900), (2400, 500)] {
+            for ortho in [false, true] {
+                job.ortho = ortho;
+                let c = Camera::fit(&job, &b, &b, &b, w, h, 0.8);
+                let mut reach: f64 = 0.0;
+                for i in 0..8 {
+                    let p = DVec3::from(std::array::from_fn::<f64, 3, _>(|k| if i >> k & 1 == 1 { b.max[k] } else { b.min[k] }));
+                    let (x, y, _) = c.to_screen(p);
+                    reach = reach.max((x / w as f64 * 2.0 - 1.0).abs()).max((y / h as f64 * 2.0 - 1.0).abs());
+                }
+                assert!((reach - 0.8).abs() < 1e-6, "{w}x{h} ortho {ortho}: the farthest corner reaches {reach}");
+            }
+        }
     }
 
     #[test]

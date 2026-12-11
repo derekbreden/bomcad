@@ -67,7 +67,10 @@ struct LayerRail: View {
                 .font(.callout.weight(.semibold))
                 .numberRole()
                 .contentTransition(.numericText())
-            VerticalSlider(value: playback.layer, range: 1...max(layers, 1)) { playback.seek(layer: $0) }
+            SystemSlider(name: "Layer", value: Double(playback.layer), range: 1...Double(max(layers, 1)), vertical: true) {
+                let layer = Int($0.rounded())
+                if layer != playback.layer { playback.seek(layer: layer) }
+            }
                 .frame(width: 22)
                 .frame(maxHeight: 420)
             Text("1")
@@ -85,42 +88,46 @@ struct LayerRail: View {
     }
 }
 
-/// A system slider standing upright, the top its high end, that reports each step as it is
-/// dragged.
-struct VerticalSlider: NSViewRepresentable {
-    let value: Int
-    let range: ClosedRange<Int>
-    let changed: (Int) -> Void
+/// A system slider, upright (the top its high end) or across, that reports each step as it is
+/// dragged, named for VoiceOver on the slider itself.
+struct SystemSlider: NSViewRepresentable {
+    let name: String
+    let value: Double
+    let range: ClosedRange<Double>
+    var vertical = false
+    var size: NSControl.ControlSize = .small
+    let changed: (Double) -> Void
 
     func makeNSView(context: Context) -> NSSlider {
         let slider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: context.coordinator, action: #selector(Coordinator.moved(_:)))
-        slider.isVertical = true
+        slider.isVertical = vertical
         slider.isContinuous = true
-        slider.controlSize = .small
-        slider.setAccessibilityLabel("Layer")
+        slider.controlSize = size
         return slider
     }
 
     func updateNSView(_ slider: NSSlider, context: Context) {
         context.coordinator.changed = changed
-        slider.minValue = Double(range.lowerBound)
-        slider.maxValue = Double(range.upperBound)
-        if Int(slider.doubleValue.rounded()) != value {
-            slider.doubleValue = Double(value)
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        if abs(slider.doubleValue - value) > (range.upperBound - range.lowerBound) * 1e-4 {
+            slider.doubleValue = value
         }
+        // VoiceOver reads a slider through its cell.
+        slider.cell?.setAccessibilityLabel(name)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(changed: changed) }
 
     final class Coordinator: NSObject {
-        var changed: (Int) -> Void
+        var changed: (Double) -> Void
 
-        init(changed: @escaping (Int) -> Void) {
+        init(changed: @escaping (Double) -> Void) {
             self.changed = changed
         }
 
         @objc func moved(_ slider: NSSlider) {
-            changed(Int(slider.doubleValue.rounded()))
+            changed(slider.doubleValue)
         }
     }
 }

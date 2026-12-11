@@ -119,9 +119,16 @@ struct ViewOptions {
     }
     func setEdges(_ on: Bool) { change { $0["edges"] = on ? nil : .bool(false) } }
 
-    /// Rulers are kept in the view under `rulers`, a key other readers keep and ignore.
-    var rulers: Bool { current["rulers"] != nil }
-    func setRulers(_ on: Bool) { change { $0["rulers"] = on ? .string("1") : nil } }
+    /// Rulers are the view's `rulers` option, `true` while shown.
+    var rulers: Bool {
+        switch current["rulers"] {
+        case .bool(let on): on
+        case .number(let n): n != 0
+        case .string(let text): text == "1" || text == "true"
+        default: false
+        }
+    }
+    func setRulers(_ on: Bool) { change { $0["rulers"] = on ? .bool(true) : nil } }
 
     var hidden: [String] { list("hide") }
     var isolated: [String] { list("only") }

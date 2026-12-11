@@ -41,6 +41,9 @@ const EDGE_REACH_PT: f64 = 6.0;
 const ARRIVALS_EVERY: Duration = Duration::from_millis(250);
 /// The largest frame `png` draws: its multisampled colour and depth come to half a gigabyte.
 const MAX_PIXELS: u64 = 4096 * 4096;
+/// A framed box reaches this share of the frame's half-width or half-height, whichever binds:
+/// what is framed is seen whole, with a tenth of the frame clear on each side.
+const FILL: f64 = 0.8;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -189,6 +192,12 @@ struct State {
     shown_arrivals: Option<Instant>,
     /// What a stage that shows its layers alone frames: the box they fill, mm.
     bounds: Aabb,
+    /// While the camera is the stage's own first framing, untouched: the job it was framed
+    /// from, so a new frame size frames it again.
+    auto: Option<Job>,
+    /// Where the frame sits in the backdrop it continues, in pixels: its top-left corner's
+    /// offset and the backdrop's size. Zero size: the frame is the whole backdrop.
+    backdrop: [f32; 4],
 }
 
 /// Where a stage with a layer draws: the layer's surface and the targets a frame of its size
@@ -288,6 +297,8 @@ impl Viewport {
                 arrived: false,
                 shown_arrivals: None,
                 bounds: Aabb::EMPTY,
+                auto: None,
+                backdrop: [0.0; 4],
             }),
             screen: Mutex::new(None),
             offscreen: Mutex::new(None),
@@ -314,12 +325,37 @@ impl Viewport {
     }
 
     /// The layer's drawable size in pixels, and pixels per point.
+    /// The layer's drawable size in pixels, and pixels per point. A camera still at the stage's
+    /// first framing is framed again for the new size.
     pub fn resize(&self, width: u32, height: u32, scale: f64) {
         let mut st = self.state();
+        let changed = (st.width, st.height) != (width, height);
         st.width = width;
         st.height = height;
         st.scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         st.dirty = true;
+        if changed
+            && width > 0
+            && height > 0
+            && let Some(base) = st.auto.clone()
+            && let Some(shown) = &st.shown
+        {
+            let camera = self.camera_with(&st, &base, &shown.model.meta(), width, height);
+            Pose::of(&camera).write(&mut st.job);
+        }
+    }
+
+    /// Where the frame sits in the backdrop it continues (the window's whole content area, when
+    /// the frame is the part of it left clear): `x`, `y` the frame's top-left corner in the
+    /// backdrop, `width`, `height` the backdrop's size, all in pixels.
+    pub fn set_backdrop(&self, x: f64, y: f64, width: f64, height: f64) {
+        let mut st = self.state();
+        st.backdrop = if width >= 1.0 && height >= 1.0 && x.is_finite() && y.is_finite() {
+            [x as f32, y as f32, width as f32, height as f32]
+        } else {
+            [0.0; 4]
+        };
+        self.changed(&mut st);
     }
 
     /// Layers drawn with the model (a print's toolpaths, a fit's clearances), in order.
@@ -391,6 +427,7 @@ impl Viewport {
         st.arrived = false;
         st.shown_arrivals = None;
         st.bounds = Aabb::EMPTY;
+        st.auto = None;
         st.shown = Some(Shown { model: model.clone(), show, generation, started: Instant::now(), loaded_said: false });
         st.dirty = false;
         self.changed(&mut st);
@@ -431,6 +468,7 @@ impl Viewport {
                 if !st.pinned {
                     let (w, h) = (st.width.max(1), st.height.max(1));
                     let camera = self.camera_of(&st, &model.meta(), w, h);
+                    st.auto = Some(st.job.clone());
                     Pose::of(&camera).write(&mut st.job);
                     st.pinned = true;
                 }
@@ -446,7 +484,7 @@ impl Viewport {
                     }
                 }
                 if pending {
-                    self.light_picks();
+                    self.light_picks(true);
                 }
                 (self.emit)(json!({
                     "event": "view.loaded",
@@ -469,7 +507,12 @@ impl Viewport {
     /// The job a frame draws: the stage's, with the solids a project names as the thing viewed,
     /// no contact shadow until the model's footprint is known, and what the layers change.
     fn draw_job(&self, st: &State) -> Job {
-        let mut job = st.job.clone();
+        self.draw_job_from(st, &st.job)
+    }
+
+    /// `draw_job` with `base` in place of the stage's job.
+    fn draw_job_from(&self, st: &State, base: &Job) -> Job {
+        let mut job = base.clone();
         if let Some(shown) = &st.shown {
             if !shown.show.solids.is_empty() && job.only.is_empty() {
                 job.only = shown.show.solids.clone();
@@ -488,7 +531,12 @@ impl Viewport {
     /// The camera for a frame of `w × h`: the job's, or turning toward it, or framed on what has
     /// arrived so far.
     fn camera_of(&self, st: &State, meta: &Scene, w: u32, h: u32) -> Camera {
-        let mut job = self.draw_job(st);
+        self.camera_with(st, &st.job, meta, w, h)
+    }
+
+    /// `camera_of` with `base` in place of the stage's job.
+    fn camera_with(&self, st: &State, base: &Job, meta: &Scene, w: u32, h: u32) -> Camera {
+        let mut job = self.draw_job_from(st, base);
         if let Some(turn) = &st.turn {
             let t = (turn.start.elapsed().as_secs_f64() / TURN.as_secs_f64()).min(1.0);
             Pose::between(&turn.from, &turn.to, t).write(&mut job);
@@ -500,7 +548,7 @@ impl Viewport {
             (true, false) => (st.bounds, st.bounds),
             (true, true) => (unit, unit),
         };
-        Camera::frame(&job, &subject, &whole, &whole, w, h)
+        Camera::fit(&job, &subject, &whole, &whole, w, h, FILL)
     }
 
     /// The camera for a frame of `w × h` through the model, or with no model through the layers'
@@ -528,6 +576,7 @@ impl Viewport {
         pose.write(&mut st.job);
         st.turn = None;
         st.pinned = true;
+        st.auto = None;
         let camera = self.camera_now(st, st.width.max(1), st.height.max(1))?;
         Some((pose, camera))
     }
@@ -592,6 +641,7 @@ impl Viewport {
         let Some(from) = self.pose(st) else { return };
         to.write(&mut st.job);
         st.pinned = true;
+        st.auto = None;
         st.turn = Some(Turn { from, to, start: Instant::now() });
         st.dirty = true;
     }
@@ -622,7 +672,7 @@ impl Viewport {
         job.frame = Some(Framing::Look);
         let mut whole = Plan::new(meta, &job).whole;
         whole.union(&st.bounds);
-        let camera = Camera::frame(&job, subject, &whole, &whole, st.width.max(1), st.height.max(1));
+        let camera = Camera::fit(&job, subject, &whole, &whole, st.width.max(1), st.height.max(1), FILL);
         Some(Pose::of(&camera))
     }
 
@@ -710,6 +760,7 @@ impl Viewport {
         }
         st.job = next;
         st.pinned = keep || given;
+        st.auto = None;
         st.turn = None;
         st.picks.clear();
         st.pick_marks = Marks::default();
@@ -776,7 +827,7 @@ impl Viewport {
         self.changed(&mut st);
         drop(st);
         if pending {
-            self.light_picks();
+            self.light_picks(false);
         }
     }
 
@@ -829,11 +880,16 @@ impl Viewport {
                 }
                 self.select(text("solids").as_deref(), picks);
             }
+            "backdrop" => {
+                let v: Vec<f64> = command["frame"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+                ensure!(v.len() == 4, "a backdrop's \"frame\" is [x, y, width, height] in pixels");
+                self.set_backdrop(v[0], v[1], v[2], v[3]);
+            }
             "section.drag" => self.drag_section(command["dx_px"].as_f64().unwrap_or(0.0), command["dy_px"].as_f64().unwrap_or(0.0))?,
             "camera" => return self.camera_info(),
             "solids" => return self.solids(),
             "play" | "pause" | "pose" => bail!("`{what}` is for a print or fit stage, and this one shows a model"),
-            other => bail!("no command {other:?} (frame, look, select, section.drag, camera, solids)"),
+            other => bail!("no command {other:?} (frame, look, select, backdrop, section.drag, camera, solids)"),
         }
         Ok(json!(true))
     }
@@ -1088,9 +1144,10 @@ impl Viewport {
         Ok(Some(found))
     }
 
-    /// Lights the View's picks: the faces they name, and their edges drawn as paths. Framed on
-    /// them when the View gave no camera. Runs on a thread of its own.
-    fn light_picks(&self) {
+    /// Lights the View's picks: the faces they name, and their edges drawn as paths. With
+    /// `frame`, the picks a View was shown with, framed on them when the View gave no camera.
+    /// Runs on a thread of its own.
+    fn light_picks(&self, frame: bool) {
         let me = self.me.clone();
         let _ = std::thread::Builder::new().name("bomcad picks".into()).spawn(move || {
             let Some(view) = me.upgrade() else { return };
@@ -1111,7 +1168,7 @@ impl Viewport {
             }
             st.pick_marks = marks;
             st.pick_paths = paths.iter().map(|p| Arc::new(gpu.upload(&path_arrays(p)))).collect();
-            if !pinned_by_view && !anchors.is_empty() {
+            if frame && !pinned_by_view && !anchors.is_empty() {
                 let subject = box_about(&anchors, 10.0);
                 if let Some(to) = view.framing(&st, &subject) {
                     view.turn_to(&mut st, to);
@@ -1159,7 +1216,7 @@ impl Viewport {
             if st.turn.as_ref().is_some_and(|t| t.start.elapsed() >= TURN) {
                 st.turn = None;
             }
-            self.frame_parts(&st, w, h)?
+            self.frame_parts(&st, w, h, true)?
         };
         match screen.as_mut() {
             Some(screen) => {
@@ -1212,6 +1269,16 @@ impl Viewport {
         Ok(self.busy())
     }
 
+    /// Whether the camera is still the stage's own first framing: nobody has moved it.
+    pub fn untouched(&self) -> bool {
+        self.state().auto.is_some()
+    }
+
+    /// Whether the model shown is still loading.
+    pub fn loading(&self) -> bool {
+        self.state().shown.as_ref().is_some_and(|s| matches!(s.model.progress(), Progress::Loading))
+    }
+
     /// Whether the display link should keep running: a turn, a load or a playing layer.
     fn busy(&self) -> bool {
         let st = self.state();
@@ -1222,10 +1289,11 @@ impl Viewport {
             || st.shown.as_ref().is_some_and(|s| matches!(s.model.progress(), Progress::Loading))
     }
 
-    /// Everything one frame of `w × h` needs, gathered under the state's lock.
-    fn frame_parts(&self, st: &State, w: u32, h: u32) -> Result<Ready> {
+    /// Everything one frame of `w × h` needs, gathered under the state's lock; `in_backdrop`,
+    /// the backdrop continued from the one around the frame.
+    fn frame_parts(&self, st: &State, w: u32, h: u32, in_backdrop: bool) -> Result<Ready> {
         let job = self.draw_job(st);
-        let (built, buffers) = match st.shown.as_ref() {
+        let (mut built, buffers) = match st.shown.as_ref() {
             Some(shown) => {
                 let meta = shown.model.meta();
                 let camera = self.camera_of(st, &meta, w, h);
@@ -1256,6 +1324,9 @@ impl Viewport {
                 (plan::build(empty, &job, &plan, &camera, &[])?, Vec::new())
             }
         };
+        if in_backdrop && st.backdrop[2] > 0.0 {
+            built.view.backdrop_frame = st.backdrop;
+        }
         Ok(Ready {
             built,
             buffers,
@@ -1273,7 +1344,7 @@ impl Viewport {
         let gpu = self.stage.gpu()?;
         let rgba = {
             let st = self.state();
-            let ready = self.frame_parts(&st, width, height)?;
+            let ready = self.frame_parts(&st, width, height, false)?;
             let targets = Targets::with(&gpu, width, height, true, ready.heavy());
             ready.read(&gpu, &targets)?
         };

@@ -29,7 +29,6 @@ struct Part3DOverlay: View {
     var body: some View {
         ZStack {
             StageMarks(model: model, options: options)
-                .ignoresSafeArea()
             VStack(spacing: Spacing.s) {
                 if finding {
                     FindPanel(model: model) { finding = false }

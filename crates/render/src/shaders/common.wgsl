@@ -26,6 +26,9 @@ struct View {
   counts: vec4<u32>,
   // The translation MOVED draws move by, mm.
   moved: vec4<f32>,
+  // Where the frame sits in the backdrop it continues: xy the offset of its top-left corner, zw
+  // the backdrop's size, in pixels.
+  backdrop_frame: vec4<f32>,
 }
 
 struct Material {

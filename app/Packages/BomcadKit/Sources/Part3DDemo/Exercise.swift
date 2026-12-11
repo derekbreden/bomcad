@@ -12,10 +12,13 @@ enum Exercise {
     static var tab: TabModel?
 
     static func run(into folder: URL) async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        try? await Task.sleep(for: .seconds(3))
+        guard let window = NSApp.windows.first(where: { $0.isVisible }), let tab else { return fail("no window on screen") }
+        AppFrame.host(tab, in: window)
         try? await Task.sleep(for: .seconds(5))
-        guard let window = NSApp.windows.first(where: { $0.isVisible }), let tab,
-            let stage = window.contentView?.first(StageLayerView.self)
-        else { return fail("no stage on screen") }
+        guard var stage = window.contentView?.first(StageLayerView.self) else { return fail("no stage on screen") }
+        var model = stage.model
         var failures = 0
         func check(_ ok: Bool, _ what: String) {
             print(ok ? "ok  " : "FAIL", what)
@@ -34,8 +37,8 @@ enum Exercise {
             capture.waitUntilExit()
             print("     picture", out)
         }
-        let size = stage.bounds.size
-        let middle = CGPoint(x: size.width / 2, y: size.height / 2)
+        var size: CGSize { stage.bounds.size }
+        var middle: CGPoint { CGPoint(x: size.width / 2, y: size.height / 2) }
         /// A point of the stage, in the window's coordinates.
         func at(_ p: CGPoint) -> CGPoint { stage.convert(p, to: nil) }
         func mouse(_ type: NSEvent.EventType, _ p: CGPoint, clicks: Int = 1, flags: NSEvent.ModifierFlags = []) {
@@ -44,14 +47,18 @@ enum Exercise {
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
             window.sendEvent(event)
         }
-        func drag(_ down: NSEvent.EventType, _ moved: NSEvent.EventType, _ up: NSEvent.EventType, by d: CGSize, flags: NSEvent.ModifierFlags = []) async {
+        func click(_ p: CGPoint, clicks: Int = 1) {
+            mouse(.leftMouseDown, p, clicks: clicks)
+            mouse(.leftMouseUp, p, clicks: clicks)
+        }
+        func drag(_ down: NSEvent.EventType, _ moved: NSEvent.EventType, _ up: NSEvent.EventType, by d: CGSize, flags: NSEvent.ModifierFlags = [], wait: Double = 0.7) async {
             mouse(down, middle, flags: flags)
             for i in 1...10 {
                 mouse(moved, CGPoint(x: middle.x + d.width * Double(i) / 10, y: middle.y + d.height * Double(i) / 10), flags: flags)
                 try? await Task.sleep(for: .milliseconds(16))
             }
             mouse(up, CGPoint(x: middle.x + d.width, y: middle.y + d.height), flags: flags)
-            await settle()
+            await settle(wait)
         }
         func scroll(dy: Int32, dx: Int32 = 0, momentum: Bool = false, at p: CGPoint) {
             let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)!
@@ -70,11 +77,65 @@ enum Exercise {
                     charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!)
             }
         }
+        /// The camera as the view holds it: what must not move when it is said to stay.
+        func camera() -> [Double] { vector("cam") + vector("target") + [number("distance") ?? 0] }
+        /// Whether all of what is shown is in view, with a margin, and fills a fair share of it.
+        func framed(_ what: String) {
+            guard let camera = model.camera, let box = camera.box else { return check(false, "\(what): the stage has a camera") }
+            var lo = CGPoint(x: 1, y: 1), hi = CGPoint(x: 0, y: 0)
+            for i in 0..<8 {
+                let p = SIMD3((i & 1) == 0 ? box.min.x : box.max.x, (i & 2) == 0 ? box.min.y : box.max.y, (i & 4) == 0 ? box.min.z : box.max.z)
+                guard let q = camera.project(p, in: CGSize(width: 1, height: 1)) else { return check(false, "\(what): a corner is behind the camera") }
+                lo = CGPoint(x: min(lo.x, q.x), y: min(lo.y, q.y))
+                hi = CGPoint(x: max(hi.x, q.x), y: max(hi.y, q.y))
+            }
+            let inside = lo.x >= 0.04 && lo.y >= 0.04 && hi.x <= 0.96 && hi.y <= 0.96
+            let fills = max(hi.x - lo.x, hi.y - lo.y) >= 0.5
+            let span = String(format: "x %.2f…%.2f, y %.2f…%.2f", lo.x, hi.x, lo.y, hi.y)
+            check(inside && fills, "\(what): all of it in view with a margin, filling the view (\(span))")
+        }
+        /// Whether the stage is the part of the window clear of the toolbar, sidebar and Details.
+        func clear(_ what: String) {
+            guard let split = window.contentViewController as? NSSplitViewController else { return check(false, "\(what): the window has columns") }
+            let area = stage.convert(stage.bounds, to: nil)
+            let side = split.splitViewItems[0], details = split.splitViewItems[2]
+            let sideEdge = side.isCollapsed ? 0 : side.viewController.view.convert(side.viewController.view.bounds, to: nil).maxX
+            let detailsEdge = details.isCollapsed ? window.frame.width : details.viewController.view.convert(details.viewController.view.bounds, to: nil).minX
+            let top = window.contentLayoutRect.maxY
+            let ok = area.minX >= sideEdge - 1 && area.maxX <= detailsEdge + 1 && area.maxY <= top + 1 && area.width > 100
+            check(ok, "\(what): the stage is the clear area (\(Int(area.minX))…\(Int(area.maxX)) between \(Int(sideEdge)) and \(Int(detailsEdge)), top \(Int(area.maxY)) under \(Int(top)))")
+        }
 
-        picture("01-start")
-        let cam0 = vector("cam"), target0 = vector("target")
+        // An accessibility client reading the whole window, over and over, while the overlays
+        // come and go: what crashed when the reads met a view that had gone.
+        var walked = 0
+        let walker = AccessibilityWalk.keepWalking(window, every: 0.03) { walked = $0 }
+
+        // Clicks on a window that is not key only bring it forward, as they do for a person.
+        for _ in 0..<20 where !window.isKeyWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            await settle(0.25)
+        }
+        print("     the window is key: \(window.isKeyWindow)")
+        picture("00-start")
+        clear("on first show")
+        framed("on first show")
+        let unnamed = AccessibilityWalk.unnamed(in: window)
+        check(unnamed.isEmpty, "every control VoiceOver reaches has a name (unnamed: \(unnamed))")
+
+        // Untouched, the first framing follows the stage's size.
+        if let split = window.contentViewController as? NSSplitViewController {
+            split.splitViewItems[2].isCollapsed = true
+            await settle(1)
+            clear("with Details hidden")
+            framed("with Details hidden")
+            picture("00-details-hidden")
+            split.splitViewItems[2].isCollapsed = false
+            await settle(1)
+        }
+        let cam0 = vector("cam")
         check(cam0.count == 3, "the view has a camera: \(cam0)")
-
 
         await drag(.leftMouseDown, .leftMouseDragged, .leftMouseUp, by: CGSize(width: 200, height: 0))
         let cam1 = vector("cam")
@@ -82,10 +143,45 @@ enum Exercise {
         check(tab.current.options["cam"]?.array?.compactMap(\.number) == cam1, "the tab's view follows the orbit")
         picture("02-orbited")
 
-        await drag(.leftMouseDown, .leftMouseDragged, .leftMouseUp, by: CGSize(width: 0, height: 120))
-        check(vector("cam").last != cam1.last, "an upright drag tilts: \(vector("cam"))")
+        // A click right after a drag: AppKit may number it as a second click. It selects, and the
+        // camera stays.
+        await drag(.leftMouseDown, .leftMouseDragged, .leftMouseUp, by: CGSize(width: 60, height: 0), wait: 0.05)
+        let dragged = camera()
+        click(middle, clicks: 2)
+        await settle(2)
+        check(tab.pick != nil, "a click after a drag selects: \(tab.pick ?? "nothing")")
+        check(camera() == dragged, "and the camera stays: \(dragged) -> \(camera())")
+        picture("03-click-after-drag")
+        key(53, "\u{1b}")
+        await settle(0.5)
+
+        // A plain click on a part selects it; the camera stays.
+        window.makeKey()
+        let before = camera()
+        click(middle)
+        await settle(2.5)
+        check(tab.pick != nil, "a click selects: \(tab.pick ?? "nothing")")
+        check(tab.current.options["pick"] != nil, "the selection goes into the view's pick")
+        check(camera() == before, "a click never moves the camera: \(before) -> \(camera())")
+        picture("05-selected")
+
+        key(53, "\u{1b}")
+        await settle()
+        check(tab.pick == nil, "Escape clears the selection")
+        check(tab.current.options["pick"] == nil, "and the view's pick")
+
+        // A double-click on empty stage frames everything.
+        let empty = CGPoint(x: 6, y: size.height - 6)
+        click(empty)
+        click(empty, clicks: 2)
+        await settle(1.2)
+        framed("a double-click on empty stage frames everything")
+        picture("06-framed-all")
 
         var target = vector("target")
+        await drag(.leftMouseDown, .leftMouseDragged, .leftMouseUp, by: CGSize(width: 0, height: 120))
+        check(vector("cam").last != cam1.last, "an upright drag tilts: \(vector("cam"))")
+        target = vector("target")
         await drag(.rightMouseDown, .rightMouseDragged, .rightMouseUp, by: CGSize(width: 150, height: 0))
         check(vector("target") != target, "a right-drag pans: \(target) -> \(vector("target"))")
         target = vector("target")
@@ -94,7 +190,6 @@ enum Exercise {
         target = vector("target")
         await drag(.otherMouseDown, .otherMouseDragged, .otherMouseUp, by: CGSize(width: 0, height: 80))
         check(vector("target") != target, "a middle-drag pans: \(target) -> \(vector("target"))")
-        _ = target0
 
         let far = number("distance") ?? 0
         for _ in 0..<10 { scroll(dy: 8, at: middle) }
@@ -114,36 +209,20 @@ enum Exercise {
         UserDefaults.standard.set(true, forKey: Preferences.scrollPans)
         await settle(0.3)
         target = vector("target")
-        let before = number("distance")
+        let held = number("distance")
         for _ in 0..<10 { scroll(dy: 6, dx: 6, at: middle) }
         await settle()
-        check(vector("target") != target && number("distance") == before, "with scroll set to pan, two-finger scroll pans")
+        check(vector("target") != target && number("distance") == held, "with scroll set to pan, two-finger scroll pans")
         UserDefaults.standard.set(false, forKey: Preferences.scrollPans)
         await settle(0.3)
 
-        mouse(.leftMouseDown, CGPoint(x: size.width * 0.25, y: 80), clicks: 1)
-        mouse(.leftMouseUp, CGPoint(x: size.width * 0.25, y: 80), clicks: 1)
-        mouse(.leftMouseDown, CGPoint(x: size.width * 0.25, y: 80), clicks: 2)
-        mouse(.leftMouseUp, CGPoint(x: size.width * 0.25, y: 80), clicks: 2)
+        click(empty)
+        click(empty, clicks: 2)
         await settle(1)
-        picture("03-framed-all")
-
         mouse(.mouseMoved, middle)
         await settle(0.8)
+        check(model.hoverLabel != nil, "hovering names what a click would pick: \(model.hoverLabel ?? "nothing")")
         picture("04-hover")
-
-        window.makeKey()
-        mouse(.leftMouseDown, middle)
-        mouse(.leftMouseUp, middle)
-        await settle(2.5)
-        check(tab.pick != nil, "a click selects: \(tab.pick ?? "nothing")")
-        check(tab.current.options["pick"] != nil, "the selection goes into the view's pick")
-        picture("05-selected")
-
-        key(53, "\u{1b}")
-        await settle()
-        check(tab.pick == nil, "Escape clears the selection")
-        check(tab.current.options["pick"] == nil, "and the view's pick")
 
         // The floating controls, by their shortcuts and by what VoiceOver sees.
         func shortcut(_ character: String, _ flags: NSEvent.ModifierFlags) {
@@ -193,7 +272,7 @@ enum Exercise {
         let section0 = tab.current.options["section"]
         check(section0 != nil, "⌥⌘S puts a section through the middle: \(section0.map { "\($0)" } ?? "none")")
         picture("13-section")
-                shortcut("s", [.command, .option])
+        shortcut("s", [.command, .option])
         await settle(0.5)
         check(tab.current.options["section"] == nil, "⌥⌘S again takes the section away")
 
@@ -214,21 +293,99 @@ enum Exercise {
                 with: type, location: at(p), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!, atStart: false)
         }
-        // The view cube, top trailing, seen from the corner view: its top face is above its middle.
-        let cube = CGPoint(x: size.width - 16 - 57, y: size.height - window.contentLayoutRect.maxY + 16 + 57)
+        // The view cube, top trailing in the stage, seen from the corner view: its top face is
+        // above its middle.
+        click(empty)
+        click(empty, clicks: 2)
+        await settle(1)
+        let cube = CGPoint(x: size.width - 16 - 57, y: 16 + 57)
         let topFace = CGPoint(x: cube.x, y: cube.y - 26)
         window.makeKey()
         post(.leftMouseDown, topFace)
         post(.leftMouseUp, topFace)
         await settle(1)
         check(vector("cam") == [0, 0, 1], "a click on the cube's top face looks from the top: \(vector("cam"))")
-        picture("01-cube-top")
+        picture("18-cube-top")
         post(.leftMouseDown, cube)
         post(.leftMouseUp, cube)
         post(.leftMouseDown, cube, clicks: 2)
         post(.leftMouseUp, cube, clicks: 2)
         await settle(1.2)
         check(vector("cam") == [0.5774, -0.5774, 0.5774], "a double-click on the cube goes home: \(vector("cam"))")
+        framed("home")
+
+        // What crashed: the whole model shown, a part selected, Escape, a double-click on empty
+        // stage, while the window is read.
+        for round in 0..<6 {
+            click(middle)
+            await settle(round.isMultiple(of: 2) ? 0.15 : 1.2)
+            mouse(.mouseMoved, CGPoint(x: middle.x + 20, y: middle.y))
+            key(53, "\u{1b}")
+            await settle(0.05)
+            click(empty)
+            click(empty, clicks: 2)
+            await settle(round.isMultiple(of: 3) ? 0.1 : 0.8)
+            shortcut("f", .command)
+            await settle(0.2)
+            key(53, "\u{1b}")
+        }
+        await settle(1)
+        check(walked > 1000, "the window's accessibility tree was read throughout (\(walked) elements read), and nothing crashed")
+
+        walker.invalidate()
+
+        // Another thing in the tab: framed afresh, with nothing selected, hovered or hidden.
+        if let other = CommandLine.arguments.firstIndex(of: "--other").map({ CommandLine.arguments[$0 + 1] }) {
+            click(middle)
+            await settle(2)
+            mouse(.mouseMoved, middle)
+            var hiding = tab.current.options
+            hiding["hide"] = .array([.string("screw-*")])
+            tab.update(options: hiding)
+            await drag(.leftMouseDown, .leftMouseDragged, .leftMouseUp, by: CGSize(width: 90, height: 40), wait: 0.1)
+            check(model.selection != nil, "before: something is selected")
+            let left = camera()
+            tab.show(ViewSpec(view: "3d", name: other))
+            await settle(3)
+            check(model.selection == nil && tab.pick == nil, "another thing starts with nothing selected")
+            check(model.hoverLabel == nil, "and nothing named under the pointer")
+            check(tab.current.options["hide"] == nil, "and nothing hidden")
+            check(camera() != left && vector("cam") == [0.5774, -0.5774, 0.5774], "and is framed afresh: \(vector("cam"))")
+            framed("\(other) on first show")
+            picture("20-other")
+
+            // Its modes each frame it once, then keep their own camera.
+            if let print = CommandLine.arguments.firstIndex(of: "--print").map({ CommandLine.arguments[$0 + 1] }) {
+                tab.show(ViewSpec(view: "3d", name: print))
+                await settle(3)
+                framed("3D of \(print)")
+                await drag(.leftMouseDown, .leftMouseDragged, .leftMouseUp, by: CGSize(width: -160, height: 30))
+                let turned = vector("cam")
+                tab.show(ViewSpec(view: "print", name: print))
+                await settle(4)
+                let printStage = window.contentView?.first(StageLayerView.self)
+                check(printStage !== stage, "Print has a stage of its own")
+                check(vector("cam") != turned, "Print starts from its own framing: \(vector("cam"))")
+                if let printStage {
+                    check(printStage.model.isLoading == false, "and its Loading capsule has cleared")
+                }
+                picture("21-print")
+                let printCam = vector("cam")
+                tab.show(ViewSpec(view: "3d", name: print))
+                await settle(3)
+                check(vector("cam") == turned, "back in 3D, the camera is where it was left: \(turned) -> \(vector("cam"))")
+                picture("22-3d-again")
+                tab.show(ViewSpec(view: "print", name: print))
+                await settle(4)
+                check(vector("cam") == printCam, "and Print's is where it was: \(printCam) -> \(vector("cam"))")
+            }
+            tab.show(ViewSpec(view: "3d", name: other))
+            await settle(3)
+            if let shown = window.contentView?.first(StageLayerView.self) {
+                stage = shown
+                model = shown.model
+            }
+        }
 
         // `--replace <file in the project>:<file>`: the model changes on disk while it is shown.
         let arguments = CommandLine.arguments

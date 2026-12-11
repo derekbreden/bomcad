@@ -79,7 +79,7 @@ fn a_pixel_picks_the_solid_under_it_and_a_point_on_that_solid() {
     let solids = solids();
     let camera = stage.camera();
     let mut hits = 0;
-    for (x, y) in [(200.0, 150.0), (150.0, 120.0), (260.0, 180.0), (120.0, 200.0), (300.0, 110.0)] {
+    for (x, y) in [(200.0, 150.0), (180.0, 140.0), (220.0, 160.0), (190.0, 165.0), (215.0, 135.0)] {
         let Some(found) = stage.view.find(x, y, Mode::Face).unwrap() else { continue };
         hits += 1;
         // The point lies on the solid it names, and on the ray through the pixel.
@@ -125,9 +125,9 @@ fn a_section_removes_the_side_its_normal_points_to() {
     stage.show(json!({"view": "front"}), false);
     let ys = |stage: &Stagehand| -> Vec<f64> {
         let mut ys = Vec::new();
-        for i in 0..12 {
-            for j in 0..9 {
-                let (x, y) = (40.0 + i as f64 * 28.0, 40.0 + j as f64 * 28.0);
+        for i in 0..13 {
+            for j in 0..10 {
+                let (x, y) = (80.0 + i as f64 * 20.0, 60.0 + j as f64 * 20.0);
                 if let Some(f) = stage.view.find(x, y, Mode::Part).unwrap() {
                     ys.push(f.point.y);
                 }

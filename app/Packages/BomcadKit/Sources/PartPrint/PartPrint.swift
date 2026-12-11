@@ -17,7 +17,7 @@ public struct PartPrintView: View {
         Group {
             switch resolved {
             case .loading:
-                StageBackdrop().ignoresSafeArea()
+                StageStudio().ignoresSafeArea()
             case .failed(let error):
                 FailureState("Couldn't show \(tab.current.name ?? "the print")", error: error)
             case .loaded(let view) where view.printFile == nil:
@@ -60,7 +60,7 @@ struct NoSliceView: View {
 
     var body: some View {
         ZStack {
-            StageBackdrop().ignoresSafeArea()
+            StageStudio().ignoresSafeArea()
             ContentUnavailableView {
                 Label("Not sliced yet", systemImage: "printer")
             } description: {

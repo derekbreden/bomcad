@@ -2,7 +2,7 @@
 //
 //   swift run PartFitDemo --project <folder> --link "fit/<id>" [--appearance light|dark]
 //       [--snapshot out.png] [--wait seconds]
-//       [--pose apart] [--map 0] [--section 1|2]
+//       [--pose apart] [--map 0] [--section 1|2] [--exercise <folder>]
 //
 // `--section 1` cuts through the tightest point along the fit's first section plane, `2` along
 // the second, as a link that names that plane would.
@@ -38,7 +38,13 @@ func plane(_ tab: TabModel, fit: String, index: Int) async -> JSONValue? {
     return .object(["at": .array(s.point.map { .number($0) }), "normal": .array(s.normal.map { .number($0) })])
 }
 
+if let folder = argument("--exercise").map(URL.init(fileURLWithPath:)) {
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    Task { @MainActor in await Exercise.run(into: folder) }
+}
+
 DemoHost.run(title: "Fit", size: CGSize(width: 1200, height: 800)) { tab in
+    Exercise.tab = tab
     var view = tab.current
     if let pose = argument("--pose") { view.options["pose"] = .string(pose) }
     if let map = argument("--map") { view.options["map"] = .bool(map != "0") }
