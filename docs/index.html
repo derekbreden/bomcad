@@ -5,27 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bomcad</title>
 <meta name="description" content="The person's seat in a hardware project that agents work on: a Mac app for looking, checking and printing, and a toolkit for the agent.">
-<style>
-  :root { color-scheme: light dark; --ink: #14181b; --soft: #5b666d; --ground: #f4f6f7; --rule: rgba(20, 24, 27, 0.12); }
-  @media (prefers-color-scheme: dark) { :root { --ink: #e9eef0; --soft: #a3b0b6; --ground: #14181b; --rule: rgba(233, 238, 240, 0.14); } }
-  * { box-sizing: border-box; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--ground); color: var(--ink);
-         font: 17px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; }
-  main { max-width: 34rem; padding: 3rem 1.5rem; }
-  h1 { font-size: 2.6rem; line-height: 1.1; letter-spacing: -0.02em; margin: 0 0 1.25rem; font-weight: 650; }
-  p { margin: 0 0 1rem; }
-  .soft { color: var(--soft); }
-  a { color: inherit; text-underline-offset: 0.18em; }
-  hr { border: 0; border-top: 1px solid var(--rule); margin: 1.75rem 0; }
-</style>
+<link rel="stylesheet" href="site.css">
 </head>
 <body>
-<main>
+<main class="centred">
+<div class="column">
   <h1>bomcad</h1>
   <p>The person's seat in a hardware project that agents work on.</p>
   <p class="soft">An agent changes a part and hands you a link. A Mac app shows that part, live: turn it, cut it, check how it meets its neighbour, play its print layer by layer, and print it.</p>
   <hr>
   <p class="soft">The Mac app is being built. The command-line toolkit and the source are on <a href="https://github.com/derekbreden/bomcad">GitHub</a>.</p>
+</div>
 </main>
 </body>
 </html>

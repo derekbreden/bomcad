@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Open in bomcad</title>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<main class="centred">
+  <div class="column">
+    <h2 id="title">Open in bomcad</h2>
+    <p id="says" class="soft"></p>
+    <ul id="facts" class="facts" hidden></ul>
+    <p id="actions" hidden>
+      <a id="open" class="button" href="#">Open in bomcad</a>
+      <button id="copy" class="button quiet" type="button">Copy link</button>
+    </p>
+    <p id="nothing" class="soft" hidden>Nothing happened? bomcad may not be on this Mac yet. It is being built; the source is on <a href="https://github.com/derekbreden/bomcad">GitHub</a>.</p>
+    <hr>
+    <p class="soft">A bomcad link names one view of one project on your own Mac. Everything after the # stays in your browser: this page never sends it anywhere.</p>
+  </div>
+</main>
+<script>
+(() => {
+  const VIEWS = {
+    "3d": "The model, live",
+    "print": "The sliced print, layer by layer",
+    "fit": "How two parts meet",
+    "check": "A check and what it measured",
+    "change": "Before and after",
+    "guide": "A guide or drawing",
+    "cost": "What a unit costs",
+    "build": "What stock covers",
+    "parts": "The catalog",
+  };
+  const body = location.hash.slice(1);
+  const says = document.getElementById("says");
+  if (!body) {
+    says.textContent = "This page opens links that agents hand to people. A link looks like bomcad.com/open#3d/bracket and opens that view in the bomcad app.";
+    return;
+  }
+
+  const decode = (text) => {
+    try { return decodeURIComponent(text); } catch { return null; }
+  };
+  const cut = body.indexOf("?");
+  const target = cut < 0 ? body : body.slice(0, cut);
+  const slash = target.indexOf("/");
+  const view = slash < 0 ? target : target.slice(0, slash);
+  const name = slash < 0 ? "" : decode(target.slice(slash + 1));
+  const options = [];
+  let readable = name !== null && Object.hasOwn(VIEWS, view);
+  if (cut >= 0) {
+    for (const pair of body.slice(cut + 1).split("&")) {
+      if (!pair) continue;
+      const equals = pair.indexOf("=");
+      const key = decode(equals < 0 ? pair : pair.slice(0, equals));
+      const value = decode(equals < 0 ? "" : pair.slice(equals + 1));
+      if (key === null || value === null) { readable = false; break; }
+      options.push([key, value]);
+    }
+  }
+  if (!readable) {
+    says.textContent = "This is not a bomcad link the page can read. Ask whoever sent it for a new one.";
+    return;
+  }
+
+  says.textContent = VIEWS[view] + (name ? ": " + name : "") + ".";
+  const facts = document.getElementById("facts");
+  for (const [key, value] of options) {
+    const row = document.createElement("li");
+    const k = document.createElement("span");
+    k.className = "key";
+    k.textContent = key;
+    const v = document.createElement("span");
+    v.className = "value";
+    v.textContent = value;
+    row.append(k, v);
+    facts.append(row);
+  }
+  facts.hidden = options.length === 0;
+
+  const direct = "bomcad:" + body;
+  const open = document.getElementById("open");
+  open.href = direct;
+  document.getElementById("actions").hidden = false;
+  document.getElementById("copy").addEventListener("click", async (event) => {
+    await navigator.clipboard.writeText(location.href);
+    event.target.textContent = "Copied";
+  });
+
+  const arrived = performance.getEntriesByType("navigation")[0];
+  if (!arrived || arrived.type === "navigate") location.href = direct;
+  setTimeout(() => { document.getElementById("nothing").hidden = false; }, 2500);
+})();
+</script>
+</body>
+</html>
