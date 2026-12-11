@@ -32,6 +32,7 @@ struct CheckPage: View {
         }
         .task { await reload(clearing: false) }
         .onProjectChanged(tab) { await reload(clearing: false) }
+        .onChecksChanged(tab) { await reload(clearing: false) }
     }
 
     private func content(_ check: ChecksList.Check) -> some View {

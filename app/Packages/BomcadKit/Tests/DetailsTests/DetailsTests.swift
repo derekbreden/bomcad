@@ -1,3 +1,4 @@
+import Design
 import Engine
 import Foundation
 import Testing
@@ -7,12 +8,11 @@ import Testing
 private let detailsJSON = #"""
 {"item": {"name": "M-2", "title": "Manifold block", "kind": "made", "views": ["3d"]},
  "sections": [
-  {"title": "Part", "rows": [{"label": "Kind", "value": "Made"}, {"label": "Note", "value": ""}]},
-  {"title": "Model", "rows": [{"label": "Size", "value": "120 × 64 × 40 mm"}]},
+  {"title": "Identity", "rows": [{"label": "Kind", "value": "Made"}, {"label": "Note", "value": ""}]},
+  {"title": "Model", "rows": [{"label": "Size", "value": "120 × 64 × 40 mm"}, {"label": "Group Fasteners", "value": "screw-*"}, {"label": "Group Seals", "value": "o-ring-*"}]},
   {"title": "Contains", "rows": []},
-  {"title": "Used in", "rows": [{"label": "Used in", "links": [{"title": "Bench valve module", "view": {"view": "3d", "name": "A-1"}}]}]},
-  {"title": "Fits", "rows": [{"label": "Fits", "links": []}]},
-  {"title": "Pick", "rows": [{"label": "Pick", "copy": "manifold · face 3"}]}
+  {"title": "Used in", "rows": [{"label": "Used in", "links": [{"title": "Bench valve module", "view": {"view": "3d", "name": "A-1"}}], "value": "and 40 more"}]},
+  {"title": "Fits", "rows": [{"label": "Fits", "links": []}]}
  ]}
 """#
 
@@ -21,37 +21,64 @@ private func details() throws -> PartDetails {
 }
 
 @Test func sectionsAndRowsWithNothingInThemAreLeftOut() throws {
-    let sections = shownSections(try details(), view: ViewSpec(view: "3d", name: "M-2"))
-    #expect(sections.map(\.title) == ["Part", "Model", "Used in", "Pick"])
+    let sections = shownSections(try details().sections, pick: nil)
+    #expect(sections.map(\.title) == ["Identity", "Model", "Groups", "Used in"])
     #expect(sections[0].rows == [.value(label: "Kind", "Made")])
 }
 
-@Test func eachRowIsAValueLinksOrTextToCopy() throws {
-    let sections = shownSections(try details(), view: ViewSpec(view: "3d", name: "M-2"))
-    guard case .links(let label, let links) = sections[2].rows[0] else {
+@Test func aModelsSolidGroupsAreTheirOwnSection() throws {
+    let sections = shownSections(try details().sections, pick: nil)
+    #expect(sections[1].rows == [.value(label: "Size", "120 × 64 × 40 mm")])
+    #expect(sections[2].rows == [.value(label: "Fasteners", "screw-*"), .value(label: "Seals", "o-ring-*")])
+}
+
+@Test func linksKeepTheirMore() throws {
+    let sections = shownSections(try details().sections, pick: nil)
+    guard case .links(let label, let links, let more) = sections[3].rows[0] else {
         Issue.record("Used in is not links")
         return
     }
     #expect(label == "Used in")
     #expect(links.map(\.view) == [ViewSpec(view: "3d", name: "A-1")])
-    #expect(sections[3].rows == [.copy(label: "Pick", "manifold · face 3")])
+    #expect(more == "and 40 more")
 }
 
-@Test func theSelectionComesAfterIdentityAndModel() throws {
+@Test func theSelectionIsOneRowWithTheWholePickAfterIdentityAndModel() throws {
     let view = ViewSpec(view: "3d", name: "M-2", options: ["pick": .array([.string("a · face 1"), .string("a · edge 2")])])
-    let sections = shownSections(try details(), view: view)
-    #expect(sections.map(\.title) == ["Part", "Model", "Selection", "Used in", "Pick"])
-    #expect(sections[2].rows == [.copy(label: "Pick", "a · face 1"), .copy(label: "Pick", "a · edge 2")])
+    let pick = pickText(stage: nil, view: view)
+    #expect(pick == "a · face 1\na · edge 2")
+    let sections = shownSections(try details().sections, pick: pick)
+    #expect(sections.map(\.title) == ["Identity", "Model", "Groups", "Selection", "Used in"])
+    #expect(sections[3].rows == [.copy(label: "Pick", "a · face 1\na · edge 2")])
 }
 
-@Test func aSinglePickIsText() {
-    #expect(picks(in: ViewSpec(view: "3d", name: "x", options: ["pick": .string("x · face 1")])) == ["x · face 1"])
-    #expect(picks(in: ViewSpec(view: "3d", name: "x")) == [])
+@Test func theStagesSelectionWinsOverTheLinksPicks() {
+    let view = ViewSpec(view: "3d", name: "x", options: ["pick": .string("x · face 1")])
+    #expect(pickText(stage: "x · edge 4\nx · edge 5", view: view) == "x · edge 4\nx · edge 5")
+    #expect(pickText(stage: nil, view: view) == "x · face 1")
+    #expect(pickText(stage: nil, view: ViewSpec(view: "3d", name: "x")) == nil)
 }
 
-@Test func detailsFollowPartsShownIn3DOrPrint() {
+@Test func partDetailsFollowPartsShownIn3DOrPrint() {
     #expect(partName(for: ViewSpec(view: "3d", name: "M-2")) == "M-2")
     #expect(partName(for: ViewSpec(view: "print", name: "M-2")) == "M-2")
     #expect(partName(for: ViewSpec(view: "fit", name: "spool-in-bore")) == nil)
     #expect(partName(for: ViewSpec(view: "parts")) == nil)
+}
+
+@Test func aCheckIsDescribedFromItsEntry() {
+    let check = ChecksList.Check(
+        id: "rule:a", title: "a clears b", state: .unmeasured, meant: .string("at least 1 mm"), reason: "not measured yet",
+        evidenceView: ViewSpec(view: "3d", name: "cad/x.mesh"))
+    let sections = checkSections(check)
+    #expect(sections.map(\.title) == ["Check", "Evidence"])
+    #expect(sections[0].rows.map(\.label) == ["State", "Meant", "Why not", "Kind"])
+}
+
+@Test func thePartDetailsFixtureShowsItsGroupApart() throws {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../../../../crates/service/fixtures/part.details.json")
+    struct Envelope: Decodable { let result: PartDetails }
+    let reply = try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: url.standardizedFileURL)).result
+    let sections = shownSections(reply.sections, pick: nil)
+    #expect(sections.map(\.title).contains("Groups"))
 }

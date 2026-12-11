@@ -1,13 +1,12 @@
 import AppKit
 import CryptoKit
-import Design
 import PDFKit
 import SwiftUI
 
 /// The first pages of PDFs, drawn with PDFKit off the main thread and kept in memory and in the
 /// caches folder, by the file, its time and the size drawn.
-actor CoverStore {
-    static let shared = CoverStore()
+public actor CoverStore {
+    public static let shared = CoverStore()
     private let memory = NSCache<NSString, CGImage>()
     private let folder = URL.cachesDirectory.appending(path: "bomcad/covers", directoryHint: .isDirectory)
     private var drawing = 0
@@ -19,7 +18,7 @@ actor CoverStore {
     }
 
     /// The first page of the PDF at `path`, its long side `pixels` across.
-    func cover(of path: String, modified: Double?, pixels: Int) async -> CGImage? {
+    public func cover(of path: String, modified: Double?, pixels: Int) async -> CGImage? {
         let key = Self.key(path, modified, pixels)
         if let image = memory.object(forKey: key as NSString) { return image }
         let file = folder.appending(path: key + ".png")
@@ -80,12 +79,16 @@ actor CoverStore {
 }
 
 /// A guide's first page, with a quiet placeholder until it is drawn.
-struct Cover: View {
+public struct Cover: View {
     let guide: GuidesList.Guide
     @State private var image: CGImage?
     @Environment(\.displayScale) private var displayScale
 
-    var body: some View {
+    public init(guide: GuidesList.Guide) {
+        self.guide = guide
+    }
+
+    public var body: some View {
         ZStack {
             Rectangle().fill(.fill.quaternary)
             if let image {

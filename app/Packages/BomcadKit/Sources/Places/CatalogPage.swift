@@ -55,9 +55,11 @@ struct CatalogPage: View {
                     .numberRole()
                     .foregroundStyle(.secondary)
             }
-            SearchField(text: $query, prompt: "Search parts")
-                .frame(maxWidth: 320)
-                .padding(.top, Spacing.s)
+            if tab.project.counts?.parts != 0 {
+                SearchField(text: $query, prompt: "Search parts")
+                    .frame(maxWidth: 320)
+                    .padding(.top, Spacing.s)
+            }
         }
     }
 
@@ -73,8 +75,8 @@ struct CatalogPage: View {
             let shown = filtered(all)
             if all.allSatisfy(\.items.isEmpty) {
                 EmptyState(
-                    "No parts", systemImage: "square.grid.2x2",
-                    message: "Add model files (STEP, STL, 3MF, glTF) to this folder, or a parts.json catalog, and parts appear here.")
+                    "No models in this folder", systemImage: "square.grid.2x2",
+                    message: "Bomcad shows the STEP, STL, 3MF, OBJ, glTF and GLB files in this folder and its subfolders. Add one, or a parts.json that names them, and it appears here.")
             } else if shown.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {

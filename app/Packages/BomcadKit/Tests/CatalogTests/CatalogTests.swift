@@ -1,3 +1,4 @@
+import Design
 import Engine
 import Foundation
 import Testing
@@ -141,34 +142,76 @@ private func names(_ sections: [ShownSection]) -> [[String]] {
 
 // MARK: Checks and changes
 
-@Test func checksListFailingFirstThenUnmeasured() throws {
+@Test func checksListFailingFirstThenUnmeasuredThenMeasuring() throws {
     let reply = try decode(#"""
     {"checks": [
-      {"id": "a", "title": "A", "state": "pass", "measured": "0.2 mm"},
-      {"id": "b", "title": "B", "state": "unmeasured"},
-      {"id": "c", "title": "C", "state": "fail", "measured": -0.4, "meant": [0.1, 0.3], "view": {"view": "check", "name": "c"}},
-      {"id": "d", "title": "D", "state": "pass"},
-      {"id": "e", "title": "E", "state": "fail"}
+      {"id": "a", "kind": "rule", "title": "A", "state": "pass", "measured": "0.2 mm"},
+      {"id": "b", "kind": "rule", "title": "B", "state": "unmeasured"},
+      {"id": "c", "kind": "fit", "title": "C", "state": "fail", "measured": -0.4, "meant": [0.1, 0.3], "view": {"view": "fit", "name": "c"}},
+      {"id": "m", "kind": "rule", "title": "M", "state": "measuring"},
+      {"id": "d", "kind": "rule", "title": "D", "state": "pass"},
+      {"id": "e", "kind": "rule", "title": "E", "state": "fail"},
+      {"id": "f", "kind": "rule", "title": "F", "state": "weighing"}
     ]}
-    """#, as: ChecksReply.self)
-    #expect(ordered(reply.checks).map(\.id) == ["c", "e", "b", "a", "d"])
-    #expect(reply.checks[2].measured?.displayText == "-0.4")
-    #expect(reply.checks[0].shownView == ViewSpec(view: "check", name: "a"))
+    """#, as: ChecksList.self)
+    #expect(ordered(reply.checks).map(\.id) == ["c", "e", "b", "f", "m", "a", "d"])
+    #expect(reply.checks[2].measured?.lineText == "-0.4")
+    #expect(reply.checks[3].state == .measuring)
+    #expect(reply.checks[6].state == .unmeasured, "a state this app does not know is never a pass")
+    #expect(reply.checks[2].shownView == ViewSpec(view: "check", name: "c"))
 }
 
-@Test func changesListNewestFirstWithModelsChangedOnDiskBeforeThem() throws {
+@Test func theChecksFixtureDecodes() throws {
+    let data = try Data(contentsOf: fixture("checks.list"))
+    let reply = try JSONDecoder().decode(Envelope<ChecksList>.self, from: data).result
+    #expect(!reply.checks.isEmpty)
+}
+
+@Test func changesListModelsChangedOnDiskFirstThenRecordedNewestFirst() throws {
     let reply = try decode(#"""
     {"changes": [
-      {"id": "old", "title": "Old", "date": "2026-12-01T09:00:00-06:00"},
-      {"id": "disk", "title": "Cover", "kind": "disk"},
-      {"id": "new", "title": "New", "date": "2026-12-09T15:30:00-06:00", "before": "/b.png", "after": "/a.png"},
-      {"id": "day", "title": "Day", "date": "2026-12-05"}
+      {"id": "old", "title": "Old", "date": "2026-12-01T09:00:00-06:00", "parts": [], "pairs": []},
+      {"id": "new", "title": "New", "date": "2026-12-09T15:30:00-06:00", "parts": ["M-2"],
+       "pairs": [{"number": 1, "before": "/c/1-before.png", "after": "/c/1-after.png"}],
+       "pictures": ["/c/1-after.png", "/c/1-before.png"]},
+      {"id": "day", "title": "Day", "date": "2026-12-05", "parts": [], "pairs": []}
+    ],
+    "on_disk": [
+      {"file": "cad/cover.step", "name": "M-6", "modified": 100},
+      {"file": "cad/base.stl", "name": null, "modified": 200}
     ]}
-    """#, as: ChangesReply.self)
-    #expect(ordered(reply.changes).map(\.id) == ["disk", "new", "day", "old"])
+    """#, as: ChangesList.self)
+    #expect(entries(of: reply).map(\.id) == ["disk:cad/base.stl", "disk:cad/cover.step", "new", "day", "old"])
+    #expect(entries(of: reply)[0].view == ViewSpec(view: "3d", name: "cad/base.stl"))
+    guard case .recorded(let change) = entries(of: reply)[2] else {
+        Issue.record("the third row is not a recorded change")
+        return
+    }
+    let pair = picturePairs(of: change).first
+    #expect(pair?.before == "/c/1-before.png")
+    #expect(pair?.after == "/c/1-after.png")
+}
+
+@Test func theChangesFixtureDecodes() throws {
+    let data = try Data(contentsOf: fixture("changes.list"))
+    let reply = try JSONDecoder().decode(Envelope<ChangesList>.self, from: data).result
+    #expect(entries(of: reply).count == reply.changes.count + reply.onDisk.count)
 }
 
 @Test func guidesDecodeAndOpenTheirDocument() throws {
-    let reply = try decode(#"{"guides": [{"name": "docs/a.pdf", "title": "Assembly", "pages": 12, "cover": "/c.png", "parts": ["A-1"]}]}"#, as: GuidesReply.self)
+    let reply = try decode(
+        #"{"guides": [{"name": "docs/a.pdf", "title": "Assembly", "pages": 12, "section": "docs", "parts": ["A-1"], "path": "/p/docs/a.pdf"}]}"#,
+        as: GuidesList.self)
     #expect(reply.guides[0].shownView == ViewSpec(view: "guide", name: "docs/a.pdf"))
+}
+
+private struct Envelope<Result: Decodable>: Decodable {
+    let result: Result
+}
+
+/// A reply the engine's own tests wrote, in `crates/service/fixtures`.
+private func fixture(_ op: String) -> URL {
+    URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: "../../../crates/service/fixtures/\(op).json").standardizedFileURL
 }

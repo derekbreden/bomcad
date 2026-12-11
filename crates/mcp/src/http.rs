@@ -122,6 +122,9 @@ impl HttpServer {
             ));
         }
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, config.port)))?;
+        // The accept loop polls, so stop ends it even where the process may not connect to itself
+        // (a sandboxed app that may listen but not connect).
+        listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
             server,
@@ -162,6 +165,7 @@ impl HttpServer {
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 };
+                let _ = stream.set_nonblocking(false);
                 if accept.open.load(Ordering::SeqCst) >= accept.limits.max_connections {
                     refuse_busy(stream);
                     continue;

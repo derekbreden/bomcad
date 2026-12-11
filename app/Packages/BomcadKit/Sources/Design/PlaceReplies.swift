@@ -115,14 +115,21 @@ public struct ChangesList: Decodable, Hashable, Sendable {
 
     /// Two pictures of one change from the same camera.
     public struct Pair: Decodable, Hashable, Sendable {
-        public let number: Int
+        /// The leading number the two pictures share, when their names start with one.
+        public let number: Int?
+        /// What the two pictures share in their names, such as `side` for `side-before.png`.
+        public let label: String?
         public let before: String?
         public let after: String?
+        /// What the pictures show, when the change says.
+        public let caption: String?
 
-        public init(number: Int, before: String?, after: String?) {
+        public init(number: Int?, label: String? = nil, before: String?, after: String?, caption: String? = nil) {
             self.number = number
+            self.label = label
             self.before = before
             self.after = after
+            self.caption = caption
         }
     }
 

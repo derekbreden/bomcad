@@ -197,6 +197,11 @@ public struct PartDetails: Decodable, Hashable, Sendable {
         public let title: String
         public let rows: [Row]
         public var id: String { title }
+
+        public init(title: String, rows: [Row]) {
+            self.title = title
+            self.rows = rows
+        }
     }
 
     /// One line of details: a value, a list of links, or text to copy.
@@ -205,10 +210,22 @@ public struct PartDetails: Decodable, Hashable, Sendable {
         public let value: String?
         public let links: [Link]?
         public let copy: String?
+
+        public init(label: String, value: String? = nil, links: [Link]? = nil, copy: String? = nil) {
+            self.label = label
+            self.value = value
+            self.links = links
+            self.copy = copy
+        }
     }
 
     public struct Link: Decodable, Hashable, Sendable {
         public let title: String
         public let view: ViewSpec
+
+        public init(title: String, view: ViewSpec) {
+            self.title = title
+            self.view = view
+        }
     }
 }

@@ -81,6 +81,7 @@ public struct SearchField: NSViewRepresentable {
         field.delegate = context.coordinator
         field.sendsSearchStringImmediately = true
         field.setAccessibilityLabel(prompt)
+        field.cell?.setAccessibilityLabel(prompt)
         return field
     }
 
@@ -88,6 +89,8 @@ public struct SearchField: NSViewRepresentable {
         context.coordinator.parent = self
         if field.stringValue != text { field.stringValue = text }
         field.placeholderString = prompt
+        field.setAccessibilityLabel(prompt)
+        field.cell?.setAccessibilityLabel(prompt)
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator(parent: self) }

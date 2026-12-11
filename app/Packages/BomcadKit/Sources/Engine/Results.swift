@@ -19,6 +19,8 @@ public struct ResolvedView: Decodable, Hashable, Sendable {
     public let title: String
     public let subtitle: String?
     public let stage: JSONValue?
+    /// The view with the project and every default filled in.
+    public let view: ViewSpec?
 
     /// The model file the stage draws, when there is one.
     public var sceneFile: String? {

@@ -11,7 +11,7 @@ private struct ConnectionSwitch: View {
     let model: AgentsModel
 
     var body: some View {
-        Toggle(isOn: Binding(get: { model.isOn }, set: { on in Task { await model.turn(on: on) } })) {
+        Toggle(isOn: Binding(get: { model.wantsOn }, set: { on in Task { await model.turn(on: on) } })) {
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text("Let agents connect")
                 Text(promise)
@@ -21,7 +21,7 @@ private struct ConnectionSwitch: View {
             }
         }
         .toggleStyle(.switch)
-        .disabled(model.isBusy)
+        .accessibilityLabel("Let agents connect")
         if let failure = model.failure {
             Label(failure, systemImage: "exclamationmark.triangle.fill")
                 .font(.callout)
@@ -199,7 +199,10 @@ public struct AgentsStatusButton: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .help(model.isOn ? "Agent apps on this Mac can connect" : "Agent apps can't connect")
+        .help(model.isOn ? "Agent apps on this Mac can connect" : model.failure ?? "Agent apps can't connect")
+        .accessibilityLabel(model.isOn ? "Agents on" : "Agents off")
+        .accessibilityHint("Shows the agent connection")
+        .task { await model.refresh() }
         .popover(isPresented: $showing, arrowEdge: .top) {
             AgentsPopover(model: model) {
                 showing = false

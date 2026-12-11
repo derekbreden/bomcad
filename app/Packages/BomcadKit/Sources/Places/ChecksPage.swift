@@ -32,6 +32,7 @@ struct ChecksPage: View {
         }
         .task { await reload(clearing: false) }
         .onProjectChanged(tab) { await reload(clearing: false) }
+        .onChecksChanged(tab) { await reload(clearing: false) }
     }
 
     private func content(_ list: [ChecksList.Check]) -> some View {
@@ -112,6 +113,7 @@ private struct ChecksSummary: View {
     private var state: CheckState {
         if checks.contains(where: { $0.state == .fail }) { return .fail }
         if checks.contains(where: { $0.state == .unmeasured }) { return .unmeasured }
+        if checks.contains(where: { $0.state == .measuring }) { return .measuring }
         return .pass
     }
 
@@ -180,7 +182,12 @@ private struct CheckRow: View {
 
     private var detail: String {
         let meant = check.meant?.lineText.map { "meant \($0)" }
-        let found = check.state == .unmeasured ? check.reason : check.measured?.lineText
+        let found: String? =
+            switch check.state {
+            case .unmeasured: check.reason
+            case .measuring: "Measuring…"
+            case .pass, .fail: check.measured?.lineText
+            }
         return [found, meant].compactMap { $0 }.joined(separator: " · ")
     }
 }

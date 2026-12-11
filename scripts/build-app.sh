@@ -35,6 +35,8 @@ fi
 cd "$root"
 # The library is linked into an app that runs on macOS 26 and later.
 MACOSX_DEPLOYMENT_TARGET=26.0 cargo build --release -j 2 -p bomcad-ffi
+# SwiftPM relinks the library only when a source of the target that links it is newer.
+touch "$root/app/Packages/BomcadKit/Sources/CBomcad/shim.c"
 
 cd "$root/app"
 xcodegen generate --quiet --spec project.yml

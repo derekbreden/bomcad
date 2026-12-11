@@ -134,11 +134,9 @@ final class ProjectSession {
 
     /// Opens the tabs saved when the app last quit.
     func restore(_ group: SavedWindows.Group) {
-        var first: NSWindow?
         var controllers: [ProjectWindowController] = []
         for tab in group.tabs {
-            let controller = openTab(tab.view, history: tab.history, beside: first, frame: NSRectFromString(group.frame))
-            first = first ?? controller.window
+            let controller = openTab(tab.view, history: tab.history, beside: controllers.last?.window, frame: NSRectFromString(group.frame))
             controllers.append(controller)
         }
         if controllers.indices.contains(group.selected) { controllers[group.selected].window?.makeKeyAndOrderFront(nil) }
@@ -153,6 +151,26 @@ final class ProjectSession {
     /// Tries to open the project again after it failed.
     func retry() {
         guard case .failed = state else { return }
+        if lease == nil, !isSample {
+            lease = app?.lease(for: root.path(percentEncoded: false))
+            if lease == nil {
+                fail(AppModel.unavailable(root))
+                return
+            }
+        }
+        start()
+    }
+
+    /// Marks the project as one that cannot be opened, without asking the engine.
+    func fail(_ error: EngineError) {
+        state = .failed(error)
+        notifyWindows()
+    }
+
+    /// Opens the project again through a folder the person just chose.
+    func reopen(lease: FolderLease) {
+        self.lease?.end()
+        self.lease = lease
         start()
     }
 

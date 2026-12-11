@@ -2,8 +2,8 @@ import Design
 import Engine
 import SwiftUI
 
-/// The inspector: what is known about the part the tab shows, in sections that appear only when
-/// they have something.
+/// The inspector: what is known about whatever the tab shows (a part, a fit, a check, a guide, a
+/// change), in sections that appear only when they have something.
 public struct DetailsView: View {
     private let tab: TabModel
 
@@ -12,67 +12,138 @@ public struct DetailsView: View {
     }
 
     public var body: some View {
-        PartInspector(tab: tab).id(tab.id)
+        Inspector(tab: tab).id(tab.id)
     }
 }
 
-private struct PartInspector: View {
+/// What a view is, for the inspector: its kind and name, whatever its camera or options.
+private struct Shown: Hashable {
+    let view: String
+    let name: String?
+
+    init(_ view: ViewSpec) {
+        self.view = view.view
+        name = view.name
+    }
+
+    var spec: ViewSpec { ViewSpec(view: view, name: name) }
+}
+
+private struct Inspector: View {
     let tab: TabModel
     @Environment(\.requests) private var environmentRequests
-    @State private var details: Loadable<PartDetails> = .loading
-    @State private var shownName: String?
+    @State private var details: Loadable<ShownDetails> = .loading
+    @State private var loadedFor: Shown?
 
     private var requests: Requests { environmentRequests ?? .engine(tab.engine) }
 
     var body: some View {
+        let shown = Shown(tab.current)
         Group {
-            if let name = partName(for: tab.current) {
-                switch details {
-                case .loading:
-                    ProgressView { Text("Reading the details") }
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                case .failed(let error):
-                    FailureState("Couldn't read the details", error: error) {
-                        Task { await load(name, keepShown: false) }
-                    }
-                case .loaded(let details):
-                    DetailsContent(tab: tab, details: details, sections: shownSections(details, view: tab.current))
+            switch details {
+            case .loading:
+                ProgressView { Text("Reading the details") }
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed(let error) where error.code == "not_found":
+                EmptyState("Nothing to describe", systemImage: "questionmark.square.dashed", message: error.message)
+            case .failed(let error):
+                FailureState("Couldn't read the details", error: error) {
+                    Task { await load(shown, keepShown: false) }
                 }
-            } else {
-                EmptyState("No part shown", systemImage: "info.circle", message: "Details appear here for a part.")
+            case .loaded(let details):
+                DetailsContent(tab: tab, details: details, sections: shownSections(details.sections, pick: pickText(stage: tab.pick, view: tab.current)))
             }
         }
-        .task(id: partName(for: tab.current)) {
-            guard let name = partName(for: tab.current) else { return }
-            await load(name, keepShown: name == shownName)
-        }
+        .task(id: shown) { await load(shown, keepShown: shown == loadedFor) }
         .task(id: tab.id) {
-            for await event in tab.engine.events() where event.name == "project.changed" {
-                guard let notice = try? event.decode(ProjectNotice.self), notice.project == tab.project.project,
-                    let name = partName(for: tab.current)
-                else { continue }
-                await load(name, keepShown: true)
+            for await event in tab.engine.events() where event.name == "project.changed" || event.name == "checks.changed" {
+                guard let notice = try? event.decode(ProjectNotice.self), notice.project == tab.project.project else { continue }
+                await load(Shown(tab.current), keepShown: true)
             }
         }
     }
 
-    /// Reads the details of `name`; with `keepShown`, what is on screen stays until they come.
-    private func load(_ name: String, keepShown: Bool) async {
+    /// Reads what is known about `shown`; with `keepShown`, what is on screen stays until it comes.
+    private func load(_ shown: Shown, keepShown: Bool) async {
         if !keepShown { details = .loading }
         do {
-            let reply: PartDetails = try await requests.call(
-                "part.details", ["project": .string(tab.project.project), "name": .string(name)])
-            guard partName(for: tab.current) == name else { return }
+            let reply = try await read(shown)
+            guard Shown(tab.current) == shown else { return }
             details = .loaded(reply)
-            shownName = name
+            loadedFor = shown
         } catch is CancellationError {
         } catch {
-            guard partName(for: tab.current) == name else { return }
+            guard Shown(tab.current) == shown else { return }
             if !keepShown || details.value == nil { details = .failed(EngineError(error)) }
         }
     }
+
+    private func read(_ shown: Shown) async throws -> ShownDetails {
+        let project = JSONValue.string(tab.project.project)
+        do {
+            let reply: ViewDetails = try await requests.call(viewDetailsOp, ["project": project, "view": .object(shown.spec.object)])
+            let sections = reply.sections.isEmpty && shown.name == nil ? projectSections(tab.project) : reply.sections
+            return ShownDetails(
+                title: reply.title ?? reply.item?.title ?? fallbackTitle(shown), subtitle: reply.subtitle ?? reply.item?.subtitle,
+                picture: reply.item, sections: sections)
+        } catch let error as EngineError where error.code == "unsupported" || error.code == "bad_request" || partViews.contains(shown.view) {
+            return try await readWithoutViewDetails(shown)
+        }
+    }
+
+    /// What the engine's older requests say about a view, for an engine that cannot describe
+    /// any view by itself.
+    private func readWithoutViewDetails(_ shown: Shown) async throws -> ShownDetails {
+        let project = JSONValue.string(tab.project.project)
+        let title = fallbackTitle(shown)
+        switch shown.view {
+        case "3d", "print":
+            guard let name = shown.name else { break }
+            let reply: PartDetails = try await requests.call("part.details", ["project": project, "name": .string(name)])
+            return ShownDetails(title: reply.item.title, subtitle: reply.item.subtitle, picture: reply.item, sections: reply.sections)
+        case "check", "fit":
+            guard let name = shown.name else { break }
+            let list: ChecksList = try await requests.call("checks.list", ["project": project])
+            let check = list.checks.first { shown.view == "check" ? $0.id == name : ($0.view == shown.spec || $0.evidenceView == shown.spec) }
+            if let check { return ShownDetails(title: check.title, subtitle: name, picture: nil, sections: checkSections(check)) }
+            if shown.view == "fit", let part = try? await requests.call("part.details", ["project": project, "name": .string(name)], as: PartDetails.self) {
+                return ShownDetails(title: part.item.title, subtitle: part.item.subtitle, picture: part.item, sections: part.sections)
+            }
+        case "guide":
+            guard let name = shown.name else { break }
+            let list: GuidesList = try await requests.call("guides.list", ["project": project])
+            if let guide = list.guides.first(where: { $0.name == name }) {
+                return ShownDetails(title: guide.title, subtitle: guide.name, picture: nil, sections: guideSections(guide))
+            }
+        case "change":
+            guard let name = shown.name else { break }
+            let list: ChangesList = try await requests.call("changes.list", ["project": project])
+            if let change = list.changes.first(where: { $0.id == name }) {
+                return ShownDetails(title: change.title, subtitle: change.id, picture: nil, sections: changeSections(change))
+            }
+        default:
+            break
+        }
+        let sections = shown.name == nil ? projectSections(tab.project) : []
+        return ShownDetails(title: title, subtitle: shown.name == title ? nil : shown.name ?? tab.project.name, picture: nil, sections: sections)
+    }
+
+    private func fallbackTitle(_ shown: Shown) -> String {
+        if let name = shown.name { return name }
+        switch shown.view {
+        case "check": return "Checks"
+        case "change": return "Changes"
+        case "guide": return "Guides"
+        case "cost": return "Cost"
+        case "build": return "Build"
+        default: return tab.project.name
+        }
+    }
 }
+
+/// The request that describes any view, as `part.details` describes a part.
+let viewDetailsOp = "view.details"
 
 private struct ProjectNotice: Decodable, Sendable {
     let project: String?
@@ -80,7 +151,7 @@ private struct ProjectNotice: Decodable, Sendable {
 
 private struct DetailsContent: View {
     let tab: TabModel
-    let details: PartDetails
+    let details: ShownDetails
     let sections: [DetailSection]
     @Environment(\.requests) private var environmentRequests
     @State private var drawnThumb: String?
@@ -89,14 +160,16 @@ private struct DetailsContent: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.l) {
                 VStack(alignment: .leading, spacing: Spacing.xs) {
-                    ThumbnailTile(path: details.item.thumb ?? drawnThumb, label: details.item.title)
-                        .padding(.bottom, Spacing.s)
-                        .task(id: details.item.name) { await drawThumb() }
-                    Text(details.item.title)
+                    if let item = details.picture {
+                        ThumbnailTile(path: item.thumb ?? drawnThumb, label: item.title)
+                            .padding(.bottom, Spacing.s)
+                            .task(id: item.name) { await drawThumb(item) }
+                    }
+                    Text(details.title)
                         .titleRole()
                         .textSelection(.enabled)
                         .accessibilityAddTraits(.isHeader)
-                    if let subtitle = details.item.subtitle {
+                    if let subtitle = details.subtitle, subtitle != details.title {
                         Text(subtitle)
                             .idRole(beside: .title3)
                             .textSelection(.enabled)
@@ -115,19 +188,15 @@ private struct DetailsContent: View {
 
 extension DetailsContent {
     /// Asks the engine to draw the part's picture when the details came without one.
-    private func drawThumb() async {
+    private func drawThumb(_ item: Item) async {
         drawnThumb = nil
-        guard details.item.thumb == nil else { return }
+        guard item.thumb == nil else { return }
         let requests = environmentRequests ?? .engine(tab.engine)
         let reply = try? await requests.call(
-            "thumb", ["project": .string(tab.project.project), "name": .string(details.item.name), "px": .number(640)],
-            as: ThumbReply.self)
+            "thumb", ["project": .string(tab.project.project), "name": .string(item.name), "px": .number(640)],
+            as: Thumb.self)
         drawnThumb = reply?.path
     }
-}
-
-private struct ThumbReply: Decodable, Sendable {
-    let path: String
 }
 
 private struct DetailSectionView: View {
@@ -144,11 +213,14 @@ private struct DetailSectionView: View {
                     switch row {
                     case .value(let label, let value):
                         KeyValueRow(label, value: value)
-                    case .links(let label, let links):
+                    case .links(let label, let links, let more):
                         KeyValueRow(label) {
                             VStack(alignment: .leading, spacing: Spacing.xs) {
                                 ForEach(Array(links.enumerated()), id: \.offset) { _, link in
                                     LinkButton(tab: tab, link: link)
+                                }
+                                if let more {
+                                    Text(more).foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -158,7 +230,7 @@ private struct DetailSectionView: View {
                                 Text(text)
                                     .font(.callout.monospaced())
                                     .textSelection(.enabled)
-                                    .lineLimit(6)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 CopyButton("Copy \(label)", text: text)
                                     .buttonStyle(.borderless)
                                     .controlSize(.small)

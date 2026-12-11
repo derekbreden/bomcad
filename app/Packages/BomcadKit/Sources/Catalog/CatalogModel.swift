@@ -21,9 +21,9 @@ final class CatalogModel {
     private(set) var engineMatches: Set<String> = []
 
     private(set) var parts: Loadable<[PartsList.Section]> = .loading
-    private(set) var checks: Loadable<[ChecksReply.Check]> = .loading
-    private(set) var changes: Loadable<[ChangesReply.Change]> = .loading
-    private(set) var guides: Loadable<[GuidesReply.Guide]> = .loading
+    private(set) var checks: Loadable<[ChecksList.Check]> = .loading
+    private(set) var changes: Loadable<[ChangeEntry]> = .loading
+    private(set) var guides: Loadable<[GuidesList.Guide]> = .loading
 
     /// Thumbnails drawn since the list was read, by item name.
     private(set) var thumbs: [String: String] = [:]
@@ -67,21 +67,21 @@ final class CatalogModel {
             }
         case .checks:
             do {
-                let reply: ChecksReply = try await requests.call("checks.list", ["project": project])
+                let reply: ChecksList = try await requests.call("checks.list", ["project": project])
                 checks = .loaded(ordered(reply.checks))
             } catch {
                 if checks.value == nil { checks = .failed(EngineError(error)) }
             }
         case .changes:
             do {
-                let reply: ChangesReply = try await requests.call("changes.list", ["project": project])
-                changes = .loaded(ordered(reply.changes))
+                let reply: ChangesList = try await requests.call("changes.list", ["project": project])
+                changes = .loaded(entries(of: reply))
             } catch {
                 if changes.value == nil { changes = .failed(EngineError(error)) }
             }
         case .guides:
             do {
-                let reply: GuidesReply = try await requests.call("guides.list", ["project": project])
+                let reply: GuidesList = try await requests.call("guides.list", ["project": project])
                 guides = .loaded(reply.guides)
             } catch {
                 if guides.value == nil { guides = .failed(EngineError(error)) }
@@ -127,11 +127,34 @@ final class CatalogModel {
         thumbs[item.name] ?? item.thumb
     }
 
+    /// The picture drawn so far of a part or a model file, by its name.
+    func thumbPath(forName name: String) -> String? {
+        thumbs[name] ?? item(named: name)?.thumb
+    }
+
+    /// The title of a part, by its id, once the parts are read.
+    func title(ofPart name: String) -> String? {
+        item(named: name)?.title
+    }
+
+    private func item(named name: String) -> Item? {
+        for section in parts.value ?? [] {
+            if let item = section.items.first(where: { $0.name == name }) { return item }
+        }
+        return nil
+    }
+
     /// A tile came on screen: its thumbnail is drawn if it is not yet.
     func want(_ item: Item) {
-        guard thumbPath(for: item) == nil, !thumbsUnavailable, !asked.contains(item.name) else { return }
-        wanted.removeAll { $0 == item.name }
-        wanted.append(item.name)
+        guard thumbPath(for: item) == nil else { return }
+        want(name: item.name)
+    }
+
+    /// A picture of a part or a model file came on screen: it is drawn if it is not yet.
+    func want(name: String) {
+        guard thumbs[name] == nil, !thumbsUnavailable, !asked.contains(name) else { return }
+        wanted.removeAll { $0 == name }
+        wanted.append(name)
         pump()
     }
 
@@ -161,22 +184,30 @@ final class CatalogModel {
         }
     }
 
-    /// Follows the engine's events for this project until the task is cancelled.
+    /// Follows the engine's events for this project until the task is cancelled: pictures as
+    /// they are drawn, every list when the folder changes, and the checks and the parts' marks
+    /// as the engine measures.
     func follow() async {
         for await event in tab.engine.events() {
-            guard event.name == "thumb.ready" || event.name == "project.changed",
+            guard Self.followed.contains(event.name),
                 let notice = try? event.decode(EngineNotice.self), notice.project == tab.project.project
             else { continue }
-            if event.name == "thumb.ready", let name = notice.name, let path = notice.path {
+            switch event.name {
+            case "thumb.ready":
+                guard let name = notice.name, let path = notice.path else { continue }
                 ImageCache.shared.forget(path)
                 thumbs[name] = path
                 thumbVersions[name, default: 0] += 1
-            } else if event.name == "project.changed" {
+            case "checks.changed":
+                for place in loaded where place == .checks || place == .parts { await reload(place) }
+            default:
                 asked.removeAll()
                 for place in loaded { await reload(place) }
             }
         }
     }
+
+    private static let followed: Set<String> = ["thumb.ready", "project.changed", "checks.changed"]
 }
 
 extension CatalogModel {
@@ -213,7 +244,7 @@ extension CatalogModel {
     func reveal(_ view: ViewSpec) {
         Task {
             do {
-                let resolved: ResolvedView = try await requests.call(
+                let resolved: ResolvedFiles = try await requests.call(
                     "view.resolve", ["project": .string(tab.project.project), "view": .object(view.object)])
                 guard let file = resolved.stage?.scene?.file ?? resolved.stage?.print?.file else {
                     throw EngineError(code: "not_found", message: "This view has no file behind it.")

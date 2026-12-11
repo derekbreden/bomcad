@@ -16,12 +16,13 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     private var pendingView: ViewSpec?
     private var pendingHistory: TabModel.History
     private let split = NSSplitViewController()
-    private let modeControl = NSSegmentedControl()
     private var navigation: NSToolbarItemGroup?
-    private var modeItem: NSToolbarItem?
+    private var modeGroup: NSToolbarItemGroup?
     private var modes: [String] = []
     private var shownModes: [String] = []
     private var resolved: ResolvedView?
+    /// A readable title for the view, when the engine's own title is its raw name.
+    private var readableTitle: String?
     private var watching: Task<Void, Never>?
     private var resolving: Task<Void, Never>?
 
@@ -44,8 +45,10 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         slot.folderName = session.folderName
         slot.retry = { [weak session] in session?.retry() }
         slot.chooseFolder = { [weak session] in
-            AppModel.shared.chooseFolder(suggested: session?.root.path(percentEncoded: false))
+            guard let session else { return }
+            AppModel.shared.chooseFolder(replacing: session)
         }
+        slot.close = { [weak window] in window?.performClose(nil) }
         buildPanes()
         buildToolbar()
         window.setContentSize(NSSize(width: 1280, height: 800))
@@ -98,6 +101,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = true
+        toolbar.centeredItemIdentifiers = [.mode]
         window?.toolbar = toolbar
     }
 
@@ -168,10 +172,14 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         let view = tab.current
         let project = tab.project.project
         let engine = session.engine
-        resolved = nil
+        if let resolved, resolved.view.map({ !$0.showsSameThing(as: view) }) ?? true {
+            self.resolved = nil
+            readableTitle = nil
+        }
         resolving = Task { [weak self] in
             let resolved = try? await engine.call(
                 "view.resolve", ["project": project, "view": JSONValue.object(view.object).any], as: ResolvedView.self)
+            let readable = await ViewTitles.readable(view, resolved: resolved?.title, project: project, engine: engine)
             var modes = [view.view]
             if stageModes.contains(view.view), let name = view.name,
                 let details = try? await engine.call("part.details", ["project": project, "name": name], as: PartDetails.self)
@@ -180,6 +188,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
             }
             guard !Task.isCancelled, let self else { return }
             self.resolved = resolved
+            readableTitle = readable
             self.modes = stageModes.filter { modes.contains($0) || $0 == view.view }
             updateChrome()
         }
@@ -189,15 +198,15 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     private func updateChrome() {
         guard let window else { return }
         guard let tab else {
-            window.title = session.folderName
+            setTitle(session.folderName)
             window.subtitle = ""
             navigation?.subitems.forEach { $0.isEnabled = false }
-            modeItem?.isHidden = true
+            setModes([], selected: nil)
             return
         }
         let view = tab.current
-        let title = resolved?.title ?? view.name ?? Place.title(of: view.view)
-        window.title = title
+        let title = readableTitle ?? resolved?.title ?? ViewTitles.placeholder(for: view)
+        setTitle(title)
         window.subtitle = resolved?.subtitle
             ?? [view.name == title ? nil : view.name, tab.project.name].compactMap(\.self).joined(separator: " · ")
 
@@ -207,16 +216,38 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         }
 
         let shown = stageModes.contains(view.view) ? (modes.contains(view.view) ? modes : [view.view]) : []
-        shownModes = shown
-        modeControl.segmentCount = shown.count
-        for (index, mode) in shown.enumerated() {
-            modeControl.setLabel(Place.title(of: mode), forSegment: index)
-            modeControl.setToolTip("Show \(Place.title(of: mode))", forSegment: index)
-            modeControl.setWidth(0, forSegment: index)
+        setModes(shown, selected: view.view)
+    }
+
+    /// The window's title and its tab's, the tab's cut in the middle when it is long.
+    private func setTitle(_ title: String) {
+        guard let window else { return }
+        window.title = ViewTitles.middleTruncated(title, limit: 72)
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingMiddle
+        style.alignment = .center
+        window.tab.attributedTitle = NSAttributedString(string: title, attributes: [.paragraphStyle: style])
+        window.tab.toolTip = title
+    }
+
+    /// The mode picker: one segment for each mode the item has, shown only when it has more than one.
+    private func setModes(_ modes: [String], selected: String?) {
+        guard let modeGroup else {
+            shownModes = modes
+            return
         }
-        modeControl.selectedSegment = shown.firstIndex(of: view.view) ?? -1
-        modeControl.sizeToFit()
-        modeItem?.isHidden = shown.count < 2
+        if modes != shownModes {
+            shownModes = modes
+            modeGroup.subitems = modes.map { mode in
+                let item = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("mode." + mode))
+                item.label = Place.title(of: mode)
+                item.title = Place.title(of: mode)
+                item.toolTip = "Show \(Place.title(of: mode))"
+                return item
+            }
+        }
+        modeGroup.selectedIndex = selected.flatMap { modes.firstIndex(of: $0) } ?? -1
+        modeGroup.isHidden = modes.count < 2
     }
 
     private func show(mode: String) {
@@ -255,8 +286,8 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         sender.selectedIndex == 0 ? tab?.goBack() : tab?.goForward()
     }
 
-    @objc func modeChosen(_ sender: NSSegmentedControl) {
-        if shownModes.indices.contains(sender.selectedSegment) { show(mode: shownModes[sender.selectedSegment]) }
+    @objc func modeChosen(_ sender: NSToolbarItemGroup) {
+        if shownModes.indices.contains(sender.selectedIndex) { show(mode: shownModes[sender.selectedIndex]) }
     }
 
     /// View › 3D, Print, Fit: the menu item's tag indexes `stageModes`.
@@ -443,20 +474,20 @@ extension ProjectWindowController: NSToolbarDelegate {
             updateChrome()
             return group
         case .mode:
-            let item = NSToolbarItem(itemIdentifier: identifier)
-            modeControl.trackingMode = .selectOne
-            modeControl.segmentCount = 1
-            modeControl.setLabel("3D", forSegment: 0)
-            modeControl.target = self
-            modeControl.action = #selector(modeChosen(_:))
-            modeControl.setAccessibilityLabel("Mode")
-            item.view = modeControl
-            item.label = "Mode"
-            item.paletteLabel = "Mode"
-            item.toolTip = "Show this part in 3D, as a print, or where it fits"
-            modeItem = item
+            let titles = stageModes.map(Place.title(of:))
+            let group = NSToolbarItemGroup(
+                itemIdentifier: identifier, titles: titles, selectionMode: .selectOne, labels: titles, target: self,
+                action: #selector(modeChosen(_:)))
+            group.label = "Mode"
+            group.paletteLabel = "Mode"
+            group.toolTip = "Show this part in 3D, as a print, or where it fits"
+            group.autovalidates = false
+            modeGroup = group
+            let shown = shownModes
+            shownModes = stageModes
+            setModes(shown, selected: tab?.current.view)
             updateChrome()
-            return item
+            return group
         case .share:
             let item = NSMenuToolbarItem(itemIdentifier: identifier)
             item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")

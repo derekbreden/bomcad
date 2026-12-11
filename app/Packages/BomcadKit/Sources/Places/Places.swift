@@ -52,7 +52,19 @@ extension View {
     }
 }
 
-/// The `project.changed` event, as far as the pages read it.
+extension View {
+    /// Runs `reload` whenever the engine says it measured this tab's project's checks again.
+    func onChecksChanged(_ tab: TabModel, perform reload: @escaping @MainActor () async -> Void) -> some View {
+        task(id: "checks:" + tab.id.uuidString) {
+            for await event in tab.engine.events() where event.name == "checks.changed" {
+                guard let notice = try? event.decode(ProjectNotice.self), notice.project == tab.project.project else { continue }
+                await reload()
+            }
+        }
+    }
+}
+
+/// The `project.changed` and `checks.changed` events, as far as the pages read them.
 struct ProjectNotice: Decodable, Sendable {
     let project: String?
 }

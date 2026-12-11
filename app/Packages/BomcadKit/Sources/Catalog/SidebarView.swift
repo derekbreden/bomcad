@@ -88,7 +88,7 @@ private struct CatalogSidebar: View {
         }
         .task(id: model.searchQuery) { await model.searchEngine() }
         .onChange(of: tab.current) { _, current in
-            if current.name != nil, let place = Place.holding(current, among: model.places), place != model.place {
+            if let place = Place.holding(current, among: model.places), place != model.place {
                 model.place = place
             }
         }

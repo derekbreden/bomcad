@@ -96,8 +96,8 @@ enum MainMenu {
         menu.addItem(item("Show Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]))
         menu.addItem(item("Show Details", #selector(ProjectWindowController.toggleDetails(_:)), "i", [.command, .option]))
         menu.addItem(.separator())
-        menu.addItem(item("as Grid", #selector(AppDelegate.setPartsLayout(_:)), object: "grid"))
-        menu.addItem(item("as List", #selector(AppDelegate.setPartsLayout(_:)), object: "list"))
+        menu.addItem(item("Parts as Grid", #selector(AppDelegate.setPartsLayout(_:)), object: "grid"))
+        menu.addItem(item("Parts as List", #selector(AppDelegate.setPartsLayout(_:)), object: "list"))
         menu.addItem(.separator())
         for (index, mode) in stageModes.enumerated() {
             menu.addItem(item(Place.title(of: mode), #selector(ProjectWindowController.showMode(_:)), "\(index + 1)", tag: index))

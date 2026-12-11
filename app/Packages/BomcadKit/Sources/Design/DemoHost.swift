@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Engine
 import SwiftUI
 
@@ -11,6 +12,10 @@ import SwiftUI
 /// - `--replies <folder>`: answers each op that has a file `<op>.json` there from the file.
 /// - `--snapshot <out.png>`: writes a PNG of the window's content once it has settled, and quits.
 /// - `--wait <seconds>`: how long to let it settle before the snapshot; default 2.
+/// - `--walk-accessibility <rounds>`: once settled, walks the window's accessibility tree in
+///   process, has the engine read the project again (so every list reloads), and walks again,
+///   `rounds` times; then says how many elements of the first walk are still alive, asks each of
+///   them its role, and names any control VoiceOver would read without a name.
 @MainActor
 public enum DemoHost {
     public static func run<Content: View>(
@@ -101,6 +106,7 @@ public enum DemoHost {
         var replies: String?
         var snapshot: String?
         var wait: Double = 2
+        var walks = 0
 
         init(_ arguments: [String]) {
             var rest = arguments.dropFirst()
@@ -113,6 +119,7 @@ public enum DemoHost {
                 case "--replies": replies = value.map(Self.absolute)
                 case "--snapshot": snapshot = value.map(Self.absolute)
                 case "--wait": wait = value.flatMap(Double.init) ?? wait
+                case "--walk-accessibility": walks = value.flatMap(Int.init) ?? 1
                 default: rest.insert(contentsOf: value.map { [$0] } ?? [], at: rest.startIndex)
                 }
             }
@@ -151,6 +158,7 @@ private struct DemoRoot<Content: View>: View {
         .task {
             tab = await open()
             try? await Task.sleep(for: .seconds(options.wait))
+            if options.walks > 0, let tab = tab.value { await AccessibilityWalk.run(rounds: options.walks, tab: tab) }
             settled()
         }
     }
@@ -201,4 +209,60 @@ private struct ParsedLink: Decodable, Sendable {
 
 private struct FormattedLink: Decodable, Sendable {
     let link: String
+}
+
+/// Walks a demo window's accessibility tree as VoiceOver would, across lists reloading.
+@MainActor
+enum AccessibilityWalk {
+    static func run(rounds: Int, tab: TabModel) async {
+        guard let window: any NSAccessibilityProtocol = NSApp.windows.first(where: { $0.isVisible }) else { return }
+        await wakeAccessibility()
+        let first = NSHashTable<AnyObject>.weakObjects()
+        var unnamed: Set<String> = []
+        for round in 0...rounds {
+            var count = 0
+            visit(window, depth: 0, count: &count, keep: round == 0 ? first : nil, unnamed: &unnamed)
+            print("walk \(round): \(count) elements")
+            guard round < rounds else { break }
+            _ = try? await tab.engine.call("project.refresh", ["project": tab.project.project], as: EmptyReply.self)
+            try? await Task.sleep(for: .seconds(2))
+        }
+        let survivors = first.allObjects
+        for element in survivors { _ = (element as? NSAccessibilityProtocol)?.accessibilityRole() }
+        print("elements of the first walk still alive: \(survivors.count); each answered its role")
+        print(unnamed.isEmpty ? "every control has a name" : "controls without a name: \(unnamed.sorted().joined(separator: "; "))")
+    }
+
+    /// Asks this process for its windows through the accessibility API, from another thread, as
+    /// VoiceOver does: SwiftUI builds its accessibility tree only once a client has asked.
+    private static func wakeAccessibility() async {
+        let pid = getpid()
+        await Task.detached {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 5)
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            var windows: CFTypeRef?
+            AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows)
+        }.value
+        try? await Task.sleep(for: .seconds(1))
+    }
+
+    private static let controls: Set<NSAccessibility.Role> = [.button, .checkBox, .popUpButton, .menuButton, .radioButton, .slider, .textField, .image]
+
+    private static func visit(_ element: any NSAccessibilityProtocol, depth: Int, count: inout Int, keep: NSHashTable<AnyObject>?, unnamed: inout Set<String>) {
+        guard depth < 60 else { return }
+        count += 1
+        keep?.add(element)
+        if let role = element.accessibilityRole(), controls.contains(role), element.isAccessibilityElement() {
+            let name = [element.accessibilityLabel(), element.accessibilityTitle(), element.accessibilityValue() as? String]
+                .compactMap { $0 }.first { !$0.isEmpty }
+            if name == nil { unnamed.insert("\(role.rawValue) in \(String(describing: type(of: element)))") }
+        }
+        let children = (element.accessibilityChildren() ?? []) + (element.accessibilityRows() ?? [])
+        for child in children {
+            if let child = child as? NSAccessibilityProtocol { visit(child, depth: depth + 1, count: &count, keep: keep, unnamed: &unnamed) }
+        }
+    }
+
+    private struct EmptyReply: Decodable, Sendable {}
 }

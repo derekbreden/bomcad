@@ -37,26 +37,38 @@ struct ChecksPlace: View {
 }
 
 private struct CheckRow: View {
-    let check: ChecksReply.Check
+    let check: ChecksList.Check
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
             StateMark(check.state)
-            Text(check.title)
-                .lineLimit(2)
-            Spacer(minLength: Spacing.xs)
-            if let measured = check.measured?.displayText {
-                Text(measured)
-                    .numberRole()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(check.title)
+                    .lineLimit(2)
+                if let value {
+                    Text(value)
+                        .font(.callout)
+                        .numberRole()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
         }
         .accessibilityElement(children: .combine)
     }
+
+    private var value: String? {
+        switch check.state {
+        case .measuring: "Measuring…"
+        case .unmeasured: check.reason
+        case .pass, .fail: check.measured?.lineText
+        }
+    }
 }
 
-/// Changes: newest first, models that just changed on disk before them.
+/// Changes: models that changed on disk since the engine last looked, as "Just now", then the
+/// recorded changes, newest first.
 struct ChangesPlace: View {
     let model: CatalogModel
 
@@ -66,17 +78,17 @@ struct ChangesPlace: View {
             Waiting("Reading the changes")
         case .failed(let error):
             FailureState("Couldn't list the changes", error: error) { Task { await model.retry(.changes) } }
-        case .loaded(let changes):
-            let shown = changes.filter { model.searchQuery.matches([$0.title, $0.id]) }
-            let views = Dictionary(changes.map { ($0.id, $0.shownView) }, uniquingKeysWith: { first, _ in first })
+        case .loaded(let entries):
+            let shown = entries.filter { model.searchQuery.matches($0.searchable) }
+            let views = Dictionary(entries.map { ($0.id, $0.view) }, uniquingKeysWith: { first, _ in first })
             if shown.isEmpty {
                 NothingShown(model: model, place: .changes, title: "No changes")
             } else {
                 List(selection: model.selection(in: .changes) { views[$0] }) {
-                    ForEach(shown) { change in
-                        ChangeRow(change: change)
-                            .tag(change.id)
-                            .onMiddleClick { model.open(change.shownView, .openTab) }
+                    ForEach(shown) { entry in
+                        ChangeRow(model: model, entry: entry)
+                            .tag(entry.id)
+                            .onMiddleClick { model.open(entry.view, .openTab) }
                     }
                 }
                 .listStyle(.sidebar)
@@ -91,24 +103,25 @@ struct ChangesPlace: View {
 }
 
 private struct ChangeRow: View {
-    let change: ChangesReply.Change
+    let model: CatalogModel
+    let entry: ChangeEntry
 
     var body: some View {
         HStack(spacing: Spacing.s) {
-            HStack(spacing: Spacing.xxs) {
-                ThumbnailTile(path: change.before, label: "Before", cornerRadius: Radius.smallThumbnail)
-                ThumbnailTile(path: change.after, label: "After", cornerRadius: Radius.smallThumbnail)
-            }
-            .frame(width: 76)
+            pictures
+                .frame(width: 76)
             VStack(alignment: .leading, spacing: 0) {
-                Text(change.title).lineLimit(2)
+                Text(title).lineLimit(2)
                 Group {
-                    if change.isJustNow {
+                    switch entry {
+                    case .onDisk:
                         Text("Just now")
-                    } else if let date = change.parsedDate {
-                        Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
-                    } else if let date = change.date {
-                        Text(date)
+                    case .recorded(let change):
+                        if let date = changeDate(change.date) {
+                            Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                        } else if let date = change.date {
+                            Text(date)
+                        }
                     }
                 }
                 .font(.callout)
@@ -116,6 +129,33 @@ private struct ChangeRow: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var pictures: some View {
+        switch entry {
+        case .onDisk(let disk):
+            let name = disk.name ?? disk.file
+            ThumbnailTile(
+                path: model.thumbPath(forName: name), version: model.thumbVersions[name, default: 0], label: "Now",
+                cornerRadius: Radius.smallThumbnail
+            )
+            .onAppear { model.want(name: name) }
+        case .recorded(let change):
+            let pair = picturePairs(of: change).first
+            HStack(spacing: Spacing.xxs) {
+                ThumbnailTile(path: pair?.before, label: "Before", cornerRadius: Radius.smallThumbnail)
+                ThumbnailTile(path: pair?.after, label: "After", cornerRadius: Radius.smallThumbnail)
+            }
+        }
+    }
+
+    private var title: String {
+        switch entry {
+        case .onDisk(let disk):
+            disk.name.flatMap(model.title(ofPart:)) ?? (disk.file as NSString).lastPathComponent
+        case .recorded(let change):
+            change.title
+        }
     }
 }
 
@@ -130,7 +170,7 @@ struct GuidesPlace: View {
         case .failed(let error):
             FailureState("Couldn't list the guides", error: error) { Task { await model.retry(.guides) } }
         case .loaded(let guides):
-            let shown = guides.filter { model.searchQuery.matches([$0.title, $0.name]) }
+            let shown = guides.filter { model.searchQuery.matches([$0.title, $0.name, $0.summary]) }
             let byName = Dictionary(guides.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
             if shown.isEmpty {
                 NothingShown(model: model, place: .guides, title: "No guides")
@@ -155,24 +195,18 @@ struct GuidesPlace: View {
 }
 
 private struct GuideTile: View {
-    let guide: GuidesReply.Guide
+    let guide: GuidesList.Guide
     let selected: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
-            CachedImage(path: guide.cover) {
-                Image(systemName: "doc.text")
-                    .font(.title)
-                    .foregroundStyle(.tertiary)
-            }
-            .aspectRatio(8.5 / 11, contentMode: .fit)
-            .background(.fill.quaternary, in: .rect(cornerRadius: Radius.smallThumbnail))
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: Radius.smallThumbnail)
-                        .strokeBorder(.tint, lineWidth: 3)
+            Cover(guide: guide)
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: Radius.thumbnail)
+                            .strokeBorder(.tint, lineWidth: 3)
+                    }
                 }
-            }
             Text(guide.title)
                 .font(.callout)
                 .lineLimit(2)

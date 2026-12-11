@@ -27,11 +27,13 @@ public final class TabModel: Identifiable {
         self.current = view
     }
 
-    /// Shows a view in this tab and remembers where it came from.
+    /// Shows a view in this tab and remembers where it came from, as it stood (its camera, its
+    /// layer), so Back returns to it as it was left. Another mode of the same item is a step of
+    /// its own.
     public func show(_ view: ViewSpec) {
         guard view != current else { return }
         if !view.showsSameThing(as: current) {
-            behind.append(current)
+            behind.append(viewAsItStands)
             ahead.removeAll()
         }
         current = view
@@ -77,8 +79,15 @@ public final class TabModel: Identifiable {
     /// snapshots. The stage sets it while it is shown and clears it when it goes away.
     @ObservationIgnored public var stagePicture: (@MainActor (_ widthPx: Int, _ heightPx: Int) async -> Data?)?
 
-    /// The view to write into a link: the stage's state where there is one, else `current`.
-    public var viewAsItStands: ViewSpec { stageState?() ?? current }
+    /// The view to write into a link: the stage's state where there is one and it stands on
+    /// what the tab shows, else `current`.
+    public var viewAsItStands: ViewSpec {
+        guard Self.stageViews.contains(current.view), let stood = stageState?(), stood.showsSameThing(as: current) else { return current }
+        return stood
+    }
+
+    /// The views a stage draws, whose camera and options the stage keeps.
+    public static let stageViews: Set<String> = ["3d", "print", "fit"]
 
     // MARK: Relaunch
 

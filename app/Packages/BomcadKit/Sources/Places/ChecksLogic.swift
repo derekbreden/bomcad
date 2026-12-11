@@ -12,22 +12,33 @@ struct CheckGroup: Identifiable, Hashable {
         switch state {
         case .fail: "Failing"
         case .unmeasured: "Could not be measured"
+        case .measuring: "Being measured"
         case .pass: "Passing"
         }
     }
 }
 
 /// Checks grouped by state, failing first, then those that could not be measured, then those
-/// that pass; within a group, as the engine listed them. Empty groups are left out.
+/// being measured, then those that pass; within a group, as the engine listed them. Empty groups
+/// are left out.
 func grouped(_ checks: [ChecksList.Check]) -> [CheckGroup] {
-    [CheckState.fail, .unmeasured, .pass].compactMap { state in
+    [CheckState.fail, .unmeasured, .measuring, .pass].compactMap { state in
         let these = checks.filter { $0.state == state }
         return these.isEmpty ? nil : CheckGroup(state: state, checks: these)
     }
 }
 
-/// The answer to "does everything still hold?" in one line.
+/// The answer to "does everything still hold?" in one line, saying how many are still being
+/// measured.
 func summary(of checks: [ChecksList.Check]) -> String {
+    let measuring = checks.filter { $0.state == .measuring }.count
+    guard measuring > 0 else { return summary(ofMeasured: checks) }
+    let still = measuring == 1 ? "1 check is being measured." : "\(measuring) checks are being measured."
+    let measured = checks.filter { $0.state != .measuring }
+    return measured.isEmpty ? still : summary(ofMeasured: measured) + " " + still
+}
+
+private func summary(ofMeasured checks: [ChecksList.Check]) -> String {
     let total = checks.count
     let failing = checks.filter { $0.state == .fail }.count
     let unmeasured = checks.filter { $0.state == .unmeasured }.count

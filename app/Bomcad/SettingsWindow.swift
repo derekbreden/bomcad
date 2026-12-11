@@ -1,12 +1,14 @@
 import Agents
 import AppKit
 import Engine
+import PartPrint
 import SwiftUI
 
-/// Settings: General and Agents, as toolbar tabs.
+/// Settings: General, Printing and Agents, as toolbar tabs.
 final class SettingsWindowController: NSWindowController {
     enum Pane: Int {
         case general
+        case printing
         case agents
     }
 
@@ -17,6 +19,7 @@ final class SettingsWindowController: NSWindowController {
         tabs.tabStyle = .toolbar
         tabs.canPropagateSelectedChildViewControllerTitle = true
         tabs.addTabViewItem(Self.item("General", symbol: "gearshape", GeneralSettings()))
+        tabs.addTabViewItem(Self.item("Printing", symbol: "printer", PrintSettingsView().frame(width: 480).fixedSize(horizontal: false, vertical: true)))
         tabs.addTabViewItem(Self.item("Agents", symbol: "point.3.connected.trianglepath.dotted", AgentsPane()))
         let window = NSWindow(contentViewController: tabs)
         window.styleMask = [.titled, .closable]

@@ -2,11 +2,18 @@ import AppKit
 import Engine
 import SwiftUI
 
-/// Whether something checked out.
+/// Whether something checked out. A state this app does not know reads as `unmeasured`.
 public enum CheckState: String, Codable, Sendable, CaseIterable {
     case pass
     case fail
     case unmeasured
+    /// The engine is measuring it now.
+    case measuring
+
+    public init(from decoder: Decoder) throws {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        self = CheckState(rawValue: text) ?? .unmeasured
+    }
 
     /// What the mark says to VoiceOver and in a tooltip.
     public var title: String {
@@ -14,6 +21,7 @@ public enum CheckState: String, Codable, Sendable, CaseIterable {
         case .pass: "Passes"
         case .fail: "Fails"
         case .unmeasured: "Could not measure"
+        case .measuring: "Measuring"
         }
     }
 
@@ -22,6 +30,7 @@ public enum CheckState: String, Codable, Sendable, CaseIterable {
         case .pass: "checkmark.circle.fill"
         case .fail: "xmark.circle.fill"
         case .unmeasured: "questionmark.circle"
+        case .measuring: "circle.dotted"
         }
     }
 
@@ -29,12 +38,12 @@ public enum CheckState: String, Codable, Sendable, CaseIterable {
         switch self {
         case .pass: Palette.pass
         case .fail: Palette.fail
-        case .unmeasured: Palette.unmeasured
+        case .unmeasured, .measuring: Palette.unmeasured
         }
     }
 }
 
-/// A pass, fail or could-not-measure mark.
+/// A pass, fail or could-not-measure mark, or a spinner while the engine measures.
 public struct StateMark: View {
     private let state: CheckState
 
@@ -43,11 +52,20 @@ public struct StateMark: View {
     }
 
     public var body: some View {
-        Image(systemName: state.systemImage)
-            .foregroundStyle(state.tint)
-            .imageScale(.medium)
-            .help(state.title)
-            .accessibilityLabel(state.title)
+        Group {
+            if state == .measuring {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 16, height: 16)
+            } else {
+                Image(systemName: state.systemImage)
+                    .foregroundStyle(state.tint)
+                    .imageScale(.medium)
+            }
+        }
+        .help(state.title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.title)
     }
 }
 

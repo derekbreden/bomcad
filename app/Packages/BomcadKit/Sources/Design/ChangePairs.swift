@@ -1,18 +1,24 @@
-import Design
 import Engine
 import Foundation
 
 /// Two pictures of a change from the same camera, as the page shows them.
-struct PicturePair: Identifiable, Hashable, Sendable {
+public struct PicturePair: Identifiable, Hashable, Sendable {
     /// What the two pictures share in their names: `1` for `1-before.png`, `side` for
     /// `side-before.webp`.
-    let key: String
-    let before: String?
-    let after: String?
+    public let key: String
+    public let before: String?
+    public let after: String?
     /// What the pictures show, from `views.json`.
-    let caption: String?
+    public let caption: String?
 
-    var id: String { key }
+    public init(key: String, before: String?, after: String?, caption: String?) {
+        self.key = key
+        self.before = before
+        self.after = after
+        self.caption = caption
+    }
+
+    public var id: String { key }
 }
 
 /// The before and after pictures of a change, paired.
@@ -20,7 +26,7 @@ struct PicturePair: Identifiable, Hashable, Sendable {
 /// `views.json` sets the order and the captions when it names its pictures. The rest of the
 /// pictures pair by name, `<key>-before` with `<key>-after`, numbered keys in number order and
 /// then the others by name. A change with no pictures listed falls back to the engine's pairs.
-func picturePairs(of change: ChangesList.Change) -> [PicturePair] {
+public func picturePairs(of change: ChangesList.Change) -> [PicturePair] {
     var byKey: [String: (before: String?, after: String?)] = [:]
     for path in change.pictures ?? [] {
         guard let (key, side) = pictureSide(path) else { continue }
@@ -29,10 +35,14 @@ func picturePairs(of change: ChangesList.Change) -> [PicturePair] {
         byKey[key] = pair
     }
     if byKey.isEmpty {
-        return change.pairs
-            .filter { $0.before != nil || $0.after != nil }
-            .sorted { $0.number < $1.number }
-            .map { PicturePair(key: String($0.number), before: $0.before, after: $0.after, caption: nil) }
+        return change.pairs.enumerated()
+            .filter { $0.element.before != nil || $0.element.after != nil }
+            .sorted { ($0.element.number ?? Int.max, $0.offset) < ($1.element.number ?? Int.max, $1.offset) }
+            .map { offset, pair in
+                PicturePair(
+                    key: pair.label ?? pair.number.map(String.init) ?? String(offset + 1), before: pair.before, after: pair.after,
+                    caption: pair.caption)
+            }
     }
 
     var out: [PicturePair] = []
@@ -91,14 +101,14 @@ private func describedViews(_ views: JSONValue?) -> [DescribedView] {
 }
 
 /// When a change was made, from its ISO 8601 date; a date alone is midnight where the Mac is.
-func changeDate(_ text: String?) -> Date? {
+public func changeDate(_ text: String?) -> Date? {
     guard let text else { return nil }
     if let date = try? Date(text, strategy: .iso8601) { return date }
     return try? Date(text, strategy: Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
 }
 
 /// Recorded changes newest first; those with no date readable last, in the engine's order.
-func newestFirst(_ changes: [ChangesList.Change]) -> [ChangesList.Change] {
+public func newestFirst(_ changes: [ChangesList.Change]) -> [ChangesList.Change] {
     changes.enumerated().sorted { a, b in
         let left = changeDate(a.element.date) ?? .distantPast
         let right = changeDate(b.element.date) ?? .distantPast
@@ -107,6 +117,6 @@ func newestFirst(_ changes: [ChangesList.Change]) -> [ChangesList.Change] {
 }
 
 /// The front matter's one-line summary of a change, when it gives one.
-func lede(of change: ChangesList.Change) -> String? {
+public func lede(of change: ChangesList.Change) -> String? {
     change.more?["lede"]?.string ?? change.more?["summary"]?.string
 }

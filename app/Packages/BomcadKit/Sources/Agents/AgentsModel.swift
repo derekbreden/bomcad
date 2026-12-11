@@ -62,7 +62,10 @@ public final class AgentsStorage: @unchecked Sendable {
 
     private init(_ backing: Backing) { self.backing = backing }
 
-    /// The app's own: the login Keychain and the standard user defaults.
+    /// The app's own: the token in the data protection Keychain, or, for a build signed to run
+    /// only on this Mac (which that Keychain refuses), in a file only this app's sandbox can
+    /// read; the rest in the standard user defaults. Never the file-based login Keychain, whose
+    /// item a rebuilt app may read only after the person types their password.
     public static let app = AgentsStorage(.app)
 
     /// Nothing written anywhere, the port chosen already when one is given; for a demo.
@@ -74,41 +77,63 @@ public final class AgentsStorage: @unchecked Sendable {
 
     private static let keychainService = "com.bomcad.mac.agents"
     private static let keychainAccount = "token"
+    private static var tokenFile: URL { URL.applicationSupportDirectory.appending(path: "Agents/token") }
 
+    /// The token. Reading or writing it may wait on the Keychain: never do it on the main thread.
     var token: String? {
         get {
             switch backing {
             case .memory: return lock.withLock { held["token"] as? String }
             case .app:
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: Self.keychainService,
-                    kSecAttrAccount as String: Self.keychainAccount,
-                    kSecReturnData as String: true,
-                    kSecMatchLimit as String: kSecMatchLimitOne,
-                ]
+                var query = Self.keychainMatch
+                query[kSecReturnData as String] = true
+                query[kSecMatchLimit as String] = kSecMatchLimitOne
                 var item: CFTypeRef?
-                guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-                return String(data: data, encoding: .utf8)
+                switch SecItemCopyMatching(query as CFDictionary, &item) {
+                case errSecSuccess: return (item as? Data).flatMap { String(data: $0, encoding: .utf8) }
+                case errSecMissingEntitlement: return (try? String(contentsOf: Self.tokenFile, encoding: .utf8)).flatMap { $0.isEmpty ? nil : $0 }
+                default: return nil
+                }
             }
         }
         set {
             switch backing {
             case .memory: lock.withLock { held["token"] = newValue }
             case .app:
-                let match: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: Self.keychainService,
-                    kSecAttrAccount as String: Self.keychainAccount,
-                ]
-                SecItemDelete(match as CFDictionary)
+                let deleted = SecItemDelete(Self.keychainMatch as CFDictionary)
+                if deleted == errSecMissingEntitlement {
+                    Self.writeFile(newValue)
+                    return
+                }
                 guard let newValue else { return }
-                var item = match
+                var item = Self.keychainMatch
                 item[kSecValueData as String] = Data(newValue.utf8)
                 item[kSecAttrLabel as String] = "Bomcad agent connection"
-                SecItemAdd(item as CFDictionary, nil)
+                if SecItemAdd(item as CFDictionary, nil) == errSecMissingEntitlement { Self.writeFile(newValue) }
             }
         }
+    }
+
+    private static var keychainMatch: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+    }
+
+    /// Writes the token readable by this user alone, inside the app's sandbox container.
+    private static func writeFile(_ token: String?) {
+        let file = tokenFile
+        guard let token else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        let folder = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard FileManager.default.createFile(atPath: file.path, contents: Data(token.utf8), attributes: [.posixPermissions: 0o600]) else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     func value(_ key: String) -> Any? {
@@ -138,6 +163,8 @@ public final class AgentsModel {
 
     /// The server is listening.
     public private(set) var isOn = false
+    /// What the person last asked for with the switch: the connection is on, or on its way on.
+    public private(set) var wantsOn = false
     /// Turning on or off is under way.
     public private(set) var isBusy = false
     /// Why the connection could not turn on, in words for the person.
@@ -155,6 +182,10 @@ public final class AgentsModel {
     @ObservationIgnored private let storage: AgentsStorage
     @ObservationIgnored private let command: String
     @ObservationIgnored private var listening: Task<Void, Never>?
+    /// The work that brings the connection to what the person asked for, while it runs.
+    @ObservationIgnored private var settling: Task<Void, Never>?
+    /// The token changed since the connection last started.
+    @ObservationIgnored private var tokenChanged = false
 
     private enum Keys {
         static let on = "agentsOn"
@@ -185,6 +216,7 @@ public final class AgentsModel {
             }
         }
         if storage.value(Keys.on) as? Bool == true {
+            wantsOn = true
             Task { await turn(on: true) }
         }
     }
@@ -198,27 +230,69 @@ public final class AgentsModel {
         if recent.count > Self.recentLimit { recent.removeLast(recent.count - Self.recentLimit) }
     }
 
-    /// Turns the connection on or off, and remembers the choice.
+    /// Turns the connection on or off, and remembers the choice. A click while an earlier one is
+    /// still being carried out is never lost: the connection ends as the last click asked.
     public func turn(on: Bool) async {
+        wantsOn = on
         storage.set(on, for: Keys.on)
-        isBusy = true
-        defer { isBusy = false }
-        if !on {
-            _ = try? await engine.call("agents.stop", as: ConnectionStatus.self)
-            isOn = false
-            failure = nil
+        await settle()
+    }
+
+    /// Makes a new token: every line pasted before stops connecting.
+    public func newToken() async {
+        let storage = storage
+        let fresh = Self.makeToken()
+        await Task.detached { storage.token = fresh }.value
+        tokenChanged = true
+        await settle()
+    }
+
+    /// Reads whether the connection is listening, so the sidebar's row says what is so.
+    public func refresh() async {
+        guard settling == nil, let status = try? await engine.call("agents.status", as: ConnectionStatus.self) else { return }
+        isOn = status.on
+        port = status.port ?? port
+        requestCount = status.requests
+    }
+
+    /// Starts or stops the connection until it is as the person last asked, one step at a time.
+    private func settle() async {
+        if let settling {
+            await settling.value
             return
         }
+        let task = Task {
+            isBusy = true
+            defer { isBusy = false }
+            while wantsOn != isOn || (wantsOn && tokenChanged) || (!wantsOn && failure != nil) {
+                if wantsOn { await start() } else { await stop() }
+                if wantsOn, failure != nil { break }
+            }
+        }
+        settling = task
+        await task.value
+        settling = nil
+    }
+
+    private func stop() async {
+        _ = try? await engine.call("agents.stop", as: ConnectionStatus.self)
+        isOn = false
+        failure = nil
+    }
+
+    private func start() async {
         let remembered = storage.value(Keys.port) as? Int
         let asked = remembered ?? Self.defaultPort
+        tokenChanged = false
+        let token = await token()
         do {
             let status: ConnectionStatus = try await engine.call(
-                "agents.start", ["port": asked, "token": token(), "next_free": remembered == nil])
+                "agents.start", ["port": asked, "token": token, "next_free": remembered == nil])
             if let bound = status.port { storage.set(bound, for: Keys.port) }
             port = status.port
             requestCount = status.requests
             isOn = status.on
-            failure = nil
+            failure = status.on ? nil : "The connection did not start. Turn it on again."
             await loadLines()
         } catch {
             isOn = false
@@ -226,27 +300,24 @@ public final class AgentsModel {
         }
     }
 
-    /// Makes a new token: every line pasted before stops connecting.
-    public func newToken() async {
-        storage.token = Self.makeToken()
-        guard isOn else { return }
-        await turn(on: true)
-    }
-
     private func loadLines() async {
         guard let reply = try? await engine.call("agents.setup", ["command": command], as: SetupReply.self) else { return }
         lines = reply.lines
     }
 
-    private func token() -> String {
-        if let token = storage.token, !token.isEmpty { return token }
-        let token = Self.makeToken()
-        storage.token = token
-        return token
+    /// The token agents connect with, made the first time; read off the main thread.
+    private func token() async -> String {
+        let storage = storage
+        return await Task.detached {
+            if let token = storage.token, !token.isEmpty { return token }
+            let token = Self.makeToken()
+            storage.token = token
+            return token
+        }.value
     }
 
     /// 256 random bits as 64 hex digits.
-    private static func makeToken() -> String {
+    private nonisolated static func makeToken() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         return bytes.map { String(format: "%02x", $0) }.joined()

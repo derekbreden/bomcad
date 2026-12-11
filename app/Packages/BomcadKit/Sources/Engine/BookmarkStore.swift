@@ -2,9 +2,10 @@ import Foundation
 
 /// Folder paths compared the way the app grants access: whole path components, no trailing slash.
 public enum FolderPath {
-    /// The path with `.` and `..` worked out and no trailing slash.
+    /// The path with `.`, `..` and symbolic links (such as `/tmp` for `/private/tmp`) worked out
+    /// and no trailing slash.
     public static func standard(_ path: String) -> String {
-        let standard = URL(fileURLWithPath: path).standardizedFileURL.path(percentEncoded: false)
+        let standard = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
         return standard.count > 1 && standard.hasSuffix("/") ? String(standard.dropLast()) : standard
     }
 

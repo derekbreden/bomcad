@@ -49,6 +49,37 @@ final class AppModel {
 
     // MARK: Opening folders
 
+    /// Asks the person for a project's folder again, for a project that could not be opened, and
+    /// moves its tabs to the folder chosen.
+    func chooseFolder(replacing session: ProjectSession) {
+        let root = session.root.path(percentEncoded: false)
+        let parent = (root as NSString).deletingLastPathComponent
+        let suggested = FileManager.default.fileExists(atPath: root) ? root : parent
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+        panel.message = "Choose the folder of “\(session.folderName)”. Bomcad reads only the folders you open."
+        panel.directoryURL = URL(fileURLWithPath: suggested, isDirectory: true)
+        pendingOpens += 1
+        panel.begin { [self] response in
+            pendingOpens -= 1
+            guard response == .OK, let url = panel.url else { return }
+            remember(folder: url)
+            let key = FolderPath.standard(url.path(percentEncoded: false))
+            if key == FolderPath.standard(root) {
+                session.reopen(lease: FolderLease(url: url))
+                return
+            }
+            let tabs = session.windows.map(\.savedTab)
+            let windows = session.windows
+            let moved = open(root: url, lease: FolderLease(url: url), view: nil, show: false)
+            for tab in tabs { moved.openTab(tab.view, history: tab.history) }
+            for controller in windows { controller.window?.close() }
+        }
+    }
+
     /// Asks the person for a folder and opens it.
     func chooseFolder(suggested: String? = nil, message: String? = nil, then view: ViewSpec? = nil) {
         let panel = NSOpenPanel()
@@ -68,6 +99,12 @@ final class AppModel {
 
     /// Opens a folder the person just chose, remembering it so it can be opened again.
     func grantAndOpen(folder url: URL, view: ViewSpec? = nil) {
+        remember(folder: url)
+        open(root: url, lease: FolderLease(url: url), view: view)
+    }
+
+    /// Keeps a bookmark to a folder the person chose, so it opens again without asking.
+    private func remember(folder url: URL) {
         do {
             let bookmark = try url.bookmarkData(
                 options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -76,7 +113,6 @@ final class AppModel {
         } catch {
             Self.log.error("No bookmark for \(url.path(percentEncoded: false), privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
-        open(root: url, lease: FolderLease(url: url), view: view)
     }
 
     /// Opens a project from Open Recent or the welcome window.
@@ -146,7 +182,11 @@ final class AppModel {
     private func open(root: URL, lease: FolderLease?, view: ViewSpec?, isSample: Bool = false, show: Bool = true) -> ProjectSession {
         let key = FolderPath.standard(root.path(percentEncoded: false))
         if let session = sessions[key] {
-            lease?.end()
+            if case .failed = session.state, let lease {
+                session.reopen(lease: lease)
+            } else {
+                lease?.end()
+            }
             if show { session.show(view) }
             return session
         }
@@ -183,6 +223,12 @@ final class AppModel {
             }
         }
         return url
+    }
+
+    /// Access to a folder through the grant that covers it, when it can be had without asking.
+    func lease(for root: String) -> FolderLease? {
+        guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else { return nil }
+        return FolderLease(url: url)
     }
 
     /// Called by a session when the engine reports its project's id.
@@ -301,10 +347,33 @@ final class AppModel {
                 session.restore(group)
                 continue
             }
-            guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else { continue }
-            let session = open(root: URL(fileURLWithPath: root, isDirectory: true), lease: FolderLease(url: url), view: nil, show: false)
+            let folder = URL(fileURLWithPath: root, isDirectory: true)
+            guard let grant = bookmarks.grant(covering: root), let url = resolve(grant),
+                FileManager.default.fileExists(atPath: root)
+            else {
+                let session = ProjectSession(root: folder, lease: nil, isSample: false, app: self)
+                sessions[root] = session
+                session.fail(Self.unavailable(folder))
+                session.restore(group)
+                continue
+            }
+            let session = open(root: folder, lease: FolderLease(url: url), view: nil, show: false)
             session.restore(group)
         }
+    }
+
+    /// Why a project from the last launch cannot open now, in words for the person.
+    static func unavailable(_ folder: URL) -> EngineError {
+        let name = folder.lastPathComponent
+        let path = (folder.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath
+        if !FileManager.default.fileExists(atPath: folder.path(percentEncoded: false)) {
+            return EngineError(
+                code: "unreadable", message: "The folder “\(name)” is no longer at \(path).",
+                hint: "It may have been moved, renamed or deleted. Choose it again to open this tab, or close the tab.")
+        }
+        return EngineError(
+            code: "unreadable", message: "Bomcad can no longer read the folder “\(name)” at \(path).",
+            hint: "Choose it again to open this tab, or close the tab.")
     }
 
     // MARK: Saved bookmarks
