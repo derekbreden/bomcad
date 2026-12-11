@@ -208,6 +208,8 @@ dependencies = [
  "bomcad-render",
  "bomcad-scene",
  "bomcad-service",
+ "bomcad-stage-fit",
+ "bomcad-stage-print",
  "serde_json",
 ]
 
@@ -357,6 +359,38 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "bomcad-stage-fit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bomcad-fit",
+ "bomcad-render",
+ "bomcad-service",
+ "serde_json",
+]
+
+[[package]]
+name = "bomcad-stage-print"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bomcad-print",
+ "bomcad-render",
+ "bomcad-service",
+ "serde_json",
+]
+
+[[package]]
+name = "bomcad-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bomcad-mcp",
+ "bomcad-service",
+ "serde_json",
 ]
 
 [[package]]

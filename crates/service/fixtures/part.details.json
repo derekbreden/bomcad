@@ -56,10 +56,6 @@
             "value": "620"
           },
           {
-            "label": "Digest",
-            "value": "c01283164e1ee019630ae7d730218e36fd9a9a7322555e1235194f7f7ed2fb1c"
-          },
-          {
             "label": "Group Fasteners",
             "value": "screw-*"
           }

@@ -56,7 +56,7 @@ number or model file holds it, ignoring case.
 
 `part.details` sections, each only when it has rows: **Identity** (Id, Name, Description, Kind,
 Aliases, Maker number, Folder), **Model** (File, Triangles from, Size, Solids, Triangles,
-Digest, Also drawn by, a row per group; Could not read when the file could not be), **Contains
+Also drawn by, a row per group; Could not read when the file could not be), **Contains
 and used in** (Contains: the bom's children, or Solids: each solid of a model of several, shown
 alone; Used in), **Print**, **Fits**, **Documents** (Guides as links, other files as values),
 **More**. A links row may also carry a `value` ("and 40 more").

@@ -146,7 +146,6 @@ fn model_rows(service: &Service, project: &Project, part: &Part) -> Vec<Value> {
             let solids = if chosen.len() == scene.solids.len() { chosen.len().to_string() } else { format!("{} of {}", chosen.len(), scene.solids.len()) };
             rows.push(row("Solids", solids));
             rows.push(row("Triangles", chosen.iter().map(|s| s.triangle_count()).sum::<usize>().to_string()));
-            rows.push(row("Digest", scene.digest.clone()));
         }
         Err(e) => rows.push(row("Could not read", e)),
     }

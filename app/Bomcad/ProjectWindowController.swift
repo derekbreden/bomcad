@@ -76,9 +76,9 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
             return controller
         }
         let sidebar = NSSplitViewItem(sidebarWithViewController: host(SidebarPane(slot: slot)))
-        sidebar.minimumThickness = 220
+        sidebar.minimumThickness = 264
         sidebar.maximumThickness = 420
-        sidebar.preferredThicknessFraction = 0.2
+        sidebar.preferredThicknessFraction = 0.21
 
         let content = NSSplitViewItem(viewController: host(ContentPane(slot: slot)))
         content.automaticallyAdjustsSafeAreaInsets = true
@@ -197,9 +197,9 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         }
         let view = tab.current
         let title = resolved?.title ?? view.name ?? Place.title(of: view.view)
-        let id = resolved?.subtitle ?? view.name
         window.title = title
-        window.subtitle = [id == title ? nil : id, tab.project.name].compactMap(\.self).joined(separator: " · ")
+        window.subtitle = resolved?.subtitle
+            ?? [view.name == title ? nil : view.name, tab.project.name].compactMap(\.self).joined(separator: " · ")
 
         if let navigation, navigation.subitems.count == 2 {
             navigation.subitems[0].isEnabled = tab.canGoBack

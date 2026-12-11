@@ -1,0 +1,16 @@
+[package]
+name = "bomcad-stage-print"
+description = "A sliced print on a stage: the plate, the toolpaths and their playback."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+bomcad-render.workspace = true
+bomcad-service.workspace = true
+bomcad-print.workspace = true

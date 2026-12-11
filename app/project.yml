@@ -75,6 +75,8 @@ targets:
               - public.folder
         NSUserActivityTypes:
           - NSUserActivityTypeBrowsingWeb
+        LSEnvironment:
+          MallocSpaceEfficient: "1"
     entitlements:
       path: Bomcad/Bomcad.entitlements
       properties:

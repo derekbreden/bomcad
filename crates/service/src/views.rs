@@ -185,15 +185,16 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             }
         }
         ("fit", Some(name)) => {
-            let (title, a, b, scene, pull, meant) = match (project.fits.iter().find(|f| f.id == name), name.split_once('+')) {
+            let (title, a, b, scene, pull, meant, kind, travel) = match (project.fits.iter().find(|f| f.id == name), name.split_once('+')) {
                 (Some(fit), _) => {
                     let scene = fit_scene(project, fit.scene.as_deref(), &fit.a)?;
-                    (fit.name.clone().unwrap_or_else(|| fit.id.clone()), fit.a.clone(), fit.b.clone(), scene, fit.pull, Some(fit.meant()))
+                    let title = fit.name.clone().unwrap_or_else(|| fit.id.clone());
+                    (title, fit.a.clone(), fit.b.clone(), scene, fit.pull, Some(fit.meant()), Some(fit.kind.name().to_owned()), fit.travel)
                 }
                 (None, Some((a, b))) => {
                     let (a, b) = (vec![a.to_owned()], vec![b.to_owned()]);
                     let scene = fit_scene(project, None, &a)?;
-                    (format!("{} + {}", a[0], b[0]), a, b, scene, None, None)
+                    (format!("{} + {}", a[0], b[0]), a, b, scene, None, None, None, None)
                 }
                 (None, None) => {
                     let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
@@ -207,7 +208,7 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             spec.subtitle = format!("fit · {}", project.name);
             spec.scene = Some(scene_file(project, &scene));
             spec.solids = a.iter().chain(&b).cloned().collect();
-            spec.fit = Some(FitSides { a, b, pull, meant });
+            spec.fit = Some(FitSides { a, b, pull, meant, kind, travel });
             if resolved.get("pose").is_none() {
                 resolved["pose"] = json!("seated");
             }

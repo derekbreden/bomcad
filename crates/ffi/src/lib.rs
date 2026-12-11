@@ -6,14 +6,14 @@
 use bomcad_io::LoadOptions;
 use bomcad_render::model::Stage;
 use bomcad_render::viewport::{Emit, Mode, Show, Viewport};
-use bomcad_service::Service;
+use bomcad_service::{Companion, PrintFile, Service, StageSpec};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -53,6 +53,8 @@ pub struct BCView {
     service: Service,
     /// The latest show; a project's View resolved after a later show began is dropped.
     shows: Arc<AtomicU64>,
+    /// What plays the print or poses the fit this view shows, when it shows one.
+    companion: Held,
     /// The `CAMetalLayer` this view retains, released when the view is freed.
     layer: *mut c_void,
 }
@@ -185,6 +187,7 @@ pub unsafe extern "C" fn bc_view_new(engine: *mut BCEngine, ca_metal_layer: *mut
             viewport,
             service: engine.service.clone(),
             shows: Arc::new(AtomicU64::new(0)),
+            companion: Arc::new(Mutex::new(None)),
             layer: ca_metal_layer,
         }))
     })
@@ -220,6 +223,58 @@ pub unsafe extern "C" fn bc_view_resize(view: *mut BCView, width_px: u32, height
     })
 }
 
+/// The companion a view holds, if it shows a print or a fit.
+type Held = Arc<Mutex<Option<Arc<dyn Companion>>>>;
+
+fn held(held: &Held) -> Option<Arc<dyn Companion>> {
+    held.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn hold(held: &Held, companion: Option<Arc<dyn Companion>>) {
+    *held.lock().unwrap_or_else(|e| e.into_inner()) = companion;
+}
+
+/// Whether a file is a sliced print by its name.
+fn sliced(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".gcode") || lower.ends_with(".gcode.3mf")
+}
+
+/// Shows a resolved view: a print or a fit through its companion, anything else as its model.
+fn present(viewport: &Arc<Viewport>, service: &Service, companion: &Held, spec: StageSpec, keep_camera: bool) {
+    if held(companion).is_some_and(|existing| existing.retarget(&spec)) {
+        return;
+    }
+    let opened = match spec.view["view"].as_str() {
+        Some("print") => Some(bomcad_stage_print::open(viewport, service, &spec, keep_camera)),
+        Some("fit") => Some(bomcad_stage_fit::open(viewport, service, &spec, keep_camera)),
+        _ => None,
+    };
+    match opened {
+        Some(Ok(opened)) => hold(companion, Some(opened)),
+        Some(Err(e)) => {
+            hold(companion, None);
+            viewport.set_layers(Vec::new());
+            viewport.show_failed("unsupported", &format!("{e:#}"));
+        }
+        None => {
+            hold(companion, None);
+            viewport.set_layers(Vec::new());
+            match spec.scene {
+                Some(scene) => viewport.show(Show {
+                    label: scene.path.display().to_string(),
+                    path: scene.path,
+                    options: options(scene.units, scene.up),
+                    view: spec.view,
+                    solids: spec.solids,
+                    keep_camera,
+                }),
+                None => viewport.show_failed("no_model", &format!("{} has no model to show on a 3D stage", spec.title)),
+            }
+        }
+    }
+}
+
 /// The load options a scene file states.
 fn options(units: Option<bomcad_scene::Units>, up: Option<bomcad_scene::Up>) -> LoadOptions {
     LoadOptions { units, up }
@@ -243,6 +298,23 @@ pub unsafe extern "C" fn bc_view_show(view: *mut BCView, show_json: *const c_cha
                 _ => None,
             };
             let view_object = request.get("view").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+            if sliced(file) {
+                let mut print_view = view_object;
+                print_view["view"] = json!("print");
+                let plate = print_view["plate"].as_u64().unwrap_or(1) as u32;
+                let spec = StageSpec {
+                    title: PathBuf::from(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    subtitle: String::new(),
+                    scene: None,
+                    solids: Vec::new(),
+                    print: Some(PrintFile { path: PathBuf::from(file), plate }),
+                    fit: None,
+                    view: print_view,
+                };
+                return present(&view.viewport, &view.service, &view.companion, spec, keep_camera);
+            }
+            hold(&view.companion, None);
+            view.viewport.set_layers(Vec::new());
             view.viewport.show(Show {
                 path: PathBuf::from(file),
                 options: options(units, up),
@@ -257,24 +329,14 @@ pub unsafe extern "C" fn bc_view_show(view: *mut BCView, show_json: *const c_cha
         else {
             return view.viewport.show_failed("bad_request", "show takes {\"file\": \"/abs/path\"} or {\"project\": \"p1\", \"view\": {...}}");
         };
-        let (service, viewport, shows) = (view.service.clone(), view.viewport.clone(), view.shows.clone());
+        let (service, viewport, shows, companion) = (view.service.clone(), view.viewport.clone(), view.shows.clone(), view.companion.clone());
         let spawned = std::thread::Builder::new().name("bomcad resolve".into()).spawn(move || {
             let resolved = service.resolve_stage(&project, &object);
             if shows.load(Ordering::Relaxed) != ticket {
                 return;
             }
             match resolved {
-                Ok(spec) => match spec.scene {
-                    Some(scene) => viewport.show(Show {
-                        label: scene.path.display().to_string(),
-                        path: scene.path,
-                        options: options(scene.units, scene.up),
-                        view: spec.view,
-                        solids: spec.solids,
-                        keep_camera,
-                    }),
-                    None => viewport.show_failed("no_model", &format!("{} has no model to show on a 3D stage", spec.title)),
-                },
+                Ok(spec) => present(&viewport, &service, &companion, spec, keep_camera),
                 Err(e) => viewport.show_failed("not_found", &format!("{e:#}")),
             }
         });
@@ -363,7 +425,8 @@ pub unsafe extern "C" fn bc_view_command(view: *mut BCView, command_json: *const
         let Some(command) = unsafe { text(command_json) }.and_then(|t| serde_json::from_str::<Value>(t).ok()) else {
             return failed("bad_request", "a command is a JSON object with \"do\"");
         };
-        match view.viewport.command(&command) {
+        let answer = held(&view.companion).and_then(|companion| companion.command(&command)).unwrap_or_else(|| view.viewport.command(&command));
+        match answer {
             Ok(result) => reply(&json!({"ok": true, "result": result})),
             Err(e) => failed("bad_request", &format!("{e:#}")),
         }
@@ -373,7 +436,13 @@ pub unsafe extern "C" fn bc_view_command(view: *mut BCView, command_json: *const
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_view_state(view: *mut BCView) -> *mut c_char {
     guarded(reply(&json!({})), || match unsafe { view.as_ref() } {
-        Some(view) => reply(&view.viewport.view_state()),
+        Some(view) => {
+            let mut state = view.viewport.view_state();
+            if let (Some(companion), Some(object)) = (held(&view.companion), state.as_object_mut()) {
+                object.extend(companion.state());
+            }
+            reply(&state)
+        }
         None => reply(&json!({})),
     })
 }

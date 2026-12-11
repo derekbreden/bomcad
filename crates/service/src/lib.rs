@@ -49,6 +49,10 @@ pub struct FitSides {
     pub pull: Option<[f64; 3]>,
     /// The clearance meant, least and most, in mm.
     pub meant: Option<[f64; 2]>,
+    /// `fixed`, `sliding`, `press` or `clear`, when the project declares the fit.
+    pub kind: Option<String>,
+    /// How far `a` must be able to move along the pull, in mm, when the project says.
+    pub travel: Option<f64>,
 }
 
 /// What a stage draws for one view of a project.
@@ -63,6 +67,21 @@ pub struct StageSpec {
     pub fit: Option<FitSides>,
     /// The view with every name resolved and every default filled in.
     pub view: Value,
+}
+
+/// What a stage shows besides the model: a print's toolpaths, a fit's clearance colours.
+///
+/// A companion is made for one view of one stage. It hands the stage its layers, takes the
+/// commands that are its own, and adds its part of the view's state.
+pub trait Companion: Send + Sync {
+    /// Whether this companion already shows what `spec` names. When it does, it takes
+    /// `spec`'s options (layer, time, pose and so on) and answers true; a companion that
+    /// answers false is let go and another is made.
+    fn retarget(&self, spec: &StageSpec) -> bool;
+    /// Answers a command that is this companion's own; `None` for any other.
+    fn command(&self, command: &Value) -> Option<anyhow::Result<Value>>;
+    /// The keys this companion adds to the view's state.
+    fn state(&self) -> serde_json::Map<String, Value>;
 }
 
 /// Why a request was not answered: one of API.md's codes, what happened, and what to do.

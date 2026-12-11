@@ -2,6 +2,7 @@
 members = [
     "crates/scene", "crates/io", "crates/manifold", "crates/query", "crates/pick", "crates/render", "crates/cli", "crates/wasm",
     "crates/print", "crates/project", "crates/link", "crates/service", "crates/fit", "crates/mcp", "crates/ffi",
+    "crates/stage-print", "crates/stage-fit", "crates/tools",
 ]
 resolver = "2"
 
@@ -32,6 +33,9 @@ bomcad-service = { path = "crates/service" }
 bomcad-fit = { path = "crates/fit" }
 bomcad-mcp = { path = "crates/mcp" }
 bomcad-ffi = { path = "crates/ffi" }
+bomcad-stage-print = { path = "crates/stage-print" }
+bomcad-stage-fit = { path = "crates/stage-fit" }
+bomcad-tools = { path = "crates/tools" }
 
 [profile.release]
 debug = 0

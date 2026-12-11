@@ -15,7 +15,7 @@ use std::{
 };
 
 /// Changes whenever thumbnails are drawn differently, so old ones are not reused.
-const LOOK: &str = "thumb-1 transparent edges cam 1,-1.25,0.8";
+const LOOK: &str = "thumb-2 transparent edges ortho cam 1,-1.25,0.8";
 
 /// The camera direction every thumbnail is drawn from.
 pub const CAMERA: [f64; 3] = [1.0, -1.25, 0.8];
@@ -150,6 +150,8 @@ fn draw_one(scenes: &Arc<Mutex<Scenes>>, job: &Job) -> Result<()> {
         "no-ground": true,
         "cam": CAMERA,
         "frame": "look",
+        "ortho": true,
+        "margin": 1.04,
     });
     if !job.solids.is_empty() {
         spec["only"] = serde_json::json!(job.solids);

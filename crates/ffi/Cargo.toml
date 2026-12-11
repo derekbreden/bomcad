@@ -18,3 +18,5 @@ bomcad-service.workspace = true
 bomcad-render.workspace = true
 bomcad-io.workspace = true
 bomcad-scene.workspace = true
+bomcad-stage-print.workspace = true
+bomcad-stage-fit.workspace = true

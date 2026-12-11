@@ -27,7 +27,8 @@ for tool in cargo xcodegen xcodebuild; do
 done
 
 cd "$root"
-cargo build --release -j 2 -p bomcad-ffi
+# The library is linked into an app that runs on macOS 26 and later.
+MACOSX_DEPLOYMENT_TARGET=26.0 cargo build --release -j 2 -p bomcad-ffi
 
 cd "$root/app"
 xcodegen generate --quiet --spec project.yml
