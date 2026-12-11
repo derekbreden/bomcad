@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<!-- bomcad icon c-blue-manila: background, full canvas -->
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2D56DA"/><stop offset="0.6" stop-color="#1C3AA3"/><stop offset="1" stop-color="#142C84"/></linearGradient></defs>
+<rect width="1024" height="1024" fill="url(#bg)"/>
+</svg>

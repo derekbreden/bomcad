@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<!-- bomcad icon a-layout-blue: the parts tag -->
+<g transform="translate(534.0,742.0) rotate(-16.0)">
+<polygon points="4.0,-27.0 66.0,-89.0 354.0,-89.0 354.0,121.0 66.0,121.0 4.0,59.0" fill="#06103A" opacity="0.35" stroke="#06103A" stroke-width="14" stroke-linejoin="round"/>
+<polygon points="0.0,-43.0 62.0,-105.0 350.0,-105.0 350.0,105.0 62.0,105.0 0.0,43.0" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="14" stroke-linejoin="round"/>
+<circle cx="72.0" cy="0" r="46.0" fill="#D3DCEE"/>
+<circle cx="72.0" cy="0" r="24.0" fill="#06103A" opacity="0.85"/>
+<rect x="136" y="-52" width="150" height="34" rx="17" fill="#1F3FB4"/>
+<rect x="136" y="14" width="150" height="24" rx="12" fill="#1F3FB4" opacity="0.55"/>
+</g>
+<path d="M603.2,722.2 Q532.7,773.6 544.8,801.3" fill="none" stroke="#0E1E5C" stroke-width="16" stroke-linecap="round"/>
+</svg>
