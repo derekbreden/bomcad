@@ -10,6 +10,7 @@ fenced code, tables, nested lists, rules, inline code, links, bold and italics.
 import html
 import posixpath
 import re
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +27,19 @@ PAGES = [
     ("formats", "crates/io/FORMATS.md", "File formats", "STEP, 3MF, glTF, STL, OBJ and bomcad's own scene file: what is read and what is refused."),
     ("fit", "crates/fit/FIT.md", "Fit", "How two parts that meet are measured: clearance, interference, the pull, travel and the verdict."),
     ("print", "crates/print/PRINT.md", "Print", "How sliced files are read and timed, slicer by slicer."),
+    ("viewer", "web/viewer/README.md", "Web viewer", "The <bomcad-viewer> element: a scene on your own site, with the same pick text the app copies."),
 ]
+
+# The web viewer as a site serves it: README's "Files to copy", three.js with its licence, and the
+# sample's assembly beside it.
+VIEWER = ROOT / "web/viewer"
+VIEWER_FILES = [
+    "bomcad-viewer.js", "scene-file.js", "digest.js", "fit.js", "edges.js", "edges-worker.js", "surface.js", "pick-text.js",
+    "vendor/three/LICENSE", "vendor/three/three.module.js", "vendor/three/three.core.js",
+    "vendor/three/addons/TrackballControls.js", "vendor/three/addons/RoomEnvironment.js",
+    "vendor/three/addons/LineSegments2.js", "vendor/three/addons/LineSegmentsGeometry.js", "vendor/three/addons/LineMaterial.js",
+]
+SAMPLE_SCENE = ROOT / "examples/pump-mount/cad/pump-mount.mesh"
 BY_SOURCE = {source: slug for slug, source, _, _ in PAGES}
 
 WORDMARK = (
@@ -374,6 +387,20 @@ def main():
         folder.mkdir(exist_ok=True)
         (folder / "index.html").write_text(reference_page(slug_name, source, label, summary))
     print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")
+    copy_viewer()
+
+
+def copy_viewer():
+    out = DOCS / "viewer"
+    if out.exists():
+        shutil.rmtree(out)
+    for name in VIEWER_FILES:
+        target = out / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(VIEWER / name, target)
+    shutil.copyfile(SAMPLE_SCENE, out / SAMPLE_SCENE.name)
+    size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
+    print(f"copied the viewer and {SAMPLE_SCENE.name} to {out.relative_to(ROOT)}/ ({size:,} bytes)")
 
 
 if __name__ == "__main__":

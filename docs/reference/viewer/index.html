@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bomcad viewer · bomcad reference</title>
+<meta name="description" content="The &lt;bomcad-viewer&gt; element: a scene on your own site, with the same pick text the app copies.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#embed">Embed</a></li><li><a href="#files-to-copy">Files to copy</a></li><li><a href="#size-on-the-wire">Size on the wire</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#coordinates">Coordinates</a></li><li><a href="#looking">Looking</a></li><li><a href="#pointing">Pointing</a></li><li><a href="#events">Events</a></li><li><a href="#methods">Methods</a></li><li><a href="#files-it-refuses">Files it refuses</a></li><li><a href="#browser-support">Browser support</a></li><li><a href="#tests">Tests</a></li></ol></nav>
+<article>
+<h1 id="bomcad-viewer">bomcad viewer</h1>
+<p><code>&lt;bomcad-viewer&gt;</code> shows a bomcad scene in a browser and lets a person point at it. A click
+in pick mode writes the same pick text an agent reads, so the person and the agent name the
+same face, edge or point. Plain ES modules: no build step and nothing fetched from a CDN.</p>
+<h2 id="embed"><a class="anchor" href="#embed">Embed</a></h2>
+<pre><code class="language-html">&lt;script type="module" src="/viewer/bomcad-viewer.js"&gt;&lt;/script&gt;
+&lt;bomcad-viewer src="/scenes/part.mesh" style="height: 480px"&gt;&lt;/bomcad-viewer&gt;</code></pre>
+<p>The element is 420 px tall unless styled otherwise and fills its width. <code>demo.html</code> is a working
+page: it shows the view on the left and the last pick on the right. Serve the repository root
+and open <code>/web/viewer/demo.html?src=../../examples/scenes/tube-collar.mesh</code>.</p>
+<h2 id="files-to-copy"><a class="anchor" href="#files-to-copy">Files to copy</a></h2>
+<p>Copy the whole <code>web/viewer/</code> directory except <code>tests/</code>, <code>demo.html</code> and this file:</p>
+<pre><code>bomcad-viewer.js  scene-file.js  digest.js  fit.js  edges.js  edges-worker.js
+surface.js  pick-text.js  vendor/three/</code></pre>
+<p><code>vendor/three/</code> holds three.js 0.187.0 from npm, with its <code>LICENSE</code> (MIT): <code>three.module.js</code> and
+<code>three.core.js</code> unchanged, and five addons (<code>TrackballControls</code>, <code>RoomEnvironment</code>,
+<code>LineSegments2</code>, <code>LineSegmentsGeometry</code>, <code>LineMaterial</code>) whose <code>from 'three'</code> import is rewritten
+to <code>from '../three.module.js'</code> so they load without an import map.</p>
+<p>The scene file must come from the same origin as the page, or from a server that sends CORS
+headers.</p>
+<h2 id="size-on-the-wire"><a class="anchor" href="#size-on-the-wire">Size on the wire</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col"></th><th scope="col">raw</th><th scope="col">gzip -9</th></tr></thead>
+<tbody>
+<tr><td>the component's own modules</td><td>106 KB</td><td>34 KB</td></tr>
+<tr><td>three.js and its five addons</td><td>2.2 MB</td><td>436 KB</td></tr>
+<tr><td>total</td><td>2.3 MB</td><td>470 KB</td></tr>
+</tbody>
+</table></div>
+<p>The scene file is extra: the two example scenes are 58 KB and 207 KB.</p>
+<h2 id="attributes"><a class="anchor" href="#attributes">Attributes</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">attribute</th><th scope="col">values</th><th scope="col"></th></tr></thead>
+<tbody>
+<tr><td><code>src</code></td><td>URL</td><td>A flat scene file (versions 2 and 3) or a GLB. Changing it loads the new file.</td></tr>
+<tr><td><code>mode</code></td><td><code>select</code> (default), <code>pick</code></td><td>What a click does. The component also draws a toggle for it.</td></tr>
+<tr><td><code>theme</code></td><td><code>auto</code> (default), <code>light</code>, <code>dark</code></td><td><code>auto</code> follows the page's <code>prefers-color-scheme</code>.</td></tr>
+<tr><td><code>transparent</code></td><td>boolean</td><td>No background: the page shows through.</td></tr>
+<tr><td><code>find</code></td><td>text</td><td>A body name, <code>body::feature</code>, or pick text. Lights and frames that spot.</td></tr>
+<tr><td><code>view</code></td><td><code>az,el</code></td><td>The side to look from, in degrees: azimuth from +X toward +Y, elevation up from level.</td></tr>
+<tr><td><code>file</code></td><td>path</td><td>What the <code>file:</code> line of a pick names. Defaults to the path of <code>src</code>.</td></tr>
+</tbody>
+</table></div>
+<p>When <code>find</code> or <code>view</code> is not set on the element, the page URL's <code>?find=</code> and <code>?view=</code> are used.</p>
+<h2 id="coordinates"><a class="anchor" href="#coordinates">Coordinates</a></h2>
+<p>Millimetres, +Z up, right-handed, in every event and in every pick. A GLB is read in glTF's
+metres and +Y up and carried back into that frame through its node transforms; a GLB from
+<code>bomcad convert</code> carries the original millimetre numbers exactly.</p>
+<h2 id="looking"><a class="anchor" href="#looking">Looking</a></h2>
+<p>Drag to rotate freely, right-drag (or two fingers) to pan, wheel or pinch to zoom toward the
+point under the cursor. <code>F</code> frames everything, <code>Esc</code> clears, <code>P</code> toggles pick mode. Edges are
+drawn where two CAD faces meet; a solid that states no faces gets its creases (over 30°) and
+open boundaries instead.</p>
+<h2 id="pointing"><a class="anchor" href="#pointing">Pointing</a></h2>
+<p>In select mode, hovering names the body under the cursor; a click selects it and turns the rest
+to x-ray. In pick mode, hovering lights the CAD face or the edge under the cursor, and a click
+composes a pick (grammar version 1, see <code>crates/pick/fixtures/picks.json</code>):</p>
+<pre><code>file: examples/scenes/tube-collar.mesh
+solid: tube-collar-water
+face: cylinder · r=3.340 · axis x=0.000 y=15.000 z=0.000 · dir x=0.000 y=1.000 z=0.000
+sources: hardware/…/tube_collar.rs:64 · cylinder · via cut at hardware/…/tube_collar.rs:64
+click: x=-2.551 y=1.322 z=-2.154</code></pre>
+<p>A face reads as a plane, a cylinder or a curved surface; an edge as straight, an arc, a circle
+or a curve; a solid without faces gives a click point. An edge pick also states the two faces it
+divides, each with its source records. The text is copied to the clipboard when the page allows
+it, and always sent in the <code>pick</code> event.</p>
+<p><code>find</code> reads the same text back: plane and cylinder faces, edges, circles, <code>face:</code> points,
+<code>click:</code> points and <code>box:</code> lines are matched against the geometry within 0.5 mm, lit, framed,
+and every solid standing between the camera and them turns to x-ray. <code>solid:</code> lines narrow the
+search to those bodies.</p>
+<h2 id="events"><a class="anchor" href="#events">Events</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">event</th><th scope="col"><code>detail</code></th></tr></thead>
+<tbody>
+<tr><td><code>load</code></td><td><code>{digest, solids, triangles, bounds: {min, max}, format}</code>. <code>digest</code> is the SHA-256 of the file's bytes, as the command line prints it; the element shows its first 12 hex digits.</td></tr>
+<tr><td><code>select</code></td><td><code>{solid, index, triangles, bounds}</code>, or <code>{solid: null}</code> when cleared.</td></tr>
+<tr><td><code>pick</code></td><td><code>{text, pick, request, solid, face, sources, features, point, digest}</code>. <code>pick</code> is the typed object for the face or edge (<code>{kind: "cylinder", r, axis, dir}</code> and the like, points as <code>[x, y, z]</code>); <code>request</code> is everything the text holds; <code>face</code> is the face number, or both face numbers for an edge; <code>sources</code> is the face's source records, or <code>null</code> when the file carries none; <code>features</code> lists the named features holding the clicked triangle.</td></tr>
+<tr><td><code>find</code></td><td><code>{query, found, solids, missing}</code>.</td></tr>
+<tr><td><code>error</code></td><td><code>{message, src}</code>. The file could not be fetched or read. Nothing of it is shown.</td></tr>
+</tbody>
+</table></div>
+<h2 id="methods"><a class="anchor" href="#methods">Methods</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">method</th><th scope="col"></th></tr></thead>
+<tbody>
+<tr><td><code>find(text, {az, el}?)</code></td><td>As the <code>find</code> attribute. Returns the <code>find</code> event's detail.</td></tr>
+<tr><td><code>frame(names?)</code></td><td>Frames the named bodies, or everything.</td></tr>
+<tr><td><code>highlight(names)</code></td><td>Lights the named bodies.</td></tr>
+<tr><td><code>xray(names)</code></td><td>Turns the named bodies to x-ray.</td></tr>
+<tr><td><code>select(name)</code></td><td>Selects a body, as a click does.</td></tr>
+<tr><td><code>clear()</code></td><td>Drops selection, highlights, x-ray and pick marks.</td></tr>
+<tr><td><code>snapshot()</code></td><td>The current view as a PNG data URL.</td></tr>
+</tbody>
+</table></div>
+<p>Properties: <code>mode</code> (read and write), <code>digest</code>, <code>pick</code> (the last pick's detail).</p>
+<h2 id="files-it-refuses"><a class="anchor" href="#files-it-refuses">Files it refuses</a></h2>
+<p>The element never shows part of a file as if it were whole. A file it cannot read shows a
+message that names what is wrong, for example
+<code>cut.mesh: solid 'tube-collar-water': \</code>nrm\<code> array runs past the end of the file (needs bytes 34440..68880 of 67760)</code>,
+and fires <code>error</code>. Refused: a truncated header or array, a version other than 2 or 3, an index
+past its vertices, face ranges that overlap or run past the triangles, source records that do
+not match the faces, malformed features, and GLBs with required extensions, outside buffers,
+sparse or normalized accessors, or non-triangle primitives.</p>
+<h2 id="browser-support"><a class="anchor" href="#browser-support">Browser support</a></h2>
+<p>Current Chrome, Edge, Firefox and Safari (16.4 and later): it needs WebGL 2, module workers and
+static class fields. Edge chains are computed in a module worker and on the page's own thread
+where no worker can start. The SHA-256 uses Web Crypto on secure origins (HTTPS, <code>localhost</code>,
+<code>127.0.0.1</code>) and a built-in implementation elsewhere.</p>
+<h2 id="tests"><a class="anchor" href="#tests">Tests</a></h2>
+<pre><code>node --test web/viewer/tests/</code></pre>
+<p>Scene file decoding and every refusal, the pick text against the shared fixture byte for byte
+and read back, and the fitting functions on geometry built in the tests.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/web/viewer/README.md"><code>web/viewer/README.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

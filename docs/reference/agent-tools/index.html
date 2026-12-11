@@ -25,7 +25,8 @@
 Mac app's connection (loopback HTTP, only the folders the person has opened in the app). Every
 tool only reads; none changes a file or what the app shows.</p>
 <p>Each tool takes <code>project</code>, the project folder as an absolute path, opened when needed and read
-again when its files change. <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code> take <code>scene</code>, one model
+again when its files change. <code>link</code> and <code>picture</code> take a <code>3d</code> view's <code>compare</code>, <code>was</code> and <code>wipe</code>
+(<a href="../links/">links</a>), so an agent can show a person, or see for itself, what its own change did. <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code> take <code>scene</code>, one model
 file, instead. Paths in replies are from the project root; lengths are millimetres, volumes
 mm³, in the world frame with +Z up. Every reply that shows something carries the <code>link</code> to it
 (<a href="../links/">links</a>), which the person opens when they choose.</p>
@@ -36,8 +37,9 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 <tr><td><code>parts</code></td><td>The parts in the sidebar's sections, kept to those that hold <code>query</code>, each with its link.</td></tr>
 <tr><td><code>part</code></td><td>One part's details (identity, model, contains and used in, print, fits, documents), with a link per view.</td></tr>
 <tr><td><code>link</code></td><td>The link to any view: <code>3d</code>, <code>print</code>, <code>fit</code>, <code>check</code>, <code>change</code>, <code>guide</code> or <code>parts</code>, with the camera and how each solid is drawn.</td></tr>
-<tr><td><code>picture</code></td><td>A PNG of a <code>3d</code>, <code>print</code> or <code>fit</code> view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours), with its link in the caption.</td></tr>
+<tr><td><code>picture</code></td><td>A PNG of a <code>3d</code>, <code>print</code> or <code>fit</code> view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours, two versions compared), with its link in the caption.</td></tr>
 <tr><td><code>measure</code></td><td><code>info</code>, <code>where</code>, <code>around</code>, <code>features</code>, <code>gap</code>, <code>overlap</code>, <code>move</code>, <code>section</code> and <code>ray</code> on a model (<a href="../commands/"><code>COMMANDS.md</code></a>).</td></tr>
+<tr><td><code>compare</code></td><td>What changed in a model since an earlier version the engine keeps (by default the one before its last change): solids changed, added and removed, volume added and removed, how far surfaces moved, the size before and after, in numbers and words, with the link to the compare view; <code>picture: true</code> draws that view instead (Difference unless <code>mode</code> says Wipe or Flip).</td></tr>
 <tr><td><code>fit</code></td><td>How two parts meet: least clearance against the range meant, interference, travel, a verdict.</td></tr>
 <tr><td><code>print</code></td><td>A sliced file's summary: layers, time, filament, and whether the slice is older than the model.</td></tr>
 <tr><td><code>checks</code></td><td>Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; <code>measure: true</code> measures now and waits.</td></tr>

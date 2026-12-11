@@ -187,6 +187,39 @@ face: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000</cod
   </div>
 </section>
 
+<section class="section" id="site" aria-labelledby="site-title">
+  <header>
+    <p class="kicker">For your project's own site</p>
+    <h2 id="site-title">Show your parts on your own web page</h2>
+    <p class="lead"><code>&lt;bomcad-viewer&gt;</code> puts a model in a web page. Its pick mode writes the same line the app copies, so a visitor can point at a part and hand what they pointed at to an agent.</p>
+  </header>
+
+  <div class="viewer-demo">
+    <div class="viewer-box" id="viewer-box">
+      <img class="poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy" alt="The sample pump mount in the web viewer: a base plate, an L-shaped bracket, a cylindrical pump and a cover, on the slate stage.">
+      <button class="viewer-gate" type="button" hidden><span>Click to turn the model and pick a point</span></button>
+      <button class="viewer-done" type="button" hidden>Done</button>
+    </div>
+    <div class="pick-out">
+      <p class="who" id="pick-label">The line an agent reads</p>
+      <pre class="wrap" aria-labelledby="pick-label" aria-live="polite"><code id="pick-line">Choose Pick in the viewer, then click the model.</code></pre>
+      <p class="soft">The same text the app copies with Copy Pick. An agent passes it to the <code>pick</code> tool to learn what was pointed at. This sample's scene states no CAD faces, so a click gives a point on a solid; on a model that states them, a click names the face or edge.</p>
+    </div>
+  </div>
+
+  <div class="columns" style="margin-top:2rem">
+    <div>
+      <h3>Two lines of HTML</h3>
+      <pre class="wrap"><code>&lt;script type="module" src="/viewer/bomcad-viewer.js"&gt;&lt;/script&gt;
+&lt;bomcad-viewer src="/scenes/pump-mount.mesh"&gt;&lt;/bomcad-viewer&gt;</code></pre>
+    </div>
+    <div>
+      <h3>What it takes</h3>
+      <p>Copy <code>web/viewer/</code> onto your site, beside a scene file or a GLB that <code>bomcad convert</code> writes. Plain ES modules and three.js, no build step, nothing fetched from anywhere else. <a href="reference/viewer/">The viewer's reference</a></p>
+    </div>
+  </div>
+</section>
+
 <section class="section" id="folder" aria-labelledby="folder-title">
   <header>
     <p class="kicker">A project is a folder</p>
@@ -240,7 +273,7 @@ pull = [1, 0, 0]</code></pre>
   "parts": [
     { "id": "PM-0003", "name": "Bracket", "kind": "made",
       "models": [{ "file": "cad/bracket.stl" }],
-      "prints": [{ "file": "prints/bracket.gcode" }] },
+      "prints": [{ "file": "prints/bracket.gcode.3mf" }] },
     { "id": "PM-0004", "name": "Pump", "kind": "bought",
       "models": [{ "file": "cad/pump-mount.mesh", "solids": ["pump"] }],
       "maker_number": "DP-12-30" }
@@ -284,6 +317,45 @@ bomcad --root examples/pump-mount link fit pump-on-bracket</code></pre>
 </section>
 
 </main>
+
+<script>
+(() => {
+  const box = document.getElementById("viewer-box");
+  if (!box || !("IntersectionObserver" in window)) return;
+  const gate = box.querySelector(".viewer-gate");
+  const done = box.querySelector(".viewer-done");
+  const line = document.getElementById("pick-line");
+  const touch = matchMedia("(hover: none)").matches;
+  gate.querySelector("span").textContent = touch ? "Tap to turn the model and pick a point" : "Click to turn the model and pick a point";
+  let viewer = null;
+  const load = () => {
+    viewer = document.createElement("bomcad-viewer");
+    viewer.setAttribute("src", "viewer/pump-mount.mesh");
+    viewer.setAttribute("file", "cad/pump-mount.mesh");
+    viewer.setAttribute("transparent", "");
+    viewer.addEventListener("load", () => box.classList.add("loaded"), { once: true });
+    viewer.addEventListener("pick", (event) => { line.textContent = event.detail.text; });
+    box.insertBefore(viewer, gate);
+    import("./viewer/bomcad-viewer.js").then(() => { gate.hidden = false; });
+  };
+  const watch = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) { watch.disconnect(); load(); }
+  }, { rootMargin: "600px 0px" });
+  watch.observe(box);
+  gate.addEventListener("click", () => {
+    box.classList.add("active");
+    gate.hidden = true;
+    done.hidden = false;
+    done.focus();
+  });
+  done.addEventListener("click", () => {
+    box.classList.remove("active");
+    done.hidden = true;
+    gate.hidden = false;
+    gate.focus();
+  });
+})();
+</script>
 
 <footer class="site">
 <div class="bar">

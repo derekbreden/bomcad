@@ -226,10 +226,11 @@ The command line does not follow a preset's <code>inherits</code> chain (a filam
 out with no density), so each stock preset was first merged with its parents, from the
 application's <code>Resources/profiles/BBL</code> folder, into one JSON file (child keys win, <code>inherits</code>
 dropped). Then, with an empty data folder:</p>
-<pre><code class="language-sh">BambuStudio --datadir data \
+<pre><code class="language-sh">BambuStudio --datadir "$PWD/data" \
   --load-settings "machine.json;process.json" --load-filaments "filament.json" \
   --arrange 1 --orient 0 --ensure-on-bed --slice 0 \
-  --outputdir out --export-3mf limit_switch.gcode.3mf limit_switch.stl</code></pre>
+  --outputdir "$PWD/out" --export-3mf limit_switch.gcode.3mf limit_switch.stl</code></pre>
+<p>The folders are absolute: with a relative <code>--outputdir</code> the slice is written but the 3MF is not.</p>
 <p>(<code>BambuStudio</code> is <code>BambuStudio.app/Contents/MacOS/BambuStudio</code> on a Mac; it opens no window and
 takes about a second.)</p>
 <p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/print/PRINT.md"><code>crates/print/PRINT.md</code></a>, rendered.</p>

@@ -56,6 +56,19 @@ Without the app, run the command as the agent app's MCP server over stdio:
 claude mcp add bomcad -- bomcad mcp
 ```
 
+## On your project's own site
+
+[`web/viewer`](web/viewer) is `<bomcad-viewer>`, an element that shows a scene in a web page.
+Its pick mode writes the same pick text the app copies, so a visitor can point at a part and
+hand it to an agent. Copy the folder (not `tests/`, `demo.html` or the README) beside a scene file:
+
+```html
+<script type="module" src="/viewer/bomcad-viewer.js"></script>
+<bomcad-viewer src="/scenes/pump-mount.mesh"></bomcad-viewer>
+```
+
+It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/README.md).
+
 ## Layout
 
 | Path | What |
@@ -67,7 +80,7 @@ claude mcp add bomcad -- bomcad mcp
 | `web/viewer` | A web component that shows a scene in a page. |
 | `step/` | Reads STEP files through OpenCascade. |
 | `examples/` | The pump-mount sample and test scenes. |
-| `docs/` | bomcad.com. The reference pages are made by `python3 scripts/build-site.py`. |
+| `docs/` | bomcad.com. `python3 scripts/build-site.py` makes its reference pages and copies the viewer into `docs/viewer/`. |
 
 ## Reference
 

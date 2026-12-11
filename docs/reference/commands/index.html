@@ -376,7 +376,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="render"><a class="anchor" href="#render">render</a></h2>
-<p>Draws the scene on the GPU (Metal on a Mac, Vulkan elsewhere) and writes a PNG, through the daemon's warm renderer. The file is read a solid at a time onto the GPU and let go after the picture, so a large assembly costs about what showing it does; <code>--pick</code> and <code>--ray</code> read the scene whole. <code>--look</code> frames the solid set with a hue per body, labels, legend, grid and scale bar; <code>--only</code>, <code>--xray</code>, <code>--highlight</code>, <code>--near</code>, <code>--section</code>, <code>--views</code> and the other flags are listed by <code>bomcad render --help</code>. <code>--list</code> names every body and its box without drawing. The report says what was drawn and from where.</p>
+<p>Draws the scene on the GPU (Metal on a Mac, Vulkan elsewhere) and writes a PNG, through the daemon's warm renderer. The file is read a solid at a time onto the GPU and let go after the picture, so a large assembly costs about what showing it does; <code>--pick</code> and <code>--ray</code> read the scene whole. <code>--look</code> frames the solid set with a hue per body, labels, legend, grid and scale bar; <code>--only</code>, <code>--xray</code>, <code>--highlight</code>, <code>--near</code>, <code>--section</code>, <code>--views</code> and the other flags are listed by <code>bomcad render --help</code>. <code>--list</code> names every body and its box without drawing. Every picture of <code>--jobs</code> is drawn from one reading of the file, as one <code>render</code> request whose <code>jobs</code> holds them all. The report says what was drawn and from where.</p>
 <pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh render /tmp/bracket.png --look --view iso</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 195.662541,
@@ -692,7 +692,8 @@ problems: none</code></pre>
 <p>The project's parts in the sections of the app's sidebar: the roots first, then by kind with a
 catalog or by folder without one. <code>QUERY</code> keeps the parts whose id, name, description, alias,
 maker number or model file holds it, ignoring case. Each line is the name a link uses, the
-kind, the views it has, and its title.</p>
+kind, the views it has, and its title; a name longer than 32 characters is shown with <code>…</code> in
+place of its middle (<code>--json</code> gives it whole).</p>
 <pre><code class="language-sh">bomcad --root examples/pump-mount parts screw</code></pre>
 <pre><code class="language-text">Bought
   PM-0005  bought                 Screw, M4 × 10, socket head
