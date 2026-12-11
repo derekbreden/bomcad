@@ -206,9 +206,25 @@ primitives, and buffer URIs that are not local files.
 
 ## STEP (`.step`, `.stp`)
 
-bomcad runs `node <helper> <file>` and reads the flat scene file the helper prints on
-stdout. The helper is `step/import.mjs`, found from `BOMCAD_STEP_HELPER`, else beside or
-above the bomcad executable's directory, else in or above the current directory. When Node
-or the helper is missing, or the helper fails, the error says what is missing and how to
-supply it (the helper's last lines of stderr are included). Names, faces and face sources are
-whatever the helper writes; `Scene.format` is `step` and the digest is the STEP file's.
+STEP holds exact surfaces, so it is converted to a flat scene file first, by a converter the
+host registers with `set_step_converter` (the `StepConverter` trait: `version` and
+`convert(step, out)`). Both converters run the same JavaScript, [`step/convert.cjs`](../../step/convert.cjs),
+over OpenCascade compiled to WebAssembly; [`step/README.md`](../../step/README.md) says what it
+keeps (product names, assembly placement, colours, millimetres, one face range per B-rep face).
+
+- **Unless a host registers one**, as on the command line, the converter is `NodeConverter`: it
+  runs `node <helper> <file> --out <scene>`, where the helper is `step/import.mjs`, found from
+  `BOMCAD_STEP_HELPER`, else beside or above the bomcad executable's directory, else in or above
+  the current directory. When Node or the helper is missing, or the helper fails, the error says
+  what is missing and how to supply it (the helper's last lines of stderr are included). Nothing
+  is cached: each read converts.
+- **The Mac app** registers its own through `bc_engine_set_step_converter` (`bomcad.h`): the
+  same script under JavaScriptCore, with the engine's cache directory.
+
+With a cache directory, each conversion is kept as `<cache>/step/<key>.mesh`, the key a digest
+of the STEP file's SHA-256 and the converter's version: a file converts once, again when its
+bytes or the converter change, and a refusal is not kept. Conversions run one at a time across
+the process, whoever asks (a stage, a thumbnail, a details pane); with a cache, a second
+request for a file being converted waits for it and reads the kept result. The converter's scene is checked as any
+flat scene file is. Names, faces and face sources are whatever the converter writes;
+`Scene.format` is `step` and the digest is the STEP file's.

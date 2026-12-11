@@ -9,6 +9,26 @@ import { fileURLToPath } from 'node:url';
 
 import { checkMesh, importFile, parseArgs, uniqueNames } from '../import.mjs';
 
+/** The shared cases, as `cases.json` describes them. */
+const CASES = JSON.parse(readFileSync(new URL('./cases.json', import.meta.url), 'utf8')).cases;
+
+/** A case's file text, built from the sample's text. */
+function caseText(c, sample) {
+  if (c.text !== undefined) return c.text;
+  if (c.header !== undefined) return sample.slice(0, sample.indexOf('DATA;')) + c.header;
+  let text = sample;
+  for (const [from, to] of c.replace ?? []) {
+    assert.ok(text.includes(from), `${c.case}: the sample has no ${from}`);
+    text = text.replace(from, () => to);
+  }
+  for (const [pattern, to] of c.regex ?? []) text = text.replace(new RegExp(pattern, 'g'), () => to);
+  if (c.append) {
+    const at = text.lastIndexOf('ENDSEC;');
+    text = text.slice(0, at) + c.append + text.slice(at);
+  }
+  return text;
+}
+
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SCRIPT = join(ROOT, 'step', 'import.mjs');
 const SAMPLE = join(ROOT, 'examples', 'bracket', 'bracket.step');
@@ -173,32 +193,27 @@ describe('command line', () => {
   });
 });
 
-describe('names', () => {
-  test('repeated names get /2, /3 suffixes', async () => {
-    const text = sampleText
-      .replace("PRODUCT('screw_2','screw_2'", "PRODUCT('screw_1','screw_1'")
-      .replace("PRODUCT('screw_3','screw_3'", "PRODUCT('screw_1','screw_1'");
-    const names = decode(await importFile(fixture('dup.step', text))).meshes.map((m) => m.name);
-    assert.deepEqual(names.slice(6), ['screw_1', 'screw_1/2', 'screw_1/3', 'screw_4']);
-  });
-
-  test('unnamed solids are solid-<n>', async () => {
-    const text = sampleText.replace(/PRODUCT\('[^']*','[^']*'/g, "PRODUCT('',''");
-    const names = decode(await importFile(fixture('anon.step', text))).meshes.map((m) => m.name);
-    assert.deepEqual(names, PARTS.map((_, i) => `solid-${i + 1}`));
-  });
+describe('shared cases', () => {
+  for (const c of CASES) {
+    test(c.case, async () => {
+      const path = fixture(c.file, caseText(c, sampleText));
+      if (c.error) {
+        await assert.rejects(importFile(path), (error) => new RegExp(c.error).test(error.message));
+        return;
+      }
+      const { meshes } = decode(await importFile(path));
+      if (c.names) assert.deepEqual(meshes.map((m) => m.name), c.names);
+      if (c.bounds) {
+        const { min, max } = bounds(meshes.find((m) => m.name === c.bounds.solid));
+        [...min, ...max].forEach((v, i) => {
+          assert.ok(Math.abs(v - [...c.bounds.min, ...c.bounds.max][i]) < 1e-4, `${c.bounds.solid}: ${min} to ${max}`);
+        });
+      }
+    });
+  }
 
   test('uniqueNames skips names already taken', () => {
     assert.deepEqual(uniqueNames(['a', 'a/2', 'a', 'a']), ['a', 'a/2', 'a/3', 'a/4']);
-  });
-});
-
-describe('units', () => {
-  test('a file in centimetres is read in millimetres', async () => {
-    const text = sampleText.replaceAll('SI_UNIT(.MILLI.,.METRE.)', 'SI_UNIT(.CENTI.,.METRE.)');
-    const cm = decode(await importFile(fixture('cm.step', text), { linear: 0.1 }));
-    const plate = bounds(cm.meshes.find((m) => m.name === 'base_plate'));
-    assert.deepEqual(plate.max, [1200, 800, 60]);
   });
 });
 
@@ -213,13 +228,7 @@ describe('refusals', () => {
   };
 
   test('missing file', () => refused([join(dir, 'missing.step')], /missing\.step: cannot read the file/));
-  test('empty file', () => refused([fixture('empty.step', '')], /empty\.step: the file is empty/));
-  test('not STEP', () => refused([fixture('junk.step', 'not a step file\n')], /junk\.step: OpenCascade could not read it as STEP/));
-  test('unknown file type', () => refused([fixture('part.obj', 'v 0 0 0\n')], /part\.obj: unknown file type/));
-  test('STEP with no shapes', () => {
-    const header = sampleText.slice(0, sampleText.indexOf('DATA;'));
-    refused([fixture('hollow.step', `${header}DATA;\nENDSEC;\nEND-ISO-10303-21;\n`)], /hollow\.step: /);
-  });
+  test('a refused file writes nothing', () => refused([fixture('junk.step', 'not a step file\n')], /junk\.step: OpenCascade could not read it as STEP/));
   test('unwritable --out', () => {
     const r = run(SAMPLE, '--out', join(dir, 'no-such-dir', 'x.mesh'));
     assert.equal(r.status, 1);

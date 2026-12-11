@@ -17,6 +17,8 @@ mod step;
 mod stl;
 mod threemf;
 
+pub use step::{NodeConverter, StepConverter, set_step_converter};
+
 /// How to read a file whose units or up axis the file does not state.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoadOptions {
