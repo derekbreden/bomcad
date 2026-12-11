@@ -50,6 +50,9 @@ public enum DemoHost {
                 exit(0)
             })
         window.center()
+        // Above other apps' windows: a stage whose window is wholly covered stops drawing, and
+        // a demo's capture is of what the stage drew.
+        window.level = .floating
         window.makeKeyAndOrderFront(nil)
         app.activate()
         app.run()

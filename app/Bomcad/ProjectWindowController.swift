@@ -29,7 +29,9 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     init(session: ProjectSession, view: ViewSpec?, history: TabModel.History) {
         self.session = session
-        pendingView = view
+        // A view of a model with no model named (left by an older version) opens the project's
+        // first view instead, so no tab is titled by its mode alone.
+        pendingView = view.flatMap { ["3d", "print", "fit"].contains($0.view) && $0.name == nil ? nil : $0 }
         pendingHistory = history
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),

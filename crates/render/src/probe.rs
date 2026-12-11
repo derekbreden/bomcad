@@ -19,12 +19,27 @@ const ARC_LENGTH_REL: f64 = 0.02;
 const ARC_LENGTH_MIN: f64 = 0.05;
 const STRAIGHT_TOL: f64 = 1e-3;
 const CREASE_COS: f64 = 0.866_025_403_784_438_6;
+/// cos 1°: neighbouring triangles whose normals differ by less lie on one flat region.
+const FLAT_COS: f64 = 0.999_847_695_156_391_3;
+/// How far a flat region's corners may lie off its plane, mm.
+const FLAT_OFF: f64 = 0.05;
+/// A flat region of fewer triangles is a facet of a curved surface.
+const FLAT_MIN_TRIANGLES: usize = 3;
 
 /// One solid's triangles, ready to be cast against, and its edge chains once asked for.
 pub struct Probe {
     pub solid: Arc<Solid>,
     boxes: Vec<[f64; 6]>,
     chains: OnceLock<Vec<Chain>>,
+    regions: OnceLock<Regions>,
+}
+
+/// What finding a face's region on a solid without stated faces needs: each triangle's welded
+/// corners and normal, and the triangles at each welded vertex.
+struct Regions {
+    corners: Vec<[u32; 3]>,
+    normals: Vec<DVec3>,
+    at_vertex: Vec<Vec<u32>>,
 }
 
 /// A ray's first meeting with the solid.
@@ -85,7 +100,7 @@ impl Probe {
                 b
             })
             .collect();
-        Probe { solid, boxes, chains: OnceLock::new() }
+        Probe { solid, boxes, chains: OnceLock::new(), regions: OnceLock::new() }
     }
 
     fn corners(&self, t: usize) -> [DVec3; 3] {
@@ -176,16 +191,66 @@ impl Probe {
         Some((f, self.solid.faces[f]))
     }
 
+    /// The face-like region of triangle `t` on a solid that states no faces, as `bomcad pick
+    /// read` finds it: the flat region around it (neighbours within 1° of its normal and within
+    /// 0.05 mm of its plane); when that holds fewer than three triangles and the smooth region
+    /// around `t`, bounded by 30° creases, holds more, `t` is a facet of a curved surface and the
+    /// region is that smooth one.
+    /// Sorted triangle indices.
+    pub fn region(&self, t: usize) -> Vec<u32> {
+        let r = self.regions.get_or_init(|| regions(&self.solid));
+        let grow = |joins: &dyn Fn(usize, usize) -> bool| {
+            let mut seen = vec![false; r.normals.len()];
+            let (mut stack, mut out) = (vec![t], Vec::new());
+            seen[t] = true;
+            while let Some(i) = stack.pop() {
+                out.push(i as u32);
+                for w in r.corners[i] {
+                    for &j in &r.at_vertex[w as usize] {
+                        let j = j as usize;
+                        if !seen[j] && joins(i, j) {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            out.sort_unstable();
+            out
+        };
+        let (n, origin) = (r.normals[t], self.corners(t)[0]);
+        let flat = grow(&|_, j| r.normals[j].dot(n) >= FLAT_COS && self.corners(j).iter().all(|p| (*p - origin).dot(n).abs() <= FLAT_OFF));
+        if flat.len() >= FLAT_MIN_TRIANGLES {
+            return flat;
+        }
+        let smooth = grow(&|i, j| r.normals[i].dot(r.normals[j]) >= CREASE_COS);
+        if smooth.len() > flat.len() { smooth } else { flat }
+    }
+
     /// What the CAD face over triangles `first..=last` is: a plane when its normals agree and its
     /// points are coplanar, a cylinder when an axis square to every normal exists and its points
     /// ring that axis at one radius, else curved.
     pub fn face_kind(&self, [first, last]: [u32; 2]) -> FaceKind {
+        let last = (last as usize).min(self.solid.indices.len() / 3 - 1);
+        let stride = (last + 1 - first as usize).div_ceil(300).max(1);
+        self.kind_of(&(first as usize..=last).step_by(stride).collect::<Vec<_>>(), true)
+    }
+
+    /// [`Self::face_kind`] of a region's triangles, such as [`Self::region`] gives, read from the
+    /// triangles' own normals: a file without faces often smooths its vertex normals across
+    /// edges.
+    pub fn region_kind(&self, triangles: &[u32]) -> FaceKind {
+        let stride = triangles.len().div_ceil(300).max(1);
+        self.kind_of(&triangles.iter().step_by(stride).map(|&t| t as usize).collect::<Vec<_>>(), false)
+    }
+
+    /// The kind of the face over `sample`'s triangles, from the vertex normals when
+    /// `vertex_normals`, else from the triangles' own.
+    fn kind_of(&self, sample: &[usize], vertex_normals: bool) -> FaceKind {
         let s = &self.solid;
-        let (first, last) = (first as usize, (last as usize).min(s.indices.len() / 3 - 1));
-        let stride = (last + 1 - first).div_ceil(300).max(1);
         let mut seen = std::collections::HashSet::new();
         let (mut pts, mut nrms) = (Vec::new(), Vec::new());
-        for t in (first..=last).step_by(stride) {
+        for &t in sample {
             for k in 0..3 {
                 let i = s.indices[t * 3 + k] as usize;
                 if !seen.insert(i) {
@@ -193,7 +258,7 @@ impl Probe {
                 }
                 pts.push(v(s.positions[i]));
                 let n = v(s.normals[i]);
-                if n.length_squared() > 1e-12 {
+                if vertex_normals && n.length_squared() > 1e-12 {
                     nrms.push(n.normalize());
                 }
             }
@@ -203,7 +268,7 @@ impl Probe {
             return FaceKind::Curved { near: centroid };
         }
         if nrms.is_empty() {
-            for t in (first..=last).step_by(stride) {
+            for &t in sample {
                 let [a, b, c] = self.corners(t);
                 let n = (b - a).cross(c - a);
                 if n.length_squared() > 1e-12 {
@@ -388,6 +453,33 @@ pub fn edge_kind(points: &[DVec3]) -> EdgeKind {
         }
     }
     EdgeKind::Curve { a, b, length }
+}
+
+fn regions(solid: &Solid) -> Regions {
+    let mut weld: HashMap<[i64; 3], u32> = HashMap::with_capacity(solid.positions.len());
+    let id: Vec<u32> = solid
+        .positions
+        .iter()
+        .map(|p| {
+            let next = weld.len() as u32;
+            *weld.entry(p.map(|c| (c as f64 * 1e4).round() as i64)).or_insert(next)
+        })
+        .collect();
+    let mut at_vertex = vec![Vec::new(); weld.len()];
+    let (mut corners, mut normals) = (Vec::new(), Vec::new());
+    for (t, tri) in solid.indices.chunks_exact(3).enumerate() {
+        let w = [0, 1, 2].map(|k| id[tri[k] as usize]);
+        for k in w {
+            at_vertex[k as usize].push(t as u32);
+        }
+        let [a, b, c] = [0, 1, 2].map(|k| v(solid.positions[tri[k] as usize]));
+        corners.push(w);
+        normals.push((b - a).cross(c - a).normalize_or_zero());
+    }
+    for list in &mut at_vertex {
+        list.dedup();
+    }
+    Regions { corners, normals, at_vertex }
 }
 
 fn chains(solid: &Solid) -> Vec<Chain> {

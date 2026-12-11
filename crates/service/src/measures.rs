@@ -254,10 +254,10 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         "interference_mm3": r.interference_mm3,
         "travel": r.travel.as_ref().map(|t| json!({ "free_mm": t.free_mm, "meant_mm": t.meant_mm })),
         "pull": r.pull.direction,
-        "summary": r.summary_of(&measured.a),
+        "summary": r.summary_of(&measured.a, &measured.b),
         "a": measured.a,
         "b": measured.b,
-        "reasons": r.reasons,
+        "reasons": r.reasons_of(&measured.a, &measured.b),
         "view": measured.view,
         "report": serde_json::to_value(r).unwrap_or(Value::Null),
     }))
@@ -285,6 +285,12 @@ pub(crate) fn summary(project: &Project, name: &str, plate: Option<u32>) -> Repl
     let mut out = serde_json::to_value(&toolpath.summary).map_err(|e| Failure::new("internal", e.to_string()))?;
     out["file"] = json!(print.path);
     out["plate"] = json!(plate);
+    if out["sliced_at"].is_null()
+        && let Some(stamp) = bomcad_project::Stamp::of(&print.path)
+    {
+        // The archive states no time of its own: the file's is the best there is.
+        out["sliced_at"] = json!(crate::details::iso(stamp.modified));
+    }
     let owner = project.parts.iter().find(|p| p.models.first().is_some() && p.prints.first().is_some_and(|r| project.path(&r.file) == print.path && r.plate == plate));
     let judged = match owner {
         Some(part) => crate::slices::judge(project, part, || toolpath.summary.build_volume.as_ref().map(|b| (b.min, b.max))),

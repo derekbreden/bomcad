@@ -166,7 +166,11 @@ arc, of its sweep), with a best-fit circle: centre, axis, radius or diameter, ro
 flatness, length, whether the loop closes, and the faces it borders.</li>
 <li>a cylinder: the triangles whose corners lie within 0.05 mm of the picked cylinder, with a
 best-fit radius and axis about the picked direction, deviation and extent along it.</li>
-<li>a curved face, click or face pick: the face under the point, its triangles, area and bounds.</li>
+<li>a curved face, click or face pick: the face under the point, its triangles, area and bounds.
+Without stated faces, the face is the flat region under the point (neighbouring triangles
+within 1° of its normal and 0.05 mm of its plane); when that holds fewer than three triangles
+and the smooth region around it, bounded by 30° creases, holds more, the point is on a facet
+of a curved surface and the face is that smooth region. A viewer's Face mode selects the same region.</li>
 <li>a box: every face with triangles inside the box.</li></ul>
 <p>A boundary mesh edge is one between two stated faces, or, without stated faces, between
 triangles folded more than 30°, or one held by other than two triangles.</p>

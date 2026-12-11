@@ -178,6 +178,10 @@ printed STL too:
 - a cylinder: the triangles whose corners lie within 0.05 mm of the picked cylinder, with a
   best-fit radius and axis about the picked direction, deviation and extent along it.
 - a curved face, click or face pick: the face under the point, its triangles, area and bounds.
+  Without stated faces, the face is the flat region under the point (neighbouring triangles
+  within 1° of its normal and 0.05 mm of its plane); when that holds fewer than three triangles
+  and the smooth region around it, bounded by 30° creases, holds more, the point is on a facet
+  of a curved surface and the face is that smooth region. A viewer's Face mode selects the same region.
 - a box: every face with triangles inside the box.
 
 A boundary mesh edge is one between two stated faces, or, without stated faces, between

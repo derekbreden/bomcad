@@ -117,7 +117,7 @@ here: `view` already names the view.
 | `clip` | `a:lo,hi` | Keep geometry with coordinate `a` (x, y or z) between `lo` and `hi`. |
 | `edges` | `1` or `0` | Feature edges on or off. Default `1`. |
 | `rulers` | `1` or `0` | Rulers along the model's box, in mm. Default `0`. |
-| `pick` | pick text | Geometry to light and frame, in the [pick grammar](../pick/GRAMMAR.md); one line per `pick`. Repeatable. |
+| `pick` | pick text | Geometry to light and frame, in the [pick grammar](../pick/GRAMMAR.md); one line per `pick`. Repeatable. Without a camera, the view frames what is picked grown to at least a third of the size of the solid it lies on, or the solids a pick names alone. |
 
 Globs are comma-separated `*` and `?` patterns over whole solid names, as everywhere else.
 

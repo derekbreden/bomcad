@@ -7,8 +7,10 @@ struct PrintInfo: Decodable, Hashable, Sendable {
     let file: String
     let plate: Int
     let summary: Summary
-    /// The slice is older than its model; `nil` when either file's time is unknown.
+    /// The slice is not of its part's model as it is now; `nil` when that could not be told.
     let stale: Bool?
+    /// What the engine says of the slice: its verdict, the evidence, and what to do next.
+    let slice: Slice?
     /// How long playback runs, seconds: where the last move ends.
     let seconds: Double
     let layers: Int
@@ -22,7 +24,7 @@ struct PrintInfo: Decodable, Hashable, Sendable {
     let layerStarts: [Double]
 
     enum CodingKeys: String, CodingKey {
-        case file, plate, summary, stale, seconds, layers, legend, ramps, filaments, speed, speeds
+        case file, plate, summary, stale, slice, seconds, layers, legend, ramps, filaments, speed, speeds
         case layerStarts = "layer_starts"
     }
 
@@ -39,6 +41,16 @@ struct PrintInfo: Decodable, Hashable, Sendable {
     /// When layer `n` is finished, seconds.
     func end(ofLayer n: Int) -> Double {
         n < layerStarts.count ? layerStarts[max(n, 0)] : seconds
+    }
+
+    /// Whether a slice is of its model as it is now (`print.summary`'s `slice`).
+    struct Slice: Decodable, Hashable, Sendable {
+        /// `current`, `stale` or `unknown`.
+        let state: String
+        /// The evidence, in a sentence.
+        let said: String
+        /// What to do about a stale slice.
+        let next: String?
     }
 
     struct Summary: Decodable, Hashable, Sendable {
@@ -105,6 +117,14 @@ func swatch(_ hex: String) -> Swatch {
 
 /// How times, filament and speeds read in the Print view.
 enum PrintFormat {
+    /// The engine's words as a sentence: a capital first letter and a closing full stop.
+    static func sentence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard let first = trimmed.first else { return trimmed }
+        let capital = first.uppercased() + trimmed.dropFirst()
+        return capital.hasSuffix(".") ? capital : capital + "."
+    }
+
     /// A moment on the timeline: `12:07`, or `4:12:07` from an hour on.
     static func clock(_ seconds: Double) -> String {
         let total = max(0, Int(seconds.rounded(.down)))

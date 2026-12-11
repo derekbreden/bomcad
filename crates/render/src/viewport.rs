@@ -36,6 +36,8 @@ const DEGREES_PER_POINT: f64 = 0.3;
 const MAX_ELEVATION_DEG: f64 = 89.5;
 /// An edge pick takes the edge within this many points of the pointer.
 const EDGE_REACH_PT: f64 = 6.0;
+/// How much past the picked geometry a pick's framing reaches at the least, as a share of its size.
+const PICK_MARGIN: f64 = 1.5;
 /// While a model loads, the solids that arrived are shown this often: each frame drawn during a
 /// load leaves the GPU driver holding memory until the load ends.
 const ARRIVALS_EVERY: Duration = Duration::from_millis(250);
@@ -1155,6 +1157,21 @@ impl Viewport {
             found.label = format!("{solid} · {}", probe::face_words(&kind));
             found.face = Some(f);
             found.marks = Marks { faces: vec![(hit.mesh, range[0], range[1] - range[0] + 1, true)], ..Marks::default() };
+        } else if mode == Mode::Face
+            && probe.solid.faces.is_empty()
+            && let Some(t) = triangle
+        {
+            // A solid that states no faces: the face-like region under the click.
+            let region = probe.region(t);
+            let kind = match probe.region_kind(&region) {
+                probe::FaceKind::Plane { n, .. } => probe::FaceKind::Plane { n, thru: point },
+                probe::FaceKind::Curved { .. } => probe::FaceKind::Curved { near: point },
+                other => other,
+            };
+            picks.push(probe::face_pick(&kind));
+            picks.push(click);
+            found.label = format!("{solid} · {}", probe::face_words(&kind));
+            found.marks = Marks { faces: runs(hit.mesh, &region, true), ..Marks::default() };
         } else {
             picks.push(click);
         }
@@ -1192,7 +1209,7 @@ impl Viewport {
                 return;
             }
             let Some(gpu) = view.stage.gpu_now() else { return };
-            let (marks, paths, anchors, bodies, tags) = light(&model, &picks);
+            let (marks, paths, subject, bodies, tags) = light(&model, &picks);
             let mut st = view.state();
             if st.picks != picks {
                 return;
@@ -1201,8 +1218,7 @@ impl Viewport {
             st.pick_bodies = bodies;
             st.pick_tags = tags;
             st.pick_paths = paths.iter().map(|p| Arc::new(gpu.upload(&path_arrays(p)))).collect();
-            if frame && !pinned_by_view && !anchors.is_empty() {
-                let subject = box_about(&anchors, 10.0);
+            if frame && !pinned_by_view && !subject.is_empty() {
                 if let Some(to) = view.framing(&st, &subject) {
                     view.turn_to(&mut st, to);
                 }
@@ -1511,14 +1527,19 @@ fn nearest_edge(probe: &Probe, camera: &Camera, x: f64, y: f64, reach: f64, surf
     Some((probe::edge_kind(&points), points, at))
 }
 
-/// What a View's picks light: faces as triangle runs, edges as paths, the points to frame, the
+/// What a View's picks light: faces as triangle runs, edges as paths, the box to frame, the
 /// bodies named whole, and a tag for each pick line with a label or words
 /// (`{"label", "words", "at"}`, pinned at the middle of what the line locates).
+///
+/// The box frames what is picked with its context: grown to a third of the size of the solids
+/// it lies on, so the person can tell where on the part it is, and never less than the picked
+/// geometry with a margin; a pick that names solids alone frames them.
 #[allow(clippy::type_complexity)]
-fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Vec<DVec3>, Vec<usize>, Vec<Value>) {
+fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Aabb, Vec<usize>, Vec<Value>) {
     let mut marks = Marks::default();
     let mut paths: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
     let mut anchors = Vec::new();
+    let mut subject = Aabb::EMPTY;
     let mut bodies = Vec::new();
     let mut tags = Vec::new();
     let names: Vec<(String, String, Aabb)> = {
@@ -1527,6 +1548,7 @@ fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Ve
     };
     for text in picks {
         let Ok(parsed) = bomcad_pick::parse(text) else { continue };
+        let text_start = anchors.len();
         let solids: Vec<&String> = parsed.picks.iter().filter_map(|p| if let Pick::Solid { name } = p { Some(name) } else { None }).collect();
         let candidates: Vec<usize> = (0..names.len())
             .filter(|&i| solids.is_empty() || solids.iter().any(|s| names[i].0 == **s || names[i].1 == **s))
@@ -1553,6 +1575,7 @@ fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Ve
             {
                 match probe.face(t) {
                     Some((_, range)) => marks.faces.push((i, range[0], range[1] - range[0] + 1, false)),
+                    None if probe.solid.faces.is_empty() => marks.faces.extend(runs(i, &probe.region(t), false)),
                     None => marks.hover_mesh = marks.hover_mesh.or(Some(i)),
                 }
             }
@@ -1624,8 +1647,38 @@ fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Ve
                 }
             }
         }
+        let picked = box_about(&anchors[text_start..], 0.0);
+        if picked.is_empty() {
+            if !solids.is_empty() {
+                for &i in &candidates {
+                    subject.union(&names[i].2);
+                }
+            }
+        } else {
+            let mut on = Aabb::EMPTY;
+            for &i in &candidates {
+                let b = &names[i].2;
+                if (0..3).all(|a| b.min[a] - 1.0 <= picked.max[a] && picked.min[a] <= b.max[a] + 1.0) {
+                    on.union(b);
+                }
+            }
+            let least = (on.max_dim() / 3.0).max(picked.max_dim() * PICK_MARGIN).max(1.0);
+            subject.union(&box_about(&[DVec3::from(picked.min), DVec3::from(picked.max)], least));
+        }
     }
-    (marks, paths, anchors, bodies, tags)
+    (marks, paths, subject, bodies, tags)
+}
+
+/// Sorted triangle indices of `mesh` as runs `(mesh, first, count, hover)`, as marks draw them.
+fn runs(mesh: usize, triangles: &[u32], hover: bool) -> Vec<(usize, u32, u32, bool)> {
+    let mut out: Vec<(usize, u32, u32, bool)> = Vec::new();
+    for &t in triangles {
+        match out.last_mut() {
+            Some(run) if run.1 + run.2 == t => run.2 += 1,
+            _ => out.push((mesh, t, 1, hover)),
+        }
+    }
+    out
 }
 
 /// The tag a viewer pins beside a pick line that has a label or words: the label (the kind's

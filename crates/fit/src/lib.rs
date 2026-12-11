@@ -302,13 +302,35 @@ pub struct FitReport {
 
 impl FitReport {
     /// One paragraph a person can read: the verdict, the least clearance, how the clearance is
-    /// spread, and the pull, with side `a` called `a`.
+    /// spread, and the pull, with the sides called `a` and `b`.
     pub fn summary(&self) -> String {
-        self.summary_of("a")
+        self.summary_of("a", "b")
     }
 
-    /// [`Self::summary`] with side `a` called by its name, such as its solids.
-    pub fn summary_of(&self, a: &str) -> String {
+    /// [`Self::reasons`] with the sides called by their names, such as their solids.
+    pub fn reasons_of(&self, a: &str, b: &str) -> Vec<String> {
+        self.reasons
+            .iter()
+            .map(|reason| {
+                reason
+                    .split(' ')
+                    .map(|word| {
+                        let bare = word.trim_end_matches([',', ':', '.']);
+                        match bare {
+                            "a" => format!("{a}{}", &word[1..]),
+                            "b" => format!("{b}{}", &word[1..]),
+                            _ => word.to_owned(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .map(|reason| capital(&reason))
+            .collect()
+    }
+
+    /// [`Self::summary`] with the sides called by their names, such as their solids.
+    pub fn summary_of(&self, a: &str, b: &str) -> String {
         let mut out = format!("{}.", capital(self.state.name()));
         if let Some(least) = &self.least {
             out += &format!(" Least clearance {:.3} mm", least.mm);
@@ -339,9 +361,9 @@ impl FitReport {
         } else if !self.pull.candidates.is_empty() {
             out += &format!(" No direction frees {a}.");
         }
-        for reason in &self.reasons {
+        for reason in self.reasons_of(a, b) {
             out += " ";
-            out += reason;
+            out += &reason;
         }
         out
     }

@@ -24,11 +24,17 @@ public struct ProjectMenuActions {
     /// Recent project folders, newest first.
     public var recent: [URL]
     public var openRecent: (URL) -> Void
+    /// Save a Copy of the Sample…, offered only in the sample's own window.
+    public var saveSampleCopy: (() -> Void)?
 
-    public init(openFolder: (() -> Void)? = nil, recent: [URL] = [], openRecent: @escaping (URL) -> Void = { _ in }) {
+    public init(
+        openFolder: (() -> Void)? = nil, recent: [URL] = [], openRecent: @escaping (URL) -> Void = { _ in },
+        saveSampleCopy: (() -> Void)? = nil
+    ) {
         self.openFolder = openFolder
         self.recent = recent
         self.openRecent = openRecent
+        self.saveSampleCopy = saveSampleCopy
     }
 }
 
@@ -103,6 +109,9 @@ private struct ProjectHeader: View {
         Menu {
             if let openFolder = actions.openFolder {
                 Button("Open Folder…", action: openFolder)
+            }
+            if let saveSampleCopy = actions.saveSampleCopy {
+                Button("Save a Copy of the Sample…", action: saveSampleCopy)
             }
             if !actions.recent.isEmpty {
                 Section("Recent Projects") {

@@ -74,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSample(_ sender: Any?) { model?.openSample() }
 
+    @objc func saveSampleCopy(_ sender: Any?) { model?.saveSampleCopy() }
+
     @objc func openRecentProject(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
         model?.openRecent(path: path)

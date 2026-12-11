@@ -25,9 +25,15 @@ struct PrintSummary: View {
                 Label(PrintFormat.disagreement(disagreement), systemImage: "clock.badge.exclamationmark")
                     .foregroundStyle(Palette.warning)
             }
-            if info.stale == true {
-                Label("Sliced before the model last changed", systemImage: "exclamationmark.triangle")
+            if let slice = info.slice, slice.state == "stale" {
+                Label(PrintFormat.sentence(slice.next.map { "Not of the model as it is now. Next, \($0)." } ?? slice.said), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(PrintFormat.sentence(slice.said))
+            } else if let slice = info.slice, slice.state == "unknown" {
+                Label(PrintFormat.sentence(slice.said), systemImage: "questionmark.circle")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if info.summary.plates > 1 {
                 Picker("Plate", selection: Binding(get: { info.plate }, set: { show(plate: $0) })) {

@@ -30,8 +30,9 @@ MCP tools and the Mac app all ask through this, so each sees the same answers.
 - Every reply's shape has an example in [`fixtures/`](fixtures) named `<op>.json` (and
   `error.json`), written by the engine's own tests from real replies against
   [`examples/pump-mount`](../../examples/pump-mount), with the project's folder written
-  `/path/to/project`, the cache `/path/to/cache`, and times `1.0`. The Mac app's tests decode
-  every fixture, so the two cannot drift.
+  `/path/to/project`, the cache `/path/to/cache`, durations `1.0`, dates one fixed time, a
+  thumbnail's file `thumbnail.png` and `resident` `true`, so a test run leaves them as they were.
+  The Mac app's tests decode every fixture, so the two cannot drift.
 - `ping` answers `{ "protocol": 1, "version" }`.
 
 ## Projects
@@ -76,7 +77,7 @@ rows:
 | View | `item` | Sections |
 | --- | --- | --- |
 | `3d` | the part's | **Compare** for a view with `compare` (Summary, Against, Changed, Added, Removed, Volume added, Volume removed or Volume, Moved up to, Size, Size before: `compare.summary` in words), or **Version** for one with `was` alone (Read, Digest); **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
-| `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced, Stale: the slice's summary), then the part's sections but its own Print |
+| `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced: the slice's summary, the file's own time when the archive states none; Slice: whether it is of the model as it is now, in words; Next: what to do when it is not), then the part's sections but its own Print |
 | `fit` | the part's, for `fit/<part>` | **Fit** (Kind, Meant, Pull, Travel meant, Scene; for a part with no declared fit only Against), **Sides** (Moves and Against: links to the parts, else the solid globs), **Measured** (State, Least clearance, Interference, Travel free, Summary, Why not, Measured at, and a link to the check; for two solids with no declared fit, "Measured on the stage") |
 | `check/<id>` | | **Check** (Statement, Kind, State, Measured, Meant, Measured at, Why not, Found: the evidence as lines, Evidence: a link that draws it) |
 | `check` | | **Checks**: how many pass, fail, are measuring and are not measured |

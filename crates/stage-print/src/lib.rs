@@ -433,10 +433,10 @@ fn round3(v: f64) -> f64 {
 /// A print on one stage: what the app's commands reach first.
 pub struct PrintStage {
     shared: Arc<Shared>,
+    service: Service,
     print: bomcad_service::PrintFile,
     /// The view as resolved, without the camera; the person's changes are in the clock.
     view: Mutex<Value>,
-    scene: Option<PathBuf>,
     _load: Arc<Load>,
 }
 
@@ -459,7 +459,7 @@ pub fn open(
 /// `open`, as the print stage itself.
 pub fn open_stage(
     viewport: &Arc<Viewport>,
-    _service: &Service,
+    service: &Service,
     spec: &StageSpec,
     keep_camera: bool,
 ) -> Result<Arc<PrintStage>> {
@@ -489,9 +489,9 @@ pub fn open_stage(
     let load = Load::join(&print.path, print.plate, gpu, &shared);
     Ok(Arc::new(PrintStage {
         shared,
+        service: service.clone(),
         print,
         view: Mutex::new(without(&spec.view, &CAMERA_KEYS)),
-        scene: spec.scene.as_ref().map(|s| s.path.clone()),
         _load: load,
     }))
 }
@@ -642,12 +642,13 @@ impl PrintStage {
             }
             legend.push(json!({"group": group.key(), "title": group.title(), "color": palette::hex(group.color()), "seconds": round3(seconds), "grams": round3(grams)}));
         }
-        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let stale = match (
-            stamp(&self.print.path),
-            self.scene.as_deref().and_then(stamp),
-        ) {
-            (Some(sliced), Some(drawn)) => json!(sliced < drawn),
+        let extents = || p.summary.build_volume.as_ref().map(|b| (b.min, b.max));
+        let slice = self.service.slice_verdict(&self.print.path, self.print.plate, extents).unwrap_or_else(|| {
+            json!({ "state": "unknown", "said": "could not tell: this plate is no part's print, so there is no model to compare", "next": null })
+        });
+        let stale = match slice["state"].as_str() {
+            Some("stale") => json!(true),
+            Some("current") => json!(false),
             _ => Value::Null,
         };
         let ramp = |stops: &[[u8; 3]; 4], low: f64, high: f64| json!({"colors": stops.iter().map(|c| palette::hex(*c)).collect::<Vec<_>>(), "low": round3(low), "high": round3(high)});
@@ -665,6 +666,7 @@ impl PrintStage {
             "plate": self.print.plate,
             "summary": p.summary,
             "stale": stale,
+            "slice": slice,
             "seconds": round3(p.plan.end()),
             "layers": p.plan.layers(),
             "legend": legend,

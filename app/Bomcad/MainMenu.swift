@@ -66,6 +66,7 @@ enum MainMenu {
         recent.submenu = recentMenu
         menu.addItem(recent)
         menu.addItem(item("Open the Sample", #selector(AppDelegate.openSample(_:))))
+        menu.addItem(item("Save a Copy of the Sample…", #selector(AppDelegate.saveSampleCopy(_:))))
         menu.addItem(.separator())
         menu.addItem(item("Close", #selector(NSWindow.performClose(_:)), "w"))
         menu.addItem(item("Close Window", #selector(ProjectWindowController.closeTabGroup(_:)), "w", [.command, .shift]))

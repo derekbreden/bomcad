@@ -32,6 +32,8 @@ let package = Package(
         .executableTarget(name: "StageDemo", dependencies: ["Stage", "Engine", "Design"]),
         .target(name: "StepImport", dependencies: ["CBomcad", "Engine"]),
         .executableTarget(name: "StepImportDemo", dependencies: ["StepImport", "Engine", "CBomcad"]),
+        // A scripted hands-on pass of the built app, driven from outside it.
+        .executableTarget(name: "AppPass", swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "StepImportTests", dependencies: ["StepImport", "Engine"]),
         .testTarget(name: "EngineTests", dependencies: ["Engine"]),
         .testTarget(name: "CatalogTests", dependencies: ["Catalog", "Engine"]),

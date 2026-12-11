@@ -155,7 +155,7 @@ func guideSections(_ guide: GuidesList.Guide) -> [PartDetails.Section] {
 
 /// The project's details, for a view of a whole place.
 func projectSections(_ project: ProjectInfo) -> [PartDetails.Section] {
-    var rows: [PartDetails.Row] = [.init(label: "Name", value: project.name), .init(label: "Folder", value: project.root)]
+    var rows: [PartDetails.Row] = [.init(label: "Name", value: project.name), .init(label: "Folder", value: (project.root as NSString).lastPathComponent)]
     if let counts = project.counts {
         let held: [(String, Int)] = [("Parts", counts.parts), ("Rules", counts.rules), ("Fits", counts.fits), ("Changes", counts.changes), ("Guides", counts.guides)]
         rows += held.filter { $0.1 > 0 }.map { .init(label: $0.0, value: String($0.1)) }

@@ -154,6 +154,39 @@ final class AppModel {
         open(root: URL(fileURLWithPath: root, isDirectory: true), lease: FolderLease(url: url), view: view)
     }
 
+    /// Copies the sample to a folder the person names, script and README included, and opens the
+    /// copy as an ordinary project, which the person and their agents can change and rebuild.
+    func saveSampleCopy() {
+        pendingOpens += 1
+        Task {
+            defer { pendingOpens -= 1 }
+            let sample: SampleProject
+            do {
+                sample = try await engine.call("project.sample")
+            } catch {
+                presentFailure("Couldn't copy the sample", error)
+                return
+            }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "pump-mount"
+            panel.canCreateDirectories = true
+            panel.message = "Choose where to keep your own copy of the sample. Bomcad opens the copy; you and your agents can change it."
+            let response = await withCheckedContinuation { done in panel.begin { done.resume(returning: $0) } }
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                // The panel has asked the person before naming a folder that is already there.
+                if FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                }
+                try FileManager.default.copyItem(at: URL(fileURLWithPath: sample.root, isDirectory: true), to: url)
+            } catch {
+                presentFailure("Couldn't copy the sample", error)
+                return
+            }
+            grantAndOpen(folder: url)
+        }
+    }
+
     /// Opens the sample project the engine carries.
     func openSample() {
         pendingOpens += 1
@@ -298,6 +331,10 @@ final class AppModel {
         URL.applicationSupportDirectory.appending(path: "Windows.json")
     }
 
+    /// Launched with `-ephemeralWindows YES`, as the scripted pass of the app is: no tabs are
+    /// restored at launch and none are saved for the next.
+    private let ephemeral = UserDefaults.standard.bool(forKey: "ephemeralWindows")
+
     /// Notes that tabs or windows changed, so their state is saved soon.
     func stateDidChange() {
         guard !quitting, !saveScheduled else { return }
@@ -314,7 +351,7 @@ final class AppModel {
     }
 
     private func saveWindows() {
-        guard !quitting else { return }
+        guard !quitting, !ephemeral else { return }
         var groups: [SavedWindows.Group] = []
         var seen = Set<ObjectIdentifier>()
         for window in NSApp.orderedWindows {
@@ -340,7 +377,7 @@ final class AppModel {
 
     /// Reopens the windows and tabs that were open when the app last quit.
     func restoreWindows() {
-        guard let data = try? Data(contentsOf: savedStateURL),
+        guard !ephemeral, let data = try? Data(contentsOf: savedStateURL),
             let saved = try? JSONDecoder().decode(SavedWindows.self, from: data)
         else { return }
         for group in saved.groups where !group.tabs.isEmpty {

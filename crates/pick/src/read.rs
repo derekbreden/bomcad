@@ -26,6 +26,9 @@ const FLAT_DEGREES: f64 = 1.0;
 /// Without stated faces, an edge is a feature edge when its triangles' normals differ by more
 /// than this, in degrees.
 const SHARP_DEGREES: f64 = 30.0;
+/// A flat region of fewer triangles is a facet of a curved surface, whose region is the smooth
+/// one around it.
+const FLAT_MIN_TRIANGLES: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -75,7 +78,7 @@ pub struct Probe {
 #[derive(Clone, Debug, Serialize)]
 pub struct Region {
     /// `cad face` when the file states faces, else `flat region` (neighbouring triangles within
-    /// one degree of the first).
+    /// one degree of the first), or `smooth region` (a curved surface up to its 30° creases).
     pub kind: &'static str,
     pub triangles: usize,
     pub area: f64,
@@ -395,7 +398,10 @@ impl View<'_> {
         dot(self.normals[tris[0]], self.normals[tris[1]]) < SHARP_DEGREES.to_radians().cos()
     }
 
-    /// The triangles of `t`'s stated face, or of the flat region around it.
+    /// The triangles of `t`'s stated face, or of the flat region around it; when that holds
+    /// fewer than three triangles and the smooth region around `t`, bounded by the solid's
+    /// creases, holds more, `t` is a facet of a curved surface and the region is that smooth one.
+    /// The 3D view lights the same region.
     fn region(&self, t: usize) -> (Vec<usize>, &'static str) {
         if let Some(face) = self.face(t) {
             let [lo, hi] = self.solid.faces[face];
@@ -429,7 +435,31 @@ impl View<'_> {
             }
         }
         out.sort_unstable();
-        (out, "flat region")
+        if out.len() >= FLAT_MIN_TRIANGLES {
+            return (out, "flat region");
+        }
+        let flat = out;
+        let sharp = SHARP_DEGREES.to_radians().cos();
+        let mut seen = vec![false; self.tris.len()];
+        let mut stack = vec![t];
+        seen[t] = true;
+        let mut out = Vec::new();
+        while let Some(i) = stack.pop() {
+            out.push(i);
+            for v in self.tris[i] {
+                for &j in &by_vertex[&self.weld[v]] {
+                    if !seen[j] && dot(self.normals[j], self.normals[i]) >= sharp {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        if out.len() <= flat.len() {
+            return (flat, "flat region");
+        }
+        (out, "smooth region")
     }
 
     fn region_summary(&self, tris: &[usize], kind: &'static str) -> Region {

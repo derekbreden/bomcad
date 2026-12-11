@@ -33,8 +33,14 @@ on the top of the upright (z 48.5).
 
 ```sh
 python3 pump_mount.py
-bomcad -s cad/pump-mount.obj convert cad/pump-mount.mesh && rm cad/pump-mount.obj
 ```
+
+The script needs only Python 3. It writes the assembly (`cad/pump-mount.mesh`, a flat scene file
+with each part's colour, in millimetres with +Z up), the bracket alone (`cad/bracket.stl`) and the
+guide (`docs/assembly.pdf`); every dimension is a named constant at its top. To change the
+design, edit a constant (the bracket's foot is `FOOT_T`, 4 mm) and run the script again: the app
+and `bomcad` see the new files at once. The slice in `prints/` is not remade; the print check then
+says it was sliced from an older model and how to slice it again.
 
 The print is a real slice of `cad/bracket.stl` by Bambu Studio 02.08.02.61's command line, with
 its stock profiles `Bambu Lab A1 mini 0.4 nozzle`, `0.28mm Extra Draft @BBL A1M` and `Bambu PETG
@@ -52,5 +58,4 @@ BambuStudio --datadir "$PWD/data" \
 
 The change's pictures are drawn from the assembly before and after it in the app's studio look,
 from the thumbnails' camera, with `bomcad-render SCENE OUT.png --stage --cam 1,-1.25,0.8 --size
-480x360`; `python3 pump_mount.py --before before.obj` writes the assembly as it was before
-(convert it to `.mesh` as above).
+480x360`; `python3 pump_mount.py --before before.mesh` writes the assembly as it was before.

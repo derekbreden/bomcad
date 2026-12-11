@@ -121,7 +121,7 @@ here: <code>view</code> already names the view.</p>
 <tr><td><code>clip</code></td><td><code>a:lo,hi</code></td><td>Keep geometry with coordinate <code>a</code> (x, y or z) between <code>lo</code> and <code>hi</code>.</td></tr>
 <tr><td><code>edges</code></td><td><code>1</code> or <code>0</code></td><td>Feature edges on or off. Default <code>1</code>.</td></tr>
 <tr><td><code>rulers</code></td><td><code>1</code> or <code>0</code></td><td>Rulers along the model's box, in mm. Default <code>0</code>.</td></tr>
-<tr><td><code>pick</code></td><td>pick text</td><td>Geometry to light and frame, in the <a href="../picks/">pick grammar</a>; one line per <code>pick</code>. Repeatable.</td></tr>
+<tr><td><code>pick</code></td><td>pick text</td><td>Geometry to light and frame, in the <a href="../picks/">pick grammar</a>; one line per <code>pick</code>. Repeatable. Without a camera, the view frames what is picked grown to at least a third of the size of the solid it lies on, or the solids a pick names alone.</td></tr>
 </tbody>
 </table></div>
 <p>Globs are comma-separated <code>*</code> and <code>?</code> patterns over whole solid names, as everywhere else.</p>

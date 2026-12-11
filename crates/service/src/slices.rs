@@ -268,3 +268,21 @@ fn bodies(scene: &Scene, globs: &[String]) -> Vec<(String, Measures)> {
     }
     out.into_iter().collect()
 }
+
+impl crate::Service {
+    /// What the open projects say of the sliced file at `path`, plate `plate`: `{ "state", "said",
+    /// "next" }` as `print.summary`'s `slice`, judged for the part whose print it is, or `None`
+    /// when no open project has a part printed from it. `extents` reads the box the toolpaths
+    /// span.
+    pub fn slice_verdict(&self, path: &std::path::Path, plate: u32, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Option<serde_json::Value> {
+        let projects: Vec<std::sync::Arc<Project>> = self.inner.projects.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|o| o.project.clone()).collect();
+        for project in projects {
+            let owner = project.parts.iter().find(|p| p.models.first().is_some() && p.prints.first().is_some_and(|r| project.path(&r.file) == path && r.plate == plate));
+            if let Some(part) = owner {
+                let judged = judge(&project, part, extents);
+                return Some(serde_json::json!({ "state": judged.state(), "said": judged.said, "next": judged.next }));
+            }
+        }
+        None
+    }
+}

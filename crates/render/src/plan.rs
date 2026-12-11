@@ -688,10 +688,15 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
     })
 }
 
-/// A stage edge: a shade darker than its surface, or lighter where the surface is near black.
+/// Below this linear luminance a surface is too dark for darker edges to show, on it or on the
+/// slate: its edges are drawn lighter, by this share of the way to white.
+const DARK_SURFACE: f64 = 0.05;
+const DARK_EDGE_LIFT: f64 = 0.3;
+
+/// A stage edge: a shade darker than its surface, or lighter where the surface is dark.
 fn edge_shade(c: [f64; 3]) -> [f64; 3] {
     let luminance = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    if luminance < 0.02 { lerp(c, [1.0; 3], 0.12) } else { c.map(|v| v * 0.35) }
+    if luminance < DARK_SURFACE { lerp(c, [1.0; 3], DARK_EDGE_LIFT) } else { c.map(|v| v * 0.35) }
 }
 
 fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {

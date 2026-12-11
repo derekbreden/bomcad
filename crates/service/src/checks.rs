@@ -356,7 +356,7 @@ fn measure(service: &Service, project: &Project, heavy: &Heavy) -> Value {
                         "unmeasured" => "unmeasured",
                         _ => "fail",
                     };
-                    let mut out = check(id, "fit", title, state, Some(r.summary_of(&m.a)), meant);
+                    let mut out = check(id, "fit", title, state, Some(r.summary_of(&m.a, &m.b)), meant);
                     out["verdict"] = json!(r.state.name());
                     out["evidence"] = json!({
                         "least_mm": r.least.as_ref().map(|l| l.mm),
@@ -365,7 +365,7 @@ fn measure(service: &Service, project: &Project, heavy: &Heavy) -> Value {
                         "pull": r.pull.direction,
                     });
                     if state == "unmeasured" {
-                        out["reason"] = json!(r.reasons.join(" "));
+                        out["reason"] = json!(r.reasons_of(&m.a, &m.b).join(" "));
                     }
                     out
                 }

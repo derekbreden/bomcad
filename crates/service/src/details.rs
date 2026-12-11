@@ -26,6 +26,18 @@ pub(crate) fn duration(seconds: f64) -> String {
 
 /// Seconds since 1970 as a date and time in UTC: `2026-12-11 14:03 UTC`.
 pub(crate) fn when(seconds: f64) -> String {
+    let (year, month, day, rest) = civil(seconds);
+    format!("{year}-{month:02}-{day:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
+}
+
+/// Seconds since 1970 as an ISO 8601 time in UTC: `2026-12-11T14:03:05Z`.
+pub(crate) fn iso(seconds: f64) -> String {
+    let (year, month, day, rest) = civil(seconds);
+    format!("{year}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// The UTC date of seconds since 1970, and the seconds into that day.
+fn civil(seconds: f64) -> (i64, i64, i64, i64) {
     let secs = seconds.max(0.0) as i64;
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let z = days + 719_468;
@@ -37,7 +49,7 @@ pub(crate) fn when(seconds: f64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year}-{month:02}-{day:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
+    (year, month, day, rest)
 }
 
 /// A check's state in a person's words.
@@ -189,6 +201,9 @@ fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     if let Some(said) = summary["slice"]["said"].as_str() {
         rows.push(row("Slice", said));
     }
+    if let Some(next) = summary["slice"]["next"].as_str() {
+        rows.push(row("Next", next));
+    }
     rows
 }
 
@@ -300,5 +315,6 @@ mod tests {
         assert_eq!(when(0.0), "1970-01-01 00:00 UTC");
         assert_eq!(when(1_765_359_000.0), "2025-12-10 09:30 UTC");
         assert_eq!(when(951_782_400.0), "2000-02-29 00:00 UTC");
+        assert_eq!(iso(1_765_359_005.0), "2025-12-10T09:30:05Z");
     }
 }

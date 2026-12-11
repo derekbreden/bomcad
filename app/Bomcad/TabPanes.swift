@@ -57,10 +57,12 @@ struct SidebarPane: View {
     }
 
     private var menuActions: ProjectMenuActions {
-        ProjectMenuActions(
+        let isSample = slot.tab.map { AppModel.shared.sessions[FolderPath.standard($0.project.root)]?.isSample == true } ?? false
+        return ProjectMenuActions(
             openFolder: { AppModel.shared.chooseFolder() },
             recent: AppModel.shared.bookmarks.recent.map { URL(fileURLWithPath: $0.path) },
-            openRecent: { AppModel.shared.openRecent(path: $0.path) })
+            openRecent: { AppModel.shared.openRecent(path: $0.path) },
+            saveSampleCopy: isSample ? { AppModel.shared.saveSampleCopy() } : nil)
     }
 }
 

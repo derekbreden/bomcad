@@ -119,10 +119,11 @@ pub(crate) fn report(shown: &Shown) -> Value {
     let name = |i: usize| m.names.get(i).cloned();
     let histogram = if r.meeting_a.area_mm2 > 0.0 { &r.meeting_a.histogram } else { &r.meeting_b.histogram };
     let apart = m.apart();
+    let (a, b) = (shown.sides.a.join(", "), shown.sides.b.join(", "));
     let extra = json!({
         "state": r.state.name(),
-        "reasons": r.reasons,
-        "summary": r.summary(),
+        "reasons": r.reasons_of(&a, &b),
+        "summary": r.summary_of(&a, &b),
         "meets": r.meeting_a.triangles + r.meeting_b.triangles > 0,
         "least": r.least.as_ref().map(|l| json!({ "mm": l.mm, "on_a": l.on_a, "on_b": l.on_b, "from": l.from })),
         "interference_mm3": r.interference_mm3,

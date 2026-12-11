@@ -2,7 +2,7 @@
 
 Every number below is a named constant. The script needs only Python 3 and writes, next to itself:
 
-  cad/pump-mount.obj   the assembly, one named object per solid (convert it to .mesh, below)
+  cad/pump-mount.mesh  the assembly as a flat scene file, one coloured solid per part
   cad/bracket.stl      the bracket alone, binary STL
   docs/assembly.pdf    a one-page assembly guide
 
@@ -10,11 +10,12 @@ prints/bracket.gcode.3mf is a slice of cad/bracket.stl by Bambu Studio's command
 README).
 
 With --before PATH it writes instead the assembly as it was before the recorded change (a 3 mm
-foot), as OBJ, for drawing the change's "before" picture.
+foot), as a flat scene file, for drawing the change's "before" picture.
 
 World frame: millimetres, +Z up. The base plate's lower corner is the origin.
 """
 
+import json
 import math
 import pathlib
 import struct
@@ -160,17 +161,69 @@ def solids(foot_t):
     return [(name, out[name]) for name in order]
 
 
-def write_obj(path, parts):
-    lines = ["# pump mount: millimetres, +Z up, one object per solid"]
-    base = 1
+def f32(x):
+    """`x` as the nearest single-precision value."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def shortest_f32(x):
+    """The shortest decimal that reads back as the single-precision value `x`."""
+    for digits in range(1, 18):
+        text = f"{x:.{digits}g}"
+        if f32(float(text)) == x:
+            return float(text)
+    return x
+
+
+def srgb_to_linear(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def write_mesh(path, parts):
+    """The flat scene file (version 3, as bomcad reads and writes it): a little-endian u32 header
+    length, a JSON header naming each solid's colour (linear) and where its arrays lie, then the
+    arrays of f32 positions, area-weighted normals and u32 indices. Millimetres, +Z up."""
+    rows, blob = [], bytearray()
+
+    def push(fmt, values):
+        at = len(blob) // 4
+        for v in values:
+            blob.extend(struct.pack(fmt, v))
+        return [at * 4, len(blob) // 4 - at]
+
     for name, (v, tris) in parts:
-        r, g, b = COLORS[name]
-        lines.append(f"o {name}")
-        lines += [f"v {x:.4f} {y:.4f} {z:.4f} {r} {g} {b}" for x, y, z in v]
-        lines += [f"f {a + base} {b_ + base} {c + base}" for a, b_, c in tris]
-        base += len(v)
+        # Each vertex once, in the order the triangles first use it.
+        local, positions, indices = {}, [], []
+        for tri in tris:
+            for i in tri:
+                if i not in local:
+                    local[i] = len(positions)
+                    positions.append(tuple(f32(float(f"{c:.4f}")) for c in v[i]))
+                indices.append(local[i])
+        sums = [[0.0, 0.0, 0.0] for _ in positions]
+        for k in range(0, len(indices), 3):
+            a, b, c = (positions[indices[k + j]] for j in range(3))
+            u = [b[i] - a[i] for i in range(3)]
+            w = [c[i] - a[i] for i in range(3)]
+            n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+            for j in range(3):
+                s = sums[indices[k + j]]
+                for i in range(3):
+                    s[i] += n[i]
+        normals = []
+        for n in sums:
+            length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            normals.append([c / length for c in n] if length > 0 else [0.0, 0.0, 0.0])
+        color = [shortest_f32(f32(srgb_to_linear(f32(c)))) for c in COLORS[name]]
+        pos = push("<f", [c for p in positions for c in p])
+        nrm = push("<f", [c for n in normals for c in n])
+        idx = push("<I", indices)
+        fac = push("<I", [])
+        rows.append({"color": color, "fac": fac, "idx": idx, "name": name, "nrm": nrm, "pos": pos})
+    head = json.dumps({"meshes": rows, "v": 3}, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 4)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
+    path.write_bytes(struct.pack("<I", len(head)) + head + bytes(blob))
 
 
 def write_stl(path, v, tris):
@@ -232,10 +285,10 @@ def write_pdf(path):
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--before":
-        write_obj(pathlib.Path(sys.argv[2]), solids(FOOT_T_BEFORE))
+        write_mesh(pathlib.Path(sys.argv[2]), solids(FOOT_T_BEFORE))
         return
     parts = solids(FOOT_T)
-    write_obj(HERE / "cad" / "pump-mount.obj", parts)
+    write_mesh(HERE / "cad" / "pump-mount.mesh", parts)
     v, tris = dict(parts)["bracket"]
     write_stl(HERE / "cad" / "bracket.stl", v, tris)
     write_pdf(HERE / "docs" / "assembly.pdf")

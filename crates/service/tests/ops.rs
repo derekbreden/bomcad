@@ -70,6 +70,11 @@ impl Engine {
                             *s = s.replace(from.as_str(), to);
                         }
                     }
+                    // A thumbnail's name is a digest of its model and look; a time read is now.
+                    if s.starts_with("/path/to/cache/thumbs/") {
+                        *s = "/path/to/cache/thumbs/thumbnail.png".into();
+                    }
+                    *s = steady_times(s);
                 }
                 Value::Array(items) => items.iter_mut().for_each(|v| clean(v, swaps)),
                 Value::Object(map) => {
@@ -81,6 +86,8 @@ impl Engine {
                             *v = json!(1.0);
                         } else if (key == "modified" || key == "at") && v.is_number() {
                             *v = json!(1765359000.0);
+                        } else if key == "resident" && v.is_boolean() {
+                            *v = json!(true);
                         } else {
                             clean(v, swaps);
                         }
@@ -99,6 +106,27 @@ impl Engine {
             std::fs::write(path, text).unwrap();
         }
     }
+}
+
+/// `text` with every time written `YYYY-MM-DD HH:MM UTC` made one fixed time.
+fn steady_times(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let shape = b"0000-00-00 00:00 UTC";
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let fits = bytes.len() >= i + shape.len()
+            && shape.iter().zip(&bytes[i..i + shape.len()]).all(|(want, got)| if *want == b'0' { got.is_ascii_digit() } else { want == got });
+        if fits {
+            out.push_str("2025-12-10 09:30 UTC");
+            i += shape.len();
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 fn titles(list: &Value) -> Vec<String> {
@@ -860,7 +888,10 @@ fn kept_versions_have_a_limit_the_person_sets_and_can_clear() {
     e.ask(json!({"op": "info", "project": p, "name": "PM-0003"}));
     versions(&e, &p, "PM-0003", 1);
     let storage = e.reply(json!({"op": "versions.storage"}));
-    e.fixture("versions.storage", &storage, &root);
+    // The index's size follows the times it records.
+    let mut shown = storage.clone();
+    shown["result"]["bytes"] = json!(1024);
+    e.fixture("versions.storage", &shown, &root);
     assert!(storage["result"]["bytes"].as_u64().unwrap() > 0);
     assert_eq!(storage["result"]["limit"], 1u64 << 30);
     let cleared = e.reply(json!({"op": "versions.clear"}));

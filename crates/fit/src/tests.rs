@@ -246,6 +246,9 @@ fn a_ball_in_a_closed_cage_has_no_way_out() {
     assert!(!r.pull.frees && !r.poses.apart_frees);
     assert!(r.pull.candidates.len() >= 6 && r.pull.candidates.iter().all(|c| c.frees == Some(false)), "{:?}", r.pull.candidates);
     assert!(r.reasons.iter().any(|s| s.contains("captive")), "{:?}", r.reasons);
+    let named = r.reasons_of("ball", "cage");
+    assert!(named.iter().any(|s| s.contains("frees ball from cage: it is captive")), "{named:?}");
+    assert!(r.summary_of("ball", "cage").contains("frees ball from cage"));
     assert_eq!(r.interference_mm3, Some(0.0));
 }
 

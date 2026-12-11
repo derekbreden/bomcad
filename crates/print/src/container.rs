@@ -159,7 +159,8 @@ impl PrintFile {
                     number,
                     member: name.clone(),
                     bytes: entry.size(),
-                    sliced_at: entry.last_modified().map(iso),
+                    // A zip writer that records no time leaves the DOS epoch, 1980-01-01.
+                    sliced_at: entry.last_modified().filter(|t| t.year() > 1980).map(iso),
                     ..Plate::default()
                 });
             } else if name.starts_with("3D/") && name.ends_with(".model") {
