@@ -1,18 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-<!-- bomcad icon b-slate-steel: the part, with the string leaving its bore -->
-<polygon points="114.3,313.8 313.2,428.6 313.2,558.0 432.5,626.9 432.5,759.2 114.3,575.5" fill="#BAC4CA"/>
-<polygon points="671.1,489.2 432.5,626.9 432.5,759.2 671.1,621.4" fill="#87949C"/>
-<polygon points="551.8,290.8 313.2,428.6 313.2,558.0 551.8,420.3" fill="#87949C"/>
-<polygon points="551.8,420.3 671.1,489.2 432.5,626.9 313.2,558.0" fill="#F3F5F6"/>
-<polygon points="352.9,176.0 551.8,290.8 313.2,428.6 114.3,313.8" fill="#F3F5F6"/>
-<polyline points="114.3,313.8 313.2,428.6 551.8,290.8" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linejoin="round" opacity="0.9"/>
-<polyline points="313.2,558.0 432.5,626.9 671.1,489.2" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linejoin="round" opacity="0.9"/>
-<defs><clipPath id="cb"><path d="M235.2,302.3 a97.9,56.5 0 1,0 195.7,0 a97.9,56.5 0 1,0 -195.7,0 Z"/></clipPath><clipPath id="bo"><path d="M272.3,324.3 a60.7,35.1 0 1,0 121.5,0 a60.7,35.1 0 1,0 -121.5,0 Z"/></clipPath></defs>
-<g clip-path="url(#cb)">
-<path d="M235.2,302.3 a97.9,56.5 0 1,0 195.7,0 a97.9,56.5 0 1,0 -195.7,0 Z" fill="#667580"/>
-<path d="M235.2,324.3 a97.9,56.5 0 1,0 195.7,0 a97.9,56.5 0 1,0 -195.7,0 Z" fill="#DCE2E6"/>
-<path d="M272.3,324.3 a60.7,35.1 0 1,0 121.5,0 a60.7,35.1 0 1,0 -121.5,0 Z" fill="#33404A"/>
-<path clip-path="url(#bo)" fill-rule="evenodd" fill="#667580" d="M272.3,324.3 a60.7,35.1 0 1,0 121.5,0 a60.7,35.1 0 1,0 -121.5,0 Z M272.3,352.4 a60.7,35.1 0 1,0 121.5,0 a60.7,35.1 0 1,0 -121.5,0 Z"/>
-</g>
-<path d="M333.0,327.8 C423.0,337.8 563.2,522.2 603.2,722.2" fill="none" stroke="#1B2830" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+<!-- bomcad icon b-slate-steel: the part -->
+<defs><linearGradient id="f-left-0" gradientUnits="userSpaceOnUse" x1="114.3" y1="313.8" x2="313.2" y2="558.0"><stop offset="0" stop-color="#BCC3C8"/><stop offset="1" stop-color="#A8B1B7"/></linearGradient><linearGradient id="f-right-1" gradientUnits="userSpaceOnUse" x1="671.1" y1="489.2" x2="432.5" y2="759.2"><stop offset="0" stop-color="#5F6970"/><stop offset="1" stop-color="#50595F"/></linearGradient><linearGradient id="f-right-2" gradientUnits="userSpaceOnUse" x1="551.8" y1="290.8" x2="313.2" y2="558.0"><stop offset="0" stop-color="#5F6970"/><stop offset="1" stop-color="#50595F"/></linearGradient><linearGradient id="f-top-3" gradientUnits="userSpaceOnUse" x1="551.8" y1="420.3" x2="432.5" y2="626.9"><stop offset="0" stop-color="#F7F8F8"/><stop offset="1" stop-color="#E4E8EA"/></linearGradient><linearGradient id="f-top-4" gradientUnits="userSpaceOnUse" x1="352.9" y1="176.0" x2="313.2" y2="428.6"><stop offset="0" stop-color="#F7F8F8"/><stop offset="1" stop-color="#E4E8EA"/></linearGradient><clipPath id="bo"><path d="M258.8,302.3 a74.2,42.9 0 1,0 148.5,0 a74.2,42.9 0 1,0 -148.5,0 Z"/></clipPath></defs>
+<polygon points="114.3,313.8 313.2,428.6 313.2,558.0 432.5,626.9 432.5,759.2 114.3,575.5" fill="url(#f-left-0)"/>
+<polygon points="671.1,489.2 432.5,626.9 432.5,759.2 671.1,621.4" fill="url(#f-right-1)"/>
+<polygon points="551.8,290.8 313.2,428.6 313.2,558.0 551.8,420.3" fill="url(#f-right-2)"/>
+<polygon points="551.8,420.3 671.1,489.2 432.5,626.9 313.2,558.0" fill="url(#f-top-3)"/>
+<polygon points="352.9,176.0 551.8,290.8 313.2,428.6 114.3,313.8" fill="url(#f-top-4)"/>
+<polyline points="114.3,313.8 313.2,428.6 551.8,290.8" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="313.2,558.0 432.5,626.9 671.1,489.2" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linejoin="round" opacity="0.9"/>
+<path d="M258.8,302.3 a74.2,42.9 0 1,0 148.5,0 a74.2,42.9 0 1,0 -148.5,0 Z" fill="#2A3238"/>
+<path clip-path="url(#bo)" fill-rule="evenodd" fill="#707B82" d="M258.8,302.3 a74.2,42.9 0 1,0 148.5,0 a74.2,42.9 0 1,0 -148.5,0 Z M258.8,332.3 a74.2,42.9 0 1,0 148.5,0 a74.2,42.9 0 1,0 -148.5,0 Z"/>
 </svg>

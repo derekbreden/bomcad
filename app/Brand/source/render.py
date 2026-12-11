@@ -113,6 +113,51 @@ def compare_svg(variants):
             f'<rect width="100%" height="100%" fill="#fff"/>' + "".join(parts) + "</svg>")
 
 
+def dock_svg(variant):
+    """A Dock-like strip on a drawn wallpaper: the icon at 128 among five plain neighbours."""
+    w, h = 1060, 440
+    cell, gap = 128, 26
+    n = 6
+    bar_w = n * cell + (n - 1) * gap + 40
+    bx, by = (w - bar_w) / 2, h - cell - 60
+    neighbours = [("#FF9F0A", "#F2700F"), ("#34C759", "#1E9E43"), None,
+                  ("#F5F5F7", "#D9D9DE"), ("#5E5CE6", "#3A36C7"), ("#FF375F", "#D41A45")]
+    wallpaper = (
+        '<rect width="100%" height="100%" fill="#2A1B5C"/>'
+        '<circle cx="180" cy="120" r="260" fill="#E8508F"/>'
+        '<circle cx="620" cy="60" r="240" fill="#F7B733"/>'
+        '<circle cx="960" cy="260" r="300" fill="#2BB3C9"/>'
+        '<circle cx="420" cy="420" r="260" fill="#6C3BD6"/>')
+    icons = []
+    for i, c in enumerate(neighbours):
+        x = bx + 20 + i * (cell + gap)
+        y = by + 16
+        if c is None:
+            icons.append(f'<image href="{variant}/{variant}-128.png" x="{x}" y="{y}" width="128" height="128"/>')
+            continue
+        body = squircle(x + 12.5, y + 12.5, 103)
+        icons.append(f'<linearGradient id="n{i}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{c[0]}"/>'
+                     f'<stop offset="1" stop-color="{c[1]}"/></linearGradient>'
+                     f'<path d="{body}" fill="#000" opacity="0.3" transform="translate(0,1.5)" filter="url(#ish)"/>'
+                     f'<path d="{body}" fill="url(#n{i})"/>')
+    bar = f'<rect x="{bx}" y="{by}" width="{bar_w}" height="{cell + 32}" rx="30"/>'
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+<defs>
+<filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="60"/></filter>
+<filter id="frost" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="22"/></filter>
+<filter id="ish" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2"/></filter>
+<clipPath id="bar">{bar}</clipPath>
+</defs>
+<rect width="100%" height="100%" fill="#8A4FB8"/>
+<g filter="url(#soft)">{wallpaper}</g>
+<g clip-path="url(#bar)"><rect width="100%" height="100%" fill="#8A4FB8"/><g filter="url(#frost)"><g filter="url(#soft)">{wallpaper}</g></g>
+<rect width="100%" height="100%" fill="#fff" opacity="0.22"/></g>
+<rect x="{bx}" y="{by}" width="{bar_w}" height="{cell + 32}" rx="30" fill="none" stroke="#fff" stroke-opacity="0.45" stroke-width="1.5"/>
+{"".join(icons)}
+<text x="24" y="36" font-family="Helvetica" font-size="18" fill="#fff" opacity="0.85">{LABELS.get(variant, variant)} at 128 px in a Dock-like bar (third from left)</text>
+</svg>'''
+
+
 def main():
     variants = sys.argv[1:] or sorted(d for d in os.listdir(HERE) if os.path.isdir(os.path.join(HERE, d)) and not d.startswith((".", "_")))
     for v in variants:
@@ -126,6 +171,11 @@ def main():
         open(sheet, "w").write(sheet_svg(v))
         rsvg(sheet, os.path.join(d, "contact-sheet.png"))
         os.remove(sheet)
+    if "b-slate-steel" in variants:
+        dock = os.path.join(OUT, "dock.svg")
+        open(dock, "w").write(dock_svg("b-slate-steel"))
+        rsvg(dock, os.path.join(OUT, "dock-strip.png"))
+        os.remove(dock)
     all_v = sorted(x for x in os.listdir(OUT) if os.path.isdir(os.path.join(OUT, x)))
     cmp_path = os.path.join(OUT, "compare.svg")
     open(cmp_path, "w").write(compare_svg(all_v))

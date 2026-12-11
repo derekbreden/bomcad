@@ -45,10 +45,16 @@ VARIANTS = {
     ),
     "b-slate-steel": dict(
         bg=("#7D8B93", "#66737A", "#4F5B62"),
-        top="#F3F5F6", left="#BAC4CA", right="#87949C",
-        rim="#FFFFFF", bore="#33404A", bore_wall="#667580", ledge="#DCE2E6",
+        # Each face runs from its lit end to its far end, as bead-blasted metal does;
+        # neutral grey with a trace of warmth so it stays metal against the cool slate.
+        top=("#F7F8F8", "#E4E8EA"), left=("#BCC3C8", "#A8B1B7"), right=("#5F6970", "#50595F"),
+        rim="#FFFFFF", bore="#2A3238", bore_wall="#707B82",
         tag="#2F6DF0", tag_edge="#1E55CF", tag_ink="#FFFFFF", eyelet="#8FB1FA",
         string="#1B2830", shadow="#1E272C",
+        # Small-size simplification: a plain bore, a heavier string tied at the
+        # tag's hole, and the tag pushed further onto the part.
+        simple=True, r_bore=0.22, string_w=30,
+        tag_at=(498.0, 716.0), tag_angle=-20.0,
     ),
     "c-blue-manila": dict(
         bg=("#2D56DA", "#1C3AA3", "#142C84"),
@@ -95,7 +101,44 @@ def part_geometry():
     return g
 
 
+def face_fill(v, key, poly, defs):
+    """A flat colour, or a two-stop gradient along the face from its first to its third corner."""
+    c = v[key]
+    if isinstance(c, str):
+        return c
+    (x0, y0), (x1, y1) = poly[0], poly[2]
+    gid = f"f-{key}-{len(defs)}"
+    defs.append(f'<linearGradient id="{gid}" gradientUnits="userSpaceOnUse" x1="{x0:.1f}" y1="{y0:.1f}" '
+                f'x2="{x1:.1f}" y2="{y1:.1f}"><stop offset="0" stop-color="{c[0]}"/>'
+                f'<stop offset="1" stop-color="{c[1]}"/></linearGradient>')
+    return f"url(#{gid})"
+
+
+def part_svg_simple(v):
+    """The part with a plain through bore: holds together down to 32 px."""
+    g = part_geometry()
+    kx, ky = S * math.sqrt(1.5), S * math.sqrt(0.5)
+    rx, ry = v["r_bore"] * kx, v["r_bore"] * ky
+    cx, cy = g["cx"], g["cy"]
+    g.update(rx2=rx, ry2=ry, dz=0.0)
+    defs, out = [], []
+    for key, face in (("left", "left"), ("right", "right"), ("right", "riser"), ("top", "top_lo"), ("top", "top_hi")):
+        fill = face_fill(v, key, g[face], defs)
+        out.append(f'<polygon points="{pts(g[face])}" fill="{fill}"/>')
+    for line in ([g["top_hi"][3], g["top_hi"][2], g["top_hi"][1]], [g["top_lo"][3], g["top_lo"][2], g["top_lo"][1]]):
+        out.append(f'<polyline points="{pts(line)}" fill="none" stroke="{v["rim"]}" '
+                   'stroke-width="12" stroke-linejoin="round" opacity="0.9"/>')
+    # The bore: dark, with the lit band of its far wall just under the rim.
+    defs.append(f'<clipPath id="bo"><path d="{ellipse_path(cx, cy, rx, ry)}"/></clipPath>')
+    out.append(f'<path d="{ellipse_path(cx, cy, rx, ry)}" fill="{v["bore"]}"/>')
+    out.append(f'<path clip-path="url(#bo)" fill-rule="evenodd" fill="{v["bore_wall"]}" '
+               f'd="{ellipse_path(cx, cy, rx, ry)} {ellipse_path(cx, cy + ry * 0.7, rx, ry)}"/>')
+    return f'<defs>{"".join(defs)}</defs>\n' + "\n".join(out) + "\n", g
+
+
 def part_svg(v):
+    if v.get("simple"):
+        return part_svg_simple(v)
     g = part_geometry()
     top_hi, riser, top_lo, right, left = (g[k] for k in ("top_hi", "riser", "top_lo", "right", "left"))
     cx, cy, rx1, ry1, rx2, ry2, dz = (g[k] for k in ("cx", "cy", "rx1", "ry1", "rx2", "ry2", "dz"))
@@ -135,14 +178,21 @@ def tag_frame():
     return [(0, -h + CLIP), (CLIP, -h), (TW, -h), (TW, h), (CLIP, h), (0, h - CLIP)]
 
 
-def to_canvas(px, py):
-    a = math.radians(TAG_ANGLE)
-    return (TAG_AT[0] + px * math.cos(a) - py * math.sin(a),
-            TAG_AT[1] + px * math.sin(a) + py * math.cos(a))
+def tag_place(v=None):
+    v = v or {}
+    return v.get("tag_at", TAG_AT), v.get("tag_angle", TAG_ANGLE)
+
+
+def to_canvas(px, py, v=None):
+    (tx, ty), ang = tag_place(v)
+    a = math.radians(ang)
+    return (tx + px * math.cos(a) - py * math.sin(a),
+            ty + px * math.sin(a) + py * math.cos(a))
 
 
 def tag_svg(v):
-    g = [f'<g transform="translate({TAG_AT[0]:.1f},{TAG_AT[1]:.1f}) rotate({TAG_ANGLE})">']
+    (tx, ty), ang = tag_place(v)
+    g = [f'<g transform="translate({tx:.1f},{ty:.1f}) rotate({ang})">']
     # Contact shadow, offset down the page so it falls on the part and background alike.
     g.append(f'<polygon points="{pts([(x + 4, y + 16) for x, y in tag_frame()])}" '
              f'fill="{v["shadow"]}" opacity="0.35" stroke="{v["shadow"]}" '
@@ -162,8 +212,14 @@ def tag_svg(v):
 
 def string_svg(v, b):
     """The loop: out of the bore, over the step, through the tag's hole."""
-    hx, hy = to_canvas(HOLE_X, 0)
+    hx, hy = to_canvas(HOLE_X, 0, v)
     sx, sy = b["cx"], b["cy"] + b["dz"] + b["ry2"] * 0.1
+    if v.get("simple"):
+        # Taut enough to read as tied: one shallow curve, bore to hole.
+        d = (f"M{sx:.1f},{sy:.1f} C{sx + 70:.1f},{sy + 20:.1f} "
+             f"{hx - 10:.1f},{hy - 110:.1f} {hx:.1f},{hy:.1f}")
+        return (f'<path d="{d}" fill="none" stroke="{v["string"]}" stroke-width="{v["string_w"]}" '
+                'stroke-linecap="round"/>\n')
     # One slack curve from the bore, over the step, down to the hole.
     d = (f"M{sx:.1f},{sy:.1f} C{sx + 90:.1f},{sy + 10:.1f} "
          f"{hx - 40:.1f},{hy - 200:.1f} {hx:.1f},{hy:.1f}")
@@ -173,6 +229,8 @@ def string_svg(v, b):
 
 def string_loop_svg(v):
     """The part of the string that wraps round the tag's end, drawn above the tag."""
+    if v.get("simple"):
+        return ""
     a = to_canvas(HOLE_X, 0)
     b = to_canvas(-10, 30)
     c = to_canvas(-6, 60)
@@ -194,10 +252,17 @@ def main():
         d = os.path.join(HERE, name)
         os.makedirs(d, exist_ok=True)
         part, b = part_svg(v)
+        if v.get("simple"):
+            # The string lies over the tag and ends in its hole, so it belongs to the tag's layer.
+            part_body, tag_body = part, tag_svg(v) + string_svg(v, b)
+            part_note, tag_note = "the part", "the parts tag, with the string from the bore to its hole"
+        else:
+            part_body, tag_body = part + string_svg(v, b), tag_svg(v) + string_loop_svg(v)
+            part_note, tag_note = "the part, with the string leaving its bore", "the parts tag"
         files = {
             "background.svg": (background_svg(v), f"bomcad icon {name}: background, full canvas"),
-            "part.svg": (part + string_svg(v, b), f"bomcad icon {name}: the part, with the string leaving its bore"),
-            "tag.svg": (tag_svg(v) + string_loop_svg(v), f"bomcad icon {name}: the parts tag"),
+            "part.svg": (part_body, f"bomcad icon {name}: {part_note}"),
+            "tag.svg": (tag_body, f"bomcad icon {name}: {tag_note}"),
         }
         for fn, (body, comment) in files.items():
             with open(os.path.join(d, fn), "w") as f:
