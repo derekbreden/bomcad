@@ -21,18 +21,32 @@ public struct StagePick: Decodable, Hashable, Sendable {
     public let pick: String
     /// The solid's name and what was picked of it, such as `motor · plane`.
     public let label: String
+    /// What the pick took: `part`, `face` or `edge`.
+    public let mode: String?
+
+    public init(solid: String, part: String? = nil, point: [Double] = [], pick: String, label: String, mode: String?) {
+        self.solid = solid
+        self.part = part
+        self.point = point
+        self.pick = pick
+        self.label = label
+        self.mode = mode
+    }
 }
 
 /// The engine's view behind a stage: freed with the last reference to it.
 final class StageHandle: @unchecked Sendable {
     let pointer: OpaquePointer
     let id: UInt64
+    /// Whether it draws into a layer on screen, rather than off screen.
+    let onScreen: Bool
 
     init?(engine: Engine, layer: CAMetalLayer?) {
         let raw = layer.map { Unmanaged.passUnretained($0).toOpaque() }
         guard let pointer = bc_view_new(engine.handle, raw) else { return nil }
         self.pointer = pointer
         self.id = bc_view_id(pointer)
+        onScreen = layer != nil
     }
 
     deinit { bc_view_free(pointer) }
@@ -101,6 +115,8 @@ public final class FrameMeter: @unchecked Sendable {
 public final class StageModel {
     public let engine: Engine
     public private(set) var isLoading = false
+    /// Whether the engine is converting a STEP file while the stage loads.
+    public private(set) var isReadingStep = false
     public private(set) var failure: EngineError?
     /// What a click would pick under the pointer, as `motor · plane`; `nil` over empty space.
     public private(set) var hoverLabel: String?
@@ -108,10 +124,21 @@ public final class StageModel {
     public private(set) var selection: StagePick?
     /// What clicks and hovers pick.
     public var mode: PickMode = .part
+    /// Whether the stage has had anything to draw since it was shown: until then the backdrop
+    /// stands in for it.
+    public private(set) var hasDrawn = false
+    /// The camera the last frame was drawn through.
+    public private(set) var camera: StageCamera?
+    /// When the model last reloaded because its file changed on disk.
+    public private(set) var updatedAt: Date?
+    /// The open project whose `project.changed` events reload the stage in place.
+    @ObservationIgnored public var project: String?
     /// Every frame the stage draws, timed.
     public nonisolated let meter = FrameMeter()
 
     @ObservationIgnored var handle: StageHandle?
+    /// Commands reach the engine one at a time, in the order they were given.
+    @ObservationIgnored private let commands = DispatchQueue(label: "bomcad stage commands", qos: .userInitiated)
     /// The last show, to show again when the stage moves to a new layer.
     @ObservationIgnored private var shown: [String: Any]?
     @ObservationIgnored private var listening: Task<Void, Never>?
@@ -119,19 +146,47 @@ public final class StageModel {
     /// Called when the engine has something new to draw.
     @ObservationIgnored var onChange: (@Sendable () -> Void)?
 
+    /// Called a moment after the person last moved the camera or changed what is shown, so a
+    /// host can write the view back to its tab.
+    @ObservationIgnored public var onSettle: (@MainActor () -> Void)?
+    @ObservationIgnored private var settling: Task<Void, Never>?
+
     public init(engine: Engine) {
         self.engine = engine
+    }
+
+    /// Starts hearing the engine's events: once, on the first show.
+    private func listen() {
+        guard listening == nil else { return }
+        let events = engine.events()
         listening = Task { [weak self] in
-            for await event in engine.events() {
+            for await event in events {
                 guard let self else { return }
                 self.hear(event)
             }
         }
     }
 
+    /// Takes the reply to `{"do": "camera"}` read after a frame was drawn.
+    func drew(camera data: Data) {
+        guard let next = StageCamera(json: data), next != camera else { return }
+        camera = next
+    }
+
+    /// The person did something to the stage: `onSettle` follows once they stop.
+    func touched() {
+        settling?.cancel()
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            self?.onSettle?()
+        }
+    }
+
     isolated deinit {
         listening?.cancel()
         hovering?.cancel()
+        settling?.cancel()
     }
 
     /// The engine view: the one on the stage's layer, or one drawing off screen.
@@ -146,7 +201,11 @@ public final class StageModel {
         guard let next = StageHandle(engine: engine, layer: layer) else { return nil }
         handle = next
         if var request = shown {
-            if let previous, let state = try? JSONSerialization.jsonObject(with: previous.state()) as? [String: Any] {
+            // The view as it stands on screen, once there is one; an off-screen view's camera was
+            // framed for a frame of no size.
+            if let previous, previous.onScreen, let state = try? JSONSerialization.jsonObject(with: previous.state()) as? [String: Any],
+                state["view"] != nil
+            {
                 request["view"] = state
             }
             next.show(request)
@@ -155,14 +214,27 @@ public final class StageModel {
     }
 
     private func hear(_ event: EngineEvent) {
-        guard let object = try? JSONSerialization.jsonObject(with: event.json) as? [String: Any],
-            let id = (object["view"] as? NSNumber)?.uint64Value, id == handle?.id
-        else { return }
+        guard let object = try? JSONSerialization.jsonObject(with: event.json) as? [String: Any] else { return }
+        if event.name == "project.changed" {
+            if let project, object["project"] as? String == project, shown?["project"] != nil { reload() }
+            return
+        }
+        if event.name == "step.converting" || event.name == "step.converted" {
+            isReadingStep = isLoading && event.name == "step.converting"
+            return
+        }
+        guard let id = (object["view"] as? NSNumber)?.uint64Value, id == handle?.id else { return }
         switch event.name {
         case "view.changed":
+            hasDrawn = true
             onChange?()
         case "view.loaded":
+            let digest = object["digest"] as? String
+            if reloading, let digest, let before = loadedDigest, before != digest { updatedAt = Date() }
+            loadedDigest = digest
+            reloading = false
             isLoading = false
+            hasDrawn = true
             onChange?()
         case "view.failed":
             isLoading = false
@@ -174,19 +246,50 @@ public final class StageModel {
         }
     }
 
-    private func show(_ request: [String: Any]) {
+    private func show(_ request: [String: Any], keepSelection: Bool = false) {
+        listen()
         shown = request
         isLoading = true
+        isReadingStep = false
         failure = nil
-        selection = nil
+        reloading = false
+        if !keepSelection { selection = nil }
         hoverLabel = nil
+        view?.show(request)
+        onChange?()
+    }
+
+    /// Whether the stage was asked to show anything yet.
+    public var isShowing: Bool { shown != nil }
+
+    @ObservationIgnored private var reloading = false
+    /// The digest of the model file last loaded, to tell a reload that changed it.
+    @ObservationIgnored private var loadedDigest: String?
+
+    /// Shows the same view again as it stands, camera and selection kept: what a change to the
+    /// file on disk calls for.
+    public func reload() {
+        guard var request = shown, failure == nil, !isLoading else { return }
+        request["view"] = state().object.mapValues(\.any)
+        request["keep_camera"] = true
+        shown = request
+        reloading = true
+        isLoading = true
+        isReadingStep = false
         view?.show(request)
         onChange?()
     }
 
     /// Shows a view of an open project.
     public func show(project: String, view: ViewSpec, keepCamera: Bool = false) {
-        show(["project": project, "view": view.object.mapValues(\.any), "keep_camera": keepCamera])
+        let picks = view.options["pick"]?.array?.compactMap(\.string) ?? view.options["pick"]?.string.map { [$0] } ?? []
+        let keepSelection = selection.map { Self.lines($0.pick) == picks } == true
+        show(["project": project, "view": view.object.mapValues(\.any), "keep_camera": keepCamera], keepSelection: keepSelection)
+    }
+
+    /// A pick text's lines, as a view's `pick` option carries them.
+    static func lines(_ text: String) -> [String] {
+        text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     /// Shows one file by itself.
@@ -202,8 +305,11 @@ public final class StageModel {
             throw EngineError(code: "bad_request", message: "The command is not JSON.")
         }
         let text = String(decoding: data, as: UTF8.self)
-        let reply = await Task.detached { view.command(text) }.value
+        let reply = await withCheckedContinuation { done in
+            commands.async { done.resume(returning: view.command(text)) }
+        }
         onChange?()
+        if !["camera", "solids"].contains(command["do"] as? String) { touched() }
         struct Reply: Decodable {
             let ok: Bool
             let result: JSONValue?
@@ -234,6 +340,19 @@ public final class StageModel {
         return (try? JSONDecoder().decode(ViewSpec.self, from: data)) ?? ViewSpec(view: "3d")
     }
 
+    /// `options` with what the person changes on the stage itself written over them as the
+    /// stage has it now: the camera, the selection, and where a section's handle left it. The
+    /// rest (what is hidden, x-ray, edges) is the tab's, which a show still under way may not
+    /// have reached yet.
+    public func standing(over options: [String: JSONValue]) -> [String: JSONValue] {
+        guard isShowing else { return options }
+        let live = state().options
+        var out = options
+        for key in cameraKeys.union(["pick", "select"]) { out[key] = live[key] }
+        if out["section"] != nil, let section = live["section"] { out["section"] = section }
+        return out
+    }
+
     /// The stage drawn off screen at `size` pixels, as PNG bytes.
     public func png(size: CGSize) async -> Data? {
         guard let view else { return nil }
@@ -244,12 +363,19 @@ public final class StageModel {
     /// Selects what is under `point`, or clears the selection over empty space.
     public func click(at point: CGPoint) async {
         let mode = self.mode
-        guard let found = await pick(at: point, mode: mode) else {
+        let found = await pick(at: point, mode: mode)
+        guard let found else {
             await clearSelection()
             return
         }
+        await select(found)
+    }
+
+    /// Selects what a pick found, in the selection colour; its pick text goes into the view.
+    public func select(_ found: StagePick) async {
         selection = found
-        let command: [String: Any] = mode == .part ? ["do": "select", "solids": found.solid] : ["do": "select", "picks": [found.pick]]
+        var command: [String: Any] = ["do": "select", "picks": [found.pick]]
+        if found.mode == PickMode.part.rawValue { command["solids"] = found.solid }
         _ = try? await self.command(command)
     }
 
@@ -289,16 +415,21 @@ public final class StageModel {
 /// describes.
 public struct StageView: NSViewRepresentable {
     private let model: StageModel
+    @AppStorage(Preferences.scrollPans) private var scrollPans = false
 
     public init(model: StageModel) {
         self.model = model
     }
 
     public func makeNSView(context: Context) -> StageLayerView {
-        StageLayerView(model: model)
+        let view = StageLayerView(model: model)
+        view.scrollPans = scrollPans
+        return view
     }
 
-    public func updateNSView(_ view: StageLayerView, context: Context) {}
+    public func updateNSView(_ view: StageLayerView, context: Context) {
+        view.scrollPans = scrollPans
+    }
 
     public static func dismantleNSView(_ view: StageLayerView, coordinator: ()) {
         view.stop()
@@ -314,6 +445,8 @@ final class DisplayDriver: NSObject, @unchecked Sendable {
     private var thread: Thread?
     private var hidden = false
     private let meter: FrameMeter
+    /// Called on the drawing thread after each frame.
+    private var drew: (@Sendable (StageHandle) -> Void)?
 
     init(meter: FrameMeter) {
         self.meter = meter
@@ -346,6 +479,9 @@ final class DisplayDriver: NSObject, @unchecked Sendable {
 
     func use(_ handle: StageHandle) { lock.withLock { self.handle = handle } }
 
+    /// Runs `then` on the drawing thread after each frame.
+    func afterEachFrame(_ then: @escaping @Sendable (StageHandle) -> Void) { lock.withLock { drew = then } }
+
     /// Draws while anything changes: called on input and when the engine says so.
     func wake() {
         let (link, thread, hidden) = lock.withLock { (self.link, self.thread, self.hidden) }
@@ -369,6 +505,7 @@ final class DisplayDriver: NSObject, @unchecked Sendable {
         }
         let busy = bc_view_draw(handle.pointer)
         meter.drew(at: CACurrentMediaTime())
+        lock.withLock { drew }?(handle)
         if !busy { link.isPaused = true }
     }
 
@@ -378,6 +515,7 @@ final class DisplayDriver: NSObject, @unchecked Sendable {
             self.link = nil
             self.thread = nil
             self.handle = nil
+            self.drew = nil
         }
         guard let link, let thread else { return }
         perform(#selector(end(_:)), on: thread, with: link, waitUntilDone: false)
@@ -394,10 +532,23 @@ public final class StageLayerView: NSView {
     private var handle: StageHandle?
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
     private var pressed: NSPoint?
+    /// Where the pointer was at the last drag event, in the view's points.
+    private var last: NSPoint?
     private var dragged = false
+    /// The press that brought the window forward: a drag on it turns the model, a click on it
+    /// selects nothing.
+    private var activating = false
     private var occlusion: NSObjectProtocol?
     /// Two-finger scrolling pans instead of zooming.
     public var scrollPans = false
+
+    /// A drag shorter than this, in points, is a click.
+    private static let clickSlop: CGFloat = 3
+    /// Zoom per point of precise scrolling, and per line of a mouse wheel.
+    private static let zoomPerPoint = 0.01
+    private static let zoomPerLine = 0.1
+    /// The most one scroll event zooms by, as a power of e: a fast flick stays in hand.
+    private static let zoomStepLimit = 0.25
 
     init(model: StageModel) {
         self.model = model
@@ -406,6 +557,9 @@ public final class StageLayerView: NSView {
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
         layerContentsPlacement = .topLeft
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel("Model")
     }
 
     required init?(coder: NSCoder) { nil }
@@ -422,6 +576,7 @@ public final class StageLayerView: NSView {
 
     public override var isFlipped: Bool { true }
     public override var acceptsFirstResponder: Bool { true }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     public override var isOpaque: Bool { true }
 
     public override func viewDidMoveToWindow() {
@@ -436,6 +591,12 @@ public final class StageLayerView: NSView {
             handle = attached
             let driver = self.driver
             model.onChange = { driver.wake() }
+            driver.afterEachFrame { [weak model] handle in
+                let camera = handle.command(#"{"do":"camera"}"#)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { model?.drew(camera: camera) }
+                }
+            }
             driver.start(displayLink(target: driver, selector: #selector(DisplayDriver.step(_:))), handle: attached)
         }
         occlusion = NotificationCenter.default.addObserver(
@@ -497,67 +658,114 @@ public final class StageLayerView: NSView {
     public func orbit(by dx: Double, _ dy: Double = 0) {
         guard let handle else { return }
         bc_view_orbit(handle.pointer, dx, dy)
+        moved()
+    }
+
+    /// Moves the model across the frame as a drag of `dx`, `dy` pixels would.
+    public func pan(by dx: Double, _ dy: Double) {
+        guard let handle else { return }
+        bc_view_pan(handle.pointer, dx, dy)
+        moved()
+    }
+
+    /// Moves closer by `factor` (above 1) or away, keeping the point at `pixel` under it.
+    public func zoom(by factor: Double, at pixel: CGPoint) {
+        guard let handle, factor.isFinite, factor > 0 else { return }
+        bc_view_zoom(handle.pointer, factor, pixel.x, pixel.y)
+        moved()
+    }
+
+    private func moved() {
         driver.wake()
+        model.touched()
+    }
+
+    // MARK: Pointer
+
+    /// The stage's frame timings.
+    public var meter: FrameMeter { model.meter }
+
+    /// How far the pointer moved since the last event of a drag, in pixels, down positive.
+    private func step(_ event: NSEvent) -> (Double, Double) {
+        let p = convert(event.locationInWindow, from: nil)
+        defer { last = p }
+        guard let last else { return (0, 0) }
+        return ((p.x - last.x) * scale, (p.y - last.y) * scale)
     }
 
     public override func mouseDown(with event: NSEvent) {
+        activating = !(window?.isKeyWindow ?? false)
         window?.makeFirstResponder(self)
         pressed = convert(event.locationInWindow, from: nil)
+        last = pressed
         dragged = false
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        guard let handle else { return }
-        if let pressed, hypot(convert(event.locationInWindow, from: nil).x - pressed.x, convert(event.locationInWindow, from: nil).y - pressed.y) > 3 {
-            dragged = true
+        if let pressed, !dragged {
+            let p = convert(event.locationInWindow, from: nil)
+            dragged = hypot(p.x - pressed.x, p.y - pressed.y) > Self.clickSlop
         }
         guard dragged else { return }
-        let (dx, dy) = (event.deltaX * scale, event.deltaY * scale)
+        let (dx, dy) = step(event)
         if event.modifierFlags.contains(.shift) {
-            bc_view_pan(handle.pointer, dx, dy)
+            pan(by: dx, dy)
         } else {
-            bc_view_orbit(handle.pointer, dx, dy)
+            orbit(by: dx, dy)
         }
-        driver.wake()
     }
 
     public override func mouseUp(with event: NSEvent) {
         defer { pressed = nil }
-        guard !dragged else { return }
+        guard pressed != nil, !dragged, !activating else { return }
         let at = pixels(event)
-        if event.clickCount == 2 {
+        if event.clickCount >= 2 {
             Task { await model.frame(at: at) }
         } else {
             Task { await model.click(at: at) }
         }
     }
 
-    public override func rightMouseDragged(with event: NSEvent) { pan(event) }
-    public override func otherMouseDragged(with event: NSEvent) { pan(event) }
-
-    private func pan(_ event: NSEvent) {
-        guard let handle else { return }
-        bc_view_pan(handle.pointer, event.deltaX * scale, event.deltaY * scale)
-        driver.wake()
+    public override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        last = convert(event.locationInWindow, from: nil)
+    }
+    public override func rightMouseUp(with event: NSEvent) {}
+    public override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        last = convert(event.locationInWindow, from: nil)
+    }
+    public override func otherMouseUp(with event: NSEvent) {}
+    public override func rightMouseDragged(with event: NSEvent) {
+        let (dx, dy) = step(event)
+        pan(by: dx, dy)
+    }
+    public override func otherMouseDragged(with event: NSEvent) {
+        let (dx, dy) = step(event)
+        pan(by: dx, dy)
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        guard let handle else { return }
-        let at = pixels(event)
         if scrollPans && event.hasPreciseScrollingDeltas {
-            bc_view_pan(handle.pointer, event.scrollingDeltaX * scale, event.scrollingDeltaY * scale)
-        } else {
-            let step = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.01 : event.scrollingDeltaY * 0.1
-            bc_view_zoom(handle.pointer, exp(step), at.x, at.y)
+            pan(by: event.scrollingDeltaX * scale, event.scrollingDeltaY * scale)
+            return
         }
-        driver.wake()
+        // Momentum after the fingers lift would carry the zoom on long after the person stopped.
+        guard event.momentumPhase.isEmpty else { return }
+        let raw = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * Self.zoomPerPoint : event.scrollingDeltaY * Self.zoomPerLine
+        let step = min(max(raw, -Self.zoomStepLimit), Self.zoomStepLimit)
+        guard step != 0 else { return }
+        zoom(by: exp(step), at: pixels(event))
     }
 
     public override func magnify(with event: NSEvent) {
-        guard let handle else { return }
+        zoom(by: max(0.5, 1 + event.magnification), at: pixels(event))
+    }
+
+    /// A two-finger double tap frames what is under the pointer, as a double-click does.
+    public override func smartMagnify(with event: NSEvent) {
         let at = pixels(event)
-        bc_view_zoom(handle.pointer, 1 + event.magnification, at.x, at.y)
-        driver.wake()
+        Task { await model.frame(at: at) }
     }
 
     public override func mouseMoved(with event: NSEvent) {

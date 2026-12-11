@@ -139,6 +139,9 @@ pub(crate) fn refresh(service: &Service, request: &Request) -> Reply {
             }
         }
     })?;
+    if !found.is_empty() {
+        service.emit(&json!({ "event": "project.changed", "project": handle, "changed": found }));
+    }
     Ok(json!({ "changed": found }))
 }
 
@@ -146,6 +149,23 @@ pub(crate) fn sample(service: &Service, request: &Request) -> Reply {
     request.allow(&[])?;
     let root = crate::sample::unpack(service.cache_dir()).map_err(|e| Failure::new("internal", format!("the sample could not be unpacked: {e:#}")))?;
     Ok(json!({ "root": root }))
+}
+
+/// The pictures in a change's folder whose names end in `-before` or `-after`, sorted by name.
+fn pictures(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            ["webp", "png", "jpg", "jpeg"].contains(&ext.as_str()) && (stem.ends_with("-before") || stem.ends_with("-after"))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 fn change_json(project: &Project, change: &bomcad_project::Change, whole: bool) -> Value {
@@ -157,6 +177,7 @@ fn change_json(project: &Project, change: &bomcad_project::Change, whole: bool) 
         "commit": change.commit,
         "parts": change.parts,
         "pairs": change.pairs.iter().map(|p| json!({ "number": p.number, "before": path(&p.before), "after": path(&p.after) })).collect::<Vec<_>>(),
+        "pictures": pictures(&project.path(&change.dir)),
         "view": { "view": "change", "name": change.id },
     });
     if whole {
@@ -209,6 +230,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// The shelf a guide is shown on: its folder from the root, two folders deep at most; the
+/// project's name for a guide at the root.
+fn section(project: &str, file: &str) -> String {
+    let folders: Vec<&str> = file.split('/').collect();
+    let folders = &folders[..folders.len() - 1];
+    if folders.is_empty() { project.to_owned() } else { folders[..folders.len().min(2)].join("/") }
+}
+
 pub(crate) fn guides(service: &Service, request: &Request) -> Reply {
     request.allow(&["project"])?;
     let project = service.project(request.text("project")?)?;
@@ -221,6 +250,7 @@ pub(crate) fn guides(service: &Service, request: &Request) -> Reply {
                 "title": g.title,
                 "summary": g.summary,
                 "pages": pages(&project.path(&g.file)),
+                "section": section(&project.name, &g.file),
                 "parts": g.parts,
                 "path": project.path(&g.file),
                 "modified": g.stamp.map(|s: Stamp| s.modified),

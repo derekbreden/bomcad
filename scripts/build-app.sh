@@ -26,6 +26,12 @@ for tool in cargo xcodegen xcodebuild; do
     fi
 done
 
+# The app ships occt-import-js, which reads STEP files, from step/node_modules.
+if [ ! -f "$root/step/node_modules/occt-import-js/dist/occt-import-js.wasm" ]; then
+    echo "build-app: the STEP reader is not installed; run 'npm ci' in $root/step and run again." >&2
+    exit 69
+fi
+
 cd "$root"
 # The library is linked into an app that runs on macOS 26 and later.
 MACOSX_DEPLOYMENT_TARGET=26.0 cargo build --release -j 2 -p bomcad-ffi

@@ -32,9 +32,9 @@ fn vs_line(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
   let s = vi / 6u;
   let corner = index[vi - s * 6u];
   let position = positions[corner];
-  let a = vec3<f32>(segments[6u * s], segments[6u * s + 1u], segments[6u * s + 2u]);
-  let b = vec3<f32>(segments[6u * s + 3u], segments[6u * s + 4u], segments[6u * s + 5u]);
   let m = materials[slot];
+  let a = placed(vec3<f32>(segments[6u * s], segments[6u * s + 1u], segments[6u * s + 2u]), m.flags.x);
+  let b = placed(vec3<f32>(segments[6u * s + 3u], segments[6u * s + 4u], segments[6u * s + 5u]), m.flags.x);
 
   var start = view.view * vec4<f32>(a, 1.0);
   var end = view.view * vec4<f32>(b, 1.0);

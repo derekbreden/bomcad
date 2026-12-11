@@ -171,7 +171,8 @@ private struct DemoRoot<Content: View>: View {
             let project: ProjectInfo = try await requests.call("project.open", ["root": .string(root)])
             var view = ViewSpec(view: "parts")
             if let link = options.link {
-                view = try await requests.call("link.parse", ["link": .string(link)], as: ParsedLink.self).view
+                let full = link.hasPrefix("bomcad:") || link.hasPrefix("http") ? link : "bomcad:" + link
+                view = try await requests.call("link.parse", ["link": .string(full)], as: ParsedLink.self).view
             }
             let tab = TabModel(engine: engine, project: project, view: view)
             tab.onOpenTab = { view in print("Open in a new tab:", view.object) }

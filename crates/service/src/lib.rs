@@ -14,6 +14,8 @@ pub mod store;
 mod thumbs;
 mod views;
 
+pub use measures::{FitInputs, meant_of};
+
 use anyhow::Result;
 use bomcad_project::Project;
 use bomcad_scene::{Units, Up};
@@ -292,6 +294,7 @@ impl Service {
             "print.summary" => measures::print_summary(self, &request),
             "print.targets" => Err(Failure::new("unsupported", "print.targets is not answered by the engine: the app finds what prints on the Mac")),
             "fit.measure" => measures::op(self, &request),
+            "fit.choices" => measures::choices(self, &request),
             "cost.summary" | "build.plan" => Err(Failure::new("unsupported", format!("{op} is not answered by this build"))),
             op if scenes::OPS.contains(&op) => self.scene_op(&request),
             _ => Err(Failure::new("unsupported", format!("no op named {op:?}")).hint("API.md lists every op")),

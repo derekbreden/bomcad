@@ -14,7 +14,7 @@ struct View {
   // near, far, on
   fog: vec4<f32>,
   fog_color: vec4<f32>,
-  // The contact shadow's centre (z is its height) and half extents.
+  // The contact shadow's centre (z is its height), its half extents (xy) and its opacity (z).
   shadow_center: vec4<f32>,
   shadow_half: vec4<f32>,
   // The stage backdrop's centre, middle and edge colours, sRGB-encoded.
@@ -24,6 +24,8 @@ struct View {
   // x: clip planes in use, w: the clip planes the ground shadow is cut by too (the bands, ahead
   // of a section's plane)
   counts: vec4<u32>,
+  // The translation MOVED draws move by, mm.
+  moved: vec4<f32>,
 }
 
 struct Material {
@@ -44,6 +46,12 @@ const NO_FOG: u32 = 8u;
 const VERTEX_COLOR: u32 = 16u;
 const NO_TONE_MAP: u32 = 32u;
 const TEXTURE: u32 = 64u;
+const MOVED: u32 = 128u;
+
+// Where a draw in `flags` puts a point of its solid.
+fn placed(p: vec3<f32>, flags: u32) -> vec3<f32> {
+  return select(p, p + view.moved.xyz, (flags & MOVED) != 0u);
+}
 
 struct VertexAux {
   color: vec4<f32>,

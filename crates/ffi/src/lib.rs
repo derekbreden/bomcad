@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+mod agents;
+
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -46,6 +48,7 @@ pub struct BCEngine {
     service: Service,
     stage: Arc<Stage>,
     gate: Arc<Gate>,
+    agents: agents::Agents,
 }
 
 pub struct BCView {
@@ -97,7 +100,7 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
         match Service::new(&cache_dir) {
             Ok(service) => {
                 let gate = Arc::new(Gate { open: RwLock::new(true), service: service.clone() });
-                Box::into_raw(Box::new(BCEngine { service, stage: Stage::new(), gate }))
+                Box::into_raw(Box::new(BCEngine { service, stage: Stage::new(), gate, agents: agents::Agents::default() }))
             }
             Err(_) => std::ptr::null_mut(),
         }
@@ -124,7 +127,12 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
         let Some(request) = (unsafe { text(request_json) }) else {
             return failed("bad_request", "a request is UTF-8 text");
         };
-        reply_text(engine.service.call(request))
+        if let Some(reply) = engine.agents.answer(engine, request) {
+            return reply_text(reply);
+        }
+        let reply = engine.service.call(request);
+        engine.agents.observe(request, &reply);
+        reply_text(reply)
     })
 }
 
@@ -262,7 +270,13 @@ fn present(viewport: &Arc<Viewport>, service: &Service, companion: &Held, spec: 
             viewport.set_layers(Vec::new());
             match spec.scene {
                 Some(scene) => viewport.show(Show {
-                    label: scene.path.display().to_string(),
+                    // Picks name the file from the project's root, so they read the same on any Mac.
+                    label: spec.view["in"]
+                        .as_str()
+                        .and_then(|root| scene.path.strip_prefix(root).ok())
+                        .unwrap_or(&scene.path)
+                        .display()
+                        .to_string(),
                     path: scene.path,
                     options: options(scene.units, scene.up),
                     view: spec.view,
@@ -474,6 +488,12 @@ pub unsafe extern "C" fn bc_view_png(view: *mut BCView, width_px: u32, height_px
         pointer
     })
 }
+
+mod quicklook;
+pub use quicklook::{bc_file_facts, bc_file_png};
+
+mod step;
+pub use step::bc_engine_set_step_converter;
 
 #[cfg(test)]
 mod tests;

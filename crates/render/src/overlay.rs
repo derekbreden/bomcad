@@ -288,3 +288,47 @@ pub fn draw(image: &mut Image, a: &Annotations) -> Result<()> {
     image.rgba = cv.pixmap.take_demultiplied();
     Ok(())
 }
+
+/// A stage's tag: `text` in bold white on a dark rounded plate, `px` pixels high, as an image of
+/// its own size for a layer to draw beside a mark.
+pub fn tag(text: &str, px: f64) -> Result<Image> {
+    let fonts = fonts()?;
+    let font = &fonts.bold;
+    let s = drawable(text);
+    let size = (px * 0.58) as f32;
+    let scale = PxScale::from(size * font.height_unscaled() / font.units_per_em().unwrap_or(2048.0));
+    let scaled = font.as_scaled(scale);
+    let advance: f32 = s.chars().map(|c| scaled.h_advance(scaled.glyph_id(c))).sum();
+    let pad = (px * 0.32).round();
+    let (w, h) = ((advance as f64 + 2.0 * pad).ceil().max(1.0) as u32, px.ceil().max(1.0) as u32);
+    let mut pixmap = Pixmap::new(w, h).ok_or_else(|| anyhow!("a tag of {w}x{h} pixels"))?;
+    pixmap.fill_path(
+        &round_rect(0.0, 0.0, w as f64, h as f64, h as f64 * 0.28).ok_or_else(|| anyhow!("a tag's plate"))?,
+        &paint("#1d2126", 0.88),
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    let baseline = (h as f32 + scaled.ascent() + scaled.descent()) / 2.0;
+    let mut pen = pad as f32;
+    let data = pixmap.data_mut();
+    for c in s.chars() {
+        let id = scaled.glyph_id(c);
+        let glyph = id.with_scale_and_position(scale, point(pen, baseline));
+        pen += scaled.h_advance(id);
+        let Some(outlined) = font.outline_glyph(glyph) else { continue };
+        let bounds = outlined.px_bounds();
+        outlined.draw(|gx, gy, coverage| {
+            let (x, y) = (bounds.min.x as i32 + gx as i32, bounds.min.y as i32 + gy as i32);
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                return;
+            }
+            let at = ((y as u32 * w + x as u32) * 4) as usize;
+            let a = coverage.clamp(0.0, 1.0);
+            for k in 0..4 {
+                data[at + k] = (255.0 * a + data[at + k] as f32 * (1.0 - a)).round() as u8;
+            }
+        });
+    }
+    Ok(Image { width: w, height: h, rgba: pixmap.take_demultiplied(), opaque: false })
+}

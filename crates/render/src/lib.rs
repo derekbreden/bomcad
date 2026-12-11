@@ -22,6 +22,8 @@ mod shadow;
 pub mod view;
 pub mod viewport;
 
+pub use overlay::tag;
+
 use crate::annotate::{Look, fixed, rounded};
 use crate::camera::Camera;
 use crate::gpu::{Frame, Gpu, SolidArrays, SolidBuffers};

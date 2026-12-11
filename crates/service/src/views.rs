@@ -101,7 +101,7 @@ fn part_solids(project: &Project, part: &Part, scene: &str) -> Result<Vec<String
     Ok(solids)
 }
 
-fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, Failure> {
+pub(crate) fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, Failure> {
     if let [one] = side {
         if let Some(part) = project.part(one) {
             return part_solids(project, part, scene);
@@ -111,7 +111,7 @@ fn side(project: &Project, side: &[String], scene: &str) -> Result<Vec<String>, 
 }
 
 /// The model two sides meet in: `named`, else the project's default scene, else the first side's model.
-fn fit_scene(project: &Project, named: Option<&str>, first: &[String]) -> Result<Model, Failure> {
+pub(crate) fn fit_scene(project: &Project, named: Option<&str>, first: &[String]) -> Result<Model, Failure> {
     if let Some(named) = named {
         let path = project.scene_path(named).ok_or_else(|| not_found(format!("scene {named:?} is neither a [scenes] name nor a file")))?;
         return Ok(project.model_file(&path));

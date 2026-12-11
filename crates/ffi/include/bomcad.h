@@ -39,6 +39,8 @@ char *bc_call(BCEngine *engine, const char *request_json);
 //   {"event": "thumb.ready", "project": "p1", "name": "...", "path": "/abs/x.png"}
 //   {"event": "project.changed", "project": "p1", "changed": [...]}
 //   {"event": "agent.request", ...}                 an agent asked something (for the activity list)
+//   {"event": "step.converting", "file": "/abs/x.step"}  a STEP file is being read (see below)
+//   {"event": "step.converted", "file": "/abs/x.step", "ok": true}
 // `fn` is called on an engine thread; hop to the main thread before touching the interface.
 typedef void (*BCEventFn)(void *context, const char *event_json);
 void bc_engine_on_event(BCEngine *engine, BCEventFn fn, void *context);
@@ -46,6 +48,26 @@ void bc_engine_on_event(BCEngine *engine, BCEventFn fn, void *context);
 // [quick]
 void bc_free(char *text);
 void bc_bytes_free(uint8_t *bytes, size_t length);
+
+// ── STEP ───────────────────────────────────────────────────────────────────────────────
+//
+// STEP files hold exact surfaces; reading one means converting it to triangles first. Unless
+// the app registers a converter, the engine runs `node step/import.mjs`, as the bomcad command
+// does.
+
+// Converts the STEP file at `step_path` into a flat scene file (crates/io/FORMATS.md) written
+// at `out_path`. Returns true when the file is written; else writes why, in plain words, into
+// `error` (NUL-terminated, at most `error_capacity` bytes) and returns false. Called on an
+// engine thread, one conversion at a time, and may take as long as the conversion does.
+typedef bool (*BCStepConvertFn)(void *context, const char *step_path, const char *out_path,
+                                char *error, size_t error_capacity);
+
+// [quick] Makes `fn` the way this process reads STEP files. Conversions are kept under the
+// engine's cache_dir, keyed by the STEP file's digest and `version`, so each file converts once
+// and again when it or `version` changes. `fn` and `context` are used until the process ends.
+// "step.converting" and "step.converted" events bracket each conversion.
+void bc_engine_set_step_converter(BCEngine *engine, const char *version, BCStepConvertFn fn,
+                                  void *context);
 
 // ── Views ──────────────────────────────────────────────────────────────────────────────
 //
@@ -89,8 +111,13 @@ char *bc_view_pick(BCView *view, double x_px, double y_px, const char *mode);
 //   {"do": "frame"}                       fit everything shown
 //   {"do": "frame", "solids": "motor"}    fit these
 //   {"do": "look", "view": "top"}         a named camera, animated
+//   {"do": "look", "dir": [1, -1, 0]}     from this direction, +Z up, animated
 //   {"do": "select", "solids": "motor"}   or "picks": ["…"]; {"do": "select"} clears
 //   {"do": "section.drag", "dx_px": .., "dy_px": ..}
+//   {"do": "camera"}   result {"view_proj": [16 numbers, column-major, world to clip], "width",
+//                      "height", "dir", "up", "ortho", "box": {"min", "max"} or null,
+//                      "section": {"at", "normal"} or null}: for marks drawn over the stage
+//   {"do": "solids"}   result {"solids": [{"name", "shown"}]}: every solid, in name order
 //   {"do": "play", "speed": 30}           Print: time runs; {"do": "pause"}
 //   {"do": "pose", "pose": "apart"}       Fit
 char *bc_view_command(BCView *view, const char *command_json);
@@ -106,6 +133,27 @@ bool bc_view_draw(BCView *view);
 
 // The stage as PNG bytes, drawn off screen with the view's current state.
 uint8_t *bc_view_png(BCView *view, uint32_t width_px, uint32_t height_px, size_t *out_length);
+
+// ── Files, for Quick Look ──────────────────────────────────────────────────────────────
+//
+// One file by itself, with no engine and no window, reading only that file (so a sandboxed
+// extension may call them). A model file is drawn from the parts list's camera direction,
+// framed so all of it fits, on a clear background with its contact shadow; a sliced file
+// (.gcode, .gcode.3mf) shows the slicer's plate picture, read without its G-code, or for a small
+// file with none, its toolpath's outline. A file too large to draw within an extension's memory
+// is refused before it is read. One picture is drawn at a time; a second caller waits.
+
+// The picture as PNG bytes of exactly width_px × height_px (1 to 4096 a side), or NULL when the
+// file cannot be drawn: unreadable, too large, or a sliced file with nothing to show.
+uint8_t *bc_file_png(const char *path, uint32_t width_px, uint32_t height_px, size_t *out_length);
+
+// What a person reads beneath the picture:
+//   {"ok": true, "kind": "model", "solids": 3, "triangles": 5120, "size_mm": [x, y, z],
+//    "line": "3 solids · 120 × 80 × 45 mm"}
+//   {"ok": true, "kind": "print", "plates": 1, "layers": 40, "seconds": 286, "grams": 0.65,
+//    "picture": true, "line": "40 layers · 4 min 46 s · 0.65 g filament"}
+// A fact the file does not state is null and left out of "line". Else {"ok": false, "error"}.
+char *bc_file_facts(const char *path);
 
 #ifdef __cplusplus
 }

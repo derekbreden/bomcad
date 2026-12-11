@@ -20,3 +20,7 @@ bomcad-io.workspace = true
 bomcad-scene.workspace = true
 bomcad-stage-print.workspace = true
 bomcad-stage-fit.workspace = true
+bomcad-mcp.workspace = true
+bomcad-tools.workspace = true
+bomcad-print.workspace = true
+zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

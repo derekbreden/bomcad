@@ -50,7 +50,7 @@ pub fn job_of(view: &Value) -> Result<Job> {
             }
             "edges" => {
                 let on = flag(value).with_context(|| format!("View key `edges`: want 1 or 0, not {value}"))?;
-                job.insert("edges".into(), json!(on));
+                job.insert(if on { "edges" } else { "no-edges" }.into(), json!(true));
             }
             _ => {}
         }
@@ -60,13 +60,14 @@ pub fn job_of(view: &Value) -> Result<Job> {
     Ok(job)
 }
 
-/// The picks a View lights: its `pick` lines, one text each.
+/// The pick a View lights: its `pick` values are the lines of one pick text.
 pub fn picks_of(view: &Value) -> Vec<String> {
-    match view.get("pick") {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+    let lines: Vec<&str> = match view.get("pick") {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
-    }
+    };
+    if lines.is_empty() { Vec::new() } else { vec![lines.join("\n")] }
 }
 
 /// `v` rounded to `places` decimals, as a link writes numbers.
@@ -121,19 +122,23 @@ pub fn view_of(base: &Value, job: &Job, picks: &[String]) -> Value {
             out.insert(key.into(), json!(list));
         }
     }
+    // As LINKS.md writes them in a view object.
     if let Some(s) = &job.section {
-        let text = |v: [f64; 3], places: i32| v.map(|x| round(x, places).to_string()).join(",");
-        out.insert("section".into(), json!(format!("{}:{}", text(s.at, 3), text(s.normal, 4))));
+        out.insert("section".into(), json!({"at": point(s.at, 3), "normal": point(s.normal, 4)}));
     }
     if !job.clip.is_empty() {
-        let clips: Vec<String> = job.clip.iter().map(|c| format!("{}:{},{}", c.axis, round(c.lo, 3), round(c.hi, 3))).collect();
-        out.insert("clip".into(), if clips.len() == 1 { json!(clips[0]) } else { json!(clips) });
+        let clips: Vec<Value> = job.clip.iter().map(|c| json!({"axis": c.axis, "lo": round(c.lo, 3), "hi": round(c.hi, 3)})).collect();
+        out.insert("clip".into(), if clips.len() == 1 { clips[0].clone() } else { json!(clips) });
     }
     if job.edges {
-        out.insert("edges".into(), json!(1));
+        out.insert("edges".into(), json!(true));
+    } else if job.no_edges {
+        out.insert("edges".into(), json!(false));
     }
-    if !picks.is_empty() {
-        out.insert("pick".into(), json!(picks));
+    // A View carries a pick as its lines, one `pick` value each.
+    let lines: Vec<&str> = picks.iter().flat_map(|p| p.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+    if !lines.is_empty() {
+        out.insert("pick".into(), json!(lines));
     }
     Value::Object(out)
 }
@@ -161,7 +166,7 @@ mod tests {
         assert_eq!(back["name"], "bracket");
         assert_eq!(back["layer"], 4);
         assert_eq!(back["view"], "3d");
-        assert_eq!(back["section"], "0,15,0:1,0,0");
+        assert_eq!(back["section"], json!({"at": [0.0, 15.0, 0.0], "normal": [1.0, 0.0, 0.0]}));
         assert_eq!(back["hide"], json!(["motor"]));
         assert_eq!(back["pick"], json!(["click: x=1.000 y=2.000 z=3.000"]));
         assert_eq!(job_of(&back).unwrap().xray, job.xray);

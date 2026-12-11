@@ -38,14 +38,15 @@ struct VsOut {
 @vertex
 fn vs_surface(v: VsIn, @builtin(instance_index) slot: u32, @builtin(vertex_index) index: u32) -> VsOut {
   var o: VsOut;
-  o.clip = view.view_proj * vec4<f32>(v.position, 1.0);
-  o.world = v.position;
+  let flags = materials[slot].flags.x;
+  let position = placed(v.position, flags);
+  o.clip = view.view_proj * vec4<f32>(position, 1.0);
+  o.world = position;
   o.normal = unfold(v.normal);
   o.slot = slot;
-  o.depth = -(view.view * vec4<f32>(v.position, 1.0)).z;
+  o.depth = -(view.view * vec4<f32>(position, 1.0)).z;
   o.color = vec3<f32>(1.0);
   o.uv = vec2<f32>(0.0);
-  let flags = materials[slot].flags.x;
   if ((flags & VERTEX_COLOR) != 0u) { o.color = vertex_aux[index].color.rgb; }
   if ((flags & TEXTURE) != 0u) { o.uv = vertex_aux[index].uv.xy; }
   return o;

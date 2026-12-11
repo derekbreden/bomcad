@@ -30,6 +30,26 @@ targets:
     dependencies:
       - package: BomcadKit
         product: BomcadKit
+      - target: BomcadThumbnail
+      - target: BomcadPreview
+    postCompileScripts:
+      # The STEP reader (step/README.md): bomcad's scripts and occt-import-js's loader, module and
+      # licences, copied unmodified into Resources/step. Run `npm ci` in step/ once before building.
+      - name: Copy the STEP reader
+        basedOnDependencyAnalysis: false
+        script: |
+          step="$SRCROOT/../step"
+          dist="$step/node_modules/occt-import-js/dist"
+          for file in occt-import-js.js occt-import-js.wasm license.occt.txt license.occt-import-js.txt; do
+            if [ ! -f "$dist/$file" ]; then
+              echo "error: the STEP reader needs $dist/$file, which is missing; run 'npm ci' in step/ and build again."
+              exit 1
+            fi
+          done
+          out="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/step"
+          mkdir -p "$out"
+          cp "$step/convert.cjs" "$step/jsc.js" "$step/NOTICE.txt" \
+            "$dist/occt-import-js.js" "$dist/occt-import-js.wasm" "$dist/license.occt.txt" "$dist/license.occt-import-js.txt" "$out/"
     settings:
       base:
         PRODUCT_NAME: Bomcad
@@ -73,6 +93,14 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - public.folder
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.bomcad.mesh
+            UTTypeDescription: Bomcad scene
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - mesh
         NSUserActivityTypes:
           - NSUserActivityTypeBrowsingWeb
         LSEnvironment:
@@ -83,3 +111,110 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.files.user-selected.read-write: true
         com.apple.security.files.bookmarks.app-scope: true
+        com.apple.security.network.server: true
+        # JavaScriptCore compiles the STEP reader's WebAssembly only with this; without it a STEP
+        # file reads 15 to 60 times slower (step/README.md).
+        com.apple.security.cs.allow-jit: true
+
+  # Quick Look: Finder's thumbnails and spacebar previews, sandboxed with nothing more, each linking
+  # the engine. Neither claims a format: STL, OBJ, glTF and GLB are the system's own types; 3MF and
+  # G-code have no declared type, so they are named by the identifier macOS derives from the
+  # extension (dyn.…: .3mf, .gcode, .gco); only the scene file, com.bomcad.mesh, is bomcad's.
+  BomcadThumbnail:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: QuickLook/Thumbnail
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: QuickLook/Shared
+    settings:
+      base:
+        PRODUCT_NAME: BomcadThumbnail
+        PRODUCT_BUNDLE_IDENTIFIER: com.bomcad.mac.app.thumbnail
+        CODE_SIGN_ENTITLEMENTS: QuickLook/Thumbnail/Thumbnail.entitlements
+        INFOPLIST_FILE: QuickLook/Thumbnail/Info.plist
+        <<: &quicklook
+          MARKETING_VERSION: "0.1"
+          CURRENT_PROJECT_VERSION: "1"
+          ARCHS: arm64
+          ONLY_ACTIVE_ARCH: NO
+          SWIFT_VERSION: "6.0"
+          ENABLE_HARDENED_RUNTIME: YES
+          ENABLE_APP_SANDBOX: YES
+          GENERATE_INFOPLIST_FILE: NO
+          DEAD_CODE_STRIPPING: YES
+          SKIP_INSTALL: YES
+          SWIFT_INCLUDE_PATHS: $(PROJECT_DIR)/Packages/BomcadKit/Sources/CBomcad/include
+          LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/../target/release
+          OTHER_LDFLAGS: -lbomcad_ffi -lc++ -framework Metal -framework QuartzCore
+    info:
+      path: QuickLook/Thumbnail/Info.plist
+      properties:
+        CFBundleDisplayName: Bomcad Thumbnails
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSHumanReadableCopyright: MIT licence.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.quicklook.thumbnail
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ThumbnailProvider
+          NSExtensionAttributes:
+            QLThumbnailMinimumDimension: 16
+            QLSupportedContentTypes:
+              - com.bomcad.mesh
+              - public.standard-tesselated-geometry-format
+              - public.geometry-definition-format
+              - org.khronos.gltf
+              - org.khronos.glb
+              - dyn.ah62d4rv4ge8xg5pg
+              - dyn.ah62d4rv4ge80s25tqvwu
+              - dyn.ah62d4rv4ge80s25t
+    entitlements:
+      path: QuickLook/Thumbnail/Thumbnail.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+
+  # STL, OBJ, glTF and GLB are left to the system's own interactive 3D preview.
+  BomcadPreview:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: QuickLook/Preview
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: QuickLook/Shared
+    settings:
+      base:
+        PRODUCT_NAME: BomcadPreview
+        PRODUCT_BUNDLE_IDENTIFIER: com.bomcad.mac.app.preview
+        CODE_SIGN_ENTITLEMENTS: QuickLook/Preview/Preview.entitlements
+        INFOPLIST_FILE: QuickLook/Preview/Info.plist
+        <<: *quicklook
+    info:
+      path: QuickLook/Preview/Info.plist
+      properties:
+        CFBundleDisplayName: Bomcad Previews
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSHumanReadableCopyright: MIT licence.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.quicklook.preview
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PreviewProvider
+          NSExtensionAttributes:
+            QLIsDataBasedPreview: true
+            QLSupportsSearchableItems: false
+            QLSupportedContentTypes:
+              - com.bomcad.mesh
+              - dyn.ah62d4rv4ge8xg5pg
+              - dyn.ah62d4rv4ge80s25tqvwu
+              - dyn.ah62d4rv4ge80s25t
+    entitlements:
+      path: QuickLook/Preview/Preview.entitlements
+      properties:
+        com.apple.security.app-sandbox: true

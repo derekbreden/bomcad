@@ -38,6 +38,9 @@ pub struct Surface {
     pub texture: Option<PathBuf>,
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
+    /// What a section's cut of these solids is filled with; by default their colour most of the
+    /// way to a steel blue-grey.
+    pub cap: Option<String>,
 }
 
 impl Default for Surface {
@@ -57,7 +60,26 @@ impl Default for Surface {
             texture: None,
             clearcoat: 0.0,
             clearcoat_roughness: 0.0,
+            cap: None,
         }
+    }
+}
+
+/// Solids drawn moved from where the file puts them: a fit's part drawn apart. Their boxes move
+/// with them for framing and the contact shadow; a pick still finds them where the file puts them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Moved {
+    /// Body globs or solid names.
+    pub names: Vec<String>,
+    /// The translation, mm.
+    pub by: [f64; 3],
+}
+
+impl Moved {
+    /// Whether a solid or its body is moved.
+    pub fn moves(&self, solid: &str, body: &str) -> bool {
+        any_glob(&self.names, solid) || any_glob(&self.names, body)
     }
 }
 
@@ -424,10 +446,14 @@ pub struct Job {
     pub no_tint: bool,
     /// Feature edges on the solid bodies too.
     pub edges: bool,
+    /// No feature edges, even where the stage look draws them.
+    pub no_edges: bool,
     /// The app's stage look: a slate backdrop, feature edges on, the selection in `#FFB224`.
     pub stage: bool,
     /// Presentation materials, last matching row wins. JSON only.
     pub materials: Vec<Surface>,
+    /// Solids drawn moved from where the file puts them. JSON only.
+    pub moved: Option<Moved>,
 
     /// Keep only geometry inside each band; cut faces are left open.
     #[serde(deserialize_with = "some")]
@@ -504,8 +530,10 @@ impl Default for Job {
             tint: false,
             no_tint: false,
             edges: false,
+            no_edges: false,
             stage: false,
             materials: Vec::new(),
+            moved: None,
             clip: Vec::new(),
             section: None,
             look: false,

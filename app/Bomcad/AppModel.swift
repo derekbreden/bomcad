@@ -1,6 +1,7 @@
 import AppKit
 import Engine
 import os
+import StepImport
 
 /// The app's state: the engine, the folders the person granted, and the open projects.
 @Observable
@@ -25,6 +26,11 @@ final class AppModel {
         let cache = URL.cachesDirectory.appending(path: "Engine", directoryHint: .isDirectory)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         engine = try Engine(cacheDirectory: cache, appVersion: version)
+        do {
+            try StepConverter(folder: StepConverter.bundledFolder).register(with: engine)
+        } catch {
+            Self.log.error("STEP files cannot be read: \(error, privacy: .public)")
+        }
         bookmarks = Self.loadBookmarks()
         self.restoresWindows = restoresWindows
         Self.shared = self

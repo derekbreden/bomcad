@@ -10,7 +10,7 @@ let package = Package(
     name: "BomcadKit",
     platforms: [.macOS(.v26)],
     products: [
-        .library(name: "BomcadKit", targets: ["Engine", "Design", "Stage"] + areas)
+        .library(name: "BomcadKit", targets: ["Engine", "Design", "Stage", "StepImport"] + areas)
     ],
     targets: [
         .target(
@@ -30,9 +30,16 @@ let package = Package(
         .target(name: "Design", dependencies: ["Engine"]),
         .target(name: "Stage", dependencies: ["Engine", "Design"]),
         .executableTarget(name: "StageDemo", dependencies: ["Stage", "Engine", "Design"]),
+        .target(name: "StepImport", dependencies: ["CBomcad", "Engine"]),
+        .executableTarget(name: "StepImportDemo", dependencies: ["StepImport", "Engine", "CBomcad"]),
+        .testTarget(name: "StepImportTests", dependencies: ["StepImport", "Engine"]),
         .testTarget(name: "EngineTests", dependencies: ["Engine"]),
         .testTarget(name: "CatalogTests", dependencies: ["Catalog", "Engine"]),
         .testTarget(name: "DetailsTests", dependencies: ["Details", "Engine"]),
+        .testTarget(name: "PartFitTests", dependencies: ["PartFit", "Engine"]),
+        .testTarget(name: "PlacesTests", dependencies: ["Places", "Engine", "Design"]),
+        .testTarget(name: "PartPrintTests", dependencies: ["PartPrint", "Engine"]),
+        .testTarget(name: "Part3DTests", dependencies: ["Part3D", "Stage", "Engine"]),
     ]
         + areas.map { .target(name: $0, dependencies: $0 == "Catalog" ? ["Engine", "Design", "Stage", "Agents"] : ["Engine", "Design", "Stage"]) }
         + areas.map { .executableTarget(name: $0 + "Demo", dependencies: [.target(name: $0), "Engine", "Design", "Stage"]) }

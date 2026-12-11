@@ -116,20 +116,25 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 
 | op | Request | Result |
 | --- | --- | --- |
-| `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "unmeasured", "measured", "meant", "reason", "evidence", "view": View }], "counts": { "pass": 6, ... } }` |
+| `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "unmeasured", "measured", "meant", "reason", "evidence", "view": View, "evidence_view": View }], "counts": { "pass": 6, ... } }` |
 | `check.run` | `project`, `id` (optional) | The same, measured now: every check, or the one named. |
 | `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate` and `stale` (`true` when the model changed after the slice; `null` when either file's time is unknown). |
 | `print.targets` | | `unsupported`: the app finds what on the Mac can print or slice. |
 | `fit.measure` | `project`, `fit` or `a` and `b` (part ids or solid globs) | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "reasons", "view": View, "report" }`: `report` is the [fit crate's](../fit) whole report. |
-| `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "number", "before", "after" }], "view" }], "on_disk": [{ "file", "name", "modified" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project. |
+| `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name" }] }`. `side` is what the name's part (`A`, or the fit's `a`) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first, from `around`; `fits` the declared fits that name the same part. |
+| `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "number", "before", "after" }], "pictures", "view" }], "on_disk": [{ "file", "name", "modified" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project. `pictures` is every picture in the change's folder whose name ends in `-before` or `-after`, sorted by name. |
 | `change.get` | `project`, `id` | One change as above, with `body` (the prose), `views` (`views.json`), `more` and `dir`. |
-| `guides.list` | `project` | `{ "guides": [{ "name", "title", "summary", "pages", "parts": [...], "path", "modified", "more", "view" }] }`: `pages` is `null` when the PDF's page objects are packed out of sight; the app draws covers. |
+| `guides.list` | `project` | `{ "guides": [{ "name", "title", "summary", "pages", "section", "parts": [...], "path", "modified", "more", "view" }] }`: `pages` is `null` when the PDF's page objects are packed out of sight; the app draws covers. `section` is the shelf a guide is shown on: its folder from the root, two folders deep at most, or the project's name for a guide at the root. |
 | `cost.summary`, `build.plan` | `project`, ... | `unsupported` by this build. |
 
 `checks.list` measures what reads only names and times (`catalog`, `print:`) and gives every
 other check as it was last measured, or `unmeasured` with `reason` "not measured yet: run
 check.run". `check.run` measures and remembers. `measured` and `meant` are text for a person;
 `evidence` is what the measure found (the problems, the rule's result, the solids left over).
+`view` is the check itself (a fit's is its `fit` view); `evidence_view` is the view that draws
+the evidence on a stage: a rule's scene in `3d` with the solids its result names lit (before a
+run, the solids the rule names), a print check's `print`, a fit's `fit`, and a solids check's
+model in `3d` with the solids left over lit. The catalog check has none.
 A check that could not be measured is `unmeasured` with its `reason`, and is never a pass.
 
 ## Adding an op

@@ -58,6 +58,14 @@
             "value": 1.5
           }
         },
+        "evidence_view": {
+          "highlight": [
+            "pump",
+            "cover"
+          ],
+          "name": "cad/pump-mount.mesh",
+          "view": "3d"
+        },
         "id": "rule:pump-clears-the-cover-by-1-mm",
         "kind": "rule",
         "meant": "at least 1 mm",
@@ -105,6 +113,14 @@
           },
           "worst_pairs": []
         },
+        "evidence_view": {
+          "highlight": [
+            "base",
+            "bracket"
+          ],
+          "name": "cad/pump-mount.mesh",
+          "view": "3d"
+        },
         "id": "rule:no-part-cuts-into-another",
         "kind": "rule",
         "meant": "at most 0.001 mm³ shared",
@@ -150,6 +166,13 @@
           "worst": null,
           "worst_pairs": []
         },
+        "evidence_view": {
+          "highlight": [
+            "pump"
+          ],
+          "name": "cad/pump-mount.mesh",
+          "view": "3d"
+        },
         "id": "rule:pump-slides-out-20-mm-along-x",
         "kind": "rule",
         "meant": "at most 0 mm³ cut into, all along the move",
@@ -162,6 +185,10 @@
         }
       },
       {
+        "evidence_view": {
+          "name": "pump-on-bracket",
+          "view": "fit"
+        },
         "id": "fit:pump-on-bracket",
         "kind": "fit",
         "meant": "0.05 to 0.3 mm clearance (fixed)",
@@ -175,6 +202,10 @@
         }
       },
       {
+        "evidence_view": {
+          "name": "cover-over-pump",
+          "view": "fit"
+        },
         "id": "fit:cover-over-pump",
         "kind": "fit",
         "meant": "0.5 mm clearance or more (clear)",
@@ -188,6 +219,10 @@
         }
       },
       {
+        "evidence_view": {
+          "name": "PM-0003",
+          "view": "print"
+        },
         "id": "print:PM-0003",
         "kind": "print",
         "meant": "the sliced file is newer than the model",
@@ -201,6 +236,10 @@
       },
       {
         "evidence": [],
+        "evidence_view": {
+          "name": "PM-0001",
+          "view": "3d"
+        },
         "id": "solids:PM-0001",
         "kind": "solids",
         "meant": "every solid is named by a bom entry's solids",

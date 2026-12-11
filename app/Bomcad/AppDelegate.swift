@@ -1,3 +1,4 @@
+import Agents
 import AppKit
 import Engine
 
@@ -27,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshot.run(model: model)
             return
         }
+        // The agent connection the person left on comes back on without a window asking for it.
+        _ = AgentsModel.shared(for: model.engine)
         model.restoreWindows()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             if !model.hasProjectWindows, !model.isOpeningSomething { WelcomeWindowController.shared.showWindow(nil) }
@@ -86,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showWelcome(_ sender: Any?) { WelcomeWindowController.shared.showWindow(nil) }
 
     @objc func showSettings(_ sender: Any?) { SettingsWindowController.shared.show(.general) }
+
+    @objc func showAgentsSettings(_ sender: Any?) { SettingsWindowController.shared.show(.agents) }
 
     @objc func setPartsLayout(_ sender: NSMenuItem) {
         guard let layout = sender.representedObject as? String else { return }

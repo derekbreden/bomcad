@@ -186,12 +186,14 @@ dependencies = [
  "anyhow",
  "bomcad-io",
  "bomcad-link",
+ "bomcad-mcp",
  "bomcad-pick",
  "bomcad-project",
  "bomcad-query",
  "bomcad-render",
  "bomcad-scene",
  "bomcad-service",
+ "bomcad-tools",
  "clap",
  "libc",
  "serde",
@@ -205,12 +207,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bomcad-io",
+ "bomcad-mcp",
+ "bomcad-print",
  "bomcad-render",
  "bomcad-scene",
  "bomcad-service",
  "bomcad-stage-fit",
  "bomcad-stage-print",
+ "bomcad-tools",
  "serde_json",
+ "zip",
 ]
 
 [[package]]
@@ -367,9 +373,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bomcad-fit",
+ "bomcad-io",
  "bomcad-render",
+ "bomcad-scene",
  "bomcad-service",
+ "bytemuck",
+ "glam 0.34.3",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -380,16 +391,25 @@ dependencies = [
  "bomcad-print",
  "bomcad-render",
  "bomcad-service",
+ "glam 0.34.3",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
 name = "bomcad-tools"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "bomcad-io",
+ "bomcad-link",
  "bomcad-mcp",
+ "bomcad-pick",
+ "bomcad-render",
+ "bomcad-scene",
  "bomcad-service",
+ "bomcad-stage-fit",
+ "bomcad-stage-print",
+ "png",
  "serde_json",
 ]
 

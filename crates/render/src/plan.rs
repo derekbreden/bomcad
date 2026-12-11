@@ -226,11 +226,15 @@ impl Plan {
         let mut whole = Aabb::EMPTY;
         let mut solid = Aabb::EMPTY;
         for (b, body) in scene.bodies.iter().enumerate() {
+            let bbox = match &job.moved {
+                Some(m) if m.moves(&body.name, &body.name) => moved_box(&body.bbox, m.by),
+                _ => body.bbox,
+            };
             if roles[b] != Role::Dropped {
-                whole.union(&body.bbox);
+                whole.union(&bbox);
             }
             if matches!(roles[b], Role::Solid | Role::Highlight) {
-                solid.union(&body.bbox);
+                solid.union(&bbox);
             }
         }
         let subject = match job.framing() {
@@ -353,17 +357,19 @@ pub struct Preset {
     pub backdrop: Option<[u32; 3]>,
     /// Feature edges on every solid body, a shade off its own colour.
     pub edges: bool,
+    /// How dark the contact shadow is drawn, from 0 to 1.
+    pub shadow: f64,
 }
 
 impl Preset {
     /// The command line's look (`LOOK.md`).
-    pub const PICTURE: Preset = Preset { amber: AMBER, fog: FOG_COLOR, backdrop: None, edges: false };
+    pub const PICTURE: Preset = Preset { amber: AMBER, fog: FOG_COLOR, backdrop: None, edges: false, shadow: 1.0 };
     /// The app's stage (`app/DESIGN.md`): a slate backdrop, a soft contact shadow, feature edges
     /// on, the selection in amber `#FFB224`.
-    pub const STAGE: Preset = Preset { amber: STAGE_AMBER, fog: STAGE_BACKDROP[1], backdrop: Some(STAGE_BACKDROP), edges: true };
+    pub const STAGE: Preset = Preset { amber: STAGE_AMBER, fog: STAGE_BACKDROP[1], backdrop: Some(STAGE_BACKDROP), edges: true, shadow: 0.4 };
 
     pub fn of(job: &Job) -> Preset {
-        if job.stage { Preset::STAGE } else { Preset::PICTURE }
+        if job.stage { Preset { edges: !job.no_edges, ..Preset::STAGE } } else { Preset::PICTURE }
     }
 }
 
@@ -455,7 +461,17 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
     let table = table();
     let default_color = table.color;
     let amber = hex_linear(preset.amber);
-    let shown: Vec<bool> = scene.meshes.iter().map(|m| in_frame(camera, &m.bbox, CULL_MARGIN_PX)).collect();
+    let moved: Vec<bool> =
+        scene.meshes.iter().map(|m| job.moved.as_ref().is_some_and(|v| v.moves(&m.name, &scene.bodies[m.body].name))).collect();
+    let shown: Vec<bool> = scene
+        .meshes
+        .iter()
+        .enumerate()
+        .map(|(mi, m)| match &job.moved {
+            Some(v) if moved[mi] => in_frame(camera, &moved_box(&m.bbox, v.by), CULL_MARGIN_PX),
+            _ => in_frame(camera, &m.bbox, CULL_MARGIN_PX),
+        })
+        .collect();
 
     for (mi, mesh) in scene.meshes.iter().enumerate() {
         let body = mesh.body;
@@ -516,7 +532,10 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                 }
             }
             if section {
-                let cap = lerp(color, hex_linear(SECTION_TINT), SECTION_MIX);
+                let cap = match &spec.cap {
+                    Some(c) => parse_color(c)?.map(srgb_to_linear),
+                    None => lerp(color, hex_linear(SECTION_TINT), SECTION_MIX),
+                };
                 let slot = materials.slot(surface(cap, 1.0, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::BACK_ONLY));
                 opaque.push((spec.order, 1, slot, z, mi, Draw::Cap { mesh: mi, slot }));
             }
@@ -623,6 +642,17 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
         draws.push((Pass::Overlay, Draw::Path { path, slot }));
     }
     draws.extend(overlay.into_iter().map(|d| (Pass::Overlay, d.3)));
+    if moved.contains(&true) {
+        for (_, draw) in &mut draws {
+            if let Draw::Surface { mesh, slot } | Draw::Cap { mesh, slot } | Draw::Triangles { mesh, slot, .. } | Draw::Lines { mesh, slot } = draw
+                && moved[*mesh]
+            {
+                let mut m = materials.list[*slot as usize];
+                m.flags[0] |= flag::MOVED;
+                *slot = materials.slot(m);
+            }
+        }
+    }
 
     let view = view_uniform(camera, job, plan, &clips, &preset);
     let clear = match preset.backdrop {
@@ -685,12 +715,21 @@ fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], pre
             (whole.min[2] - size[2].max(1.0) * 0.001) as f32,
             0.0,
         ],
-        shadow_half: [(size[0] * over / 2.0) as f32, (size[1] * over / 2.0) as f32, 0.0, 0.0],
+        shadow_half: [(size[0] * over / 2.0) as f32, (size[1] * over / 2.0) as f32, preset.shadow as f32, 0.0],
         backdrop,
         clip,
         // clip_planes puts the bands first; the shadow is cut by those and not by a section.
         counts: [clips.len() as u32, 0, 0, 2 * job.clip.len() as u32],
+        moved: job.moved.as_ref().map_or([0.0; 4], |m| [m.by[0] as f32, m.by[1] as f32, m.by[2] as f32, 0.0]),
     }
+}
+
+/// `b` moved by `by`.
+fn moved_box(b: &Aabb, by: [f64; 3]) -> Aabb {
+    if b.is_empty() {
+        return *b;
+    }
+    Aabb { min: std::array::from_fn(|a| b.min[a] + by[a]), max: std::array::from_fn(|a| b.max[a] + by[a]) }
 }
 
 /// The view a pick pass draws through: `camera`'s, cropped to the one pixel at `(x, y)`.

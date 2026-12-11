@@ -71,7 +71,8 @@ A body takes the first role that names it, in this order: `hide`, `highlight`, `
 | `--tint` | A distinct hue for each solid body, handed out in name order. On with `--look`. | `... /tmp/s.png --tint` |
 | `--no-tint` | Each body in its own colour, in a look too. | `... /tmp/s.png --look --no-tint` |
 | `--edges` | Feature edges on the solid bodies too: the CAD face boundaries the scene states, else 30° creases. | `... /tmp/s.png --edges` |
-| `materials` (jobs only) | Presentation materials: `[{"names": [GLOBS], "color", "roughness", "metalness", "opacity", "side", "unlit", "tone_mapped", "depth_write", "order", "clearcoat", "clearcoat_roughness", "vertex_colors", "texture"}]`; the last matching row wins. | `echo '[{"out": "/tmp/m.png", "materials": [{"names": ["tube-collar-water"], "color": "#d0d0d0", "roughness": 0.3}]}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
+| `materials` (jobs only) | Presentation materials: `[{"names": [GLOBS], "color", "roughness", "metalness", "opacity", "side", "unlit", "tone_mapped", "depth_write", "order", "clearcoat", "clearcoat_roughness", "vertex_colors", "texture", "cap"}]`; the last matching row wins. `cap` is the colour a section's cut of those solids is filled with. | `echo '[{"out": "/tmp/m.png", "materials": [{"names": ["tube-collar-water"], "color": "#d0d0d0", "roughness": 0.3}]}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
+| `moved` (jobs only) | `{"names": [GLOBS], "by": [x, y, z]}`: those solids drawn moved by the translation, mm; their boxes move with them for framing and the shadow. A pick still finds them where the file puts them. | `echo '[{"out": "/tmp/m.png", "moved": {"names": ["tube-collar-water-word"], "by": [0, 0, 20]}}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 
 A solid that states no colour is drawn in the default material table's colour
 (`assets/materials.json`), which also gives the finish of a few stock colours.
@@ -121,7 +122,9 @@ by the stage itself; a print's toolpaths and a fit's clearance patches are layer
    depth `gpu::DEPTH`, group 0 laid out as `kit.gpu.frame_layout()` (the view, the camera,
    the clip planes, the materials, `shaders/common.wgsl`), any other group the layer's own.
    Bind `kit.frame` as group 0 in `draw`; the stage binds its own groups again after.
-3. Hand it to the stage: `Viewport::set_layers(vec![Arc::new(layer)])`. The stage draws it in
+3. To change what the stage draws of its model (roles, materials, a section, `moved`), implement
+   `adjust(job)`: it runs on every frame's job and leaves the View the stage writes back alone.
+4. Hand it to the stage: `Viewport::set_layers(vec![Arc::new(layer)])`. The stage draws it in
    every frame, on screen and in `png`, and keeps drawing while it is `animating()`.
 
 A layer writes depth in `Opaque`, so the model and the layer hide each other where they

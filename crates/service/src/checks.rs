@@ -41,6 +41,36 @@ fn unmeasured(id: &str, kind: &str, title: &str, meant: &str, reason: &str) -> V
 
 const NOT_RUN: &str = "not measured yet: run check.run";
 
+/// A 3d view of `name` with `solids` lit: a check's `evidence_view` on a model.
+fn model_view(name: &str, solids: Vec<String>) -> Value {
+    let mut view = json!({ "view": "3d", "name": name });
+    if !solids.is_empty() {
+        view["highlight"] = json!(solids);
+    }
+    view
+}
+
+/// The solids a rule's result names; before a result, the solids the rule names other than by `*` or an index.
+fn rule_solids(rule: &bomcad_project::rules::Rule, row: Option<&Value>) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    if let Some(row) = row {
+        for name in [&row["worst"]["a"]["name"], &row["worst"]["b"]["name"], &row["moved"]["name"]] {
+            if let Some(name) = name.as_str().filter(|n| !found.iter().any(|f| f == n)) {
+                found.push(name.to_owned());
+            }
+        }
+    }
+    if found.is_empty() {
+        let named = rule.gap.iter().flatten().chain(rule.overlap.iter().flatten()).chain(rule.moved.iter());
+        for name in named.filter(|s| !s.is_empty() && *s != "*" && !s.starts_with('#')) {
+            if !found.contains(name) {
+                found.push(name.clone());
+            }
+        }
+    }
+    found
+}
+
 fn exists(project: &Project, file: &str) -> bool {
     project.index.models.contains_key(file) || project.index.sliced.contains_key(file) || project.index.pdfs.contains_key(file) || project.path(file).exists()
 }
@@ -75,12 +105,14 @@ fn print_checks(project: &Project) -> Vec<Value> {
         let meant = "the sliced file is newer than the model";
         let sliced = bomcad_project::Stamp::of(&project.path(&print.file));
         let drawn = [&model.file, &model.read].iter().filter_map(|f| bomcad_project::Stamp::of(&project.path(f))).map(|s| s.modified).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
-        out.push(match (sliced, drawn) {
+        let mut one = match (sliced, drawn) {
             (None, _) => check(&id, "print", &title, "fail", Some(format!("{} does not exist", print.file)), meant),
             (Some(_), None) => unmeasured(&id, "print", &title, meant, &format!("{} does not exist", model.file)),
             (Some(s), Some(m)) if s.modified >= m => check(&id, "print", &title, "pass", Some("sliced after the model last changed".into()), meant),
             (Some(s), Some(m)) => check(&id, "print", &title, "fail", Some(format!("sliced {:.0} minutes before the model last changed", (m - s.modified) / 60.0)), meant),
-        });
+        };
+        one["evidence_view"] = json!({ "view": "print", "name": part.id });
+        out.push(one);
     }
     out
 }
@@ -108,7 +140,14 @@ fn rule_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) -
         "overlap" => format!("at most {} mm³ shared", rule.max.unwrap_or(0.0)),
         _ => format!("at most {} mm³ cut into, all along the move", rule.max.unwrap_or(0.0)),
     };
-    let listed: Vec<Value> = file.rules.iter().zip(&ids).map(|(r, id)| unmeasured(id, "rule", &r.name, &meant(r), NOT_RUN)).collect();
+    let scene_name = rules_scene(project).and_then(|s| s.strip_prefix(&project.root).ok().map(|p| p.to_string_lossy().into_owned()));
+    let shown = |mut out: Value, rule: &bomcad_project::rules::Rule, row: Option<&Value>| {
+        if let Some(name) = &scene_name {
+            out["evidence_view"] = model_view(name, rule_solids(rule, row));
+        }
+        out
+    };
+    let listed: Vec<Value> = file.rules.iter().zip(&ids).map(|(r, id)| shown(unmeasured(id, "rule", &r.name, &meant(r), NOT_RUN), r, None)).collect();
     let Some(run) = run else { return (listed, Vec::new()) };
     let chosen: Vec<(usize, &bomcad_project::rules::Rule)> = file.rules.iter().enumerate().filter(|(i, _)| run(&ids[*i])).collect();
     if chosen.is_empty() {
@@ -126,7 +165,7 @@ fn rule_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) -
         Ok(rules::evaluate(&prepared, &rules))
     });
     let results = match measured {
-        Err(e) => chosen.iter().map(|(i, r)| unmeasured(&ids[*i], "rule", &r.name, &meant(r), &e)).collect(),
+        Err(e) => chosen.iter().map(|(i, r)| shown(unmeasured(&ids[*i], "rule", &r.name, &meant(r), &e), r, None)).collect(),
         Ok(result) => chosen
             .iter()
             .zip(result["rules"].as_array().cloned().unwrap_or_default())
@@ -137,6 +176,7 @@ fn rule_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) -
                     Some("fail") => check(&ids[*i], "rule", &r.name, "fail", Some(detail), &meant(r)),
                     _ => unmeasured(&ids[*i], "rule", &r.name, &meant(r), &detail),
                 };
+                out = shown(out, r, Some(&row));
                 out["evidence"] = row;
                 out
             })
@@ -159,6 +199,7 @@ fn fit_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) ->
         let title = f.name.as_deref().unwrap_or(&f.id);
         let mut out = unmeasured(&id, "fit", title, &meant, NOT_RUN);
         out["view"] = json!({ "view": "fit", "name": f.id });
+        out["evidence_view"] = out["view"].clone();
         listed.push(out.clone());
         if !run.is_some_and(|run| run(&id)) {
             continue;
@@ -181,6 +222,7 @@ fn fit_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) ->
             }
         };
         out["view"] = json!({ "view": "fit", "name": f.id });
+        out["evidence_view"] = out["view"].clone();
         results.push(out);
     }
     (listed, results)
@@ -198,7 +240,9 @@ fn solids_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str)
         let id = format!("solids:{}", part.id);
         let title = format!("The bom of {} accounts for every solid of its model", part.name);
         let meant = "every solid is named by a bom entry's solids";
-        listed.push(unmeasured(&id, "solids", &title, meant, NOT_RUN));
+        let mut out = unmeasured(&id, "solids", &title, meant, NOT_RUN);
+        out["evidence_view"] = model_view(&part.id, Vec::new());
+        listed.push(out);
         if !run.is_some_and(|run| run(&id)) {
             continue;
         }
@@ -210,7 +254,7 @@ fn solids_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str)
             .map_err(|_| "the scene store stopped after a failure".to_owned())
             .and_then(|mut s| s.store.load(&project.path(&model.read), &options, None).map_err(|e| format!("{e:#}")))
             .map(|(p, _, _)| p.scene().solids.iter().map(|s| s.name.clone()).filter(|n| model.solids.is_empty() || model.solids.iter().any(|g| glob(g, n))).collect::<Vec<_>>());
-        results.push(match names {
+        let mut out = match names {
             Err(e) => unmeasured(&id, "solids", &title, meant, &e),
             Ok(names) => {
                 let globs: Vec<&String> = part.bom.iter().flat_map(|i| &i.solids).chain(model.groups.iter().flat_map(|g| &g.solids)).collect();
@@ -220,7 +264,10 @@ fn solids_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str)
                 out["evidence"] = json!(left.iter().take(50).collect::<Vec<_>>());
                 out
             }
-        });
+        };
+        let lit = out["evidence"].as_array().map(|left| left.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        out["evidence_view"] = model_view(&part.id, lit);
+        results.push(out);
     }
     (listed, results)
 }

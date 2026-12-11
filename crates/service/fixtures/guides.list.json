@@ -13,6 +13,7 @@
           "PM-0003"
         ],
         "path": "/path/to/project/docs/assembly.pdf",
+        "section": "docs",
         "summary": "Six steps, from the base plate to the cover.",
         "title": "Assembling the pump mount",
         "view": {

@@ -305,6 +305,13 @@ fn checks_list_cheaply_and_run_when_asked() {
             ("solids:PM-0001", "unmeasured"),
         ])
     );
+    let listed = &reply["result"]["checks"];
+    let shows = |id: &str| listed.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["evidence_view"].clone();
+    assert_eq!(shows("rule:pump-clears-the-cover-by-1-mm"), json!({"view": "3d", "name": "cad/pump-mount.mesh", "highlight": ["pump", "cover"]}));
+    assert_eq!(shows("rule:no-part-cuts-into-another"), json!({"view": "3d", "name": "cad/pump-mount.mesh"}));
+    assert_eq!(shows("fit:pump-on-bracket"), json!({"view": "fit", "name": "pump-on-bracket"}));
+    assert_eq!(shows("print:PM-0003"), json!({"view": "print", "name": "PM-0003"}));
+    assert_eq!(shows("catalog"), Value::Null, "the catalog has nothing to draw");
     let reply = e.reply(json!({"op": "check.run", "project": p}));
     e.fixture("check.run", &reply, &root);
     let run = &reply["result"]["checks"];
@@ -317,6 +324,8 @@ fn checks_list_cheaply_and_run_when_asked() {
     assert_eq!(state("rule:no-part-cuts-into-another")["state"], "pass");
     assert_eq!(state("rule:pump-slides-out-20-mm-along-x")["state"], "pass");
     assert_eq!(state("solids:PM-0001")["measured"], "0 of 6 solids not in the bom");
+    assert_eq!(state("rule:no-part-cuts-into-another")["evidence_view"]["highlight"], json!(["base", "bracket"]), "the worst pair is lit");
+    assert_eq!(state("solids:PM-0001")["evidence_view"], json!({"view": "3d", "name": "PM-0001"}));
     assert_eq!(reply["result"]["counts"], json!({"pass": 8}));
     let listed = e.ask(json!({"op": "checks.list", "project": p}));
     assert_eq!(listed["counts"], json!({"pass": 8}), "a run is remembered");
@@ -362,6 +371,8 @@ fn changes_guides_and_refresh() {
     assert_eq!((change["id"].as_str(), change["title"].as_str()), (Some("2026-12-10-0930-thicker-foot"), Some("Bracket foot thickened to 4 mm")));
     assert!(Path::new(change["pairs"][0]["before"].as_str().unwrap()).is_file());
     assert!(Path::new(change["pairs"][0]["after"].as_str().unwrap()).is_file());
+    let dir = root.join("changes/2026-12-10-0930-thicker-foot");
+    assert_eq!(change["pictures"], json!([dir.join("1-after.png"), dir.join("1-before.png")]));
     let reply = e.reply(json!({"op": "change.get", "project": p, "id": "2026-12-10-0930-thicker-foot"}));
     e.fixture("change.get", &reply, &root);
     assert!(reply["result"]["body"].as_str().unwrap().starts_with("The 3 mm foot flexed"));
@@ -371,6 +382,7 @@ fn changes_guides_and_refresh() {
     let guide = &reply["result"]["guides"][0];
     assert_eq!((guide["name"].as_str(), guide["title"].as_str(), guide["pages"].as_u64()), (Some("docs/assembly.pdf"), Some("Assembling the pump mount"), Some(1)));
     assert_eq!(guide["parts"], json!(["PM-0001", "PM-0003"]));
+    assert_eq!(guide["section"], "docs");
 
     let model = root.join("cad/bracket.stl");
     let bytes = std::fs::read(&model).unwrap();

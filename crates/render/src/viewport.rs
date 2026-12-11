@@ -187,6 +187,8 @@ struct State {
     /// Solids arrived since the last frame, and when arrivals were last drawn.
     arrived: bool,
     shown_arrivals: Option<Instant>,
+    /// What a stage that shows its layers alone frames: the box they fill, mm.
+    bounds: Aabb,
 }
 
 /// Where a stage with a layer draws: the layer's surface and the targets a frame of its size
@@ -222,6 +224,22 @@ fn round3(p: DVec3) -> [f64; 3] {
     p.to_array().map(|v| {
         let r = (v * 1000.0).round() / 1000.0;
         if r == 0.0 { 0.0 } else { r }
+    })
+}
+
+/// The scene of a stage that shows its layers alone: no solids.
+fn no_model() -> &'static Scene {
+    static EMPTY: std::sync::OnceLock<Scene> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| {
+        Scene::build(&bomcad_scene::Scene {
+            digest: String::new(),
+            format: bomcad_scene::Format::Payload,
+            units: bomcad_scene::Units::Millimetre,
+            up: bomcad_scene::Up::Z,
+            solids: Vec::new(),
+            meta: Value::Null,
+        })
+        .expect("a scene with no solids builds")
     })
 }
 
@@ -269,6 +287,7 @@ impl Viewport {
                 dirty: true,
                 arrived: false,
                 shown_arrivals: None,
+                bounds: Aabb::EMPTY,
             }),
             screen: Mutex::new(None),
             offscreen: Mutex::new(None),
@@ -343,7 +362,8 @@ impl Viewport {
         if st.generation != generation {
             return Ok(());
         }
-        let same = st.shown.as_ref().is_some_and(|s| Arc::ptr_eq(&s.model, &model));
+        // The same file read again after it changed on disk keeps its camera too.
+        let same = st.shown.as_ref().is_some_and(|s| Arc::ptr_eq(&s.model, &model) || s.show.path == show.path);
         if let Some(old) = st.shown.take()
             && !Arc::ptr_eq(&old.model, &model)
         {
@@ -370,6 +390,7 @@ impl Viewport {
         st.hover_paths.clear();
         st.arrived = false;
         st.shown_arrivals = None;
+        st.bounds = Aabb::EMPTY;
         st.shown = Some(Shown { model: model.clone(), show, generation, started: Instant::now(), loaded_said: false });
         st.dirty = false;
         self.changed(&mut st);
@@ -446,7 +467,7 @@ impl Viewport {
     }
 
     /// The job a frame draws: the stage's, with the solids a project names as the thing viewed,
-    /// and no contact shadow until the model's footprint is known.
+    /// no contact shadow until the model's footprint is known, and what the layers change.
     fn draw_job(&self, st: &State) -> Job {
         let mut job = st.job.clone();
         if let Some(shown) = &st.shown {
@@ -457,6 +478,9 @@ impl Viewport {
             if !matches!(shown.model.progress(), Progress::Loaded { .. }) {
                 job.no_ground = true;
             }
+        }
+        for layer in &st.layers {
+            layer.adjust(&mut job);
         }
         job
     }
@@ -471,8 +495,22 @@ impl Viewport {
         }
         let plan = Plan::new(meta, &job);
         let unit = Aabb { min: [-50.0; 3], max: [50.0; 3] };
-        let (subject, whole) = if plan.whole.is_empty() { (unit, unit) } else { (plan.subject, plan.whole) };
+        let (subject, whole) = match (plan.whole.is_empty(), st.bounds.is_empty()) {
+            (false, _) => (plan.subject, plan.whole),
+            (true, false) => (st.bounds, st.bounds),
+            (true, true) => (unit, unit),
+        };
         Camera::frame(&job, &subject, &whole, &whole, w, h)
+    }
+
+    /// The camera for a frame of `w × h` through the model, or with no model through the layers'
+    /// bounds; `None` when the stage has neither.
+    fn camera_now(&self, st: &State, w: u32, h: u32) -> Option<Camera> {
+        match &st.shown {
+            Some(shown) => Some(self.camera_of(st, &shown.model.meta(), w, h)),
+            None if !st.bounds.is_empty() => Some(self.camera_of(st, no_model(), w, h)),
+            None => None,
+        }
     }
 
     /// The camera as it stands, the turn finished: the pose the person's next move starts from.
@@ -480,8 +518,7 @@ impl Viewport {
         if let Some(turn) = &st.turn {
             return Some(turn.to);
         }
-        let shown = st.shown.as_ref()?;
-        let camera = self.camera_of(st, &shown.model.meta(), st.width.max(1), st.height.max(1));
+        let camera = self.camera_now(st, st.width.max(1), st.height.max(1))?;
         Some(Pose::of(&camera))
     }
 
@@ -491,8 +528,7 @@ impl Viewport {
         pose.write(&mut st.job);
         st.turn = None;
         st.pinned = true;
-        let shown = st.shown.as_ref()?;
-        let camera = self.camera_of(st, &shown.model.meta(), st.width.max(1), st.height.max(1));
+        let camera = self.camera_now(st, st.width.max(1), st.height.max(1))?;
         Some((pose, camera))
     }
 
@@ -537,7 +573,7 @@ impl Viewport {
         let Some((mut pose, camera)) = self.pin(&mut st) else { return };
         let (w, h) = (camera.width as f64, camera.height as f64);
         let at = camera.unproject(x / w * 2.0 - 1.0, 1.0 - y / h * 2.0, camera.target_depth());
-        let size = st.shown.as_ref().map_or(1.0, |s| s.model.meta().bbox.max_dim().max(1.0));
+        let size = st.shown.as_ref().map_or(st.bounds.max_dim(), |s| s.model.meta().bbox.max_dim()).max(1.0);
         let factor = match pose.span {
             Some(span) => factor.min(span / (size * 1e-5)).max(span / (size * 1e3)),
             None => factor.min(pose.distance / (size * 1e-4)).max(pose.distance / (size * 1e3)),
@@ -562,9 +598,19 @@ impl Viewport {
 
     /// The pose that frames `subject` from the current direction.
     fn framing(&self, st: &State, subject: &Aabb) -> Option<Pose> {
-        let shown = st.shown.as_ref()?;
-        let now = self.pose(st)?;
-        let meta = shown.model.meta();
+        self.framing_from(st, subject, None)
+    }
+
+    /// The pose that frames `subject` looking from `from` (toward the camera, and up), or from
+    /// the current direction.
+    fn framing_from(&self, st: &State, subject: &Aabb, from: Option<(DVec3, DVec3)>) -> Option<Pose> {
+        let mut now = self.pose(st)?;
+        if let Some((dir, up)) = from {
+            now.dir = dir.normalize_or(now.dir);
+            now.up = up.normalize_or(DVec3::Z);
+        }
+        let model = st.shown.as_ref().map(|s| s.model.meta());
+        let meta = model.as_deref().unwrap_or(no_model());
         let mut job = self.draw_job(st);
         job.cam = Some(Vec3(now.dir.to_array()));
         job.up = Some(Vec3(now.up.to_array()));
@@ -574,7 +620,8 @@ impl Viewport {
         job.ortho = now.span.is_some();
         job.span = None;
         job.frame = Some(Framing::Look);
-        let whole = Plan::new(&meta, &job).whole;
+        let mut whole = Plan::new(meta, &job).whole;
+        whole.union(&st.bounds);
         let camera = Camera::frame(&job, subject, &whole, &whole, st.width.max(1), st.height.max(1));
         Some(Pose::of(&camera))
     }
@@ -582,6 +629,11 @@ impl Viewport {
     /// Frames everything shown, or the solids `pattern` names.
     pub fn frame(&self, pattern: Option<&str>) -> Result<()> {
         let mut st = self.state();
+        if st.shown.is_none() && pattern.is_none() && !st.bounds.is_empty() {
+            let to = self.framing(&st, &st.bounds).context("nothing is shown")?;
+            self.turn_to(&mut st, to);
+            return Ok(());
+        }
         let shown = st.shown.as_ref().context("nothing is shown")?;
         let subject = {
             let meta = shown.model.meta();
@@ -612,6 +664,75 @@ impl Viewport {
         Ok(())
     }
 
+    /// Turns to frame `subject` (a box in mm), looking from `from` (the direction toward the
+    /// camera, and up) or from where the camera looks now.
+    pub fn frame_box(&self, subject: Aabb, from: Option<(DVec3, DVec3)>) -> Result<()> {
+        ensure!(!subject.is_empty(), "an empty box cannot be framed");
+        let mut st = self.state();
+        let to = self.framing_from(&st, &subject, from).context("nothing is shown")?;
+        self.turn_to(&mut st, to);
+        Ok(())
+    }
+
+    /// Pixels per point of the layer drawn into.
+    pub fn scale(&self) -> f64 {
+        self.state().scale
+    }
+
+    /// Reports `event` (a JSON object) as this stage's own, with its `view` id, to the stage's
+    /// `Emit`.
+    pub fn tell(&self, mut event: Value) {
+        event["view"] = json!(self.id);
+        (self.emit)(event);
+    }
+
+    /// Asks for a frame: what a layer draws has changed.
+    pub fn redraw(&self) {
+        let mut st = self.state();
+        self.changed(&mut st);
+    }
+
+    /// Shows the stage's layers with no model (a print's toolpaths on its plate), through the
+    /// View's camera. A View that places no camera keeps the camera as it stands when
+    /// `keep_camera`, else frames the box `set_bounds` gives. Returns at once.
+    pub fn show_layers(&self, view: &Value, keep_camera: bool) -> Result<()> {
+        let job = view::job_of(view)?;
+        let mut st = self.state();
+        st.generation += 1;
+        if let Some(old) = st.shown.take() {
+            old.model.unwatch(self.id);
+        }
+        let given = job.cam.is_some() || job.target.is_some() || job.distance.is_some() || job.view.is_some() || job.span.is_some();
+        let keep = keep_camera && !given && st.pinned;
+        let mut next = Job { stage: true, ..job };
+        if keep {
+            (next.cam, next.up, next.target, next.distance, next.span) = (st.job.cam, st.job.up, st.job.target, st.job.distance, st.job.span);
+        }
+        st.job = next;
+        st.pinned = keep || given;
+        st.turn = None;
+        st.picks.clear();
+        st.pick_marks = Marks::default();
+        st.pick_paths.clear();
+        st.hover_found = None;
+        st.hover_paths.clear();
+        st.arrived = false;
+        self.changed(&mut st);
+        Ok(())
+    }
+
+    /// The box a stage that shows its layers alone frames and fits its depth and fog to, mm.
+    pub fn set_bounds(&self, bounds: Aabb) {
+        let mut st = self.state();
+        st.bounds = bounds;
+        self.changed(&mut st);
+    }
+
+    /// The stage's GPU, for a layer to upload what it draws to.
+    pub fn gpu(&self) -> Result<Arc<Gpu>> {
+        self.stage.gpu()
+    }
+
     /// Frames what lies under `(x, y)`, or everything when nothing does.
     pub fn frame_at(&self, x: f64, y: f64) -> Result<()> {
         match self.find(x, y, Mode::Part)? {
@@ -627,6 +748,19 @@ impl Viewport {
         let mut to = self.pose(&st).context("nothing is shown")?;
         to.dir = DVec3::from(cam).normalize();
         to.up = DVec3::from(up);
+        self.turn_to(&mut st, to);
+        Ok(())
+    }
+
+    /// Turns to look from `dir` (target toward camera), +Z up, keeping the target and distance.
+    pub fn look_along(&self, dir: DVec3) -> Result<()> {
+        ensure!(dir.is_finite() && dir.length_squared() > 1e-12, "a look's direction is not 0,0,0");
+        let dir = dir.normalize();
+        let mut st = self.state();
+        let mut to = self.pose(&st).context("nothing is shown")?;
+        to.dir = dir;
+        // Straight down or up, the front (-Y) is at the top of the frame, as `top` has it.
+        to.up = if dir.z.abs() > 0.999 { DVec3::new(0.0, -dir.z.signum(), 0.0) } else { DVec3::Z };
         self.turn_to(&mut st, to);
         Ok(())
     }
@@ -676,7 +810,14 @@ impl Viewport {
                 (Some(x), Some(y)) => self.frame_at(x, y)?,
                 _ => self.frame(text("solids").as_deref())?,
             },
-            "look" => self.look(command["view"].as_str().context("look needs a \"view\"")?)?,
+            "look" => match command.get("dir").and_then(Value::as_array) {
+                Some(d) => {
+                    let v: Vec<f64> = d.iter().filter_map(Value::as_f64).collect();
+                    ensure!(v.len() == 3, "a look's \"dir\" is [x, y, z]");
+                    self.look_along(DVec3::new(v[0], v[1], v[2]))?
+                }
+                None => self.look(command["view"].as_str().context("look needs a \"view\" or a \"dir\"")?)?,
+            },
             "select" => {
                 let picks = match command.get("picks") {
                     Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
@@ -689,10 +830,59 @@ impl Viewport {
                 self.select(text("solids").as_deref(), picks);
             }
             "section.drag" => self.drag_section(command["dx_px"].as_f64().unwrap_or(0.0), command["dy_px"].as_f64().unwrap_or(0.0))?,
+            "camera" => return self.camera_info(),
+            "solids" => return self.solids(),
             "play" | "pause" | "pose" => bail!("`{what}` is for a print or fit stage, and this one shows a model"),
-            other => bail!("no command {other:?} (frame, look, select, section.drag)"),
+            other => bail!("no command {other:?} (frame, look, select, section.drag, camera, solids)"),
         }
         Ok(json!(true))
+    }
+
+    /// The camera a frame is drawn through now, the box of what is shown and the section, for
+    /// marks a host draws over the stage: `view_proj` (column-major, world to wgpu clip space),
+    /// `width` and `height` in pixels, `dir` (target to camera), `up` (the frame's up), `ortho`,
+    /// `box` (`{"min", "max"}` in mm, or null) and `section` (`{"at", "normal"}`, or null).
+    pub fn camera_info(&self) -> Result<Value> {
+        let st = self.state();
+        let camera = self.camera_now(&st, st.width.max(1), st.height.max(1)).context("nothing is shown")?;
+        let mut b = st.bounds;
+        if let Some(shown) = &st.shown {
+            let meta = shown.model.meta();
+            let plan = Plan::new(&meta, &self.draw_job(&st));
+            for (i, body) in meta.bodies.iter().enumerate() {
+                if !matches!(plan.roles[i], Role::Hidden | Role::Dropped) {
+                    b.union(&body.bbox);
+                }
+            }
+        }
+        Ok(json!({
+            "view_proj": camera.view_proj().to_cols_array(),
+            "width": camera.width,
+            "height": camera.height,
+            "dir": camera.back().to_array(),
+            "up": camera.screen_up().to_array(),
+            "ortho": camera.ortho,
+            "box": if b.is_empty() { Value::Null } else { json!({"min": b.min, "max": b.max}) },
+            "section": st.job.section.as_ref().map(|s| json!({"at": s.at, "normal": s.normal})),
+        }))
+    }
+
+    /// Every solid of the model in name order, as selections and globs name them, with whether
+    /// it is drawn: `{"solids": [{"name", "shown"}]}`.
+    pub fn solids(&self) -> Result<Value> {
+        let st = self.state();
+        let shown = st.shown.as_ref().context("nothing is shown")?;
+        let meta = shown.model.meta();
+        let plan = Plan::new(&meta, &self.draw_job(&st));
+        let mut list: Vec<(String, bool)> = meta
+            .bodies
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| plan.roles[*i] != Role::Dropped)
+            .map(|(i, body)| (body.name.clone(), plan.roles[i] != Role::Hidden))
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(json!({"solids": list.into_iter().map(|(name, shown)| json!({"name": name, "shown": shown})).collect::<Vec<_>>()}))
     }
 
     /// The view as it stands: the View that Copy Link writes and a relaunch restores.
@@ -709,8 +899,7 @@ impl Viewport {
     /// The camera a frame of the layer's size is drawn through now.
     pub fn camera(&self) -> Option<Camera> {
         let st = self.state();
-        let shown = st.shown.as_ref()?;
-        Some(self.camera_of(&st, &shown.model.meta(), st.width.max(1), st.height.max(1)))
+        self.camera_now(&st, st.width.max(1), st.height.max(1))
     }
 
     /// What is under `(x, y)`, the hover's outline replaced by it. A negative `x` clears it.
@@ -1001,16 +1190,21 @@ impl Viewport {
                         return Ok(self.busy());
                     }
                 };
-                let targets = screen.targets.get_or_insert_with(|| Targets::new(&gpu, w, h, false));
+                let heavy = ready.heavy();
+                if screen.targets.as_ref().is_some_and(|t| t.is_stored() != heavy) {
+                    screen.targets = None;
+                }
+                let targets = screen.targets.get_or_insert_with(|| Targets::with(&gpu, w, h, false, heavy));
                 let view = texture.texture.create_view(&Default::default());
                 ready.draw(&gpu, targets, Some(&view))?;
                 gpu.queue.present(texture);
             }
             None => {
                 let mut kept = self.offscreen.lock().unwrap_or_else(|e| e.into_inner());
-                if !kept.as_ref().is_some_and(|t| t.size() == (w, h)) {
+                let heavy = ready.heavy();
+                if !kept.as_ref().is_some_and(|t| t.size() == (w, h) && t.is_stored() == heavy) {
                     *kept = None;
-                    *kept = Some(Targets::new(&gpu, w, h, false));
+                    *kept = Some(Targets::with(&gpu, w, h, false, heavy));
                 }
                 ready.draw(&gpu, kept.as_ref().expect("made above"), None)?;
             }
@@ -1053,18 +1247,13 @@ impl Viewport {
                 (plan::build_marked(&meta, &job, &plan, &camera, &lit, &marks)?, shown.model.buffers())
             }
             None => {
-                let empty = Scene::build(&bomcad_scene::Scene {
-                    digest: String::new(),
-                    format: bomcad_scene::Format::Payload,
-                    units: bomcad_scene::Units::Millimetre,
-                    up: bomcad_scene::Up::Z,
-                    solids: Vec::new(),
-                    meta: Value::Null,
-                })?;
-                let unit = Aabb { min: [-1.0; 3], max: [1.0; 3] };
-                let camera = Camera::frame(&job, &unit, &unit, &unit, w, h);
-                let plan = Plan::new(&empty, &job);
-                (plan::build(&empty, &job, &plan, &camera, &[])?, Vec::new())
+                let empty = no_model();
+                let camera = self.camera_now(st, w, h).unwrap_or_else(|| {
+                    let unit = Aabb { min: [-1.0; 3], max: [1.0; 3] };
+                    Camera::frame(&job, &unit, &unit, &unit, w, h)
+                });
+                let plan = Plan::new(empty, &job);
+                (plan::build(empty, &job, &plan, &camera, &[])?, Vec::new())
             }
         };
         Ok(Ready {
@@ -1085,7 +1274,7 @@ impl Viewport {
         let rgba = {
             let st = self.state();
             let ready = self.frame_parts(&st, width, height)?;
-            let targets = Targets::new(&gpu, width, height, true);
+            let targets = Targets::with(&gpu, width, height, true, ready.heavy());
             ready.read(&gpu, &targets)?
         };
         Image::from_frame(rgba, width, height, false).png()
@@ -1131,6 +1320,11 @@ struct Ready {
 }
 
 impl Ready {
+    /// Whether a layer draws enough that the frame's targets must be kept in memory.
+    fn heavy(&self) -> bool {
+        self.layers.iter().any(|l| l.heavy())
+    }
+
     fn with_frame<T>(&self, then: impl FnOnce(&crate::gpu::Frame) -> T) -> T {
         let solids: Vec<Option<&SolidBuffers>> = self.buffers.iter().map(|b| b.as_deref()).collect();
         let paths: Vec<&SolidBuffers> = self.paths.iter().map(|p| p.as_ref()).collect();

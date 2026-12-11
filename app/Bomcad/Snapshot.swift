@@ -3,7 +3,7 @@ import Engine
 
 /// `Bomcad --snapshot <out.png|-> [--size 1440x900] [--open <folder or link>]… [--tabs N]
 /// [--appearance light|dark] [--after 2.0]`: opens as usual, waits, writes a PNG of the front
-/// window, and quits. `-` writes the PNG to standard output.
+/// window, and quits. `-` writes the PNG to standard output; `--open sample` opens the sample.
 struct SnapshotRequest {
     var output: String
     var size = NSSize(width: 1440, height: 900)
@@ -37,7 +37,9 @@ struct SnapshotRequest {
 
     func run(model: AppModel) {
         for target in opens {
-            if target.hasPrefix("/") {
+            if target == "sample" {
+                model.openSample()
+            } else if target.hasPrefix("/") {
                 let path = FolderPath.standard(target)
                 if let grant = model.bookmarks.grant(covering: path) {
                     if grant.path == path {

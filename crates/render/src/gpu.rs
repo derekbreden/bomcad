@@ -33,6 +33,14 @@ const SHADERS: [&str; 5] = [
     include_str!("shaders/stage.wgsl"),
 ];
 
+/// `shaders/common.wgsl`: group 0 (the frame) and the output transform, for a stage layer's own
+/// shaders to start from.
+pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
+
+/// `shaders/surface.wgsl`: the studio lighting a solid's faces get (`standard`), for a stage
+/// layer's shaders to light their own surfaces with. It follows `COMMON_WGSL`.
+pub const SURFACE_WGSL: &str = include_str!("shaders/surface.wgsl");
+
 pub mod flag {
     pub const UNLIT: u32 = 1;
     pub const FRONT_ONLY: u32 = 2;
@@ -41,6 +49,8 @@ pub mod flag {
     pub const VERTEX_COLOR: u32 = 16;
     pub const NO_TONE_MAP: u32 = 32;
     pub const TEXTURE: u32 = 64;
+    /// Drawn moved by the frame's `moved` translation.
+    pub const MOVED: u32 = 128;
 }
 
 /// shaders/common.wgsl `View`.
@@ -61,6 +71,8 @@ pub struct ViewUniform {
     pub backdrop: [[f32; 4]; 3],
     pub clip: [[f32; 4]; MAX_CLIPS],
     pub counts: [u32; 4],
+    /// The translation `flag::MOVED` draws move by, mm.
+    pub moved: [f32; 4],
 }
 
 /// shaders/common.wgsl `Material`.
@@ -137,6 +149,14 @@ pub trait Layer: Send + Sync {
     fn animating(&self) -> bool {
         false
     }
+    /// Changes what the stage draws of its model in each frame (a fit colours its two parts,
+    /// moves one apart and cuts through them), without changing the View the stage writes back.
+    fn adjust(&self, _job: &mut crate::job::Job) {}
+    /// Whether the layer draws so much (a print's millions of beads) that the GPU may have to
+    /// draw a frame in parts, which needs the frame's targets kept in memory, not only on chip.
+    fn heavy(&self) -> bool {
+        false
+    }
 }
 
 pub struct Gpu {
@@ -176,6 +196,7 @@ pub struct Targets {
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: Option<Resolve>,
+    stored: bool,
 }
 
 struct Resolve {
@@ -188,6 +209,12 @@ struct Resolve {
 impl Targets {
     /// `readable`: a resolve texture and a readback buffer too, for a frame read back as bytes.
     pub fn new(gpu: &Gpu, width: u32, height: u32, readable: bool) -> Targets {
+        Targets::with(gpu, width, height, readable, false)
+    }
+
+    /// `new`, with the multisampled colour and depth kept in memory when `stored`, so a frame too
+    /// heavy to draw in one go on chip can be drawn in parts (`Layer::heavy`).
+    pub fn with(gpu: &Gpu, width: u32, height: u32, readable: bool, stored: bool) -> Targets {
         let device = &gpu.device;
         let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let target = |format, samples, usage| {
@@ -202,7 +229,11 @@ impl Targets {
                 view_formats: &[],
             })
         };
-        let transient = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+        let transient = if stored {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+        };
         let msaa = target(COLOR, SAMPLES, transient);
         let depth = target(DEPTH, SAMPLES, transient);
         let resolve = readable.then(|| {
@@ -222,7 +253,13 @@ impl Targets {
             msaa: msaa.create_view(&Default::default()),
             depth: depth.create_view(&Default::default()),
             resolve,
+            stored,
         }
+    }
+
+    /// Whether the multisampled colour and depth are kept in memory.
+    pub fn is_stored(&self) -> bool {
+        self.stored
     }
 
     pub fn size(&self) -> (u32, u32) {

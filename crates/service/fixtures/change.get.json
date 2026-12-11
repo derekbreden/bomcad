@@ -18,6 +18,10 @@
     "parts": [
       "PM-0003"
     ],
+    "pictures": [
+      "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-after.png",
+      "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-before.png"
+    ],
     "title": "Bracket foot thickened to 4 mm",
     "view": {
       "name": "2026-12-10-0930-thicker-foot",

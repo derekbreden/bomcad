@@ -1,4 +1,6 @@
+import Design
 import Engine
+import Stage
 import SwiftUI
 
 /// A part or assembly on the stage, with the tools for looking at it.
@@ -10,6 +12,104 @@ public struct Part3DView: View {
     }
 
     public var body: some View {
-        ContentUnavailableView("3D", systemImage: "cube")
+        TabStage(tab: tab) { model in
+            Part3DOverlay(tab: tab, model: model)
+        }
+    }
+}
+
+/// Everything floating over a 3D stage.
+struct Part3DOverlay: View {
+    let tab: TabModel
+    let model: StageModel
+    @State private var finding = false
+
+    private var options: ViewOptions { ViewOptions(tab: tab, model: model) }
+
+    var body: some View {
+        ZStack {
+            StageMarks(model: model, options: options)
+                .ignoresSafeArea()
+            VStack(spacing: Spacing.s) {
+                if finding {
+                    FindPanel(model: model) { finding = false }
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                Spacer(minLength: 0)
+                if let selection = model.selection {
+                    SelectionCapsule(selection: selection, model: model, options: options)
+                }
+                if options.section != nil {
+                    SectionCapsule(options: options)
+                }
+                ControlsCapsule(model: model, options: options)
+            }
+            .padding(Spacing.l)
+            .frame(maxWidth: .infinity)
+            UpdatedCapsule(model: model)
+                .padding(Spacing.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            ViewCube(model: model)
+                .padding(Spacing.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            HoverLabel(model: model)
+                .padding(Spacing.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        }
+        .animation(.snappy, value: finding)
+        .animation(.snappy, value: model.selection)
+        .background {
+            Button("Find") { finding.toggle() }
+                .keyboardShortcut("f", modifiers: .command)
+                .hidden()
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// What a click would pick, named in the bottom leading corner.
+private struct HoverLabel: View {
+    let model: StageModel
+
+    var body: some View {
+        if let label = model.hoverLabel {
+            Text(label)
+                .font(.callout)
+                .lineLimit(1)
+                .padding(.horizontal, Spacing.m)
+                .padding(.vertical, Spacing.xs)
+                .glassEffect(.regular, in: .capsule)
+                .allowsHitTesting(false)
+                .accessibilityLabel("Under the pointer: \(label)")
+        }
+    }
+}
+
+/// "Updated just now", for a minute after the file changed on disk and the model reloaded.
+private struct UpdatedCapsule: View {
+    let model: StageModel
+    @State private var showing = false
+
+    var body: some View {
+        ZStack {
+            Color.clear.frame(width: 0, height: 0)
+            if showing {
+                GlassCapsule {
+                    Label("Updated just now", systemImage: "arrow.clockwise")
+                        .font(.callout)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut, value: showing)
+        .task(id: model.updatedAt) {
+            guard let at = model.updatedAt else { return }
+            let left = 60 - Date().timeIntervalSince(at)
+            guard left > 0 else { return }
+            showing = true
+            AccessibilityNotification.Announcement("Model updated").post()
+            try? await Task.sleep(for: .seconds(left))
+            if !Task.isCancelled { showing = false }
+        }
     }
 }
