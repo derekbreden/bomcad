@@ -598,7 +598,8 @@ fn compare_says_what_changed_and_draws_the_difference() {
     }
     std::fs::write(&model, stl).unwrap();
     let answer = kit.ok("compare", json!({"project": root, "name": "PM-0003"}));
-    assert_eq!(answer["summary"]["changed"], 1, "{answer}");
+    assert_eq!((answer["summary"]["changed"].as_u64(), answer["summary"]["moved"].as_u64()), (Some(0), Some(1)), "{answer}");
+    assert!(answer["words"].as_str().unwrap().starts_with("Against "), "{answer}");
     assert_eq!(answer["summary"]["solids"][0]["moved_by"], json!([0.0, 0.0, 3.0]), "{answer}");
     assert!(answer["summary"]["words"].as_str().unwrap().contains("bracket moved 3 mm without changing shape"), "{answer}");
     assert!(link_of(&answer).contains("3d/PM-0003?") && link_of(&answer).contains("compare=difference&was="), "{answer}");

@@ -2,7 +2,7 @@
   "elapsed_ms": 1.0,
   "ok": true,
   "result": {
-    "against": "f44445f4f947, first read 2026-12-11 16:15 UTC",
+    "against": "f44445f4f947, first read 2026-12-11 16:21 UTC",
     "computed": 1,
     "file": "cad/bracket.stl",
     "ms": 1.0,
@@ -65,6 +65,6 @@
       "digest": "f44445f4f947731da342626417d5c0d5b8b6d680bed073fc8939df60c3ebc784",
       "seen": 1765359000.0
     },
-    "words": "Against f44445f4f947, first read 2026-12-11 16:15 UTC: 1 solid changed shape (bracket): 3,480.0 mm³ added, 0.0 mm³ removed. Surfaces moved up to 2 mm. Size 42 × 40 × 43.5 mm, was 40 × 40 × 43.5 mm."
+    "words": "Against f44445f4f947, first read 2026-12-11 16:21 UTC: 1 solid changed shape (bracket): 3,480.0 mm³ added, 0.0 mm³ removed. Surfaces moved up to 2 mm. Size 42 × 40 × 43.5 mm, was 40 × 40 × 43.5 mm."
   }
 }

@@ -44,7 +44,7 @@ impl Mode {
 pub struct Names {
     /// Solids that changed shape, by their names in the current version.
     pub changed: Vec<String>,
-    /// Solids whose meshes differ but whose shape does not.
+    /// Solids whose meshes differ but whose shape does not: re-meshed, or moved whole.
     pub remeshed: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,

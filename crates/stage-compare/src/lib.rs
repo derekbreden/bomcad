@@ -109,7 +109,7 @@ fn names_of(compared: &Compared) -> Names {
     let s = &compared.summary;
     Names {
         changed: s.names(Change::Changed),
-        remeshed: s.names(Change::Remeshed),
+        remeshed: s.solids.iter().filter(|c| matches!(c.change, Change::Remeshed | Change::Moved)).map(|c| c.name.clone()).collect(),
         added: s.names(Change::Added),
         removed: s.names(Change::Removed),
     }

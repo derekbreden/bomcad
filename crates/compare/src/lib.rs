@@ -44,7 +44,7 @@ pub const TINTED: &str = "tinted:";
 pub const REMOVED: &str = "removed:";
 
 /// Changes the compare scene and summary; one made by another version is made again.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// What happened to one solid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -402,6 +402,28 @@ pub fn to_precision(value: f64, precision: f64) -> Option<f64> {
 
 /// A changed solid measured, and the pieces the compare scene draws it with.
 fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange, Vec<Solid>)> {
+    let mut was = before.clone();
+    was.name = format!("{WAS}{}", after.name);
+    if let Some(by) = translation(before, after) {
+        let far = (by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt();
+        if far > FLOOR_MM {
+            let moved = SolidChange {
+                name: after.name.clone(),
+                change: Change::Moved,
+                closed: false,
+                added_mm3: None,
+                removed_mm3: None,
+                precision_mm3: None,
+                moved_mm: Some(far),
+                mesh_mm: Some(far),
+                moved_by: Some(by),
+                size_before: size_of(before.bounds()),
+                size_after: size_of(after.bounds()),
+                large: false,
+            };
+            return Ok((moved, vec![was]));
+        }
+    }
     let (earlier, later) = std::thread::scope(|s| {
         let earlier = s.spawn(|| Surface::new(before));
         (earlier.join(), Surface::new(after))
@@ -428,19 +450,12 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
         size_after: size_of(after.bounds()),
         large: false,
     };
-    let mut was = before.clone();
-    was.name = format!("{WAS}{}", after.name);
     if !forward.changed() && !back.changed() {
         change.closed = true;
         return Ok((change, vec![was]));
     }
     let mut pieces = vec![was, tinted(after, &later, &earlier, &forward, options)];
     pieces.extend(stood_out(before, &earlier, &later, &back, &after.name));
-    if let Some(by) = change.moved_by {
-        change.change = Change::Moved;
-        change.moved_mm = Some((by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt());
-        return Ok((change, pieces));
-    }
     change.change = Change::Changed;
     change.moved_mm = Some(moved_a.max(moved_b));
     let precision = earlier.enclosed() + later.enclosed();
@@ -756,7 +771,10 @@ fn words(s: &Summary) -> String {
         }
     }
     let mut out = what.join(", ");
-    if s.changed + s.added + s.removed == 0 {
+    let moved_alone = s.changed + s.added + s.removed == 0 && s.moved > 4;
+    if moved_alone {
+        out.clear();
+    } else if s.changed + s.added + s.removed == 0 {
         out.push('.');
     } else {
         match (s.added_mm3, s.removed_mm3) {
@@ -793,6 +811,9 @@ fn words(s: &Summary) -> String {
     } else if moved.len() > 4 {
         let most = moved.iter().filter_map(|c| c.moved_mm).fold(0.0, f64::max);
         out.push_str(&format!(" {} solids moved up to {} mm without changing shape.", moved.len(), mm(most)));
+        if moved_alone {
+            out = out.trim_start().to_owned();
+        }
     }
     if s.remeshed > 0 {
         out.push_str(&format!(" {remeshed} without changing shape."));

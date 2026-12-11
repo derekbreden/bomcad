@@ -161,7 +161,7 @@ fn a_part_moved_without_changing_shape_says_how_far() {
     assert!(near(s.solids[0].moved_mm.unwrap(), 3.0, 1e-5));
     assert!(s.shape_changed);
     assert_eq!(s.words, "1 solid moved (cap). cap moved 3 mm without changing shape. Size 10 × 10 × 10 mm, as before.");
-    assert!(names(&c).contains(&"removed:cap"), "the end it left is drawn as removed");
+    assert_eq!(names(&c), ["cap", "was:cap"], "a move is shown by wipe and flip, nothing tinted");
 }
 
 #[test]
