@@ -84,7 +84,9 @@
           "kind": "overlap",
           "name": "no part cuts into another",
           "pairs_checked": 4,
+          "pairs_considered": 15,
           "pairs_failing": 0,
+          "positions": 1,
           "rule": {
             "max": 0.001,
             "name": "no part cuts into another",
@@ -126,7 +128,7 @@
         "id": "rule:no-part-cuts-into-another",
         "kind": "rule",
         "meant": "at most 0.001 mm³ shared",
-        "measured": "base ∩ bracket 0.000 mm³ (max 0.001), 0 of 4 pairs",
+        "measured": "base ∩ bracket 0.000 mm³ (max 0.001), 0 of the 4 pairs whose boxes touch cut in, of 15 pairs named",
         "state": "pass",
         "title": "no part cuts into another",
         "view": {
@@ -144,7 +146,9 @@
           },
           "name": "pump slides out 20 mm along x",
           "pairs_checked": 0,
+          "pairs_considered": 5,
           "pairs_failing": 0,
+          "positions": 10,
           "rule": {
             "against": "*",
             "by": [
@@ -179,7 +183,7 @@
         "id": "rule:pump-slides-out-20-mm-along-x",
         "kind": "rule",
         "meant": "at most 0 mm³ cut into, all along the move",
-        "measured": "no pair touches 0.000 mm³ (max 0.0), 0 of 0 pairs",
+        "measured": "pump at 10 positions along 20 0 0 mm against 5 solids: none came within reach, so nothing is cut into (max 0.0 mm³)",
         "state": "pass",
         "title": "pump slides out 20 mm along x",
         "view": {
@@ -206,7 +210,7 @@
         "id": "fit:pump-on-bracket",
         "kind": "fit",
         "meant": "0.05 to 0.3 mm clearance (fixed)",
-        "measured": "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of a; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for 100.00 mm.",
+        "measured": "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for at least 100.00 mm, as far as it was tested.",
         "state": "pass",
         "title": "Pump bolted to the bracket",
         "verdict": "fits",
@@ -234,7 +238,7 @@
         "id": "fit:cover-over-pump",
         "kind": "fit",
         "meant": "0.5 mm clearance or more (clear)",
-        "measured": "Fits. Least clearance 1.500 mm (meant 0.50 and up). Mostly 1.540 to 1.560 mm over 48 of 407 mm² of a; the least 1.500 to 1.520 mm over 23.7 mm². Pull [0.000, 0.000, 1.000], free for 100.00 mm.",
+        "measured": "Fits. Least clearance 1.500 mm (meant 0.50 and up). Mostly 1.540 to 1.560 mm over 48 of 407 mm² of cover; the least 1.500 to 1.520 mm over 23.7 mm². Pull [0.000, 0.000, 1.000], free for at least 100.00 mm, as far as it was tested.",
         "state": "pass",
         "title": "Cover clears the pump",
         "verdict": "fits",

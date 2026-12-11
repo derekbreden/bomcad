@@ -194,8 +194,10 @@ struct State {
     /// Solids arrived since the last frame, and when arrivals were last drawn.
     arrived: bool,
     shown_arrivals: Option<Instant>,
-    /// What a stage that shows its layers alone frames: the box they fill, mm.
+    /// The box a stage that shows its layers alone draws in, mm: what its depth and fog reach.
     bounds: Aabb,
+    /// What such a stage's camera frames, within `bounds`.
+    framed: Aabb,
     /// While the camera is the stage's own first framing, untouched: the job it was framed
     /// from, so a new frame size frames it again.
     auto: Option<Job>,
@@ -303,6 +305,7 @@ impl Viewport {
                 arrived: false,
                 shown_arrivals: None,
                 bounds: Aabb::EMPTY,
+                framed: Aabb::EMPTY,
                 auto: None,
                 backdrop: [0.0; 4],
             }),
@@ -435,6 +438,7 @@ impl Viewport {
         st.arrived = false;
         st.shown_arrivals = None;
         st.bounds = Aabb::EMPTY;
+        st.framed = Aabb::EMPTY;
         st.auto = None;
         st.shown = Some(Shown { model: model.clone(), show, generation, started: Instant::now(), loaded_said: false });
         st.dirty = false;
@@ -554,7 +558,7 @@ impl Viewport {
         let unit = Aabb { min: [-50.0; 3], max: [50.0; 3] };
         let (subject, whole) = match (plan.whole.is_empty(), st.bounds.is_empty()) {
             (false, _) => (plan.subject, plan.whole),
-            (true, false) => (st.bounds, st.bounds),
+            (true, false) => (st.framed, st.bounds),
             (true, true) => (unit, unit),
         };
         Camera::fit(&job, &subject, &whole, &whole, w, h, FILL)
@@ -689,7 +693,7 @@ impl Viewport {
     pub fn frame(&self, pattern: Option<&str>) -> Result<()> {
         let mut st = self.state();
         if st.shown.is_none() && pattern.is_none() && !st.bounds.is_empty() {
-            let to = self.framing(&st, &st.bounds).context("nothing is shown")?;
+            let to = self.framing(&st, &st.framed).context("nothing is shown")?;
             self.turn_to(&mut st, to);
             return Ok(());
         }
@@ -783,9 +787,11 @@ impl Viewport {
         Ok(())
     }
 
-    /// The box a stage that shows its layers alone frames and fits its depth and fog to, mm.
-    pub fn set_bounds(&self, bounds: Aabb) {
+    /// What a stage that shows its layers alone frames, and the box it fits its depth and fog to
+    /// (`framed` and more), mm. An empty `framed` frames the whole box.
+    pub fn set_bounds(&self, framed: Aabb, bounds: Aabb) {
         let mut st = self.state();
+        st.framed = if framed.is_empty() { bounds } else { framed };
         st.bounds = bounds;
         self.changed(&mut st);
     }

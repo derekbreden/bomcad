@@ -91,6 +91,10 @@ Header:
   - `col` (optional): f32 linear RGB per vertex; same count as `pos`.
   - `uv` (optional): f32 u, v per vertex; `count` is 2 × vertices.
 - `color` (optional): linear RGB in 0–1 (a fourth component is ignored).
+
+Every reader gives a solid whose per-vertex colours are all one colour that colour as its own,
+multiplied into any colour it states, and keeps no per-vertex colours for it: a picture,
+`convert` and the web viewer then show the solid's colour, with edges and finish to match.
 - `face_sources` (optional): one list per face range, each a list of records (objects or
   `null`) saying what made the face. Its length must equal the number of face ranges.
 - `features` (optional): named construction features, passed through as written.
@@ -207,8 +211,10 @@ primitives, and buffer URIs that are not local files.
 - Unit: the root model's `unit` (`micron`, `millimeter`, `centimeter`, `inch`, `foot`,
   `meter`), recorded in `meta.unit`. A micron file is scaled to millimetres and reported as
   millimetres. Model `<metadata>` goes into `meta.metadata`.
-- Colour: the object's `pid`/`pindex` into `<basematerials>` `displaycolor` (sRGB, converted to
-  linear). Per-triangle properties are not read.
+- Colour: the object's `pid`/`pindex` into `<basematerials>` `displaycolor` or the materials
+  extension's `<m:colorgroup>` `<m:color color>` (sRGB, converted to linear). A triangle's own
+  `pid` and `p1`/`p2`/`p3` colour its corners, over the object's colour; where triangles meeting
+  at a vertex differ, the vertex is split and the solid keeps per-vertex colours.
 - Normals are computed, area-weighted.
 - Refused: required extensions other than production and materials (for example beam lattice
   or slices), mesh contents other than vertices and triangles, references to missing objects
@@ -221,8 +227,11 @@ primitives, and buffer URIs that are not local files.
   fan-triangulated.
 - Each `o` or `g` name starts or reopens a solid of that name; faces before any `o`/`g` belong
   to a solid named by the file stem. Groups with no faces hold no geometry and make no solid.
-- `vn`, `vt`, `vp`, `s`, `mtllib`, `usemtl` are accepted and not used: normals are computed,
-  area-weighted; material colours are not read. Vertex colours become per-vertex colours.
+- Colour: a vertex's trailing RGB, else the `Kd` of the material its face uses (`usemtl`, from
+  the `.mtl` files `mtllib` names, beside the OBJ; a library that cannot be read colours
+  nothing). Both are sRGB, converted to linear. A group's vertices without either take white
+  when others in the group have a colour.
+- `vn`, `vt`, `vp`, `s` are accepted and not used: normals are computed, area-weighted.
 - Refused: `l` and `p` (lines and points), free-form statements (`cstype`, `curv`, `surf`, …),
   any other unknown statement, indices out of range.
 

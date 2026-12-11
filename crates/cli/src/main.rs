@@ -1,7 +1,7 @@
 //! bomcad: geometry instruments for agents over any CAD export.
 //!
 //! A scene command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
-//! or `{"ok":false,"error":"..."}` with exit status 1. A project command (`open`, `parts`,
+//! or `{"ok":false,"error":"..."}` with exit status 1. A project command (`project`, `parts`,
 //! `link`, `checks`) prints lines for a person, or with `--json` the engine's reply unchanged.
 mod daemon;
 mod mcp;
@@ -132,7 +132,9 @@ enum Action {
     Info,
     /// Write the scene as .glb or as a .mesh scene file.
     Convert { out: PathBuf },
-    /// Send one JSON request, as the socket protocol reads it.
+    /// Send one JSON request to the engine and print its JSON reply: `{"op": "parts.list",
+    /// "project": "p1"}`, or a scene question such as `{"op": "gap", "a": "pump", "b": "cover"}`.
+    /// `bomcad reference requests` lists every op with its fields and reply.
     Request {
         #[arg(value_name = "JSON")]
         text: String,
@@ -159,12 +161,17 @@ enum Action {
     Daemon,
     /// This build's socket and executable; starts nothing.
     Endpoint,
-    /// Open a project folder (default: the nearest bomcad.toml's, else here) and print what it
-    /// holds: places, counts and every problem with its file and line. The agent tool `project`.
-    #[command(alias = "project")]
-    Open { folder: Option<PathBuf> },
+    /// What a project folder holds (default: the nearest bomcad.toml's folder, else here): places,
+    /// counts, every problem in its files with the file and line, and where its checks stand.
+    /// Reads only; opens no app. The agent tool `project`.
+    #[command(alias = "open")]
+    Project { folder: Option<PathBuf> },
     /// The agent tool `part`.
     Part {
+        words: Vec<String>,
+    },
+    /// The agent tool `bom`.
+    Bom {
         words: Vec<String>,
     },
     /// The agent tool `picture`.
@@ -408,7 +415,7 @@ fn primer() -> String {
         .and_then(|t| t.input_schema["properties"]["topic"]["enum"].as_array().map(|e| e.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()))
         .unwrap_or_default();
     format!(
-        "{}\n\nOn the command line, each tool is a command of the same name (project is `bomcad open`), \
+        "{}\n\nOn the command line, each tool is a command of the same name, \
          its main arguments written as words and the rest as KEY=VALUE: `bomcad print PM-0003`, \
          `bomcad fit pump-on-bracket`, `bomcad picture 3d PM-0001 camera=front xray=cover --out front.png`. \
          `bomcad COMMAND --help` lists a command's keys. --json prints the whole reply; --link prints its link.\n\n\
@@ -487,12 +494,13 @@ fn run() -> Result<i32> {
                 _ => say::lines(r),
             }));
         }
-        Action::Open { folder } => return printed(&context, places::open_command(&client, &context, folder.as_deref()), started),
+        Action::Project { folder } => return printed(&context, places::project_command(&client, &context, folder.as_deref()), started),
         Action::Reference { words } if words.is_empty() => {
             print!("{}", primer());
             return Ok(0);
         }
         Action::Part { words } => return printed(&context, tools::command(&client, &context, "part", &words, None), started),
+        Action::Bom { words } => return printed(&context, tools::command(&client, &context, "bom", &words, None), started),
         Action::Measure { words } => return printed(&context, tools::command(&client, &context, "measure", &words, None), started),
         Action::Fit { words } => return printed(&context, tools::command(&client, &context, "fit", &words, None), started),
         Action::Print { words } => return printed(&context, tools::command(&client, &context, "print", &words, None), started),
@@ -554,12 +562,7 @@ fn run() -> Result<i32> {
         }
         Action::Pick(bomcad_pick::cli::PickArgs { command: bomcad_pick::cli::PickCommand::Read { text, radius, printed: None, json } }) => {
             let context = Invocation { json: context.json || json, ..context };
-            let read = std::fs::read_to_string(&text).or_else(|e| {
-                use std::io::Read;
-                let mut all = String::new();
-                if text.as_os_str() == "-" { std::io::stdin().read_to_string(&mut all).map(|_| all) } else { Err(e) }
-            });
-            let answered = read.with_context(|| format!("reading {}", text.display())).and_then(|t| tools::pick_read(&client, &context, &t, radius));
+            let answered = bomcad_pick::cli::input(&text).and_then(|t| tools::pick_read(&client, &context, &t, radius));
             return printed(&context, answered, started);
         }
         Action::Pick(pick) => {
@@ -751,6 +754,11 @@ fn printed(context: &Invocation, result: Result<places::Printed>, started: Insta
 }
 
 fn main() {
+    // A reader that stops early, such as `head`, ends the command quietly instead of a panic.
+    // Restores the default action for one signal; touches nothing else.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let started = Instant::now();
     match run() {
         Ok(code) => std::process::exit(code),
@@ -789,7 +797,7 @@ mod tests {
         assert!(help.contains("Start with `bomcad reference`"), "{help}");
         let primer = primer();
         assert!(primer.starts_with(bomcad_tools::INSTRUCTIONS), "the primer is what an agent reads on connecting");
-        assert!(primer.contains("project, rules, links, picks"), "{primer}");
+        assert!(primer.contains("project, rules, links, picks, requests"), "{primer}");
         let mut text = help;
         for sub in command.get_subcommands_mut() {
             text += &sub.render_long_help().to_string();

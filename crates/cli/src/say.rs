@@ -83,16 +83,35 @@ pub fn tool(name: &str, result: &Value) -> String {
             let mut lines = caption.lines();
             let heading = lines.next().unwrap_or_default();
             let link = caption_link(result).unwrap_or_default();
-            format!("{heading}\npicture: {} ({} bytes)\nlink: {link}\n", result["out"].as_str().unwrap_or_default(), num(&result["bytes"]))
+            let colours = caption.lines().find(|l| l.starts_with("Colours: ")).map(|l| format!("{l}\n")).unwrap_or_default();
+            format!("{heading}\npicture: {} ({} bytes)\n{colours}link: {link}\n", result["out"].as_str().unwrap_or_default(), num(&result["bytes"]))
         }
         "print" => print(result),
         "fit" => fit(result),
         "part" => part(result),
+        "bom" => bom(result),
         "pick" => pick(result),
         "compare" => compare(result),
         "link" => format!("{}{}\n", heading(result), result["link"].as_str().unwrap_or_default()),
         _ => lines(result),
     }
+}
+
+/// Where a project's checks stand, as one line: what is known, what fails, and what is not
+/// measured yet.
+pub fn standing(s: &Value) -> String {
+    let n = |k: &str| s[k].as_u64().unwrap_or(0);
+    if n("checks") == 0 {
+        return "checks: none\n".to_owned();
+    }
+    let waiting = n("measuring") + n("not_measured");
+    if n("pass") + n("fail") + n("unmeasured") == 0 {
+        return format!("checks: {}, none measured yet; bomcad checks measures them\n", n("checks"));
+    }
+    let failing: Vec<&str> = s["failing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let fail = if failing.is_empty() { "0 fail".to_owned() } else { format!("{} fail ({})", failing.len(), failing.join(", ")) };
+    let later = if waiting > 0 { format!(", {waiting} not measured yet") } else { String::new() };
+    format!("checks: {} pass, {fail}, {} unmeasured{later}; bomcad checks measures them now\n", n("pass"), n("unmeasured"))
 }
 
 /// The link an answer carries, as its last line.
@@ -138,7 +157,7 @@ fn print(r: &Value) -> String {
         out += &format!("{}\n", made.join(" · "));
     }
     out += &match (r["stale"].as_bool(), r["slice"]["said"].as_str()) {
-        (_, Some(said)) => format!("slice: {said}\n"),
+        (_, Some(said)) => format!("slice: {said}\n{}", r["slice"]["next"].as_str().map(|n| format!("next: {n}\n")).unwrap_or_default()),
         (Some(true), None) => "slice: older than the model\n".to_owned(),
         (Some(false), None) => "slice: of the model as it is now\n".to_owned(),
         _ => String::new(),
@@ -149,7 +168,7 @@ fn print(r: &Value) -> String {
 fn fit(r: &Value) -> String {
     let mut out = format!("{}\n", text(&r["summary"]));
     if let Some(at) = r["least"]["at"].as_array() {
-        out += &format!("least clearance: {} mm, at {} on a, {} on b\n", num(&r["least"]["mm"]), point(&Value::Array(at.clone())), point(&r["least"]["on_b"]));
+        out += &format!("least clearance: {} mm, at {} on {}, {} on {}\n", num(&r["least"]["mm"]), point(&Value::Array(at.clone())), text(&r["a"]), point(&r["least"]["on_b"]), text(&r["b"]));
     }
     if r["interference_mm3"].as_f64().is_some_and(|v| v > 0.0) {
         out += &format!("they share {} mm³\n", num(&r["interference_mm3"]));
@@ -163,17 +182,64 @@ fn part(r: &Value) -> String {
     for section in r["sections"].as_array().into_iter().flatten() {
         out += &format!("{}:\n", text(&section["title"]));
         for row in section["rows"].as_array().into_iter().flatten() {
-            let value = match row.get("links").and_then(Value::as_array) {
-                Some(links) => links.iter().map(|l| format!("{} {}", text(&l["title"]), text(&l["link"]))).collect::<Vec<_>>().join(", "),
-                None => text(&row["value"]),
-            };
-            out += &format!("  {}: {value}\n", text(&row["label"]));
+            match row.get("links").and_then(Value::as_array) {
+                Some(links) if links.len() > 1 => {
+                    out += &format!("  {}:\n", text(&row["label"]));
+                    for l in links {
+                        out += &format!("    {} {}\n", text(&l["title"]), text(&l["link"]));
+                    }
+                }
+                Some(links) => out += &format!("  {}: {}\n", text(&row["label"]), links.iter().map(|l| format!("{} {}", text(&l["title"]), text(&l["link"]))).collect::<String>()),
+                None => out += &format!("  {}: {}\n", text(&row["label"]), text(&row["value"])),
+            }
         }
     }
     for (view, link) in r["links"].as_object().into_iter().flatten() {
         out += &format!("{view}: {}\n", text(link));
     }
     out
+}
+
+/// A quantity and its unit: `2`, or `1.5 m`.
+fn amount(line: &Value) -> String {
+    match line["unit"].as_str().filter(|u| *u != "ea") {
+        Some(unit) => format!("{} {unit}", num(&line["quantity"])),
+        None => num(&line["quantity"]),
+    }
+}
+
+fn bom(r: &Value) -> String {
+    let of: Vec<String> = r["of"].as_array().into_iter().flatten().map(|a| format!("{} × {} {}", num(&a["quantity"]), text(&a["id"]), text(&a["name"]))).collect();
+    let mut out = format!("bill of materials for {}\n", of.join(", "));
+    if let Some(tree) = r["tree"].as_array() {
+        fn walk(items: &[Value], depth: usize, out: &mut String) {
+            for item in items {
+                let maker = item["maker_number"].as_str().map(|m| format!(" · {m}")).unwrap_or_default();
+                *out += &format!("{}{}  {}  {} ({}){maker}\n", "  ".repeat(depth), amount(item), text(&item["id"]), text(&item["name"]), text(&item["kind"]));
+                walk(item["items"].as_array().map_or(&[][..], Vec::as_slice), depth + 1, out);
+            }
+        }
+        for top in tree {
+            walk(top["items"].as_array().map_or(&[][..], Vec::as_slice), 1, &mut out);
+        }
+        return out + &link_line(r);
+    }
+    for (key, title) in [("make", "To make"), ("buy", "To buy"), ("tools", "Tools"), ("other", "Other")] {
+        let lines = r[key].as_array().cloned().unwrap_or_default();
+        if lines.is_empty() {
+            continue;
+        }
+        out += &format!("{title}:\n");
+        let width = lines.iter().map(|l| text(&l["id"]).chars().count()).max().unwrap_or(0);
+        for l in &lines {
+            let count = if l["quantity"].is_null() { "-".to_owned() } else { amount(l) };
+            let maker = l["maker_number"].as_str().map(|m| format!(" · {m}")).unwrap_or_default();
+            let used: Vec<String> = l["used_in"].as_array().into_iter().flatten().map(|u| format!("{} in {}", num(&u["quantity"]), text(&u["id"]))).collect();
+            let used = if used.len() > 1 { format!(" · {}", used.join(", ")) } else { String::new() };
+            out += &format!("  {count:>4}  {:<width$}  {}{maker}{used}\n", text(&l["id"]), text(&l["name"]));
+        }
+    }
+    out + &link_line(r)
 }
 
 fn compare(r: &Value) -> String {

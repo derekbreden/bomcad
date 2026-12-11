@@ -85,6 +85,10 @@ pub struct Plan {
     /// Where the extruding moves lie, mm.
     pub low: [f64; 3],
     pub high: [f64; 3],
+    /// Where the extruding moves of the print itself lie, the printer's own purge and prime
+    /// lines (custom moves) left out, mm; empty when there are none.
+    pub printed_low: [f64; 3],
+    pub printed_high: [f64; 3],
     /// The speeds the beads mostly move at, slowest and fastest, mm/s.
     pub speeds: [f32; 2],
     /// Which groups have any move.
@@ -122,6 +126,7 @@ impl Plan {
         let moves = &tp.moves;
         let point = |i: usize| -> [f64; 3] { if i == 0 { tp.start } else { tp.point(i - 1) } };
         let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let (mut printed_low, mut printed_high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         let mut groups = 0u32;
         let mut speeds: Vec<f32> = Vec::new();
         let mut travels = Vec::new();
@@ -133,6 +138,12 @@ impl Plan {
                 for axis in 0..3 {
                     low[axis] = low[axis].min(a[axis]).min(b[axis]);
                     high[axis] = high[axis].max(a[axis]).max(b[axis]);
+                }
+                if m.feature() != Feature::Custom {
+                    for axis in 0..3 {
+                        printed_low[axis] = printed_low[axis].min(a[axis]).min(b[axis]);
+                        printed_high[axis] = printed_high[axis].max(a[axis]).max(b[axis]);
+                    }
                 }
                 if i % 7 == 0 {
                     let seconds = m.time - if i == 0 { 0.0 } else { moves[i - 1].time };
@@ -239,6 +250,8 @@ impl Plan {
             layer_z: tp.layers.iter().map(|l| l.z).collect(),
             low,
             high,
+            printed_low,
+            printed_high,
             speeds,
             groups,
         }

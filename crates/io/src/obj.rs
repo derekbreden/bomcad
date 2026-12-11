@@ -1,20 +1,48 @@
-//! Wavefront OBJ: each `o` or `g` group becomes a solid; polygons are fan-triangulated.
-use crate::{LoadOptions, area_normals, file_stem, place, unique_names, world_frame};
+//! Wavefront OBJ: each `o` or `g` group becomes a solid; polygons are fan-triangulated. Colours
+//! come from the vertices (`v x y z r g b`) and else from the `Kd` of the material a face uses
+//! (`usemtl`, from the `.mtl` files `mtllib` names beside the OBJ); both are sRGB, as every OBJ
+//! writer means them.
+use crate::{LoadOptions, area_normals, file_stem, place, srgb_to_linear, unique_names, world_frame};
 use anyhow::{Context, Result, bail, ensure};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
 use serde_json::json;
 use std::{collections::HashMap, path::Path};
 
-/// Statements that describe materials, texture and smoothing, which leave the triangles alone.
-const IGNORED: [&str; 6] = ["vn", "vt", "vp", "s", "mtllib", "usemtl"];
+/// Statements about normals, texture and smoothing, which leave the triangles and colours alone.
+const IGNORED: [&str; 4] = ["vn", "vt", "vp", "s"];
 
 struct Group {
     name: String,
-    /// Global vertex index to this group's own.
-    remap: HashMap<usize, u32>,
+    /// Global vertex index and the material's colour to this group's own vertex.
+    remap: HashMap<(usize, Option<[u32; 3]>), u32>,
     positions: Vec<[f32; 3]>,
-    colors: Vec<[f32; 3]>,
+    colors: Vec<Option<[f32; 3]>>,
     indices: Vec<u32>,
+}
+
+/// An sRGB component as linear.
+fn linear(v: f32) -> f32 {
+    srgb_to_linear(f64::from(v.clamp(0.0, 1.0))) as f32
+}
+
+/// The `Kd` of each material an `.mtl` file names, linear.
+fn diffuse(text: &str) -> HashMap<String, [f32; 3]> {
+    let mut out = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let mut words = line.split('#').next().unwrap_or("").split_ascii_whitespace();
+        match words.next() {
+            Some("newmtl") => current = Some(words.collect::<Vec<_>>().join(" ")),
+            Some("Kd") => {
+                let rgb: Vec<f32> = words.take(3).filter_map(|w| w.parse().ok()).collect();
+                if let (Some(name), &[r, g, b]) = (&current, rgb.as_slice()) {
+                    out.insert(name.clone(), [linear(r), linear(g), linear(b)]);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Result<Scene> {
@@ -24,6 +52,8 @@ pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Res
     let mut groups: Vec<Group> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut current: Option<usize> = None;
+    let mut materials: HashMap<String, [f32; 3]> = HashMap::new();
+    let mut material: Option<[f32; 3]> = None;
     let stem = file_stem(origin, "obj");
     let mut lines = text.lines().enumerate().peekable();
     while let Some((n, raw)) = lines.next() {
@@ -47,7 +77,7 @@ pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Res
                     ensure!(v[3] == 1.0, "line {line_no}: vertex weight {} (bomcad reads weight 1)", v[3]);
                 }
                 vertices.push([v[0], v[1], v[2]]);
-                vertex_colors.push((v.len() >= 6).then(|| [v[v.len() - 3], v[v.len() - 2], v[v.len() - 1]]));
+                vertex_colors.push((v.len() >= 6).then(|| [v[v.len() - 3], v[v.len() - 2], v[v.len() - 1]].map(linear)));
             }
             "o" | "g" => {
                 let name = words.collect::<Vec<_>>().join(" ");
@@ -76,9 +106,9 @@ pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Res
                         vertices.len()
                     );
                     let global = global as usize;
-                    let local = *group.remap.entry(global).or_insert_with(|| {
+                    let local = *group.remap.entry((global, material.map(|c| c.map(f32::to_bits)))).or_insert_with(|| {
                         group.positions.push(vertices[global]);
-                        group.colors.push(vertex_colors[global].unwrap_or([1.0; 3]));
+                        group.colors.push(vertex_colors[global].or(material));
                         group.positions.len() as u32 - 1
                     });
                     corners.push(local);
@@ -88,12 +118,21 @@ pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Res
                     group.indices.extend_from_slice(&[corners[0], corners[k], corners[k + 1]]);
                 }
             }
+            "mtllib" => {
+                // A library that cannot be read leaves its materials' faces uncoloured.
+                let dir = origin.and_then(Path::parent);
+                for file in words {
+                    if let Some(text) = dir.and_then(|d| std::fs::read_to_string(d.join(file)).ok()) {
+                        materials.extend(diffuse(&text));
+                    }
+                }
+            }
+            "usemtl" => material = materials.get(&words.collect::<Vec<_>>().join(" ")).copied(),
             "l" | "p" => bail!("line {line_no}: `{keyword}` draws lines or points, which are not surfaces"),
             k if IGNORED.contains(&k) => {}
             other => bail!("line {line_no}: unknown OBJ statement `{other}`"),
         }
     }
-    let has_colors = vertex_colors.iter().any(Option::is_some);
     let (units, up) = crate::defaults(options, Units::Millimetre, Up::Z);
     let frame = world_frame(units, up);
     // A group that names no faces holds no geometry; only groups with faces become solids.
@@ -106,7 +145,7 @@ pub fn decode(bytes: &[u8], options: &LoadOptions, origin: Option<&Path>) -> Res
             name,
             positions: group.positions,
             normals,
-            colors: has_colors.then_some(group.colors),
+            colors: group.colors.iter().any(Option::is_some).then(|| group.colors.iter().map(|c| c.unwrap_or([1.0; 3])).collect()),
             indices: group.indices,
             ..Solid::default()
         };

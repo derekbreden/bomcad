@@ -217,3 +217,18 @@ test("the example scenes decode whole and their digests match the file bytes", (
   assert.equal(decodeSceneFile(read("reed-bridge.mesh")).solids.length, 1);
   assert.equal(sha256HexSync(new TextEncoder().encode("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 });
+
+test("vertex colours all alike become the solid's colour, and colours that vary are kept", () => {
+  const withColours = (rgb) => {
+    const data = new Uint8Array(92 + 36);
+    data.set(triangleData());
+    new Float32Array(data.buffer, 92, 9).set(rgb);
+    return data;
+  };
+  const alike = decodeSceneFile(flat({ v: 3, meshes: [solid({ col: [92, 9] })] }, withColours([0.5, 1, 1, 0.5, 1, 1, 0.5, 1, 1])));
+  assert.deepEqual(alike.solids[0].color, [0.25, 0.25, 0.125]);
+  assert.equal(alike.solids[0].colors, null);
+  const varied = decodeSceneFile(flat({ v: 3, meshes: [solid({ color: null, col: [92, 9] })] }, withColours([1, 0, 0, 0, 1, 0, 0, 0, 1])));
+  assert.equal(varied.solids[0].color, null);
+  assert.deepEqual(Array.from(varied.solids[0].colors), [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+});

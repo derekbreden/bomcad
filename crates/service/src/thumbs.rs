@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Changes whenever thumbnails are drawn differently, so old ones are not reused.
-const LOOK: &str = "thumb-3 transparent edges ortho cam 1,-1.25,0.8 framed on every vertex";
+const LOOK: &str = "thumb-4 transparent edges ortho cam 1,-1.25,0.8 framed on every vertex, vertex colours";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Known {

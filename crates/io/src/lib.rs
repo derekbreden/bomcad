@@ -85,6 +85,7 @@ pub fn decode(bytes: &[u8], format: Format, options: &LoadOptions, origin: Optio
     if format != Format::Payload {
         for solid in &mut scene.solids {
             check(solid)?;
+            one_color(solid);
         }
     }
     if scene.digest.is_empty() {
@@ -198,6 +199,20 @@ pub(crate) fn check(solid: &Solid) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A solid whose vertices all carry one colour has that colour, over the one it states: the
+/// solid's own colour, which every picture and every reader of a scene file shows.
+pub(crate) fn one_color(solid: &mut Solid) {
+    let Some(colors) = &solid.colors else { return };
+    let Some(&first) = colors.first() else { return };
+    if colors.iter().all(|c| *c == first) {
+        let own = solid.color.unwrap_or([1.0; 3]);
+        // Each component as the file wrote it, not its nearest single-precision value.
+        let widen = |v: f32| v.to_string().parse::<f64>().unwrap_or(f64::from(v));
+        solid.color = Some(std::array::from_fn(|k| own[k] * widen(first[k])));
+        solid.colors = None;
+    }
 }
 
 /// Area-weighted vertex normals.

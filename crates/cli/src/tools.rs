@@ -11,9 +11,9 @@ use bomcad_mcp::Tool;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// The tools that are commands of their own here; the rest are `open` (`project`), `parts`,
+/// The tools that are commands of their own here; the rest are `project`, `parts`,
 /// `link`, `checks` and `pick`.
-pub const COMMANDS: [&str; 7] = ["part", "picture", "measure", "compare", "fit", "print", "reference"];
+pub const COMMANDS: [&str; 8] = ["part", "bom", "picture", "measure", "compare", "fit", "print", "reference"];
 
 /// The tool named `name`, as the tool set lists it.
 pub fn tool(name: &str) -> Option<Tool> {
@@ -23,7 +23,7 @@ pub fn tool(name: &str) -> Option<Tool> {
 /// The arguments the words before any `KEY=VALUE` name, in order.
 fn leading(tool: &str, so_far: &Map<String, Value>) -> Vec<&'static str> {
     match tool {
-        "part" | "print" | "compare" => vec!["name"],
+        "part" | "print" | "compare" | "bom" => vec!["name"],
         "fit" => vec!["fit"],
         "reference" => vec!["topic"],
         "picture" | "link" => vec!["view", "name"],

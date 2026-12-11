@@ -28,7 +28,7 @@ fn error(bytes: &[u8]) -> String {
 pub fn two_cubes() -> Scene {
     let mut s = scene(vec![faced_cube(), cube("spacer", [20.0, 0.0, 0.0], 5.0)]);
     let mut uv_cube = cube("printed", [0.0, 20.0, 0.0], 2.0);
-    uv_cube.colors = Some(vec![[0.1, 0.2, 0.3]; 8]);
+    uv_cube.colors = Some((0..8).map(|i| [0.1, 0.2, i as f32 / 8.0]).collect());
     uv_cube.uv = Some((0..8).map(|i| [i as f32, 0.5]).collect());
     s.solids.push(uv_cube);
     s.meta = json!({"src": "abc", "cut": {"axis": "z"}});

@@ -116,7 +116,7 @@ fn every_tool_is_described_read_only_and_closed() {
     let kit = kit();
     let listed = kit.rpc("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["project", "parts", "part", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]);
+    assert_eq!(names, ["project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]);
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
     for tool in listed.as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
@@ -364,6 +364,45 @@ fn a_picture_shows_what_its_link_shows_for_every_option() {
             assert!(differ(&tool, &plain) > 0.0005, "{arguments}: drawn as if the option were not there");
         }
     }
+
+    // A comparison, in a copy whose bracket the engine read and then saw stretched.
+    let worktree = scratch("compare-options");
+    copy(&repo().join("examples/pump-mount"), &worktree);
+    let changed = worktree.display().to_string();
+    kit.ok("link", json!({"project": changed, "view": "3d", "name": "PM-0003"}));
+    let opened = kit.service.answer(&json!({"op": "project.open", "root": changed})).unwrap();
+    let held = || kit.service.answer(&json!({"op": "versions.list", "project": opened["project"], "name": "PM-0003"})).unwrap()["versions"].as_array().is_some_and(|v| !v.is_empty());
+    assert!((0..200).any(|_| held() || { std::thread::sleep(std::time::Duration::from_millis(25)); false }), "the engine keeps the bracket it read");
+    let model = worktree.join("cad/bracket.stl");
+    let mut stl = std::fs::read(&model).unwrap();
+    let count = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+    for t in 0..count {
+        for v in 0..3 {
+            let at = 84 + t * 50 + 12 + v * 12;
+            if f32::from_le_bytes(stl[at..at + 4].try_into().unwrap()) > 49.0 {
+                stl[at..at + 4].copy_from_slice(&52.0f32.to_le_bytes());
+            }
+        }
+    }
+    std::fs::write(&model, stl).unwrap();
+    let bracket = |options: Value| {
+        let mut arguments = json!({"project": changed, "view": "3d", "name": "PM-0003", "camera": "front"});
+        arguments.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        arguments
+    };
+    let now = picture_and_link(&kit, bracket(json!({}))).0;
+    let mut compared = Vec::new();
+    for options in [json!({"compare": "difference"}), json!({"compare": "wipe"}), json!({"compare": "wipe", "wipe": 0.25}), json!({"compare": "flip"})] {
+        let arguments = bracket(options.clone());
+        let (tool, link, said) = picture_and_link(&kit, arguments.clone());
+        assert!(said.contains("compare=") && said.contains("was="), "{said}");
+        assert!(differ(&tool, &link) < 0.001, "{options}: the picture and its link {said} differ");
+        compared.push((options, tool));
+    }
+    assert!(differ(&compared[0].1, &now) > 0.0005, "the difference is tinted");
+    assert!(differ(&compared[1].1, &compared[2].1) > 0.0005, "the wipe's divider stands where it is told");
+    assert!(differ(&compared[3].1, &now) < 0.001, "flip shows the current version");
+    let _ = std::fs::remove_dir_all(&worktree);
 }
 
 #[test]

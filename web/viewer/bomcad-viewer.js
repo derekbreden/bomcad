@@ -316,10 +316,11 @@ class BomcadViewer extends HTMLElement {
       if (!data.normals) geometry.computeVertexNormals();
       geometry.computeBoundingBox();
       geometry.computeBoundingSphere();
-      const rgb = data.color || DEFAULT_BODY;
+      if (data.colors) geometry.setAttribute("color", new THREE.BufferAttribute(data.colors, 3));
+      const rgb = data.color || (data.colors ? [1, 1, 1] : DEFAULT_BODY);
       const color = new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.LinearSRGBColorSpace);
       const material = new THREE.MeshStandardMaterial({
-        color, roughness: 0.55, metalness: 0, side: THREE.DoubleSide,
+        color, roughness: 0.55, metalness: 0, side: THREE.DoubleSide, vertexColors: Boolean(data.colors),
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
       });
       const mesh = new THREE.Mesh(geometry, material);

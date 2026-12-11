@@ -47,8 +47,11 @@ pub struct Prepared {
     uploaded: Arc<Uploaded>,
     /// The bed: low x, low y, high x, high y, mm.
     pub bed: [f64; 4],
-    /// What the camera frames: the bed and the print.
+    /// What the stage draws in: the bed and the print.
     pub bounds: Aabb,
+    /// What the camera frames by default: every bead of the print itself at once, so scrubbing
+    /// never moves it; the bed runs on out of frame around a small print.
+    pub printed: Aabb,
     /// The plate's default playback speed.
     pub speed: f64,
     /// How long reading and laying out took, ms.
@@ -194,6 +197,14 @@ impl Load {
                 max: plan.high,
             });
         }
+        let printed = if plan.printed_low[0] <= plan.printed_high[0] {
+            Aabb {
+                min: plan.printed_low,
+                max: plan.printed_high,
+            }
+        } else {
+            Aabb::EMPTY
+        };
         let end = plan.end();
         let speed = SPEEDS
             .iter()
@@ -206,6 +217,7 @@ impl Load {
             uploaded,
             bed,
             bounds,
+            printed,
             speed,
             ms: started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -335,7 +347,7 @@ impl Shared {
                     };
                     (look, clock.playing.is_some())
                 };
-                viewport.set_bounds(prepared.bounds);
+                viewport.set_bounds(prepared.printed, prepared.bounds);
                 viewport.set_layers(vec![Arc::new(PrintLayer {
                     uploaded,
                     look: Box::new(look),
@@ -683,7 +695,7 @@ impl Companion for PrintStage {
         if placed && let Ok(viewport) = self.viewport() {
             let _ = viewport.show_layers(&spec.view, true);
             if let Some(p) = self.prepared() {
-                viewport.set_bounds(p.bounds);
+                viewport.set_bounds(p.printed, p.bounds);
             }
         }
         *lock(&self.view) = without(&spec.view, &CAMERA_KEYS);

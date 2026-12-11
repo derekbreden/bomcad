@@ -44,7 +44,7 @@ pub const TINTED: &str = "tinted:";
 pub const REMOVED: &str = "removed:";
 
 /// Changes the compare scene and summary; one made by another version is made again.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// What happened to one solid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -53,6 +53,8 @@ pub enum Change {
     Same,
     /// Its triangles differ, but its shape does not beyond what the facets explain.
     Remeshed,
+    /// Moved whole, its shape unchanged.
+    Moved,
     Changed,
     Added,
     Removed,
@@ -93,10 +95,13 @@ pub const MEASURED_TRIANGLES: usize = 400_000;
 pub struct Summary {
     pub same: usize,
     pub remeshed: usize,
+    #[serde(default)]
+    pub moved: usize,
     pub changed: usize,
     pub added: usize,
     pub removed: usize,
-    /// Whether any solid changed shape, was added or was removed.
+    /// Whether the model is not what it was beyond re-meshing: a solid changed shape, moved, was
+    /// added or was removed.
     pub shape_changed: bool,
     /// Every solid that is not the same: the current version's in its order, then the removed.
     pub solids: Vec<SolidChange>,
@@ -203,6 +208,7 @@ fn run(
     let mut summary = Summary {
         same: 0,
         remeshed: 0,
+        moved: 0,
         changed: 0,
         added: 0,
         removed: 0,
@@ -248,6 +254,7 @@ fn run(
                 let (change, made) = pair(&old, &solid, options)?;
                 match change.change {
                     Change::Remeshed => summary.remeshed += 1,
+                    Change::Moved => summary.moved += 1,
                     _ => summary.changed += 1,
                 }
                 summary.solids.push(change);
@@ -272,7 +279,7 @@ fn run(
     progress(total, total);
     summary.size_before = size_of(box_before);
     summary.size_after = size_of(box_after);
-    for s in summary.solids.iter().filter(|s| s.change != Change::Remeshed) {
+    for s in summary.solids.iter().filter(|s| !matches!(s.change, Change::Remeshed | Change::Moved)) {
         let measured = s.closed && !s.large;
         summary.added_mm3 = summary.added_mm3.zip(if measured { Some(s.added_mm3.unwrap_or(0.0)) } else { None }).map(|(a, b)| a + b);
         summary.removed_mm3 = summary.removed_mm3.zip(if measured { Some(s.removed_mm3.unwrap_or(0.0)) } else { None }).map(|(a, b)| a + b);
@@ -280,7 +287,7 @@ fn run(
         summary.moved_mm = summary.moved_mm.max(s.moved_mm.unwrap_or(0.0));
     }
     summary.mesh_mm = summary.solids.iter().filter_map(|s| s.mesh_mm).fold(0.0, f64::max);
-    summary.shape_changed = summary.changed + summary.added + summary.removed > 0;
+    summary.shape_changed = summary.changed + summary.moved + summary.added + summary.removed > 0;
     summary.words = words(&summary);
     Ok((summary, computed))
 }
@@ -427,6 +434,13 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
         change.closed = true;
         return Ok((change, vec![was]));
     }
+    let mut pieces = vec![was, tinted(after, &later, &earlier, &forward, options)];
+    pieces.extend(stood_out(before, &earlier, &later, &back, &after.name));
+    if let Some(by) = change.moved_by {
+        change.change = Change::Moved;
+        change.moved_mm = Some((by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt());
+        return Ok((change, pieces));
+    }
     change.change = Change::Changed;
     change.moved_mm = Some(moved_a.max(moved_b));
     let precision = earlier.enclosed() + later.enclosed();
@@ -445,8 +459,6 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
         change.added_mm3 = to_precision(added.max(0.0), precision);
         change.removed_mm3 = to_precision(removed.max(0.0), precision);
     }
-    let mut pieces = vec![was, tinted(after, &later, &earlier, &forward, options)];
-    pieces.extend(stood_out(before, &earlier, &later, &back, &after.name));
     Ok((change, pieces))
 }
 
@@ -732,36 +744,55 @@ fn words(s: &Summary) -> String {
             )
         };
     }
+    let named = |change: Change| {
+        let names = s.names(change);
+        if names.len() <= 4 { format!(" ({})", names.join(", ")) } else { String::new() }
+    };
     let mut what = Vec::new();
-    if s.changed > 0 {
-        what.push(format!("{} changed shape", count(s.changed, "solid")));
-    }
-    if s.added > 0 {
-        what.push(format!("{} added", if what.is_empty() { count(s.added, "solid") } else { s.added.to_string() }));
-    }
-    if s.removed > 0 {
-        what.push(format!("{} removed", if what.is_empty() { count(s.removed, "solid") } else { s.removed.to_string() }));
+    for (n, change, said) in [(s.changed, Change::Changed, "changed shape"), (s.moved, Change::Moved, "moved"), (s.added, Change::Added, "added"), (s.removed, Change::Removed, "removed")] {
+        if n > 0 {
+            let counted = if what.is_empty() { count(n, "solid") } else { n.to_string() };
+            what.push(format!("{counted} {said}{}", named(change)));
+        }
     }
     let mut out = what.join(", ");
-    match (s.added_mm3, s.removed_mm3) {
-        (Some(a), Some(r)) => match (to_precision(a, s.precision_mm3), to_precision(r, s.precision_mm3)) {
-            (None, None) if s.precision_mm3 > 0.1 => out.push_str(": the volume added and removed is too small to measure from these meshes."),
-            _ => out.push_str(&format!(": {} added, {} removed.", volume(a, s.precision_mm3), volume(r, s.precision_mm3))),
-        },
-        _ if s.solids.iter().any(|c| c.large && c.closed) => out.push_str(&format!(
-            ": the volume was not measured, because a solid that changed has more than {} triangles.",
-            MEASURED_TRIANGLES.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",")
-        )),
-        _ => out.push_str(": the volume could not be measured, because a surface is open."),
+    if s.changed + s.added + s.removed == 0 {
+        out.push('.');
+    } else {
+        match (s.added_mm3, s.removed_mm3) {
+            (Some(a), Some(r)) => match (to_precision(a, s.precision_mm3), to_precision(r, s.precision_mm3)) {
+                (None, None) if s.precision_mm3 > 0.1 => out.push_str(": the volume added and removed is too small to measure from these meshes."),
+                _ => out.push_str(&format!(": {} added, {} removed.", volume(a, s.precision_mm3), volume(r, s.precision_mm3))),
+            },
+            _ if s.solids.iter().any(|c| c.large && c.closed) => out.push_str(&format!(
+                ": the volume was not measured, because a solid that changed has more than {} triangles.",
+                MEASURED_TRIANGLES.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",")
+            )),
+            _ => out.push_str(": the volume could not be measured, because a surface is open."),
+        }
+        if s.moved_mm > 0.0 {
+            out.push_str(&format!(" Surfaces moved up to {} mm.", mm(s.moved_mm)));
+        }
     }
-    let moved: Vec<&SolidChange> = s.solids.iter().filter(|c| c.moved_by.is_some() && c.change == Change::Changed).collect();
-    if let [one] = moved.as_slice()
-        && s.changed == 1
-    {
-        let by = one.moved_by.unwrap_or_default();
-        out.push_str(&format!(" {} moved {} mm without changing shape.", one.name, mm((by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt())));
-    } else if s.moved_mm > 0.0 {
-        out.push_str(&format!(" Surfaces moved up to {} mm.", mm(s.moved_mm)));
+    let moved: Vec<&SolidChange> = s.solids.iter().filter(|c| c.change == Change::Moved).collect();
+    let far = |c: &SolidChange| mm(c.moved_mm.unwrap_or(0.0));
+    if !moved.is_empty() && moved.len() <= 4 {
+        let alike = moved.iter().all(|c| far(c) == far(moved[0]));
+        let names: Vec<&str> = moved.iter().map(|c| c.name.as_str()).collect();
+        let list = match names.as_slice() {
+            [one] => (*one).to_owned(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            [] => String::new(),
+        };
+        if alike {
+            out.push_str(&format!(" {list} moved {} mm without changing shape.", far(moved[0])));
+        } else {
+            let each: Vec<String> = moved.iter().map(|c| format!("{} {} mm", c.name, far(c))).collect();
+            out.push_str(&format!(" Moved without changing shape: {}.", each.join(", ")));
+        }
+    } else if moved.len() > 4 {
+        let most = moved.iter().filter_map(|c| c.moved_mm).fold(0.0, f64::max);
+        out.push_str(&format!(" {} solids moved up to {} mm without changing shape.", moved.len(), mm(most)));
     }
     if s.remeshed > 0 {
         out.push_str(&format!(" {remeshed} without changing shape."));

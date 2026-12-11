@@ -1,5 +1,6 @@
 import AppKit
 import Engine
+import Part3D
 import SwiftUI
 import UniformTypeIdentifiers
 

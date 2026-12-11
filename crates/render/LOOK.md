@@ -77,7 +77,9 @@ A body takes the first role that names it, in this order: `hide`, `highlight`, `
 | `moved` (jobs only) | `{"names": [GLOBS], "by": [x, y, z]}`: those solids drawn moved by the translation, mm; their boxes move with them for framing and the shadow. A pick still finds them where the file puts them. | `echo '[{"out": "/tmp/m.png", "moved": {"names": ["tube-collar-water-word"], "by": [0, 0, 20]}}]' \| bomcad render examples/scenes/tube-collar.mesh --jobs -` |
 
 A solid that states no colour is drawn in the default material table's colour
-(`assets/materials.json`), which also gives the finish of a few stock colours.
+(`assets/materials.json`), which also gives the finish of a few stock colours. A solid whose
+colours vary over its vertices (a multi-colour 3MF, glTF `COLOR_0`) is drawn in them, multiplied
+into its own colour.
 
 ## Cuts
 

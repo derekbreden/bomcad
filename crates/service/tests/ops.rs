@@ -842,12 +842,13 @@ fn an_earlier_version_is_kept_and_compared() {
     assert!(s["added_mm3"].as_f64().unwrap() > 0.0 && s["removed_mm3"].as_f64().unwrap().abs() < 1e-6, "{s}");
     assert!((s["moved_mm"].as_f64().unwrap() - 2.0).abs() < 1e-4, "{s}");
     assert_eq!(s["shape_changed"], true);
+    assert!(summary["result"]["words"].as_str().unwrap().starts_with(&format!("Against {}, first read ", &before[..12])), "{summary}");
     assert_eq!(summary["result"]["view"], json!({"view": "3d", "name": "PM-0003", "compare": "difference", "was": &before[..12]}));
 
     let earlier = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "3d", "name": "PM-0003", "was": "previous"}}));
     assert!(earlier["stage"]["scene"]["file"].as_str().unwrap().starts_with(e.cache.join("history").to_str().unwrap()), "{earlier}");
     let details = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "3d", "name": "PM-0003", "compare": "wipe"}}));
-    assert!(value(section(&details, "Compare"), "Summary").starts_with("1 solid changed shape:"), "{details}");
+    assert!(value(section(&details, "Compare"), "Summary").starts_with("1 solid changed shape (bracket):"), "{details}");
     let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "PM-0003", "px": 64, "was": "previous"}));
     assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
 }

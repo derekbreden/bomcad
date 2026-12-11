@@ -12,7 +12,7 @@ reply names the file's SHA-256 `digest`. Every command that shows a thing prints
 instead with `--link` ([links](#links)); `--direct` writes `bomcad:` links.
 
 Every agent tool is a command of the same name with the same answer
-([agent tools as commands](#agent-tools-as-commands)): `project` is `open`, and `parts`, `link`,
+([agent tools as commands](#agent-tools-as-commands)): `project`, `parts`, `link`,
 `checks` and `pick read` are commands of their own.
 
 The examples run from the repository root on `examples/bracket/bracket.mesh`, through the
@@ -795,7 +795,7 @@ bomcad --json check crates/cli/examples/bracket.rules.toml
 
 Exit status 1.
 
-## open
+## project
 
 Opens a project folder (default: the folder of the nearest `bomcad.toml`, else the working
 directory) and prints what it holds: its places, its parts by kind, and every problem with its
@@ -805,7 +805,7 @@ answer is about the folder as it is now: the engine checks before every answer w
 or folder it read changed, and reads again what did.
 
 ```sh
-bomcad open examples/pump-mount
+bomcad project examples/pump-mount
 ```
 
 ```text
@@ -886,7 +886,7 @@ With `--link`, a command prints the link to what it showed instead of its answer
 `overlap` the fit of the two solids, `where`, `around`, `move` and `ray` the scene with the
 solids they named highlighted, `section` the scene cut by the plane, `info` the scene, `render`
 (without drawing) the scene from the picture's camera with its `only`, `hide`, `xray`, `ghost`,
-`highlight`, `select`, `section` and `clip`, `check` every check, and `open`, `parts` and
+`highlight`, `select`, `section` and `clip`, `check` every check, and `project`, `parts` and
 `checks` their places. The scene is named from the folder of the nearest `bomcad.toml`, else
 from its own folder.
 

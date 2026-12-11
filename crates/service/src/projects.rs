@@ -52,6 +52,7 @@ fn summary(open: &Open) -> Value {
         "catalog": p.catalog_file,
         "manifest": p.config_file,
         "took_ms": p.took.as_secs_f64() * 1000.0,
+        "standing": crate::checks::standing(open),
     })
 }
 

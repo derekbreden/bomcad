@@ -126,7 +126,7 @@ fn a_block_that_gains_a_hole_loses_the_holes_volume() {
     let tinted = &c.scene.solids[2];
     let orange = rgb(srgb_linear(colors::REMOVED));
     assert!(shown(tinted).iter().any(|c| near3(*c, orange)), "the hole's walls are tinted as removed");
-    assert!(s.words.starts_with("1 solid changed shape: 0.0 mm³ added, 360.0 mm³ removed."), "{}", s.words);
+    assert!(s.words.starts_with("1 solid changed shape (bracket): 0.0 mm³ added, 360.0 mm³ removed."), "{}", s.words);
 }
 
 #[test]
@@ -155,9 +155,12 @@ fn a_part_moved_without_changing_shape_says_how_far() {
     let c = run(vec![boxed("cap", [0.0; 3], [10.0, 10.0, 10.0])], vec![boxed("cap", [3.0, 0.0, 0.0], [13.0, 10.0, 10.0])]);
     let s = &c.summary;
     assert_eq!(s.solids[0].moved_by, Some([3.0, 0.0, 0.0]));
-    assert!(near(s.added_mm3.unwrap(), 300.0, 1e-3) && near(s.removed_mm3.unwrap(), 300.0, 1e-3), "{s:?}");
-    assert!(near(s.moved_mm, 3.0, 1e-5));
-    assert!(s.words.contains("cap moved 3 mm without changing shape."), "{}", s.words);
+    assert_eq!((s.changed, s.moved), (0, 1));
+    assert_eq!(s.solids[0].change, Change::Moved);
+    assert_eq!((s.solids[0].added_mm3, s.solids[0].removed_mm3), (None, None), "a move adds and removes nothing");
+    assert!(near(s.solids[0].moved_mm.unwrap(), 3.0, 1e-5));
+    assert!(s.shape_changed);
+    assert_eq!(s.words, "1 solid moved (cap). cap moved 3 mm without changing shape. Size 10 × 10 × 10 mm, as before.");
     assert!(names(&c).contains(&"removed:cap"), "the end it left is drawn as removed");
 }
 
@@ -212,7 +215,22 @@ fn an_assembly_measures_only_the_solid_that_changed() {
     // The post grew 2 mm (200 mm³); the screw is 2 × 2 × 4 mm (16 mm³), wholly added.
     assert!(near(s.added_mm3.unwrap(), 216.0, 1e-3), "{s:?}");
     assert_eq!(names(&c), ["base", "post", "was:post", "tinted:post", "screw"]);
-    assert!(s.words.starts_with("1 solid changed shape, 1 added:"), "{}", s.words);
+    assert!(s.words.starts_with("1 solid changed shape (post), 1 added (screw):"), "{}", s.words);
+}
+
+#[test]
+fn a_thicker_foot_with_its_screws_raised_is_one_change_of_shape_and_two_moves() {
+    let foot = boxed("foot", [0.0; 3], [40.0, 40.0, 4.0]);
+    let thicker = boxed("foot", [0.0; 3], [40.0, 40.0, 5.0]);
+    let screw = |name: &str, x: f32, z: f32| boxed(name, [x, 10.0, z], [x + 4.0, 14.0, z + 3.0]);
+    let c = run(vec![foot, screw("screw-1", 5.0, 4.0), screw("screw-2", 25.0, 4.0)], vec![thicker, screw("screw-1", 5.0, 5.0), screw("screw-2", 25.0, 5.0)]);
+    let s = &c.summary;
+    assert_eq!((s.changed, s.moved), (1, 2));
+    assert_eq!(s.names(Change::Moved), ["screw-1", "screw-2"]);
+    // Only the foot adds volume: 40 × 40 × 1 mm.
+    assert!(near(s.added_mm3.unwrap(), 1600.0, 1e-3) && near(s.removed_mm3.unwrap(), 0.0, 1e-3), "{s:?}");
+    assert!(s.words.starts_with("1 solid changed shape (foot), 2 moved (screw-1, screw-2): 1,600.0 mm³ added, 0.0 mm³ removed."), "{}", s.words);
+    assert!(s.words.contains("screw-1 and screw-2 moved 1 mm without changing shape."), "{}", s.words);
 }
 
 #[test]
@@ -254,7 +272,7 @@ fn a_solid_that_goes_is_wholly_removed() {
     let s = run(vec![boxed("a", [0.0; 3], [2.0; 3]), boxed("b", [5.0; 3], [6.0; 3])], vec![boxed("a", [0.0; 3], [2.0; 3])]).summary;
     assert_eq!(s.names(Change::Removed), ["b"]);
     assert!(near(s.removed_mm3.unwrap(), 1.0, 1e-6));
-    assert_eq!(s.words, "1 solid removed: 0.0 mm³ added, 1.0 mm³ removed. Size 2 × 2 × 2 mm, was 6 × 6 × 6 mm.");
+    assert_eq!(s.words, "1 solid removed (b): 0.0 mm³ added, 1.0 mm³ removed. Size 2 × 2 × 2 mm, was 6 × 6 × 6 mm.");
 }
 
 #[test]

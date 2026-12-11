@@ -164,7 +164,6 @@ private struct WipeHandle: View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
             let at = dragging ?? options.wipe
-            let _ = print("DEBUG handle", width, at)
             ZStack {
                 Color.clear
                     .frame(width: 28)
@@ -180,7 +179,6 @@ private struct WipeHandle: View {
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("wipe"))
                     .onChanged { drag in
-                        print("DEBUG drag", drag.location)
                         let next = min(max(drag.location.x / width, 0), 1)
                         dragging = next
                         Task { _ = try? await model.command(["do": "compare.wipe", "at": next]) }

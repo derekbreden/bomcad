@@ -107,6 +107,7 @@ fn a_print_is_judged_by_the_model_it_carries_not_by_file_times() {
     let stale = check(&e);
     assert_eq!(stale["state"], "fail", "{stale}");
     assert!(stale["measured"].as_str().unwrap().starts_with("the slice carries a model of 12720 mm³"), "{stale}");
+    assert_eq!(stale["evidence"]["next"], "slice cad/bracket.stl again and save the slice as prints/bracket.gcode.3mf");
     let summary = e.ask(json!({"op": "print.summary", "project": p, "name": "PM-0003"}));
-    assert_eq!(summary["stale"], true);
+    assert_eq!((summary["stale"].clone(), summary["slice"]["next"].clone()), (json!(true), stale["evidence"]["next"].clone()));
 }

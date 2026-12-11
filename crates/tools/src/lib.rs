@@ -83,6 +83,7 @@ impl ToolSet for Tools {
             "project" => answers::project(self, arguments),
             "parts" => answers::parts(self, arguments),
             "part" => answers::part(self, arguments),
+            "bom" => answers::bom(self, arguments),
             "link" => answers::link(self, arguments),
             "picture" => picture::tool(self, arguments),
             "measure" => answers::measure(self, arguments),

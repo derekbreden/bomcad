@@ -24,17 +24,17 @@ struct EarlierVersionsSettings: View {
             Picker("Keep up to", selection: $limit) {
                 ForEach(Self.limits, id: \.1) { Text($0.0).tag($0.1) }
             }
-            .onChange(of: limit) { _, bytes in Task { await ask("versions.storage", ["limit": bytes]) } }
+            .onChange(of: limit) { _, bytes in Task { await ask("versions.storage", limit: bytes) } }
             HStack {
                 Text(limit == 0 ? "Compare is off: no earlier versions are kept." : "Bomcad keeps the versions of models it shows, so Compare can show what changed when a file changes.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Clear") { Task { await ask("versions.clear", [:]) } }
+                Button("Clear") { Task { await ask("versions.clear") } }
                     .disabled((used ?? 0) == 0)
             }
         }
-        .task { await ask("versions.storage", [:]) }
+        .task { await ask("versions.storage") }
     }
 
     private var usage: String {
@@ -42,8 +42,14 @@ struct EarlierVersionsSettings: View {
         return used == 0 ? "None kept" : ByteCountFormatter.string(fromByteCount: Int64(used), countStyle: .file) + " used"
     }
 
-    private func ask(_ op: String, _ arguments: [String: Any]) async {
-        guard let reply = try? await AppModel.shared.engine.call(op, arguments, as: VersionStorage.self) else { return }
+    private func ask(_ op: String, limit: Int? = nil) async {
+        let engine = AppModel.shared.engine
+        let reply = if let limit {
+            try? await engine.call(op, ["limit": limit], as: VersionStorage.self)
+        } else {
+            try? await engine.call(op, as: VersionStorage.self)
+        }
+        guard let reply else { return }
         used = reply.bytes
     }
 }

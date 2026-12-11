@@ -22,11 +22,13 @@ pub(crate) enum Verdict {
 pub(crate) struct Judged {
     pub verdict: Verdict,
     pub said: String,
+    /// What to do about a stale slice: which model file to slice again, and where the slice goes.
+    pub next: Option<String>,
 }
 
 impl Judged {
     fn new(verdict: Verdict, said: String) -> Judged {
-        Judged { verdict, said }
+        Judged { verdict, said, next: None }
     }
 
     pub fn unknown(said: &str) -> Judged {
@@ -156,6 +158,15 @@ fn objects(scene: &Scene) -> Vec<(String, Measures)> {
 /// Whether `part`'s print is of its model as it is now. `extents` reads the box the print's
 /// toolpaths span; it is called only when the file carries no model to compare.
 pub(crate) fn judge(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Judged {
+    let mut judged = evidence(project, part, extents);
+    if let (Verdict::Stale, Some(print), Some(model)) = (judged.verdict, part.prints.first(), part.models.first()) {
+        let again = if project.path(&print.file).is_file() { "again " } else { "" };
+        judged.next = Some(format!("slice {} {again}and save the slice as {}", model.file, print.file));
+    }
+    judged
+}
+
+fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Judged {
     let (Some(print), Some(model)) = (part.prints.first(), part.models.first()) else {
         return Judged::new(Verdict::Unknown, "the part has no print or no model".into());
     };

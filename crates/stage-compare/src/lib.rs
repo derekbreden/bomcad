@@ -1,10 +1,12 @@
 //! Two versions of a model on one stage, from the same camera: a wipe the person drags, the
 //! difference tinted, and flip.
 //!
-//! [`open`] returns at once with the file as it is now on the stage. The comparison is made (or
-//! found in the cache) on a thread of its own; the stage then shows the compare scene, which
-//! holds every solid of the current version once and the earlier version of each solid that
-//! changed, so the two versions share the GPU's copy of every solid they have in common.
+//! [`open`] returns at once, the stage still showing what it showed. The comparison is made (or
+//! found in the cache) on a thread of its own, and only then does the stage show something new,
+//! so it says it has loaded once both versions and the comparison's geometry are on it: the
+//! compare scene, which holds every solid of the current version once and the earlier version of
+//! each solid that changed, so the two versions share the GPU's copy of every solid they have in
+//! common; or, with nothing to compare against, the file as it is now.
 //! Commands and `compare.report` are in [`Comparing::command`]; the View keys it reads and writes
 //! are `compare`, `was` and `wipe`.
 
@@ -55,6 +57,9 @@ struct State {
     ready_ms: Option<f64>,
     /// Solids compared so far, of how many.
     progress: (usize, usize),
+    /// Whether the next show keeps the camera: what the stage was opened with, until the first
+    /// show, and always after it.
+    keep_camera: bool,
 }
 
 /// One comparison on one stage.
@@ -132,11 +137,10 @@ impl Comparing {
             label,
             view: Mutex::new(stripped(&spec.view)),
             layer: layer.clone(),
-            state: Mutex::new(State { status: Status::Comparing, compared: None, was, run: 0, stamp: None, opened: Instant::now(), ready_ms: None, progress: (0, 0) }),
+            state: Mutex::new(State { status: Status::Comparing, compared: None, was, run: 0, stamp: None, opened: Instant::now(), ready_ms: None, progress: (0, 0), keep_camera }),
             me: me.clone(),
         });
         viewport.set_layers(vec![layer]);
-        comparing.show(keep_camera);
         comparing.compare();
         comparing.watch();
         Ok(comparing)
@@ -238,7 +242,8 @@ impl Comparing {
                 }
             }
         }
-        self.show(true);
+        let keep = std::mem::replace(&mut self.lock().keep_camera, true);
+        self.show(keep);
         self.tell();
     }
 

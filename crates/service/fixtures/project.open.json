@@ -31,6 +31,15 @@
     "problems": [],
     "project": "p1",
     "root": "/path/to/project",
+    "standing": {
+      "checks": 8,
+      "fail": 0,
+      "failing": [],
+      "measuring": 0,
+      "not_measured": 7,
+      "pass": 1,
+      "unmeasured": 0
+    },
     "took_ms": 1.0
   }
 }

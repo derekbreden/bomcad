@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub(crate) struct Measured {
     pub report: FitReport,
     pub view: Value,
+    /// Side `a` as a person names it: its solids.
+    pub a: String,
+    pub b: String,
 }
 
 fn kind(kind: bomcad_project::FitKind) -> Kind {
@@ -36,11 +39,11 @@ pub(crate) fn measure(service: &Service, project: &Project, name: &str) -> Resul
         let report = measured(service.inputs(scene, sides, Around::None)?)?;
         match report.pull.direction {
             Some(found) => along = Some(found),
-            None => return Ok(Measured { report, view: spec.view }),
+            None => return Ok(Measured { report, view: spec.view, a: sides.a.join(", "), b: sides.b.join(", ") }),
         }
     }
     let report = measured(service.inputs(scene, sides, along.map_or(Around::Near, Around::Along))?)?;
-    Ok(Measured { report, view: spec.view })
+    Ok(Measured { report, view: spec.view, a: sides.a.join(", "), b: sides.b.join(", ") })
 }
 
 /// Which other solids a fit's travel is tested against.
@@ -251,7 +254,9 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         "interference_mm3": r.interference_mm3,
         "travel": r.travel.as_ref().map(|t| json!({ "free_mm": t.free_mm, "meant_mm": t.meant_mm })),
         "pull": r.pull.direction,
-        "summary": r.summary(),
+        "summary": r.summary_of(&measured.a),
+        "a": measured.a,
+        "b": measured.b,
         "reasons": r.reasons,
         "view": measured.view,
         "report": serde_json::to_value(r).unwrap_or(Value::Null),
@@ -286,6 +291,6 @@ pub(crate) fn summary(project: &Project, name: &str, plate: Option<u32>) -> Repl
         None => crate::slices::Judged::unknown("could not tell: this plate is no part's print, so there is no model to compare"),
     };
     out["stale"] = judged.stale();
-    out["slice"] = json!({ "state": judged.state(), "said": judged.said });
+    out["slice"] = json!({ "state": judged.state(), "said": judged.said, "next": judged.next });
     Ok(out)
 }

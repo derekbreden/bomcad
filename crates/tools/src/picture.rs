@@ -75,6 +75,12 @@ pub fn present(
 
 /// `spec` drawn as the app shows it on a stage of `width × height` pixels, once it has loaded.
 pub fn draw(stage: &Arc<Stage>, service: &Service, spec: StageSpec, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    draw_explained(stage, service, spec, width, height).map(|(png, _)| png)
+}
+
+/// [`draw`], with what the app shows beside the stage when the view has a companion (a print's
+/// legend and ramps), so a caption can say what the colours mean.
+pub fn draw_explained(stage: &Arc<Stage>, service: &Service, spec: StageSpec, width: u32, height: u32) -> Result<(Vec<u8>, Option<Value>), String> {
     let (sender, events) = mpsc::channel::<Value>();
     let sender = Mutex::new(sender);
     let emit: Emit = Arc::new(move |event| {
@@ -105,7 +111,37 @@ pub fn draw(stage: &Arc<Stage>, service: &Service, spec: StageSpec, width: u32, 
             _ => {}
         }
     }
-    viewport.png(width, height).map_err(|e| format!("{e:#}"))
+    let beside = companion.as_ref().and_then(|c| c.command(&json!({"do": "summary"}))).and_then(Result::ok);
+    Ok((viewport.png(width, height).map_err(|e| format!("{e:#}"))?, beside))
+}
+
+/// What a print picture's colours mean, as a caption line: each group's colour when coloured by
+/// type, else the ramp's ends or each filament.
+fn colours(view: &Value, beside: &Value) -> Option<String> {
+    let mode = view["color"].as_str().unwrap_or("type");
+    let ramp = |key: &str, unit: &str| {
+        let r = &beside["ramps"][key];
+        let stops: Vec<&str> = r["colors"].as_array()?.iter().filter_map(Value::as_str).collect();
+        Some(format!(
+            "Colours: {key}, from {} {unit} ({}) to {} {unit} ({}).",
+            r["low"],
+            stops.first()?,
+            r["high"],
+            stops.last()?
+        ))
+    };
+    match mode {
+        "height" => ramp("height", "mm"),
+        "speed" => ramp("speed", "mm/s"),
+        "filament" => {
+            let each: Vec<String> = beside["filaments"].as_array()?.iter().map(|f| format!("tool {} {} {}", f["tool"], f["material"].as_str().unwrap_or("filament"), f["color"].as_str().unwrap_or(""))).collect();
+            Some(format!("Colours: filament: {}.", each.join(", ")))
+        }
+        _ => {
+            let each: Vec<String> = beside["legend"].as_array()?.iter().map(|g| format!("{} {}", g["title"].as_str().unwrap_or(""), g["color"].as_str().unwrap_or(""))).collect();
+            Some(format!("Colours: by type: {}.", each.join(", ")))
+        }
+    }
 }
 
 /// Whether a file is a sliced print by its name.
@@ -143,11 +179,12 @@ pub(crate) fn tool(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolRes
     };
     let width = arguments.get("width").and_then(Value::as_u64).map_or(WIDTH, |w| w as u32);
     let height = arguments.get("height").and_then(Value::as_u64).map_or(HEIGHT, |h| h as u32);
-    let png = draw(&tools.stage, &tools.service, spec, width, height)
+    let (png, beside) = draw_explained(&tools.stage, &tools.service, spec, width, height)
         .map_err(|why| ToolResult::error(format!("the {kind} view could not be drawn: {why}"), format!("Hand the person the link instead: {link}")))?;
+    let legend = if kind == "print" { beside.and_then(|b| colours(&shown.view, &b)).map(|c| format!("\n{c}")).unwrap_or_default() } else { String::new() };
     let heading = if shown.subtitle.is_empty() { shown.title.clone() } else { format!("{} · {}", shown.title, shown.subtitle) };
     let caption = format!(
-        "{heading}\n{link}\nThe {kind} view as the app draws it, {width} × {height} px. Hand the person the link to open it live."
+        "{heading}\n{link}\nThe {kind} view as the app draws it, {width} × {height} px. Hand the person the link to open it live.{legend}"
     );
     Ok(ToolResult::png(png, caption))
 }

@@ -15,9 +15,10 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 
 | Tool | What it answers |
 | --- | --- |
-| `project` | What the folder holds: name, id, places, counts, the default scene, every problem with its file and line. |
+| `project` | What the folder holds: name, id, places, counts, the default scene, every problem with its file and line, and where the checks stand as the engine knows them. |
 | `parts` | The parts in the sidebar's sections, kept to those that hold `query`, each with its link. |
 | `part` | One part's details (identity, model, contains and used in, print, fits, documents), with a link per view. |
+| `bom` | The bill of materials of an assembly (default the products): every part it takes, rolled up through sub-assemblies, to make, to buy and tools, with quantities for `quantity` units and where each is used; `tree` keeps the nesting. |
 | `link` | The link to any view: `3d`, `print`, `fit`, `check`, `change`, `guide` or `parts`, with the camera and how each solid is drawn. |
 | `picture` | A PNG of a `3d`, `print` or `fit` view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours, two versions compared), with its link in the caption. |
 | `measure` | `info`, `where`, `around`, `features`, `gap`, `overlap`, `move`, `section` and `ray` on a model ([`COMMANDS.md`](../cli/COMMANDS.md)). |
@@ -26,7 +27,7 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `print` | A sliced file's summary: layers, time, filament, and whether the slice is of the part's model as it is now (`stale`, `slice`), judged as the `print:` check judges it. |
 | `checks` | Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; `measure: true` measures now and waits. |
 | `pick` | What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it. |
-| `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `rules`, `links`, `picks`. |
+| `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `rules`, `links`, `picks`, `requests` ([`API.md`](../service/API.md)). |
 
 A failed call is a tool error whose first line says what happened and whose second says what to
 do, with the nearest names when a name found nothing. An argument a tool does not take, or of

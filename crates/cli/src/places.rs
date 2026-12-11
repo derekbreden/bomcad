@@ -1,4 +1,4 @@
-//! The project commands: `open`, `parts`, `link` and `checks`, and the links `--link` prints.
+//! The project commands: `project`, `parts`, `link` and `checks`, and the links `--link` prints.
 use crate::{Invocation, daemon::Client, project};
 use anyhow::{Context, Result, bail};
 use bomcad_link::Carrier;
@@ -62,7 +62,7 @@ pub struct Printed {
     pub code: i32,
 }
 
-pub fn open_command(client: &Client, context: &Invocation, folder: Option<&Path>) -> Result<Printed> {
+pub fn project_command(client: &Client, context: &Invocation, folder: Option<&Path>) -> Result<Printed> {
     let root = root(context, folder)?;
     let reply = open(client, context, &root)?;
     if context.json {
@@ -89,11 +89,12 @@ pub fn open_command(client: &Client, context: &Invocation, folder: Option<&Path>
     if let Some(catalog) = r["catalog"].as_str() {
         text += &format!("catalog: {catalog}\n");
     }
+    text += &crate::say::standing(&r["standing"]);
     let problems = r["problems"].as_array().cloned().unwrap_or_default();
     if problems.is_empty() {
-        text += "problems: none\n";
+        text += "problems in its files: none\n";
     } else {
-        text += &format!("problems: {}\n", problems.len());
+        text += &format!("problems in its files: {}\n", problems.len());
         for p in &problems {
             let at = match p["line"].as_u64() {
                 Some(line) => format!("{}:{line}", p["file"].as_str().unwrap_or("")),
@@ -202,6 +203,11 @@ pub fn link_command(client: &Client, context: &Invocation, view: &str, rest: &[S
         if resolved["ok"] != true && resolved["error"]["code"] != "unsupported" {
             bail!("{}", error_text(&resolved));
         }
+        if resolved["ok"] == true {
+            for warning in unshowable(client, &project, &view, &resolved["result"]) {
+                eprintln!("warning: {warning}; the link is written as asked");
+            }
+        }
         view["in"] = json!(root);
         if let (None, Some(id)) = (view.get("project"), opened["result"]["id"].as_str()) {
             view["project"] = json!(id);
@@ -216,6 +222,67 @@ pub fn link_command(client: &Client, context: &Invocation, view: &str, rest: &[S
         bail!("{}", error_text(&reply));
     }
     Ok(Printed { text: format!("{}\n", reply["result"]["link"].as_str().unwrap_or("")), code: 0 })
+}
+
+/// What in `view` the app cannot show: a layer, plate or time past the print's, and a solid
+/// named in a role that the model does not have.
+fn unshowable(client: &Client, project: &str, view: &Value, resolved: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if view["view"] == "print" {
+        let summary = |plate: Option<&Value>| {
+            let mut request = json!({"op": "print.summary", "project": project, "name": view["name"]});
+            if let Some(plate) = plate {
+                request["plate"] = plate.clone();
+            }
+            client.call(&request).ok().filter(|r| r["ok"] == true).map(|r| r["result"].clone())
+        };
+        let whole = summary(None);
+        let plates = whole.as_ref().and_then(|s| s["plates"].as_u64());
+        let plate = view["plate"].as_u64();
+        match (plate, plates) {
+            (Some(plate), Some(plates)) if plate > plates => out.push(format!("plate {plate} is past the print's {plates}")),
+            _ => {
+                if let Some(shown) = if plate.is_some() { summary(view.get("plate")) } else { whole } {
+                    if let (Some(layer), Some(layers)) = (view["layer"].as_u64(), shown["layers"].as_u64()) {
+                        if layer > layers {
+                            out.push(format!("layer {layer} is past the print's {layers} layers"));
+                        }
+                    }
+                    if let (Some(time), Some(seconds)) = (view["time"].as_f64(), shown["seconds"].as_f64()) {
+                        if time > seconds {
+                            out.push(format!("time {time} s is past the print's {seconds:.0} s"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let roles = ["only", "hide", "xray", "ghost", "highlight", "select"];
+    let scene = &resolved["stage"]["scene"];
+    if roles.iter().any(|r| view.get(*r).is_some()) && scene["file"].is_string() {
+        let mut question = json!({"op": "where", "pattern": "", "scene": scene["file"]});
+        for key in ["units", "up"] {
+            if let Some(v) = scene.get(key).filter(|v| v.is_string()) {
+                question[key] = v.clone();
+            }
+        }
+        let names: Vec<String> = client
+            .call(&question)
+            .ok()
+            .map(|r| r["result"]["data"]["parts"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        if !names.is_empty() {
+            for role in roles {
+                for glob in view[role].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if !names.iter().any(|n| bomcad_project::glob(glob, n)) {
+                        let near = crate::tools::nearest(glob, names.iter().map(String::as_str)).map(|n| format!(" (nearest: {n})")).unwrap_or_default();
+                        out.push(format!("{role} names {glob:?}, which no solid of the model is{near}"));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn checks_command(client: &Client, context: &Invocation, id: Option<&str>) -> Result<Printed> {

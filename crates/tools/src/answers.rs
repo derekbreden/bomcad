@@ -60,6 +60,7 @@ pub(crate) fn project(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
         "catalog": s["catalog"],
         "manifest": s["manifest"],
         "scene": scene,
+        "checks": s["standing"],
     });
     let place = Place::Project(opened);
     let link = place.link(&json!({ "view": "parts" }))?;
@@ -130,6 +131,24 @@ pub(crate) fn part(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolRes
         "sections": linked(reply["sections"].clone(), &place)?,
     });
     Ok(object(out, &place, None))
+}
+
+pub(crate) fn bom(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
+    let opened = tools.open(text(arguments, "project").unwrap_or_default())?;
+    let mut request = json!({ "op": "bom", "project": opened.handle });
+    for key in ["name", "quantity", "tree"] {
+        if let Some(value) = arguments.get(key) {
+            request[key] = value.clone();
+        }
+    }
+    let mut reply = tools.ask(request)?;
+    let view = reply["view"].take();
+    if let Some(object) = reply.as_object_mut() {
+        object.remove("view");
+    }
+    let place = Place::Project(opened);
+    let link = place.link(&view)?;
+    Ok(object(reply, &place, Some(link)))
 }
 
 /// The view `link` and `picture` arguments name, checked: a name that finds nothing is an error
@@ -398,8 +417,9 @@ pub(crate) fn checks(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolR
     Ok(object(out, &place, Some(link)))
 }
 
-/// `PROJECT.md`, `LINKS.md`, `GRAMMAR.md`, and the rules sections of `COMMANDS.md`.
+/// `PROJECT.md`, `LINKS.md`, `GRAMMAR.md`, `API.md`, and the rules sections of `COMMANDS.md`.
 const PROJECT: &str = include_str!("../../project/PROJECT.md");
+const REQUESTS: &str = include_str!("../../service/API.md");
 const LINKS: &str = include_str!("../../link/LINKS.md");
 const PICKS: &str = include_str!("../../pick/GRAMMAR.md");
 const COMMANDS: &str = include_str!("../../cli/COMMANDS.md");
@@ -407,7 +427,7 @@ const COMMANDS: &str = include_str!("../../cli/COMMANDS.md");
 /// The part of `COMMANDS.md` that describes rules files: its `check` sections.
 fn rules() -> &'static str {
     let start = COMMANDS.find("\n## check\n").map_or(0, |i| i + 1);
-    let end = COMMANDS[start..].find("\n## open\n").map_or(COMMANDS.len(), |i| start + i);
+    let end = COMMANDS[start..].find("\n## project\n").map_or(COMMANDS.len(), |i| start + i);
     &COMMANDS[start..end]
 }
 
@@ -417,6 +437,7 @@ pub(crate) fn reference(arguments: &Map<String, Value>) -> Out<ToolResult> {
             "project" => PROJECT,
             "rules" => rules(),
             "links" => LINKS,
+            "requests" => REQUESTS,
             _ => PICKS,
         }
         .to_owned(),

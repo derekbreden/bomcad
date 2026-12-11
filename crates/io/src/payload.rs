@@ -360,6 +360,7 @@ fn read_row(source: &(impl Source + ?Sized), start: u64, data: u64, e: Entry, pl
     if let Some(placement) = placement {
         placement.place(solid);
     }
+    crate::one_color(solid);
     crate::check(solid)
 }
 

@@ -196,6 +196,7 @@ fn volume_rule(
     steps: u32,
 ) -> Value {
     let max = rule.max.unwrap_or(0.0);
+    let considered = pairs.len();
     let mut found = Vec::new();
     let mut unknown = Vec::new();
     let mut checked = 0;
@@ -265,7 +266,7 @@ fn volume_rule(
         "pass"
     };
     json!({"value": if unknown.is_empty() || !found.is_empty() { Some(worst) } else { None }, "unit": "mm3",
-        "pairs_checked": checked, "pairs_failing": found.len(), "worst": worst_pair,
+        "pairs_considered": considered, "positions": steps, "pairs_checked": checked, "pairs_failing": found.len(), "worst": worst_pair,
         "worst_pairs": found.into_iter().take(LISTED).collect::<Vec<_>>(),
         "unknown": unknown.into_iter().take(LISTED).collect::<Vec<_>>(), "status": status})
 }
@@ -349,6 +350,12 @@ pub fn evaluate(prepared: &Arc<Prepared>, rules: &[Rule]) -> Value {
     json!({"digest": prepared.scene().digest, "tolerance": TOLERANCE, "passed": counts[0], "failed": counts[1], "unknown": counts[2], "rules": results})
 }
 
+/// A number as a rule writes it: no trailing zeros.
+fn short(v: &Value) -> String {
+    let text = format!("{:.3}", v.as_f64().unwrap_or(0.0));
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 fn number(v: &Value) -> String {
     v.as_f64().map_or("unknown".into(), |v| format!("{v:.3}"))
 }
@@ -413,18 +420,38 @@ pub fn detail(r: &Value) -> String {
             String::new()
         };
         format!("{between}{} mm ({limits})", number(&r["value"]))
-    } else {
-        let pair = if r["worst"].is_null() {
-            "no pair touches".to_owned()
+    } else if r["kind"] == "move" {
+        let moved = r["moved"]["name"].as_str().unwrap_or("the solid");
+        let by: Vec<String> = limit["by"].as_array().into_iter().flatten().map(|v| short(v)).collect();
+        let positions = r["positions"].as_u64().unwrap_or(1);
+        let tested = format!(
+            "{} along {} mm against {} {}",
+            if positions == 1 { "moved".to_owned() } else { format!("at {positions} positions") },
+            by.join(" "),
+            r["pairs_considered"],
+            if r["pairs_considered"] == 1 { "solid" } else { "solids" }
+        );
+        if r["pairs_checked"] == 0 {
+            format!("{moved} {tested}: none came within reach, so nothing is cut into (max {} mm³)", limit["max"])
         } else {
-            pair_text(&r["worst"])
-        };
+            format!(
+                "{} {} mm³ (max {}): {moved} {tested}, {} came within reach, {} cut in",
+                pair_text(&r["worst"]),
+                number(&r["value"]),
+                limit["max"],
+                r["pairs_checked"],
+                r["pairs_failing"]
+            )
+        }
+    } else {
+        let pair = if r["worst"].is_null() { "no pair touches".to_owned() } else { pair_text(&r["worst"]) };
         format!(
-            "{pair} {} mm³ (max {}), {} of {} pairs",
+            "{pair} {} mm³ (max {}), {} of the {} pairs whose boxes touch cut in, of {} pairs named",
             number(&r["value"]),
             limit["max"],
             r["pairs_failing"],
-            r["pairs_checked"]
+            r["pairs_checked"],
+            r["pairs_considered"]
         )
     }
 }

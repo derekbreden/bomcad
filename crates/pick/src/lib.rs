@@ -43,14 +43,14 @@ pub mod cli {
         /// The link to a 3d view of the file the text names (else the default scene) that
         /// lights the picks: the link `bomcad link 3d FILE pick=…` writes.
         Link {
-            /// The pick text file, or `-` for standard input.
+            /// The pick text as pasted (quoted), or a file holding it; standard input when left out.
             #[arg(default_value = "-")]
             text: PathBuf,
         },
         /// Locate each pick on the scene: the solid and face it lies on, what made that face,
         /// and the values the mesh gives for it.
         Read {
-            /// The pick text file, or `-` for standard input.
+            /// The pick text as pasted (quoted), or a file holding it; standard input when left out.
             #[arg(default_value = "-")]
             text: PathBuf,
             /// How far from a surface, in millimetres, a point may lie and still be on it.
@@ -67,14 +67,22 @@ pub mod cli {
         Demo,
     }
 
-    fn input(path: &Path) -> Result<String> {
-        if path.as_os_str() == "-" {
+    /// The pick text an argument gives: the text itself when it reads as picks (several lines,
+    /// or a line of the grammar), else the file it names, and standard input for `-`.
+    pub fn input(argument: &Path) -> Result<String> {
+        if argument.as_os_str() == "-" {
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text).context("reading standard input")?;
-            Ok(text)
-        } else {
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+            return Ok(text);
         }
+        let given = argument.to_string_lossy();
+        if given.contains('\n') || crate::parse_lines(&given).is_ok() {
+            return Ok(given.into_owned());
+        }
+        if argument.is_file() {
+            return std::fs::read_to_string(argument).with_context(|| format!("reading {}", argument.display()));
+        }
+        anyhow::bail!("{given:?} is neither pick text nor a file; pass the pasted text in quotes, a file holding it, or the text on standard input")
     }
 
     /// The demo text: the fixture's case that holds every kind.

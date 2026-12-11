@@ -56,15 +56,6 @@ enum CompareExercise {
                 with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!)
         }
-        if let done = element(labelled: "Done", in: window) {
-            print("DEBUG done at", done)
-            mouse(.leftMouseDown, done); mouse(.leftMouseUp, done)
-            await settle(1.5)
-            print("DEBUG compare after Done:", tab.current.options["compare"] ?? .null)
-        } else {
-            let all = AccessibilityWalk.elements(of: window)
-            print("DEBUG no Done", all.count, all.filter { !$0.name.isEmpty }.map { "\($0.role):\($0.name)" }.suffix(60))
-        }
         let area = stage.convert(stage.bounds, to: nil)
         let knob = CGPoint(x: area.midX, y: area.midY)
         mouse(.leftMouseDown, knob)
@@ -109,14 +100,17 @@ enum CompareExercise {
             found = element(labelled: "Showing the current version", in: window)
             if found == nil { await settle(0.3) }
         }
-        guard let button = found else { return fail("no Flip button") }
-        mouse(.leftMouseDown, button)
-        await settle()
-        check(await report()["flipped"]?.bool == true, "holding the Flip button shows the earlier version")
-        picture("c4-button-held")
-        mouse(.leftMouseUp, button)
-        await settle()
-        check(await report()["flipped"]?.bool == false, "letting the Flip button go shows the current version again")
+        if let button = found {
+            mouse(.leftMouseDown, button)
+            await settle()
+            check(await report()["flipped"]?.bool == true, "holding the Flip button shows the earlier version")
+            picture("c4-button-held")
+            mouse(.leftMouseUp, button)
+            await settle()
+            check(await report()["flipped"]?.bool == false, "letting the Flip button go shows the current version again")
+        } else {
+            check(false, "the Flip button is found by what VoiceOver reads")
+        }
 
         // View › Compare with Previous Version follows the kept version.
         let versions = PreviousVersions.of(tab)

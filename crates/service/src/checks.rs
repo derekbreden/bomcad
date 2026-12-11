@@ -135,7 +135,11 @@ fn print_check(project: &Project, part_id: &str, id: &str, title: &str) -> Value
     let judged = crate::slices::judge(project, part, || toolpath_extents(project, part));
     let mut out = match judged.verdict {
         crate::slices::Verdict::Current => check(id, "print", title, "pass", Some(judged.said), PRINT_MEANT),
-        crate::slices::Verdict::Stale => check(id, "print", title, "fail", Some(judged.said), PRINT_MEANT),
+        crate::slices::Verdict::Stale => {
+            let mut out = check(id, "print", title, "fail", Some(format!("{}; next: {}", judged.said, judged.next.clone().unwrap_or_default())), PRINT_MEANT);
+            out["evidence"] = json!({ "said": judged.said, "next": judged.next });
+            out
+        }
         crate::slices::Verdict::Unknown => unmeasured(id, "print", title, PRINT_MEANT, &judged.said),
     };
     out["evidence_view"] = json!({ "view": "print", "name": part_id });
@@ -225,6 +229,32 @@ pub(crate) fn heavy(project: &Project) -> Vec<Heavy> {
     out
 }
 
+/// Where an open project's checks stand, from what the engine already knows, measuring nothing
+/// that loads a model: how many pass, fail, are unmeasured, are being measured and have not been
+/// measured, and the ids of those that fail.
+pub(crate) fn standing(open: &crate::Open) -> Value {
+    let mut states: Vec<(String, String)> = catalog_check(&open.project).into_iter().map(|c| (c["id"].as_str().unwrap_or_default().to_owned(), c["state"].as_str().unwrap_or_default().to_owned())).collect();
+    for h in heavy(&open.project) {
+        let state = if open.measuring.contains(&h.id) {
+            "measuring".to_owned()
+        } else {
+            open.checks.get(&h.id).and_then(|c| c["state"].as_str()).unwrap_or("not_measured").to_owned()
+        };
+        states.push((h.id, state));
+    }
+    let count = |s: &str| states.iter().filter(|(_, state)| state == s).count();
+    let failing: Vec<&str> = states.iter().filter(|(_, s)| s == "fail").map(|(id, _)| id.as_str()).collect();
+    json!({
+        "checks": states.len(),
+        "pass": count("pass"),
+        "fail": count("fail"),
+        "unmeasured": count("unmeasured"),
+        "measuring": count("measuring"),
+        "not_measured": count("not_measured"),
+        "failing": failing,
+    })
+}
+
 /// The statement of a check, as its list gives it as its title; `None` for no such check.
 pub(crate) fn title_of(project: &Project, id: &str) -> Option<String> {
     if id == "catalog" {
@@ -237,8 +267,12 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Everything a check's result depends on, as one digest: the definition of the check and the
-/// digest of every file it reads. An error says why it cannot be measured.
+/// What checks measure and how their results read, counted: raised whenever either changes, so a
+/// result kept from before is measured again.
+const REVISION: u32 = 2;
+
+/// Everything a check's result depends on, as one digest: the definition of the check, the
+/// digest of every file it reads, and [`REVISION`]. An error says why it cannot be measured.
 fn key(service: &Service, project: &Project, heavy: &Heavy) -> Result<String, String> {
     let digest = |file: &str| service.inner.digests.of(&project.path(file)).map_err(|e| format!("{e:#}"));
     let reading = |model: &bomcad_project::Model| format!("{:?}|{:?}", model.units, model.up);
@@ -261,7 +295,7 @@ fn key(service: &Service, project: &Project, heavy: &Heavy) -> Result<String, St
             let time = |file: &str| bomcad_project::Stamp::of(&project.path(file)).map(|s| s.modified);
             let held = |file: &str| if project.path(file).is_file() { digest(file) } else { Ok("missing".to_owned()) };
             format!(
-                "print, judged by slices::judge|{id}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
+                "print|{id}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
                 print.file,
                 held(&print.file)?,
                 model.read,
@@ -280,7 +314,7 @@ fn key(service: &Service, project: &Project, heavy: &Heavy) -> Result<String, St
             format!("solids|{id}|{}|{}|{}|{:?}|{bom:?}|{groups:?}|{}", model.read, digest(&model.read)?, reading(model), model.solids, part.name)
         }
     };
-    Ok(format!("{:x}", Sha256::digest(text.as_bytes())))
+    Ok(format!("{:x}", Sha256::digest(format!("{REVISION}|{text}").as_bytes())))
 }
 
 /// Measures one check now.
@@ -322,7 +356,7 @@ fn measure(service: &Service, project: &Project, heavy: &Heavy) -> Value {
                         "unmeasured" => "unmeasured",
                         _ => "fail",
                     };
-                    let mut out = check(id, "fit", title, state, Some(r.summary()), meant);
+                    let mut out = check(id, "fit", title, state, Some(r.summary_of(&m.a)), meant);
                     out["verdict"] = json!(r.state.name());
                     out["evidence"] = json!({
                         "least_mm": r.least.as_ref().map(|l| l.mm),

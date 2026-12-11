@@ -568,6 +568,10 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                     (surface(amber, 1.0, (0.5, 0.05), 1.0, cut), hex_linear(SECTION_AMBER))
                 } else if let Some(t) = plan.tints[body] {
                     (surface(hex_linear(t), 1.0, DEFAULT_FINISH, BACK_DARKEN, cut), lerp(hex_linear(t), hex_linear(SECTION_TINT), SECTION_MIX))
+                } else if mesh.has_colors {
+                    // Colours that vary over the solid: each vertex's, under the solid's own.
+                    let own = mesh.color.unwrap_or([1.0; 3]);
+                    (surface(own, 1.0, finish, BACK_DARKEN, cut | flag::VERTEX_COLOR), lerp(base, hex_linear(SECTION_TINT), SECTION_MIX))
                 } else {
                     (surface(base, 1.0, finish, BACK_DARKEN, cut), lerp(base, hex_linear(SECTION_TINT), SECTION_MIX))
                 };

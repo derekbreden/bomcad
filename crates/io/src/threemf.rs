@@ -1,6 +1,7 @@
 //! 3MF: the zip container, its model part, objects with meshes or components, build items with
 //! transforms, the `unit` attribute, and the production extension's `p:path` references to other
-//! model parts in the same container.
+//! model parts in the same container. Colours come from base materials and the materials
+//! extension's colour groups, for an object and for each triangle's corners.
 use crate::{Frame, IDENTITY, LoadOptions, area_normals, compose, place, srgb_to_linear, unique_names, world_frame};
 use anyhow::{Context, Result, bail, ensure};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
@@ -22,7 +23,7 @@ struct Component {
 }
 
 enum Shape {
-    Mesh { positions: Vec<[f32; 3]>, indices: Vec<u32> },
+    Mesh { positions: Vec<[f32; 3]>, indices: Vec<u32>, colors: Option<Vec<[f32; 3]>> },
     Components(Vec<Component>),
 }
 
@@ -114,19 +115,23 @@ fn parse(text: &str, part: &str) -> Result<Model> {
                 let colors = res.children().filter(|n| n.has_tag_name("base")).map(|b| attr(b, "displaycolor").and_then(hex_color)).collect();
                 materials.insert(id(res, "id", part)?, colors);
             }
+            "colorgroup" => {
+                let colors = res.children().filter(|n| n.has_tag_name("color")).map(|c| attr(c, "color").and_then(hex_color)).collect();
+                materials.insert(id(res, "id", part)?, colors);
+            }
             "object" => {
                 let object_id = id(res, "id", part)?;
                 let what = format!("{part}: object {object_id}");
-                let color = match (attr(res, "pid"), attr(res, "pindex")) {
-                    (Some(pid), index) => {
-                        let pid: u64 = pid.parse().with_context(|| format!("{what}: pid is not a number"))?;
-                        let index: usize = index.unwrap_or("0").parse().with_context(|| format!("{what}: pindex is not a number"))?;
+                let pid: Option<u64> = attr(res, "pid").map(|p| p.parse().with_context(|| format!("{what}: pid is not a number"))).transpose()?;
+                let color = match pid {
+                    Some(pid) => {
+                        let index: usize = attr(res, "pindex").unwrap_or("0").parse().with_context(|| format!("{what}: pindex is not a number"))?;
                         materials.get(&pid).and_then(|m| m.get(index).copied().flatten())
                     }
-                    _ => None,
+                    None => None,
                 };
                 let shape = if let Some(mesh) = res.children().find(|n| n.has_tag_name("mesh")) {
-                    mesh_shape(mesh, &what)?
+                    mesh_shape(mesh, &what, &materials, pid, color)?
                 } else if let Some(components) = res.children().find(|n| n.has_tag_name("components")) {
                     let list = components
                         .children()
@@ -153,7 +158,10 @@ fn parse(text: &str, part: &str) -> Result<Model> {
     Ok(Model { unit: attr(root, "unit").map(str::to_string), metadata, objects, build })
 }
 
-fn mesh_shape(mesh: roxmltree::Node, what: &str) -> Result<Shape> {
+/// A mesh, its vertices split where triangles meeting at them give them different colours. A
+/// triangle's colour is its corners' properties (`p1`, `p2`, `p3` in its `pid` group, or the
+/// object's), else the object's own colour.
+fn mesh_shape(mesh: roxmltree::Node, what: &str, materials: &HashMap<u64, Vec<Option<[f64; 3]>>>, pid: Option<u64>, own: Option<[f64; 3]>) -> Result<Shape> {
     if let Some(other) = mesh.children().find(|n| n.is_element() && !n.has_tag_name("vertices") && !n.has_tag_name("triangles")) {
         bail!("{what}: mesh holds <{}>, which bomcad does not read", other.tag_name().name());
     }
@@ -168,19 +176,49 @@ fn mesh_shape(mesh: roxmltree::Node, what: &str) -> Result<Shape> {
         positions.push([coord("x")?, coord("y")?, coord("z")?]);
     }
     let mut indices = Vec::new();
+    let mut corners: Vec<Option<[f64; 3]>> = Vec::new();
     for t in mesh.children().filter(|n| n.has_tag_name("triangles")).flat_map(|n| n.children()).filter(|n| n.has_tag_name("triangle")) {
         for k in ["v1", "v2", "v3"] {
             let i = id(t, k, what)?;
             ensure!((i as usize) < positions.len(), "{what}: triangle vertex {i} out of range ({} vertices)", positions.len());
             indices.push(i as u32);
         }
+        let group = match attr(t, "pid") {
+            Some(p) => Some(p.parse::<u64>().with_context(|| format!("{what}: triangle pid `{p}` is not a number"))?),
+            None => pid,
+        };
+        let first = attr(t, "p1");
+        for k in ["p1", "p2", "p3"] {
+            let color = match (group, attr(t, k).or(first)) {
+                (Some(g), Some(p)) => {
+                    let p: usize = p.parse().with_context(|| format!("{what}: triangle {k} `{p}` is not a number"))?;
+                    materials.get(&g).and_then(|m| m.get(p).copied().flatten())
+                }
+                _ => None,
+            };
+            corners.push(color.or(own));
+        }
     }
-    Ok(Shape::Mesh { positions, indices })
+    if corners.iter().all(|c| *c == own) {
+        return Ok(Shape::Mesh { positions, indices, colors: None });
+    }
+    let mut split: HashMap<(u32, Option<[u64; 3]>), u32> = HashMap::new();
+    let (mut placed, mut colors, mut remapped) = (Vec::new(), Vec::new(), Vec::with_capacity(indices.len()));
+    for (&i, color) in indices.iter().zip(&corners) {
+        let local = *split.entry((i, color.map(|c| c.map(f64::to_bits)))).or_insert_with(|| {
+            placed.push(positions[i as usize]);
+            colors.push(color.map_or([1.0; 3], |c| c.map(|v| v as f32)));
+            placed.len() as u32 - 1
+        });
+        remapped.push(local);
+    }
+    Ok(Shape::Mesh { positions: placed, indices: remapped, colors: Some(colors) })
 }
 
 struct Leaf {
     positions: Vec<[f32; 3]>,
     indices: Vec<u32>,
+    colors: Option<Vec<[f32; 3]>>,
     frame: Frame,
     color: Option<[f64; 3]>,
 }
@@ -205,8 +243,9 @@ impl Reader<'_> {
         let model = self.model(part)?;
         let obj = model.objects.get(&object).with_context(|| format!("{part}: object {object} does not exist"))?;
         match &obj.shape {
-            Shape::Mesh { positions, indices } => {
-                out.push(Leaf { positions: positions.clone(), indices: indices.clone(), frame, color: obj.color });
+            Shape::Mesh { positions, indices, colors } => {
+                let color = if colors.is_some() { None } else { obj.color };
+                out.push(Leaf { positions: positions.clone(), indices: indices.clone(), colors: colors.clone(), frame, color });
                 Ok(())
             }
             Shape::Components(list) => {
@@ -217,7 +256,7 @@ impl Reader<'_> {
                     let path = path.unwrap_or_else(|| part.to_string());
                     self.leaves(&path, child, compose(&frame, &child_frame), depth + 1, out)?;
                 }
-                for leaf in &mut out[start..] {
+                for leaf in out[start..].iter_mut().filter(|l| l.colors.is_none()) {
                     leaf.color = leaf.color.or(color);
                 }
                 Ok(())
@@ -277,7 +316,7 @@ pub fn decode(bytes: &[u8], options: &LoadOptions) -> Result<Scene> {
         let mut leaves = Vec::new();
         reader.leaves(&part, object, item_frame, 0, &mut leaves)?;
         for leaf in leaves {
-            let mut solid = Solid { name: name.clone(), color: leaf.color, positions: leaf.positions, indices: leaf.indices, ..Solid::default() };
+            let mut solid = Solid { name: name.clone(), color: leaf.color, positions: leaf.positions, colors: leaf.colors, indices: leaf.indices, ..Solid::default() };
             place(&mut solid, &compose(&world, &leaf.frame)).with_context(|| format!("object {object}"))?;
             solid.normals = area_normals(&solid.positions, &solid.indices)?;
             base_names.push(name.clone());

@@ -197,6 +197,8 @@ pub(crate) fn list(service: &Service, request: &Request) -> Reply {
 fn summary_json(project: &Project, name: &str, scene: &SceneFile, c: &Compared) -> Value {
     json!({
         "file": file_of(project, scene),
+        "against": against(c),
+        "words": format!("Against {}: {}", against(c), c.summary.words),
         "was": { "digest": c.before, "seen": c.seen },
         "summary": c.summary,
         "computed": c.computed,
@@ -235,12 +237,18 @@ pub(crate) fn details(service: &Service, project: &Project, view: &Value) -> Opt
     Some(("Compare".into(), rows))
 }
 
+/// Which version a comparison is against, as a person reads it: its digest's first digits and
+/// when the engine first read it.
+fn against(c: &Compared) -> String {
+    format!("{}, first read {}", &c.before[..PREFIX], crate::details::when(c.seen))
+}
+
 fn compare_rows(c: &Compared) -> Vec<Value> {
     let s = &c.summary;
     let names = |change: Change| s.names(change).join(", ");
     let shape = if s.shape_changed { "Changed" } else if s.remeshed > 0 { "Unchanged: re-meshed" } else { "Unchanged" };
-    let mut rows = vec![row("Summary", s.words.clone()), row("Shape", shape), row("Against", format!("The version read {}", crate::details::when(c.seen)))];
-    for (label, change) in [("Changed", Change::Changed), ("Added", Change::Added), ("Removed", Change::Removed), ("Re-meshed", Change::Remeshed)] {
+    let mut rows = vec![row("Summary", s.words.clone()), row("Shape", shape), row("Against", against(c))];
+    for (label, change) in [("Changed shape", Change::Changed), ("Moved", Change::Moved), ("Added", Change::Added), ("Removed", Change::Removed), ("Re-meshed", Change::Remeshed)] {
         let list = names(change);
         if !list.is_empty() {
             rows.push(row(label, list));

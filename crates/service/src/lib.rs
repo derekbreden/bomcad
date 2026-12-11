@@ -3,6 +3,7 @@
 //! [`API.md`](../API.md) lists the requests. [`Service::call`] answers every one of them;
 //! [`Service::resolve_stage`] tells a stage what to draw for a view.
 
+mod bom;
 mod checks;
 mod details;
 mod digests;
@@ -234,10 +235,10 @@ pub struct Service {
 }
 
 /// Every op [`Service::answer`] answers besides the scene questions of [`scenes::OPS`].
-pub const OPS: [&str; 25] = [
+pub const OPS: [&str; 26] = [
     "project.open", "project.close", "project.refresh", "project.sample", "parts.list", "part.details", "view.details", "thumb",
     "link.parse", "link.format", "view.resolve", "checks.list", "check.run", "changes.list", "versions.list", "compare.summary",
-    "change.get", "guides.list", "ping", "print.summary", "print.targets", "fit.measure", "fit.choices", "cost.summary", "build.plan",
+    "change.get", "guides.list", "ping", "print.summary", "print.targets", "fit.measure", "fit.choices", "cost.summary", "build.plan", "bom",
 ];
 
 /// Memory the scene store may hold in decoded scenes, in MiB, unless told otherwise.
@@ -350,6 +351,7 @@ impl Service {
             "print.targets" => Err(Failure::new("unsupported", "print.targets is not answered by the engine: the app finds what prints on the Mac")),
             "fit.measure" => measures::op(self, &request),
             "fit.choices" => measures::choices(self, &request),
+            "bom" => bom::op(self, &request),
             "cost.summary" | "build.plan" => Err(Failure::new("unsupported", format!("{op} is not answered by this build"))),
             op if scenes::OPS.contains(&op) => self.scene_op(&request),
             _ => Err(Failure::new("unsupported", format!("no op named {op:?}")).hint(format!("the ops are {}, and the scene questions {}", OPS.join(", "), scenes::OPS.join(", ")))),

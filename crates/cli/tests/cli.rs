@@ -400,7 +400,7 @@ fn mcp_speaks_json_rpc_on_stdio() {
         .collect();
     assert_eq!(
         names,
-        ["project", "parts", "part", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]
+        ["project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]
     );
     let reply = &lines[2]["result"];
     assert_eq!(reply["isError"], false, "{reply}");
@@ -567,7 +567,7 @@ fn example(name: &str) -> PathBuf {
 #[test]
 fn open_prints_what_a_project_holds() {
     let pump = example("pump-mount");
-    let out = bomcad(&pump, &["--no-daemon", "open"]);
+    let out = bomcad(&pump, &["--no-daemon", "project"]);
     assert_eq!(out.status.code(), Some(0));
     let text = text_of(&out);
     let lines: Vec<&str> = text.lines().collect();
@@ -575,13 +575,15 @@ fn open_prints_what_a_project_holds() {
     assert_eq!(lines[1], "places: parts, checks, changes, guides");
     assert_eq!(lines[2], "parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1");
     assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in "), "{text}");
-    assert_eq!(&lines[4..], ["catalog: parts.json", "problems: none"]);
+    assert_eq!(lines[4], "catalog: parts.json");
+    assert!(lines[5].starts_with("checks: "), "{text}");
+    assert_eq!(lines[6], "problems in its files: none");
 
-    let reply = json_of(&bomcad(&repo(), &["--no-daemon", "--json", "open", "examples/bracket"]));
+    let reply = json_of(&bomcad(&repo(), &["--no-daemon", "--json", "project", "examples/bracket"]));
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["result"]["counts"]["parts"], 11);
     assert_eq!(reply["result"]["places"], json!(["parts", "checks"]));
-    let link = text_of(&bomcad(&repo(), &["--no-daemon", "--link", "open", "examples/bracket"]));
+    let link = text_of(&bomcad(&repo(), &["--no-daemon", "--link", "project", "examples/bracket"]));
     assert_eq!(link, format!("https://bomcad.com/open#parts?in={}&project=bracket\n", example("bracket").display()));
 }
 
@@ -590,11 +592,11 @@ fn open_names_every_problem_by_file_and_line() {
     let d = dir();
     fs::write(d.0.join("bomcad.toml"), "name = \"Broken\"\n\n[parts]\nfile = \"parts.json\"\n").unwrap();
     fs::write(d.0.join("parts.json"), "{\n  \"schema\": 1,\n  \"parts\": [\n    {\"id\": \"a\", \"name\": \"A\", \"kind\": \"assembly\", \"bom\": [{\"part\": \"b\", \"quantity\": 1}]}\n  ]\n}\n").unwrap();
-    let text = text_of(&bomcad(&d.0, &["--no-daemon", "open"]));
-    assert!(text.contains("problems: 1\n  parts.json:4 bom: part a lists \"b\" in its bom, and no part has that id\n"), "{text}");
+    let text = text_of(&bomcad(&d.0, &["--no-daemon", "project"]));
+    assert!(text.contains("problems in its files: 1\n  parts.json:4 bom: part a lists \"b\" in its bom, and no part has that id\n"), "{text}");
     let other = d.0.join("other.toml");
     fs::write(&other, "name = \"Other\"\nsurprise = true\n").unwrap();
-    let text = text_of(&bomcad(&d.0, &["--no-daemon", "--config", "other.toml", "open"]));
+    let text = text_of(&bomcad(&d.0, &["--no-daemon", "--config", "other.toml", "project"]));
     assert!(text.starts_with("Other ("), "{text}");
     assert!(text.contains("  other.toml:2 surprise: unknown key \"surprise\""), "{text}");
 }
@@ -722,7 +724,7 @@ fn every_tool_answers_as_a_command_in_lines() {
     let json = json_of(&bomcad(&pump, &["--no-daemon", "--json", "print", "PM-0003", "plate=1"]));
     assert_eq!((json["result"]["seconds"].as_f64(), json["result"]["stale"].as_bool()), (Some(2211.0), Some(false)), "{json}");
     let primer = lines(&["--no-daemon", "reference"]);
-    assert!(primer.starts_with("bomcad answers questions") && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, rules, links, picks."), "{primer}");
+    assert!(primer.starts_with("bomcad answers questions") && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, rules, links, picks, requests."), "{primer}");
     assert!(lines(&["--no-daemon", "reference", "links"]).starts_with("# Links, version 1"));
     let wrong = bomcad(&pump, &["--no-daemon", "print", "PM-0003", "plat=2"]);
     assert_eq!(wrong.status.code(), Some(1));
@@ -781,4 +783,48 @@ fn a_daemon_answers_from_the_folder_as_it_is_now() {
     assert!(ask(&["open"]).contains("changes 2 ·"));
     assert!(ask(&["link", "change", "2026-12-11-1200-longer-screws"]).starts_with("https://bomcad.com/open#change/2026-12-11-1200-longer-screws?"));
     let _ = bomcad(&d.0, &["--socket", s, "stop"]);
+}
+
+#[test]
+fn the_second_agent_s_requests_answer_in_one_command() {
+    let d = dir();
+    copy_tree(&example("pump-mount"), &d.0);
+    let run = |args: &[&str]| {
+        let mut all = vec!["--no-daemon"];
+        all.extend(args);
+        bomcad(&d.0, &all)
+    };
+    let lines = |args: &[&str]| {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        text_of(&out)
+    };
+    let project = lines(&["project"]);
+    assert!(project.contains("\nchecks: ") && project.contains("bomcad checks measures them"), "{project}");
+    let help = text_of(&run(&["--help"]));
+    assert!(help.contains("\n  project ") && !help.contains("\n  open "), "project is listed, open is not: {help}");
+
+    let pasted = "file: cad/pump-mount.mesh\nsolid: bracket\nface: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000";
+    assert!(lines(&["pick", "read", pasted]).contains("area 1740 mm²"), "pasted text is read as picks");
+
+    let bom = lines(&["bom", "quantity=2"]);
+    assert!(bom.contains("To buy:\n     2  PM-0004  Pump · DP-12-30\n     4  PM-0005  Screw, M4 × 10, socket head · ISO 4762 M4x10\n"), "{bom}");
+    assert!(bom.contains("Tools:\n     -  PM-0007  Drill jig\n"), "{bom}");
+    let part = lines(&["part", "PM-0001"]);
+    assert!(part.contains("  Contains:\n    1 × Base plate https://"), "one component a line: {part}");
+
+    let out = run(&["link", "print", "PM-0003", "layer=999"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: layer 999 is past the print's 156 layers"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&["link", "3d", "PM-0001", "highlight=pmp"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("(nearest: pump)"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let checks = lines(&["checks"]);
+    assert!(checks.contains("pump at 10 positions along 20 0 0 mm against 5 solids: none came within reach"), "{checks}");
+    assert!(checks.contains("over 705 of 904 mm² of pump;") && checks.contains("free for at least 100.00 mm, as far as it was tested"), "{checks}");
+    assert!(lines(&["reference", "requests"]).starts_with("# The engine's requests"));
+
+    let picture = d.0.join("speed.png");
+    let drawn = lines(&["picture", "print", "PM-0003", "color=speed", "width=320", "height=240", "--out", picture.to_str().unwrap()]);
+    assert!(drawn.contains("Colours: speed, from "), "{drawn}");
 }

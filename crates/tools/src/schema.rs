@@ -118,8 +118,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "project",
             "What a project folder holds: its name and id, the places the app shows (parts, checks, changes, guides), \
              how many parts of each kind, fits, rules, changes, guides and files, its default scene, and every problem \
-             in bomcad.toml, parts.json and the other files with the file and line. Call it first for a folder. \
-             Returns the link to the project's parts. Example: {\"project\": \"/path/to/pump-mount\"}.",
+             in bomcad.toml, parts.json and the other files with the file and line, and where the checks stand as the \
+             engine already knows them (`checks`: how many pass, fail, are unmeasured and are not measured yet, and the \
+             ids that fail; the checks tool measures them). Call it first for a folder. Returns the link to the \
+             project's parts. Example: {\"project\": \"/path/to/pump-mount\"}.",
             object(vec![("project", project())], &["project"]),
         )
         .title("Open a project")
@@ -145,6 +147,25 @@ pub(crate) fn tools() -> Vec<Tool> {
             ),
         )
         .title("Describe a part")
+        .annotations(reads),
+        Tool::new(
+            "bom",
+            "The bill of materials: every part an assembly takes, rolled up through its sub-assemblies, with the \
+             quantity, id, name, kind and maker number, grouped as to make, to buy and tools (with every tool of the \
+             catalog); a part used in several sub-assemblies is one line with its total and where it is used. `name` \
+             is the assembly (default: the project's products); `quantity` multiplies for that many units; `tree: true` \
+             keeps the nesting instead. Example: {\"project\": \"/path/to/pump-mount\", \"quantity\": 10}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("name", text("The assembly: a part id or alias. Default: the project's products. Example: \"PM-0001\".")),
+                    ("quantity", count("How many of the assembly to build. Default 1.")),
+                    ("tree", json!({ "type": "boolean", "description": "Keep the nesting of sub-assemblies instead of rolling them up. Default false." })),
+                ],
+                &["project"],
+            ),
+        )
+        .title("Bill of materials")
         .annotations(reads),
         Tool::new(
             "link",
@@ -315,9 +336,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         Tool::new(
             "reference",
             "The full text of a format, to read or write a project's files: project (bomcad.toml, parts.json, \
-             prints.json, fits, checks, changes, guides), rules (bomcad.rules.toml), links (every view and option) or \
-             picks (the pick grammar). Example: {\"topic\": \"project\"}.",
-            object(vec![("topic", json!({ "enum": ["project", "rules", "links", "picks"], "description": "Which format." }))], &["topic"]),
+             prints.json, fits, checks, changes, guides), rules (bomcad.rules.toml), links (every view and option), \
+             picks (the pick grammar) or requests (every request the engine answers, for `bomcad request`). \
+             Example: {\"topic\": \"project\"}.",
+            object(vec![("topic", json!({ "enum": ["project", "rules", "links", "picks", "requests"], "description": "Which format." }))], &["topic"]),
         )
         .title("Format reference")
         .annotations(reads),

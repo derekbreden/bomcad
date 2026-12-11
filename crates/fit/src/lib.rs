@@ -302,8 +302,13 @@ pub struct FitReport {
 
 impl FitReport {
     /// One paragraph a person can read: the verdict, the least clearance, how the clearance is
-    /// spread, and the pull.
+    /// spread, and the pull, with side `a` called `a`.
     pub fn summary(&self) -> String {
+        self.summary_of("a")
+    }
+
+    /// [`Self::summary`] with side `a` called by its name, such as its solids.
+    pub fn summary_of(&self, a: &str) -> String {
         let mut out = format!("{}.", capital(self.state.name()));
         if let Some(least) = &self.least {
             out += &format!(" Least clearance {:.3} mm", least.mm);
@@ -317,18 +322,22 @@ impl FitReport {
         let h = &self.meeting_a.histogram;
         if let (Some((mode, area)), Some((low, low_area))) = (h.mode(), h.lowest()) {
             out += &format!(
-                " Mostly {:.3} to {:.3} mm over {:.0} of {:.0} mm² of a; the least {:.3} to {:.3} mm over {:.1} mm².",
+                " Mostly {:.3} to {:.3} mm over {:.0} of {:.0} mm² of {a}; the least {:.3} to {:.3} mm over {:.1} mm².",
                 mode[0], mode[1], area, self.meeting_a.area_mm2, low[0], low[1], low_area
             );
         }
         if let Some(d) = self.pull.direction {
             out += &format!(" Pull [{:.3}, {:.3}, {:.3}]", d[0], d[1], d[2]);
             if let Some(t) = &self.travel {
-                out += &format!(", free for {:.2} mm", t.free_mm);
+                out += &if t.blocked_by.is_none() && t.free_mm >= t.limit_mm {
+                    format!(", free for at least {:.2} mm, as far as it was tested", t.free_mm)
+                } else {
+                    format!(", free for {:.2} mm", t.free_mm)
+                };
             }
             out += ".";
         } else if !self.pull.candidates.is_empty() {
-            out += " No direction frees a.";
+            out += &format!(" No direction frees {a}.");
         }
         for reason in &self.reasons {
             out += " ";
