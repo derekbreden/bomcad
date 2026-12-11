@@ -1,0 +1,17 @@
+[package]
+name = "bomcad-manifold"
+description = "The boolean engine behind bomcad's solid queries."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+manifold-csg = { version = "0.4.1", default-features = false, features = ["parallel"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+manifold-rust = { version = "0.19.2", features = ["parallel"] }

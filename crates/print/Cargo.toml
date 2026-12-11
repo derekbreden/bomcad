@@ -1,0 +1,11 @@
+[package]
+name = "bomcad-print"
+description = "Sliced print files: toolpaths, layers, time and filament."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]

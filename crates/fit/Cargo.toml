@@ -1,0 +1,11 @@
+[package]
+name = "bomcad-fit"
+description = "How two parts meet: clearances, interference and contact."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]

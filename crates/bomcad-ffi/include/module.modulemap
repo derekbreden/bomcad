@@ -1,4 +1,0 @@
-module BomcadFFI {
-    header "bomcad_ffi.h"
-    export *
-}

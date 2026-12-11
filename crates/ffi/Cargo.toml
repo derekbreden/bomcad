@@ -1,0 +1,17 @@
+[package]
+name = "bomcad-ffi"
+description = "C ABI for the Mac app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+bomcad-service.workspace = true

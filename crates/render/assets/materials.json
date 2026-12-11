@@ -1,0 +1,9 @@
+{
+  "default": {"color": "#8899aa", "roughness": 0.6, "metalness": 0.1},
+  "finishes": [
+    {"name": "black", "rgb": [0.0, 0.0, 0.0], "roughness": 0.45, "metalness": 0.0},
+    {"name": "white", "rgb": [1.0, 1.0, 1.0], "roughness": 0.5, "metalness": 0.0},
+    {"name": "mid grey", "rgb": [0.2158605, 0.2158605, 0.2158605], "roughness": 0.55, "metalness": 0.0},
+    {"name": "light grey", "rgb": [0.6038273, 0.6038273, 0.6038273], "roughness": 0.5, "metalness": 0.1}
+  ]
+}

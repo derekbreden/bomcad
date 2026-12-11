@@ -1,0 +1,6 @@
+# Scenes for the bracket sample. Run bomcad from this directory.
+scene = "bracket"
+
+[scenes]
+bracket = "bracket.mesh"
+step = "bracket.step"

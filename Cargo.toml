@@ -1,39 +1,37 @@
 [workspace]
-resolver = "2"
 members = [
-    "crates/bomcad-mesh",
-    "crates/bomcad-print",
-    "crates/bomcad-render",
-    "crates/bomcad-project",
-    "crates/bomcad-mcp",
-    "crates/bomcad-ffi",
-    "crates/bomcad-cli",
+    "crates/scene", "crates/io", "crates/manifold", "crates/query", "crates/pick", "crates/render", "crates/cli", "crates/wasm",
+    "crates/print", "crates/project", "crates/link", "crates/service", "crates/fit", "crates/mcp", "crates/ffi",
 ]
+resolver = "2"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+rust-version = "1.89"
+repository = "https://github.com/derekbreden/bomcad"
 
 [workspace.dependencies]
 anyhow = "1"
-base64 = "0.22"
-clap = { version = "4", features = ["derive"] }
-flate2 = "1"
-glam = "0.34"
-libc = "0.2"
-png = "0.18"
-rayon = "1"
-regex = "1"
-roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
-toml = "0.8"
-walkdir = "2"
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+clap = { version = "4", features = ["derive"] }
+parry3d-f64 = { version = "0.25.1", features = ["enhanced-determinism"] }
+bomcad-scene = { path = "crates/scene" }
+bomcad-io = { path = "crates/io" }
+bomcad-manifold = { path = "crates/manifold" }
+bomcad-query = { path = "crates/query" }
+bomcad-pick = { path = "crates/pick" }
+bomcad-render = { path = "crates/render" }
+bomcad-print = { path = "crates/print" }
+bomcad-project = { path = "crates/project" }
+bomcad-link = { path = "crates/link" }
+bomcad-service = { path = "crates/service" }
+bomcad-fit = { path = "crates/fit" }
+bomcad-mcp = { path = "crates/mcp" }
+bomcad-ffi = { path = "crates/ffi" }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
+debug = 0

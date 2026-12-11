@@ -1,0 +1,11 @@
+[package]
+name = "bomcad-project"
+description = "A project folder: discovery, manifest, catalog and fits."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]

@@ -1,0 +1,20 @@
+# Rules for the bracket sample: `bomcad check crates/cli/examples/bracket.rules.toml`
+scene = "../../../examples/bracket/bracket.mesh"
+
+[[rule]]
+name = "the carriage clears the plate"
+gap = ["carriage", "base_plate"]
+min = 1.0                                  # mm of solid clearance
+
+[[rule]]
+name = "no part cuts into another"
+overlap = ["*", "*"]                       # every pair whose boxes touch
+max = 0.001                                # mm³
+allow = [["screw_*", "*"]]                 # screws pass through what they fasten
+
+[[rule]]
+name = "the cover lifts straight off"
+move = "cover"
+by = [0.0, 0.0, 40.0]
+steps = 8                                  # test 8 positions along the way
+max = 0.0

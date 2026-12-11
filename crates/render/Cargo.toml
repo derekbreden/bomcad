@@ -1,0 +1,34 @@
+[package]
+name = "bomcad-render"
+description = "Draws a bomcad scene: labelled frames, x-ray, sections and picks, on the GPU with no browser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+include = ["src/**", "assets/**", "tests/**", "ASSETS.md", "LOOK.md", "Cargo.toml"]
+
+[[bin]]
+name = "bomcad-render"
+path = "src/bin/bomcad-render.rs"
+
+[dependencies]
+ab_glyph = "0.2.32"
+anyhow.workspace = true
+bytemuck = { version = "1.25.2", features = ["derive"] }
+clap.workspace = true
+bomcad-scene.workspace = true
+bomcad-io.workspace = true
+glam = "0.34.1"
+png = "0.18.1"
+pollster = "1.0.1"
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia = "0.12.0"
+
+# Metal on a Mac; Vulkan elsewhere, which a machine with no GPU answers with Mesa's lavapipe.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "std", "parking_lot"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl", "std", "parking_lot"] }

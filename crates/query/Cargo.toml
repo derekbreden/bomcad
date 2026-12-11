@@ -1,0 +1,16 @@
+[package]
+name = "bomcad-query"
+description = "Geometry questions over a bomcad scene: where, gap, overlap, move, section, ray, around."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bomcad-scene.workspace = true
+bomcad-manifold.workspace = true
+parry3d-f64.workspace = true

@@ -1,0 +1,525 @@
+//! bomcad: geometry instruments for agents over any CAD export.
+//!
+//! Every command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
+//! or `{"ok":false,"error":"..."}` with exit status 1.
+mod check;
+mod daemon;
+mod mcp;
+mod project;
+mod service;
+
+use anyhow::{Context, Result, bail};
+use bomcad_query::Query;
+use clap::{Parser, Subcommand};
+use daemon::Client;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "bomcad",
+    version,
+    about = "Measure, look at and point into any CAD export. Lengths in mm, volumes in mm³."
+)]
+struct Args {
+    /// Scene alias from bomcad.toml, or a path. Defaults to BOMCAD_SCENE, then bomcad.toml.
+    #[arg(short = 's', long, global = true)]
+    scene: Option<String>,
+    /// Unit of length (mm, cm, m, in, ft) for a file that states none: STL, OBJ, and glTF, whose standard says metres.
+    #[arg(long, global = true)]
+    units: Option<String>,
+    /// Axis that points up (y or z) for a file that states none: STL, OBJ, and glTF, whose standard says y.
+    #[arg(long, global = true)]
+    up: Option<String>,
+    /// Directory to find bomcad.toml from and read relative paths against (default: here).
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+    /// Answer in this process instead of the shared resident daemon.
+    #[arg(long, global = true)]
+    no_daemon: bool,
+    /// Socket of the resident daemon (default: one per build under /tmp/bomcad-<uid>/).
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    /// Memory the daemon may hold in decoded scenes before it lets the oldest go, in MiB.
+    #[arg(long, global = true, default_value_t = 768)]
+    cache_mb: u64,
+    /// Minutes without a request before a daemon this call starts exits; 0 keeps it running.
+    #[arg(long, global = true, default_value_t = 15.0)]
+    idle_minutes: f64,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Solids by name or #index: world bounds, size, triangle and face counts.
+    Where {
+        #[arg(default_value = "")]
+        pattern: String,
+    },
+    /// Solids within a solid clearance of a part, nearest first.
+    Around {
+        part: String,
+        /// Clearance in mm.
+        #[arg(long, default_value_t = 25.0)]
+        within: f64,
+    },
+    /// Named construction features (`body::feature`) and their bounds.
+    Features {
+        #[arg(default_value = "")]
+        pattern: String,
+    },
+    /// Surface distance, closest points and solid clearance between two solids, in mm.
+    Gap { a: String, b: String },
+    /// Intersection volume of two solids in mm³, containment included.
+    Overlap { a: String, b: String },
+    /// Test a translation of a part against the scene, changing nothing.
+    Move {
+        part: String,
+        /// Translation in mm.
+        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        by: Vec<f64>,
+        /// Test only against this solid.
+        #[arg(long)]
+        against: Option<String>,
+        /// Smallest intersection reported, in mm³.
+        #[arg(long, default_value_t = 1e-6)]
+        min_volume: f64,
+    },
+    /// Triangle segments where normal·point = offset.
+    Section {
+        part: String,
+        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        normal: Vec<f64>,
+        /// Plane offset in mm along the normal.
+        #[arg(long, allow_hyphen_values = true)]
+        offset: f64,
+    },
+    /// The nearest surface hit along a ray; the direction need not be unit length.
+    Ray {
+        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        origin: Vec<f64>,
+        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        direction: Vec<f64>,
+        /// Test only this solid or feature.
+        #[arg(long)]
+        part: Option<String>,
+        /// Farthest hit in mm.
+        #[arg(long, default_value_t = 1e6)]
+        max_distance: f64,
+    },
+    /// What the scene file is: format, digest, units, up axis, solids, triangles, bounds.
+    Info,
+    /// Write the scene as .glb or as a .mesh scene file.
+    Convert { out: PathBuf },
+    /// Send one JSON request, as the socket protocol reads it.
+    Request { json: String },
+    /// Check the rules in a rules file (default bomcad.rules.toml beside bomcad.toml).
+    /// Exit 0: all pass. 1: a rule failed. 2: the rules or scene could not be read. 3: a rule could not be measured.
+    Check {
+        rules: Option<PathBuf>,
+        /// Draw one PNG per failed rule into this directory.
+        #[arg(long)]
+        pictures: Option<PathBuf>,
+        /// One line per rule for a person instead of JSON.
+        #[arg(long)]
+        text: bool,
+    },
+    /// Draw the scene to PNGs on the GPU (see `bomcad render --help`).
+    Render(Box<bomcad_render::cli::RenderArgs>),
+    /// Pick text: compose, link, read against the scene, or a demo of every kind.
+    Pick(bomcad_pick::cli::PickArgs),
+    /// Serve the tools over MCP (newline-delimited JSON-RPC on stdin and stdout).
+    Mcp,
+    /// The resident daemon's state, if one is running.
+    Status,
+    /// Stop the resident daemon.
+    Stop,
+    /// Run the resident daemon in the foreground.
+    Daemon,
+    /// This build's socket and executable; starts nothing.
+    Endpoint,
+}
+
+fn triple(v: Vec<f64>) -> Result<[f64; 3]> {
+    v.try_into()
+        .map_err(|_| anyhow::anyhow!("expected three numbers"))
+}
+
+pub struct Invocation {
+    pub start: PathBuf,
+    pub scene: Option<String>,
+    pub units: Option<String>,
+    pub up: Option<String>,
+}
+
+impl Invocation {
+    pub fn spec(&self) -> Result<project::SceneSpec> {
+        project::resolve(
+            self.scene.as_deref(),
+            &self.start,
+            self.units.as_deref(),
+            self.up.as_deref(),
+        )
+    }
+}
+
+/// A scene request: the question's fields plus the scene's.
+fn with_scene(spec: &project::SceneSpec, mut request: Value) -> Value {
+    if let Some(object) = request.as_object_mut() {
+        object.extend(spec.fields());
+    }
+    request
+}
+
+/// Ask the service about a scene and print its path as the caller knows it.
+pub fn ask(client: &Client, spec: &project::SceneSpec, request: &Value) -> Result<Value> {
+    let mut response = client.call(request)?;
+    if response["result"]["scene"].is_string() {
+        response["result"]["scene"] = json!(spec.shown);
+    }
+    if let Some(error) = response["error"].as_str() {
+        response["error"] = json!(error.replace(&*spec.path.to_string_lossy(), &spec.shown));
+    }
+    Ok(response)
+}
+
+fn print(value: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+    );
+}
+
+fn failure(error: &anyhow::Error, started: Instant) -> Value {
+    json!({"ok": false, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "error": format!("{error:#}")})
+}
+
+fn convert(context: &Invocation, typed: &Path, started: Instant) -> Result<Value> {
+    let spec = context.spec()?;
+    let out = &context.start.join(typed);
+    let scene = bomcad_io::load(
+        &spec.path,
+        &bomcad_io::LoadOptions {
+            units: spec.units,
+            up: spec.up,
+        },
+    )?;
+    let name = out.to_string_lossy().to_lowercase();
+    let (bytes, format) = if name.ends_with(".glb") {
+        (bomcad_io::write_glb(&scene)?, "glb")
+    } else if name.ends_with(".mesh") {
+        (bomcad_io::write_payload(&scene)?, "payload")
+    } else {
+        bail!("convert writes .glb or .mesh, not {}", out.display())
+    };
+    std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+    Ok(
+        json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": {
+        "scene": spec.shown, "digest": scene.digest, "out": typed, "format": format, "bytes": bytes.len(),
+        "solids": scene.solids.len(), "triangles": scene.triangle_count()}}),
+    )
+}
+
+fn check(
+    client: &Client,
+    context: &Invocation,
+    rules: Option<PathBuf>,
+    pictures: Option<PathBuf>,
+    started: Instant,
+) -> (Value, i32) {
+    let fail = |e: anyhow::Error| (failure(&e, started), 2);
+    let project = match project::Project::find(&context.start) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let path = rules.map(|r| context.start.join(r)).unwrap_or_else(|| {
+        project
+            .as_ref()
+            .map_or_else(|| context.start.clone(), |p| p.dir().to_path_buf())
+            .join(project::RULES_FILE)
+    });
+    let file = match check::read(&path) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let env = std::env::var("BOMCAD_SCENE")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let spec = match (context.scene.as_deref().or(env.as_deref()), &file.scene) {
+        (None, Some(named)) => {
+            let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            project::named(project.as_ref(), named, &base).and_then(|mut s| {
+                project::apply(
+                    &mut s,
+                    context.units.as_deref(),
+                    context.up.as_deref(),
+                    project.as_ref(),
+                    &context.start,
+                )?;
+                Ok(s)
+            })
+        }
+        _ => context.spec(),
+    };
+    let spec = match spec {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let request = with_scene(&spec, json!({"op": "check", "rules": file.rules}));
+    let mut response = match ask(client, &spec, &request) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    if response["ok"] != true {
+        return (response, 2);
+    }
+    let typed = path
+        .strip_prefix(&context.start)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .into_owned();
+    response["result"]["rules_file"] = json!(project::shown(
+        &path.canonicalize().unwrap_or(path.clone()),
+        project.as_ref(),
+        &context.start,
+        &typed
+    ));
+    if let Some(dir) = pictures {
+        response["result"]["pictures"] =
+            render::pictures(client, &spec, &response["result"], &context.start.join(dir));
+    }
+    response["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+    let code = check::exit_code(&response["result"]);
+    (response, code)
+}
+
+mod render;
+
+fn run() -> Result<i32> {
+    let args = Args::parse();
+    let started = Instant::now();
+    let cwd = std::env::current_dir()?;
+    let start = match &args.root {
+        Some(root) => cwd
+            .join(root)
+            .canonicalize()
+            .with_context(|| format!("--root {} does not exist", root.display()))?,
+        None => cwd,
+    };
+    anyhow::ensure!(
+        args.idle_minutes.is_finite() && args.idle_minutes >= 0.0,
+        "--idle-minutes must be a nonnegative number"
+    );
+    let socket = args
+        .socket
+        .clone()
+        .unwrap_or_else(|| daemon::default_socket(&daemon::configuration(args.cache_mb)));
+    if socket.parent() == Some(daemon::runtime_dir().as_path()) {
+        daemon::private_directory(&daemon::runtime_dir())?;
+    }
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let client = Client::new(
+        executable.clone(),
+        socket.clone(),
+        args.cache_mb,
+        args.idle_minutes,
+        args.no_daemon,
+    );
+    let context = Invocation {
+        start,
+        scene: args.scene,
+        units: args.units,
+        up: args.up,
+    };
+    let query = match args.command {
+        Action::Daemon => {
+            daemon::serve(&socket, args.cache_mb, args.idle_minutes)?;
+            return Ok(0);
+        }
+        Action::Mcp => {
+            mcp::serve(&client, &context)?;
+            return Ok(0);
+        }
+        Action::Endpoint => {
+            print(
+                &json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": {
+                "build_id": daemon::build_id(), "socket": socket, "executable": executable,
+                "configuration": daemon::configuration(args.cache_mb), "running": client.running()}}),
+            );
+            return Ok(0);
+        }
+        Action::Status | Action::Stop => {
+            let stop = matches!(args.command, Action::Stop);
+            let response =
+                client.ask_running(&json!({"op": if stop { "shutdown" } else { "status" }}));
+            let response = response.unwrap_or_else(|| {
+                json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                "result": {"running": false, "socket": socket}})
+            });
+            print(&response);
+            return Ok(if response["ok"] == true { 0 } else { 1 });
+        }
+        Action::Convert { out } => {
+            let response =
+                convert(&context, &out, started).unwrap_or_else(|e| failure(&e, started));
+            print(&response);
+            return Ok(if response["ok"] == true { 0 } else { 1 });
+        }
+        Action::Render(args) => {
+            let response = render::command(&client, &context, &args, started)
+                .unwrap_or_else(|e| failure(&e, started));
+            print(&response);
+            return Ok(if response["ok"] == true { 0 } else { 1 });
+        }
+        Action::Pick(pick) => {
+            let result = (|| {
+                let scene = match pick.command {
+                    bomcad_pick::cli::PickCommand::Read { .. } => {
+                        let spec = context.spec()?;
+                        let options = bomcad_io::LoadOptions {
+                            units: spec.units,
+                            up: spec.up,
+                        };
+                        Some(std::sync::Arc::new(bomcad_io::load(
+                            &spec.path, &options,
+                        )?))
+                    }
+                    _ => None,
+                };
+                bomcad_pick::cli::run(scene.as_ref(), &pick)
+            })();
+            match result {
+                Ok(Value::String(text)) => {
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
+                    }
+                    return Ok(0);
+                }
+                Ok(value) => {
+                    print(
+                        &json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": value}),
+                    );
+                    return Ok(0);
+                }
+                Err(e) => {
+                    print(&failure(&e, started));
+                    return Ok(1);
+                }
+            }
+        }
+        Action::Check {
+            rules,
+            pictures,
+            text,
+        } => {
+            let (response, code) = check(&client, &context, rules, pictures, started);
+            if text && response["ok"] == true {
+                print!(
+                    "{}",
+                    check::text(
+                        &response["result"],
+                        response["result"]["scene"].as_str().unwrap_or("")
+                    )
+                );
+            } else if text {
+                println!(
+                    "ERROR    {} · exit {code}",
+                    response["error"].as_str().unwrap_or("")
+                );
+            } else {
+                print(&response);
+            }
+            return Ok(code);
+        }
+        Action::Request { json: text } => {
+            let mut request: Value =
+                serde_json::from_str(&text).context("the request is not JSON")?;
+            let op = request["op"].as_str().unwrap_or("").to_owned();
+            if matches!(op.as_str(), "ping" | "status" | "shutdown") {
+                let response = client.call(&request)?;
+                print(&response);
+                return Ok(if response["ok"] == true { 0 } else { 1 });
+            }
+            let named = request
+                .get("scene")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let explicit = named.as_deref().or(context.scene.as_deref());
+            let spec = project::resolve(
+                explicit,
+                &context.start,
+                context.units.as_deref(),
+                context.up.as_deref(),
+            )?;
+            let units = request.get("units").cloned();
+            let up = request.get("up").cloned();
+            request = with_scene(&spec, request);
+            if let Some(units) = units {
+                request["units"] = units;
+            }
+            if let Some(up) = up {
+                request["up"] = up;
+            }
+            let response = ask(&client, &spec, &request)?;
+            print(&response);
+            return Ok(if response["ok"] == true { 0 } else { 1 });
+        }
+        Action::Info => json!({"op": "info"}),
+        Action::Where { pattern } => serde_json::to_value(Query::Where { pattern })?,
+        Action::Around { part, within } => serde_json::to_value(Query::Around { part, within })?,
+        Action::Features { pattern } => serde_json::to_value(Query::Features { pattern })?,
+        Action::Gap { a, b } => serde_json::to_value(Query::Gap { a, b })?,
+        Action::Overlap { a, b } => serde_json::to_value(Query::Overlap { a, b })?,
+        Action::Move {
+            part,
+            by,
+            against,
+            min_volume,
+        } => serde_json::to_value(Query::Move {
+            part,
+            by: triple(by)?,
+            against,
+            min_volume,
+        })?,
+        Action::Section {
+            part,
+            normal,
+            offset,
+        } => serde_json::to_value(Query::Section {
+            part,
+            normal: triple(normal)?,
+            offset,
+        })?,
+        Action::Ray {
+            origin,
+            direction,
+            part,
+            max_distance,
+        } => serde_json::to_value(Query::Ray {
+            part,
+            origin: triple(origin)?,
+            direction: triple(direction)?,
+            max_distance,
+        })?,
+    };
+    let spec = context.spec()?;
+    let response = ask(&client, &spec, &with_scene(&spec, query))?;
+    print(&response);
+    Ok(if response["ok"] == true { 0 } else { 1 })
+}
+
+fn main() {
+    let started = Instant::now();
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            print(&failure(&e, started));
+            std::process::exit(1);
+        }
+    }
+}

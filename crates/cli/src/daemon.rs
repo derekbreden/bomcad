@@ -1,0 +1,370 @@
+//! The resident service: one process per user and build, on a Unix socket under
+//! `/tmp/bomcad-<uid>/`, started by the first call and shared by every caller on the machine.
+//! It keeps decoded scenes warm and exits after a quiet spell.
+//!
+//! The socket carries one newline-terminated JSON request and one JSON reply per connection.
+use crate::service::{Service, reply};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+/// Names this executable: a rebuilt binary gets a new id, and so a socket of its own.
+pub fn build_id() -> String {
+    let mut h = Sha256::new();
+    h.update(env!("CARGO_PKG_VERSION"));
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+        h.update(exe.to_string_lossy().as_bytes());
+        if let Ok(m) = exe.metadata() {
+            h.update(m.len().to_le_bytes());
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            h.update(modified.as_nanos().to_le_bytes());
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+
+pub fn configuration(cache_mb: u64) -> Value {
+    json!({"cache_mb": cache_mb})
+}
+
+pub fn runtime_dir() -> PathBuf {
+    // geteuid has no preconditions and reads no credentials.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/bomcad-{uid}"))
+}
+
+/// The socket of this build and configuration. Short enough for macOS's 104-byte limit.
+pub fn default_socket(configuration: &Value) -> PathBuf {
+    let mut h = Sha256::new();
+    h.update(build_id());
+    h.update(configuration.to_string());
+    let digest = format!("{:x}", h.finalize());
+    runtime_dir().join(format!("engine-{}.sock", &digest[..16]))
+}
+
+pub fn private_directory(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+/// Take an exclusive lock on `file`; with `wait` false, fail at once when another holds it.
+fn lock(file: &File, wait: bool) -> std::io::Result<()> {
+    let op = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    // flock reads one descriptor this process owns.
+    if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn read_message(stream: &mut UnixStream, limit: u64) -> Result<Value> {
+    let mut line = String::new();
+    if BufReader::new(stream.take(limit)).read_line(&mut line)? == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    ensure!(
+        line.ends_with('\n'),
+        "incomplete or oversized socket message"
+    );
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn send(socket: &Path, request: &Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket)?;
+    // A picture may wait on the GPU; a question is answered or stuck.
+    let wait = if matches!(request["op"].as_str(), Some("render" | "list" | "check")) {
+        None
+    } else {
+        Some(Duration::from_secs(600))
+    };
+    stream.set_read_timeout(wait)?;
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    read_message(&mut stream, 256 * 1024 * 1024)
+}
+
+pub struct Client {
+    pub executable: PathBuf,
+    pub socket: PathBuf,
+    pub cache_mb: u64,
+    pub idle_minutes: f64,
+    /// Answer in this process, holding scenes only for its lifetime.
+    pub no_daemon: bool,
+    local: RefCell<Option<Service>>,
+}
+
+impl Client {
+    pub fn new(
+        executable: PathBuf,
+        socket: PathBuf,
+        cache_mb: u64,
+        idle_minutes: f64,
+        no_daemon: bool,
+    ) -> Client {
+        Client {
+            executable,
+            socket,
+            cache_mb,
+            idle_minutes,
+            no_daemon,
+            local: RefCell::new(None),
+        }
+    }
+
+    /// Send one request and return the whole reply: `{"ok", "elapsed_ms", "result" | "error"}`.
+    pub fn call(&self, request: &Value) -> Result<Value> {
+        if self.no_daemon {
+            let started = Instant::now();
+            let mut local = self.local.borrow_mut();
+            if local.is_none() {
+                *local = Some(Service::new(
+                    self.cache_mb,
+                    build_id(),
+                    configuration(self.cache_mb),
+                )?);
+            }
+            return Ok(reply(local.as_mut().unwrap().handle(request), started));
+        }
+        self.ensure_daemon()?;
+        send(&self.socket, request).or_else(|e| {
+            // A daemon that went idle between the ping and this request has closed its socket.
+            // Questions change nothing, so the request goes once more, to a fresh daemon.
+            let gone = e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                use std::io::ErrorKind::*;
+                matches!(
+                    e.kind(),
+                    NotFound | ConnectionRefused | ConnectionReset | BrokenPipe | UnexpectedEof
+                )
+            });
+            if !gone {
+                return Err(e);
+            }
+            self.ensure_daemon()?;
+            send(&self.socket, request)
+        })
+    }
+
+    pub fn running(&self) -> bool {
+        send(&self.socket, &json!({"op": "ping"})).is_ok()
+    }
+
+    /// Ask a running daemon; `None` when none answers.
+    pub fn ask_running(&self, request: &Value) -> Option<Value> {
+        send(&self.socket, request).ok()
+    }
+
+    fn compatible(&self, response: &Value) -> Result<()> {
+        ensure!(
+            response["ok"] == true && response["result"]["build_id"] == build_id(),
+            "{} is served by bomcad build {}; this is build {}; stop that daemon or use another --socket",
+            self.socket.display(),
+            response["result"]["build_id"],
+            build_id()
+        );
+        ensure!(
+            response["result"]["configuration"] == configuration(self.cache_mb),
+            "{} is served with configuration {}; this call asks for {}; stop that daemon or use another --socket",
+            self.socket.display(),
+            response["result"]["configuration"],
+            configuration(self.cache_mb)
+        );
+        Ok(())
+    }
+
+    fn ensure_daemon(&self) -> Result<()> {
+        let ping = || send(&self.socket, &json!({"op": "ping"}));
+        if let Ok(p) = ping() {
+            return self.compatible(&p);
+        }
+        let parent = self
+            .socket
+            .parent()
+            .context("the socket needs a parent directory")?;
+        fs::create_dir_all(parent)?;
+        let startup = lock_file(&self.socket.with_extension("start.lock"))?;
+        lock(&startup, true)?;
+        if let Ok(p) = ping() {
+            return self.compatible(&p);
+        }
+        // A daemon removes its socket before it lets go of its scenes; wait for its lifetime
+        // lock too, so the replacement can take that lock.
+        let ownership = lock_file(&self.socket.with_extension("daemon.lock"))?;
+        let waiting = Instant::now();
+        loop {
+            match lock(&ownership, false) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(
+                        waiting.elapsed() < Duration::from_secs(10),
+                        "the previous bomcad daemon has not exited"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        drop(ownership);
+        let log_path = parent.join("daemon.log");
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)?;
+        let mut command = Command::new(&self.executable);
+        command
+            .arg("--socket")
+            .arg(&self.socket)
+            .arg("--cache-mb")
+            .arg(self.cache_mb.to_string())
+            .arg("--idle-minutes")
+            .arg(self.idle_minutes.to_string())
+            .arg("daemon")
+            .env_remove("BOMCAD_SCENE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log);
+        // Detach from the caller's terminal and session. setsid is async-signal-safe and the
+        // callback allocates nothing.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().context("starting the bomcad daemon")?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if let Ok(p) = ping() {
+                return self.compatible(&p);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        bail!(
+            "the bomcad daemon did not start; see {}",
+            log_path.display()
+        )
+    }
+}
+
+/// Run the service in this process until it is stopped or idle for `idle_minutes` (0: never).
+pub fn serve(socket: &Path, cache_mb: u64, idle_minutes: f64) -> Result<()> {
+    let parent = socket
+        .parent()
+        .context("the socket needs a parent directory")?;
+    fs::create_dir_all(parent)?;
+    let ownership = lock_file(&socket.with_extension("daemon.lock"))?;
+    lock(&ownership, false).context("another bomcad daemon owns this socket")?;
+    if socket.exists() {
+        fs::remove_file(socket)?;
+    }
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let mut service = Service::new(cache_mb, build_id(), configuration(cache_mb))?;
+    eprintln!(
+        "bomcad: pid {} listening at {}",
+        std::process::id(),
+        socket.display()
+    );
+    let idle = Duration::from_secs_f64(idle_minutes * 60.0);
+    let mut last = Instant::now();
+    loop {
+        if idle_minutes > 0.0 && !pending(&listener, idle.saturating_sub(last.elapsed()))? {
+            if last.elapsed() < idle {
+                continue;
+            }
+            // The socket goes first, so a new caller starts a fresh daemon; whoever connected
+            // before it went is still answered.
+            fs::remove_file(socket)?;
+            listener.set_nonblocking(true)?;
+            while let Ok((stream, _)) = listener.accept() {
+                answer(stream, &mut service);
+            }
+            eprintln!(
+                "bomcad: pid {} exiting after {idle_minutes} idle minutes",
+                std::process::id()
+            );
+            return Ok(());
+        }
+        let (stream, _) = listener.accept()?;
+        if answer(stream, &mut service) {
+            break;
+        }
+        last = Instant::now();
+    }
+    fs::remove_file(socket)?;
+    drop(listener);
+    drop(ownership);
+    Ok(())
+}
+
+/// Wait up to `timeout` for a caller; true when one is waiting.
+fn pending(listener: &UnixListener, timeout: Duration) -> Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        // poll reads one descriptor this process owns and writes only `revents`.
+        let n = unsafe { libc::poll(&mut fd, 1, ms) };
+        if n >= 0 {
+            return Ok(n > 0);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e.into());
+        }
+    }
+}
+
+/// Answer one caller; true when it asked the service to stop.
+fn answer(mut stream: UnixStream, service: &mut Service) -> bool {
+    // An accepted socket inherits a non-blocking listener's mode on macOS.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let started = Instant::now();
+    let request = read_message(&mut stream, 16 * 1024 * 1024);
+    let stopping = request.as_ref().is_ok_and(|r| r["op"] == "shutdown");
+    let response = reply(request.and_then(|r| service.handle(&r)), started);
+    // A caller that hung up does not stop the shared service.
+    if serde_json::to_writer(&mut stream, &response).is_ok() {
+        let _ = stream.write_all(b"\n");
+    }
+    stopping
+}

@@ -1,0 +1,159 @@
+[
+  {
+    "name": "every kind in one text",
+    "request": {
+      "file": "models/bracket.step",
+      "picks": [
+        {"kind": "straight", "a": [-10, -5, -2], "b": [7, -5, -2]},
+        {"kind": "arc", "a": [7, 5, -2], "b": [10, 2, -2], "center": [7, 2, -2], "axis": [0, 0, 1], "r": 3, "length": 4.71238898038469},
+        {"kind": "circle", "center": [0, 0, 2], "d": 4, "axis": [0, 0, 1], "circumference": 12.566370614359172},
+        {"kind": "plane", "n": [0, 0, 1], "thru": [0, 0, 2], "label": "faceA"},
+        {"kind": "sources", "records": [null, {"src": "bracket.rs:8", "op": "union", "via": {"src": null, "op": "import"}}]},
+        {"kind": "cylinder", "r": 2, "axis": [0, 0, 0], "dir": [0, 0, 1], "label": "faceB"},
+        {"kind": "curved", "near": [12.5, -3.25, 40]},
+        {"kind": "click", "point": [1, -2.5, 3.75], "text": "the click · 3.75 up"},
+        {"kind": "face", "point": [0, 0, 2]},
+        {"kind": "box", "lo": [-10, -5, -2], "hi": [-6, 5, 2], "text": "the far end"},
+        {"kind": "solid", "name": "bracket"},
+        {"kind": "view", "az": -70, "el": 25}
+      ]
+    },
+    "text": "file: models/bracket.step\nedge: x=-10.000 y=-5.000 z=-2.000 → x=7.000 y=-5.000 z=-2.000 · len 17.000 · straight · dir x=1.000 y=0.000 z=0.000\nedge: x=7.000 y=5.000 z=-2.000 → x=10.000 y=2.000 z=-2.000 · len 4.712 · arc r=3.000 · center x=7.000 y=2.000 z=-2.000 · axis x=0.000 y=0.000 z=1.000\nedge: circle ⌀4.000 · center x=0.000 y=0.000 z=2.000 · circumference 12.566 · axis x=0.000 y=0.000 z=1.000\nfaceA: plane · n x=0.000 y=0.000 z=1.000 · thru x=0.000 y=0.000 z=2.000\nsources: unknown provenance; bracket.rs:8 · union · via import at unknown source\nfaceB: cylinder · r=2.000 · axis x=0.000 y=0.000 z=0.000 · dir x=0.000 y=0.000 z=1.000\nface: curved · near x=12.500 y=-3.250 z=40.000\nclick: x=1.000 y=-2.500 z=3.750 \"the click · 3.75 up\"\nface: x=0.000 y=0.000 z=2.000\nbox: x=-10.000 y=-5.000 z=-2.000 to x=-6.000 y=5.000 z=2.000 \"the far end\"\nsolid: bracket\nview: az=-70 el=25"
+  },
+  {
+    "name": "straight edge",
+    "request": {
+      "picks": [
+        {"kind": "straight", "a": [-10, -5, -2], "b": [7, -5, -2]}
+      ]
+    },
+    "text": "edge: x=-10.000 y=-5.000 z=-2.000 → x=7.000 y=-5.000 z=-2.000 · len 17.000 · straight · dir x=1.000 y=0.000 z=0.000"
+  },
+  {
+    "name": "straight edge with a label and words",
+    "request": {
+      "picks": [
+        {"kind": "straight", "a": [0, 0, 0], "b": [3, 4, 0], "label": "rim", "text": "the lip · 1.4 mm"}
+      ]
+    },
+    "text": "rim: x=0.000 y=0.000 z=0.000 → x=3.000 y=4.000 z=0.000 · len 5.000 · straight · dir x=0.600 y=0.800 z=0.000 \"the lip · 1.4 mm\""
+  },
+  {
+    "name": "arc",
+    "request": {
+      "picks": [
+        {"kind": "arc", "a": [7, 5, -2], "b": [10, 2, -2], "center": [7, 2, -2], "axis": [0, 0, 1], "r": 3, "length": 4.71238898038469}
+      ]
+    },
+    "text": "edge: x=7.000 y=5.000 z=-2.000 → x=10.000 y=2.000 z=-2.000 · len 4.712 · arc r=3.000 · center x=7.000 y=2.000 z=-2.000 · axis x=0.000 y=0.000 z=1.000"
+  },
+  {
+    "name": "circle",
+    "request": {
+      "picks": [
+        {"kind": "circle", "center": [0, 0, 2], "d": 4, "axis": [0, 0, 1], "circumference": 12.566370614359172}
+      ]
+    },
+    "text": "edge: circle ⌀4.000 · center x=0.000 y=0.000 z=2.000 · circumference 12.566 · axis x=0.000 y=0.000 z=1.000"
+  },
+  {
+    "name": "plane",
+    "request": {
+      "picks": [
+        {"kind": "plane", "n": [0, -0.766, 0.643], "thru": [0, -143.555, 185.799]}
+      ]
+    },
+    "text": "face: plane · n x=0.000 y=-0.766 z=0.643 · thru x=0.000 y=-143.555 z=185.799"
+  },
+  {
+    "name": "cylinder",
+    "request": {
+      "picks": [
+        {"kind": "cylinder", "r": 2, "axis": [0, 0, 0], "dir": [0, 0, 1], "label": "faceB"}
+      ]
+    },
+    "text": "faceB: cylinder · r=2.000 · axis x=0.000 y=0.000 z=0.000 · dir x=0.000 y=0.000 z=1.000"
+  },
+  {
+    "name": "curved",
+    "request": {
+      "picks": [
+        {"kind": "curved", "near": [12.5, -3.25, 40]}
+      ]
+    },
+    "text": "face: curved · near x=12.500 y=-3.250 z=40.000"
+  },
+  {
+    "name": "click with words",
+    "request": {
+      "picks": [
+        {"kind": "click", "point": [1, -2.5, 3.75], "text": "the click · 3.75 up"}
+      ]
+    },
+    "text": "click: x=1.000 y=-2.500 z=3.750 \"the click · 3.75 up\""
+  },
+  {
+    "name": "face at a point",
+    "request": {
+      "picks": [
+        {"kind": "face", "point": [0, 0, 2]}
+      ]
+    },
+    "text": "face: x=0.000 y=0.000 z=2.000"
+  },
+  {
+    "name": "box",
+    "request": {
+      "picks": [
+        {"kind": "box", "lo": [-10, -5, -2], "hi": [-6, 5, 2], "text": "the far end"}
+      ]
+    },
+    "text": "box: x=-10.000 y=-5.000 z=-2.000 to x=-6.000 y=5.000 z=2.000 \"the far end\""
+  },
+  {
+    "name": "solid, view and a click",
+    "request": {
+      "picks": [
+        {"kind": "solid", "name": "bracket/2"},
+        {"kind": "click", "point": [4, 5, 6]},
+        {"kind": "view", "az": 12.5, "el": -30}
+      ]
+    },
+    "text": "solid: bracket/2\nclick: x=4.000 y=5.000 z=6.000\nview: az=12.5 el=-30"
+  },
+  {
+    "name": "rounding",
+    "request": {
+      "picks": [
+        {"kind": "click", "point": [0.0625, -0.0625, -0.0004]},
+        {"kind": "click", "point": [1.0005, 2.4994999, 1234.5678]},
+        {"kind": "view", "az": -0.0, "el": 89.99949}
+      ]
+    },
+    "text": "click: x=0.063 y=-0.063 z=0.000\nclick: x=1.000 y=2.499 z=1234.568\nview: az=0 el=89.999"
+  },
+  {
+    "name": "sources records",
+    "request": {
+      "picks": [
+        {"kind": "plane", "n": [0, 0, 1], "thru": [0, 0, 2], "label": "faceA"},
+        {"kind": "sources", "records": [null, {"src": "bracket.rs:8", "op": "union", "via": {"src": null, "op": "import"}}, {"src": "bracket.rs:12"}, {}]}
+      ]
+    },
+    "text": "faceA: plane · n x=0.000 y=0.000 z=1.000 · thru x=0.000 y=0.000 z=2.000\nsources: unknown provenance; bracket.rs:8 · union · via import at unknown source; bracket.rs:12; unknown source"
+  },
+  {
+    "name": "several picks combine",
+    "request": {
+      "file": "models/bracket.step",
+      "picks": [
+        {"kind": "solid", "name": "bracket"},
+        {"kind": "solid", "name": "lid"},
+        {"kind": "click", "point": [1, 2, 3]},
+        {"kind": "face", "point": [4, 5, 6], "text": "upper keeper"},
+        {"kind": "curved", "near": [7, 8, 9], "label": "skin"}
+      ]
+    },
+    "text": "file: models/bracket.step\nsolid: bracket\nsolid: lid\nclick: x=1.000 y=2.000 z=3.000\nface: x=4.000 y=5.000 z=6.000 \"upper keeper\"\nskin: curved · near x=7.000 y=8.000 z=9.000"
+  }
+]

@@ -1,0 +1,18 @@
+[
+  {"name": "a line no grammar reads", "text": "click: x=1.000 y=2.000 z=3.000\nsurface: bracket.step.mesh", "line": 2},
+  {"name": "prose", "text": "And so 14.300 - 10.682 = 3.618 is the distance", "line": 1},
+  {"name": "a second view line", "text": "view: az=0 el=0\nclick: x=1.000 y=2.000 z=3.000\nview: az=10 el=0", "line": 3},
+  {"name": "a file line after a pick", "text": "click: x=1.000 y=2.000 z=3.000\nfile: models/bracket.step", "line": 2},
+  {"name": "sources with no pick before it", "text": "solid: bracket\nsources: bracket.rs:8", "line": 2},
+  {"name": "a straight edge whose len disagrees with its ends", "text": "edge: x=0.000 y=0.000 z=0.000 → x=3.000 y=4.000 z=0.000 · len 6.000 · straight · dir x=0.600 y=0.800 z=0.000", "line": 1},
+  {"name": "a straight edge whose dir disagrees with its ends", "text": "edge: x=0.000 y=0.000 z=0.000 → x=3.000 y=4.000 z=0.000 · len 5.000 · straight · dir x=0.800 y=0.600 z=0.000", "line": 1},
+  {"name": "a point missing z", "text": "\nclick: x=1.000 y=2.000", "line": 2},
+  {"name": "a number with an exponent", "text": "click: x=1e3 y=0.000 z=0.000", "line": 1},
+  {"name": "a circle without its diameter sign", "text": "edge: circle 4.000 · center x=0.000 y=0.000 z=2.000 · circumference 12.566 · axis x=0.000 y=0.000 z=1.000", "line": 1},
+  {"name": "an empty solid line", "text": "solid:", "line": 1},
+  {"name": "a custom label on a bare point", "text": "faceA: x=1.000 y=2.000 z=3.000", "line": 1},
+  {"name": "words that do not close the line", "text": "click: \"the lip\" x=1.000 y=2.000 z=3.000", "line": 1},
+  {"name": "an edge that is neither straight nor arc", "text": "edge: x=0.000 y=0.000 z=0.000 → x=1.000 y=0.000 z=0.000 · len 1.000 · spline", "line": 1},
+  {"name": "a plane with a missing part", "text": "face: plane · n x=0.000 y=0.000 z=1.000", "line": 1},
+  {"name": "a view without el", "text": "view: az=-70", "line": 1}
+]

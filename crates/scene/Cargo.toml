@@ -1,0 +1,11 @@
+[package]
+name = "bomcad-scene"
+description = "The scene every bomcad instrument reads: named solids as flat triangle arrays."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json.workspace = true

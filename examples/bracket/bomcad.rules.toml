@@ -1,0 +1,29 @@
+# What must stay true of the bracket. `bomcad check` exits 0 only if every rule ran and passed.
+
+[[rule]]
+name = "motor clears the cover by 1.5 mm"
+gap = ["motor", "cover"]
+min = 1.5
+
+[[rule]]
+name = "carriage rides 1 mm above the plate"
+gap = ["carriage", "base_plate"]
+min = 1.0
+
+[[rule]]
+name = "no part cuts into another"
+overlap = ["*", "*"]
+max = 0.001
+
+[[rule]]
+name = "carriage can travel 12.5 mm toward the bracket"
+move = "carriage"
+by = [-12.5, 0.0, 0.0]
+steps = 25
+against = "*"
+max = 0.0
+
+[[rule]]
+name = "the encoder clears the motor"
+gap = ["encoder", "motor"]
+min = 1.0

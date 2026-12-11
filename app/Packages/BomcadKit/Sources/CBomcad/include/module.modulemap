@@ -1,0 +1,4 @@
+module CBomcad {
+    header "bomcad.h"
+    export *
+}

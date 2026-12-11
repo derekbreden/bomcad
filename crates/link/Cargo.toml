@@ -1,0 +1,11 @@
+[package]
+name = "bomcad-link"
+description = "Links that open a view of a project in the app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]

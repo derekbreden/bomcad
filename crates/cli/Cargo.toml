@@ -1,0 +1,26 @@
+[package]
+name = "bomcad"
+description = "Geometry instruments for agents: measure, look at and point into any CAD export."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bomcad"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+clap.workspace = true
+bomcad-scene.workspace = true
+bomcad-io.workspace = true
+bomcad-query.workspace = true
+bomcad-pick.workspace = true
+bomcad-render.workspace = true
+toml = "0.8"
+libc = "0.2"

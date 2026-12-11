@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bomcad viewer</title>
+<script type="module" src="./bomcad-viewer.js"></script>
+<style>
+  :root { color-scheme: light dark; --fg: #1d232b; --muted: #66707c; --bg: #fff; --panel: #f6f7f9; --line: #e3e6ea; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e9ee; --muted: #98a2ae; --bg: #0f1114; --panel: #171a1f; --line: #262b33; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) 380px; grid-template-rows: auto minmax(0, 1fr);
+    background: var(--bg); color: var(--fg); font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header b { font-size: 15px; }
+  header span { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  bomcad-viewer { height: 100%; }
+  aside { border-left: 1px solid var(--line); background: var(--panel); padding: 14px 16px; overflow: auto; }
+  h2 { margin: 16px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  h2:first-child { margin-top: 0; }
+  pre { margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+  .empty { color: var(--muted); font-style: italic; }
+  form { display: flex; gap: 6px; }
+  input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+  button { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; cursor: pointer; }
+  @media (max-width: 760px) { body { grid-template-columns: 1fr; grid-template-rows: auto 60vh auto; height: auto; }
+    aside { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header><b>bomcad</b><span id="facts">loading…</span></header>
+<bomcad-viewer id="view"></bomcad-viewer>
+<aside>
+  <h2>Find</h2>
+  <form id="find"><input name="q" placeholder="a body name, body::feature, or pick text" autocomplete="off"><button>Find</button></form>
+  <h2>Last pick</h2>
+  <pre id="text" class="empty">Switch to Pick and click a face or an edge.</pre>
+  <h2>Typed pick</h2>
+  <pre id="typed" class="empty">—</pre>
+  <h2>Face sources</h2>
+  <pre id="sources" class="empty">—</pre>
+  <h2>Selected</h2>
+  <pre id="selected" class="empty">—</pre>
+</aside>
+<script type="module">
+  const params = new URLSearchParams(location.search);
+  const view = document.getElementById("view");
+  for (const name of ["mode", "theme", "find", "view", "file"]) if (params.has(name)) view.setAttribute(name, params.get(name));
+  view.setAttribute("src", params.get("src") || "../../examples/scenes/tube-collar.mesh");
+  const show = (id, value) => {
+    const el = document.getElementById(id);
+    el.classList.toggle("empty", value == null);
+    el.textContent = value == null ? "—" : typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  };
+  view.addEventListener("load", ({ detail }) => {
+    const b = detail.bounds, size = b.max.map((v, i) => (v - b.min[i]).toFixed(1)).join(" × ");
+    document.getElementById("facts").textContent =
+      `${view.getAttribute("src")} · sha256 ${detail.digest.slice(0, 12)} · ${detail.solids.length} solids · ${detail.triangles.toLocaleString("en-US")} triangles · ${size} mm`;
+  });
+  view.addEventListener("error", ({ detail }) => { document.getElementById("facts").textContent = detail.message; });
+  view.addEventListener("pick", ({ detail }) => {
+    show("text", detail.text);
+    show("typed", detail.pick);
+    show("sources", detail.sources);
+  });
+  view.addEventListener("select", ({ detail }) => show("selected", detail.solid ? detail : null));
+  document.getElementById("find").addEventListener("submit", (e) => {
+    e.preventDefault();
+    view.find(e.target.q.value);
+  });
+</script>
+</body>
+</html>
