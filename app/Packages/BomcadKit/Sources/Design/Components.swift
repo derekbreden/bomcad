@@ -54,8 +54,11 @@ public struct StateMark: View {
     public var body: some View {
         Group {
             if state == .measuring {
-                ProgressView()
-                    .controlSize(.mini)
+                // Drawn by SwiftUI rather than an AppKit spinner, so rows can read the mark with
+                // their own words.
+                Image(systemName: "progress.indicator")
+                    .symbolEffect(.variableColor.iterative, options: .repeating)
+                    .foregroundStyle(.secondary)
                     .frame(width: 16, height: 16)
             } else {
                 Image(systemName: state.systemImage)

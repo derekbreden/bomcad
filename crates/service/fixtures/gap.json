@@ -34,7 +34,7 @@
     "format": "payload",
     "frame": "world millimetres, +Z up",
     "load_ms": 1.0,
-    "resident": false,
+    "resident": true,
     "scene": "/path/to/project/cad/pump-mount.mesh",
     "units": "mm"
   }

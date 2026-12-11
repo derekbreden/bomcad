@@ -234,14 +234,33 @@ A check is anything that can pass or fail:
 | Each `[[rule]]` | `rule:` and its name, lower-case words joined by `-` | `bomcad.rules.toml` (see [`COMMANDS.md`](../cli/COMMANDS.md), `check`) |
 | Each `[[fit]]` | `fit:` and its id | above |
 | The catalog holds together | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists (a model whose `X.mesh` is beside it counts) |
-| Each print is of the model as it is now | `print:` and the part's id | a sliced file is newer than the model it was sliced from (or its `.mesh`) |
+| Each print is of the model as it is now | `print:` and the part's id | the sliced file against the part's model, below |
 | Solids the catalog does not account for | `solids:` and the part's id | an assembly's model against its `bom` and its model's `groups`, when the `bom` names `solids` |
 
 The rules measure the rules file's `scene` (a `[scenes]` name, or a path from the rules file's
 folder), else the project's.
 
-The catalog and print checks read only names and times, and are measured whenever they are
-listed. The others load a model: they are measured in the background after the project opens
+A print is of its model as it is now when the evidence says so, taken in this order, since file
+times alone say nothing after a clone or an unzip:
+
+1. The model a sliced `.3mf` carries (Bambu Studio and its kin write each object's mesh beside the
+   G-code): one of its objects, or of a body's solids together, has the volume and surface area of
+   the part's model (its `solids`, when the catalog names them) within 0.5 %, measures a slicer's
+   turning and arranging leave alone. A model of several objects matches when each of them is on
+   the plate. A match passes; no match fails, naming what the slice carries against what the model
+   is now; some of a model's objects matching and others not says nothing, since the others may
+   have been left off the plate.
+2. With no model to compare (a plain `.gcode`, or a `.3mf` whose meshes were stripped), the
+   toolpaths' height: lower than the model's thinnest side fails. A taller plate proves nothing,
+   since other objects may stand on it, so the times decide.
+3. The two files' times, only when they lie more than 10 minutes apart: a slice older than the
+   model fails, a newer one passes.
+
+When none of these decides, the check is `unmeasured` and says why; it never fails on a guess.
+`bomcad print` and the `print` tool give the same verdict as `stale` and `slice`.
+
+The catalog check reads only names, and is measured whenever it is listed. The others load a
+model or a sliced file: they are measured in the background after the project opens
 and after its files change, one at a time at low priority. Each result is kept by a digest of
 everything it depends on (the check as written, and every file it reads), so a check whose
 inputs have not changed is not measured again, even after the app restarts. Until a check has

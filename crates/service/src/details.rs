@@ -186,8 +186,8 @@ fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
             rows.push(row(label, text));
         }
     }
-    if summary["stale"] == true {
-        rows.push(row("Stale", "the model changed after this was sliced"));
+    if let Some(said) = summary["slice"]["said"].as_str() {
+        rows.push(row("Slice", said));
     }
     rows
 }

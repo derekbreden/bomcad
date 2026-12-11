@@ -1,3 +1,4 @@
+import AppKit
 import Design
 import Engine
 import Stage
@@ -25,6 +26,9 @@ struct CompareReport: Decodable, Equatable {
     let wipe: Double
     let flipped: Bool
     let summary: Summary?
+    /// Solids compared so far, of how many.
+    let done: Int?
+    let total: Int?
 
     struct Summary: Decodable, Equatable {
         let words: String
@@ -97,7 +101,7 @@ struct CompareOverlay: View {
             GlassCapsule {
                 HStack(spacing: Spacing.s) {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text("Comparing with the version before…")
+                    Text(progressText)
                 }
             }
         case "missing", "failed":
@@ -120,6 +124,11 @@ struct CompareOverlay: View {
                 .accessibilityLabel("Added in blue, removed in faint orange")
             }
         }
+    }
+
+    private var progressText: String {
+        guard let done = report?.done, let total = report?.total, total > 1 else { return "Comparing with the version before…" }
+        return "Comparing \(done) of \(total) solids…"
     }
 
     /// Asks while the comparison is made, then whenever the stage says it changed.
@@ -155,6 +164,7 @@ private struct WipeHandle: View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
             let at = dragging ?? options.wipe
+            let _ = print("DEBUG handle", width, at)
             ZStack {
                 Color.clear
                     .frame(width: 28)
@@ -170,6 +180,7 @@ private struct WipeHandle: View {
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("wipe"))
                     .onChanged { drag in
+                        print("DEBUG drag", drag.location)
                         let next = min(max(drag.location.x / width, 0), 1)
                         dragging = next
                         Task { _ = try? await model.command(["do": "compare.wipe", "at": next]) }
@@ -220,11 +231,12 @@ struct CompareCapsule: View {
     }
 }
 
-/// Flip: held, the earlier version stands in place of the current one; ⌥⌘B swaps them without
-/// holding.
+/// Flip: held, or while Space is held, the earlier version stands in place of the current one;
+/// ⌥⌘B swaps them without holding.
 private struct FlipButton: View {
     let model: StageModel
     @State private var before = false
+    @State private var keys: Any?
 
     var body: some View {
         Label(before ? "Before" : "Hold for Before", systemImage: "rectangle.2.swap")
@@ -240,11 +252,28 @@ private struct FlipButton: View {
                     .hidden()
                     .accessibilityHidden(true)
             }
-            .help("Hold to see the earlier version in place (⌥⌘B swaps)")
+            .help("Hold, or hold Space, to see the earlier version in place (⌥⌘B swaps)")
+            .onAppear(perform: followSpace)
+            .onDisappear {
+                if let keys { NSEvent.removeMonitor(keys) }
+                keys = nil
+            }
             .accessibilityElement()
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(before ? "Showing the earlier version" : "Showing the current version")
             .accessibilityAction { show(before: !before) }
+    }
+
+    /// Space held anywhere in the window but a text field shows the earlier version.
+    private func followSpace() {
+        guard keys == nil else { return }
+        keys = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+            guard event.keyCode == 49, event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+                !(event.window?.firstResponder is NSText)
+            else { return event }
+            if !event.isARepeat { show(before: event.type == .keyDown) }
+            return nil
+        }
     }
 
     private func show(before next: Bool) {

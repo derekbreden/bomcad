@@ -95,6 +95,7 @@ struct ProseView: View {
                 switch block {
                 case .paragraph(let text):
                     Text(text)
+                        .textSelection(.enabled)
                 case .heading(let text):
                     Text(text).font(.headline)
                         .accessibilityAddTraits(.isHeader)
@@ -107,13 +108,13 @@ struct ProseView: View {
                                     .foregroundStyle(.secondary)
                                     .accessibilityHidden(true)
                                 Text(item)
+                                    .textSelection(.enabled)
                             }
                         }
                     }
                 }
             }
         }
-        .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
     }
 }

@@ -3,8 +3,8 @@ import Stage
 import SwiftUI
 import simd
 
-/// Marks drawn over the model and moving with it: the rulers and the section's handle. Laid
-/// over exactly the area the stage draws in.
+/// Marks drawn over the model and moving with it: the rulers, the section's handle, and the
+/// tags of the view's picks. Laid over exactly the area the stage draws in.
 struct StageMarks: View {
     let model: StageModel
     let options: ViewOptions
@@ -19,6 +19,13 @@ struct StageMarks: View {
                     }
                     if let section = camera.section, options.section != nil {
                         SectionHandle(model: model, camera: camera, section: section, size: proxy.size)
+                    }
+                    ForEach(Array(camera.tags.enumerated()), id: \.offset) { _, tag in
+                        if let at = camera.project(tag.at, in: proxy.size) {
+                            PickTagView(tag: tag)
+                                .position(x: at.x, y: at.y)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
             }
@@ -145,5 +152,32 @@ private struct SectionHandle: View {
                     .accessibilityHint("Drag to move the section along its normal")
             }
         }
+    }
+}
+
+/// A pick's tag as the Fit view tags its tightest point: a ring on the spot, and beside it a
+/// dark plate with the pick's label and words.
+struct PickTagView: View {
+    let tag: PickTag
+
+    var body: some View {
+        Circle()
+            .strokeBorder(.white, lineWidth: 2)
+            .background(Circle().fill(Palette.selection.color))
+            .frame(width: 14, height: 14)
+            .overlay(alignment: .bottomLeading) {
+                Text(tag.text)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, Spacing.s)
+                    .padding(.vertical, Spacing.xxs + 1)
+                    .background(Color(red: 0x1d / 255, green: 0x21 / 255, blue: 0x26 / 255).opacity(0.88), in: .rect(cornerRadius: 5))
+                    .alignmentGuide(.leading) { _ in -18 }
+                    .alignmentGuide(.bottom) { d in d.height + 6 }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tag.text)
     }
 }

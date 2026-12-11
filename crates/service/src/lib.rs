@@ -13,6 +13,7 @@ mod projects;
 pub mod rules;
 mod sample;
 pub mod scenes;
+mod slices;
 pub mod store;
 mod thumbs;
 mod versions;
@@ -222,6 +223,8 @@ pub(crate) struct Inner {
     measurer: Arc<checks::Measurer>,
     history: Arc<history::History>,
     comparisons: versions::Comparisons,
+    /// Held while a project is read again, so two requests that find it changed read it once.
+    reading: Mutex<()>,
 }
 
 /// The engine behind every request. Cheap to clone; every clone is the same engine.
@@ -229,6 +232,13 @@ pub(crate) struct Inner {
 pub struct Service {
     inner: Arc<Inner>,
 }
+
+/// Every op [`Service::answer`] answers besides the scene questions of [`scenes::OPS`].
+pub const OPS: [&str; 25] = [
+    "project.open", "project.close", "project.refresh", "project.sample", "parts.list", "part.details", "view.details", "thumb",
+    "link.parse", "link.format", "view.resolve", "checks.list", "check.run", "changes.list", "versions.list", "compare.summary",
+    "change.get", "guides.list", "ping", "print.summary", "print.targets", "fit.measure", "fit.choices", "cost.summary", "build.plan",
+];
 
 /// Memory the scene store may hold in decoded scenes, in MiB, unless told otherwise.
 pub const CACHE_MB: u64 = 768;
@@ -259,6 +269,7 @@ impl Service {
                 thumbs: thumbs::Thumbs::new(&cache_dir, digests.clone()),
                 history: Arc::new(history::History::new(&cache_dir, digests.clone())),
                 comparisons: Default::default(),
+                reading: Mutex::new(()),
                 results: checks::Results::new(&cache_dir),
                 digests,
                 cache_dir,
@@ -307,6 +318,9 @@ impl Service {
             None => return Err(bad("a request is a JSON object with an \"op\"")),
         };
         let request = Request { op, fields };
+        if let (Some(Value::String(handle)), false) = (fields.get("project"), op == "project.refresh") {
+            self.keep_current(handle);
+        }
         match op {
             "project.open" => projects::open(self, &request),
             "project.close" => projects::close(self, &request),
@@ -324,6 +338,8 @@ impl Service {
             "changes.list" => projects::changes(self, &request),
             "versions.list" => versions::list(self, &request),
             "compare.summary" => versions::summary(self, &request),
+            "versions.storage" => versions::storage(self, &request),
+            "versions.clear" => versions::clear(self, &request),
             "change.get" => projects::change(self, &request),
             "guides.list" => projects::guides(self, &request),
             "ping" => {
@@ -336,7 +352,7 @@ impl Service {
             "fit.choices" => measures::choices(self, &request),
             "cost.summary" | "build.plan" => Err(Failure::new("unsupported", format!("{op} is not answered by this build"))),
             op if scenes::OPS.contains(&op) => self.scene_op(&request),
-            _ => Err(Failure::new("unsupported", format!("no op named {op:?}")).hint("API.md lists every op")),
+            _ => Err(Failure::new("unsupported", format!("no op named {op:?}")).hint(format!("the ops are {}, and the scene questions {}", OPS.join(", "), scenes::OPS.join(", ")))),
         }
     }
 
@@ -427,6 +443,7 @@ impl Service {
 
     /// What a stage draws for `view` (a View as `API.md` describes) of an open project.
     pub fn resolve_stage(&self, project: &str, view: &Value) -> Result<StageSpec> {
+        self.keep_current(project);
         let open = self.project(project)?;
         Ok(versions::resolved(self, &open, views::stage(&open, view)?)?)
     }
@@ -446,6 +463,21 @@ impl Service {
         let open = projects.iter_mut().find(|o| o.handle == handle).ok_or_else(|| not_found(format!("no open project {handle:?}")).hint("open it with project.open"))?;
         Ok(f(open))
     }
+
+    /// Reads the open project behind `handle` again when any file or folder it was read from
+    /// changed since, so every answer is about the folder as it is now. Every request that
+    /// names a project comes through here first.
+    pub(crate) fn keep_current(&self, handle: &str) {
+        let Ok(project) = self.project(handle) else { return };
+        if project.stale().is_none() {
+            return;
+        }
+        let _reading = self.inner.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(project) = self.project(handle) else { return };
+        if let Some(paths) = project.stale() {
+            let _ = projects::reread(self, handle, &paths);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -460,6 +492,11 @@ mod tests {
         assert_eq!(reply["error"]["code"], "bad_request");
         let reply: Value = serde_json::from_str(&service.call(r#"{"op":"nope"}"#)).unwrap();
         assert_eq!(reply["error"]["code"], "unsupported");
+        assert!(reply["error"]["hint"].as_str().unwrap().starts_with("the ops are project.open, project.close"));
+        for op in OPS {
+            let reply: Value = serde_json::from_str(&service.call(&json!({"op": op}).to_string())).unwrap();
+            assert_ne!(reply["error"]["message"], format!("no op named {op:?}"), "{op} is answered");
+        }
         let reply: Value = serde_json::from_str(&service.call(r#"{"op":"ping","extra":1}"#)).unwrap();
         assert_eq!(reply["error"]["code"], "bad_request");
         assert_eq!(reply["error"]["message"], "ping has no key \"extra\"; it takes nothing else");

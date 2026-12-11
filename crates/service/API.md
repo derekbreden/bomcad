@@ -16,7 +16,14 @@ MCP tools and the Mac app all ask through this, so each sees the same answers.
   what to do next when there is something to do. A failed reply has `elapsed_ms` too.
 - A request with a key the op does not name is `bad_request`; a value of the wrong type is
   `bad_request`. Nothing is coerced.
-- `project` is the handle `project.open` gave. A `name` is found as a link's `NAME` is
+- `project` is the handle `project.open` gave. Every request that names a project, and
+  `project.open` of a folder already open, first takes the stamp (size and time) of every file
+  and folder the project was read from, and reads it again when any differs, as
+  `project.refresh` does; so every answer is about the folder as it is now, without a watcher.
+  A folder's stamp changes when a file in it is added, removed or renamed, a file's when it is
+  written in place. A file written while the project was being read makes the next request read
+  it again. An op the engine does not answer is `unsupported`, its `hint` listing every op.
+- A `name` is found as a link's `NAME` is
   ([`LINKS.md`](../link/LINKS.md)): a part's id, a file path from the root, then an alias; an
   alias more than one part has is `ambiguous`; a name that finds nothing is `not_found`, with the
   nearest names as its `hint`.
@@ -157,7 +164,7 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 | --- | --- | --- |
 | `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "measuring" \| "unmeasured", "measured", "meant", "reason", "evidence", "at", "view": View, "evidence_view": View }], "counts": { "pass": 6, ... } }`, at once. |
 | `check.run` | `project`, `id` (optional) | The same, measured now and waited for: every check, or the one named. |
-| `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate` and `stale` (`true` when the model changed after the slice; `null` when either file's time is unknown). |
+| `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate`, `stale` (`true` when the slice is not of the part's model as it is now, `false` when it is, `null` when that could not be told) and `slice` (`state`: `current`, `stale` or `unknown`; `said`: the evidence in a sentence). How it is decided is the `print:` check's rule, below. |
 | `print.targets` | | `unsupported`: the app finds what on the Mac can print or slice. |
 | `fit.measure` | `project`, `fit` (a fit's id, or a part with a declared fit) or `a` and `b` (part ids or solid globs) | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "reasons", "view": View, "report" }`: `report` is the [fit crate's](../fit) whole report. |
 | `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name", "state" }] }`. `fits` comes first in what the app offers: the declared fits that name the same part, each with the state its check last had (`pass`, `fail`, `measuring` or `unmeasured`). `side` is what the name's part (`A`, the fit's `a`, or the part named) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first. Of a flat scene file only the side and the solids whose boxes come within 25 mm of it are read. |
@@ -166,8 +173,8 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 | `guides.list` | `project` | `{ "guides": [{ "name", "title", "summary", "pages", "section", "parts": [...], "path", "modified", "more", "view" }] }`: `pages` is `null` when the PDF's page objects are packed out of sight; the app draws covers. `section` is the shelf a guide is shown on: its folder from the root, two folders deep at most, or the project's name for a guide at the root. |
 | `cost.summary`, `build.plan` | `project`, ... | `unsupported` by this build. |
 
-`checks.list` answers at once. It measures what reads only names and times (`catalog`,
-`print:`); every other check (rules, fits, solids) is measured in the background after
+`checks.list` answers at once. It measures what reads only names (`catalog`); every other
+check (rules, fits, prints, solids) is measured in the background after
 `project.open`, and after a `project.refresh` that changed a model, the catalog, a print, the
 rules or the manifest: one check at a time, on one low-priority thread, never holding up another request. A
 refresh lets go of a measurement of the older files. Each result is kept by a digest of the check
@@ -203,15 +210,28 @@ before it.
 | --- | --- | --- |
 | `versions.list` | `project`, `name` (a part, or a model file from the root) | `{ "file", "versions": [{ "digest", "seen", "size", "current" }], "previous" }`: the versions kept of the model the name draws, newest first. `seen` is when the engine first read those bytes, seconds from 1970; `size` the file's bytes; `current` whether they are the file's bytes now. `previous` is the digest `was=previous` names, or `null`. |
 | `compare.summary` | `project`, `name`, `was` (optional: `previous`, the default, or a digest's first digits) | `{ "file", "was": { "digest", "seen" }, "summary": { "same", "changed", "added", "removed", "solids": [{ "name", "change", "closed", "added_mm3", "removed_mm3", "moved_mm", "moved_by", "size_before", "size_after" }], "added_mm3", "removed_mm3", "moved_mm", "size_before", "size_after", "words" }, "computed", "ms", "view" }`: the file as it is now against that version, measured now unless already kept. A version not kept is `not_found`. |
+| `versions.storage` | `limit` (optional: bytes; 0 keeps no versions) | `{ "bytes", "limit" }`: what the kept versions and the comparisons made from them take on disk, and the most they may, set first when `limit` is given. A limit of 0 lets every version go and keeps none from then on, so nothing can be compared. |
+| `versions.clear` | | `{ "bytes", "limit" }`: every kept version and comparison let go; the limit stays. |
 
-Solids are matched by name. A solid whose triangles are the same in both versions is counted in
-`same` and nothing is computed for it; `computed` counts the solids compared. `change` is
-`changed`, `added` or `removed`. A solid closed in both versions is split with the boolean engine
-into what it kept, gained and lost: `added_mm3` and `removed_mm3` are those volumes. One that is
-open in either is measured by distance alone and its volumes are `null`, as are the totals then.
-`moved_mm` is the farthest any vertex of one version lies from the other's surface; `moved_by`
-is the translation when a solid moved whole without changing shape. Sizes are the boxes' sides
-in mm. `words` says it in one or two sentences. `view` is the `3d` view of the difference.
+Solids are matched by name, and compared a solid at a time, so no more than one solid of each
+version is held at once. A solid whose triangles are the same in both versions is counted in
+`same` and nothing is computed for it; `computed` counts the solids measured. Every other is
+measured by how far each version's surface stands from the other's, sampled at every vertex,
+edge midpoint and centroid, against what tessellation explains there: each mesh's chord error at
+that place (estimated from how the surface's normal turns along each triangle's edges, zero on a
+flat face) plus 0.001 mm. A solid whose surfaces nowhere stand further apart than that was
+re-meshed: `change` is `remeshed` and it counts toward `remeshed`, not as a change of shape.
+`change` is otherwise `changed`, `added` or `removed`, and `shape_changed` says whether any solid
+is. For a changed solid closed in both versions, `added_mm3` and `removed_mm3` are measured with
+the boolean engine and stated only as finely as `precision_mm3`, the volume the two meshes'
+chord errors can enclose: rounded to the power of ten at or below it, and `null` when smaller (as
+they are, unmeasured, when the change itself can enclose less, and for a solid of more than
+400,000 triangles, `large`). An open solid's volumes are `null`, as are the totals then.
+`moved_mm` is the farthest a surface moved beyond what tessellation explains; `mesh_mm` the
+farthest any point of one mesh lies from the other; `moved_by` the translation when a solid moved
+whole without changing shape. Sizes are the boxes' sides in mm. `words` says it in one or two
+sentences: for a file only re-meshed, that the shape is unchanged and how far the meshes differ.
+`view` is the `3d` view of the difference.
 Comparisons are kept in the cache by both versions' digests, the last twelve made.
 
 ## The agent connection (the Mac app only)

@@ -34,7 +34,9 @@ pub fn job_of(view: &Value) -> Result<Job> {
     let mut job = Map::new();
     for (key, value) in keys {
         match key.as_str() {
-            "view" => {
+            // A link names its camera `camera`, since `view` names the view; `bomcad render`
+            // names it `view`.
+            "view" | "camera" => {
                 if let Some(name) = value.as_str().filter(|n| preset(n).is_some()) {
                     job.insert("view".into(), json!(name));
                 }
@@ -95,6 +97,10 @@ pub fn view_of(base: &Value, job: &Job, picks: &[String]) -> Value {
         out.remove(*key);
     }
     out.remove("pick");
+    out.remove("camera");
+    if let Some(name) = &job.view {
+        out.insert("camera".into(), json!(name));
+    }
     if let Some(c) = job.cam {
         out.insert("cam".into(), point(c.0, 4));
     }
@@ -175,6 +181,10 @@ mod tests {
     #[test]
     fn a_named_camera_is_read_and_a_bad_number_refused() {
         assert_eq!(job_of(&json!({"view": "top"})).unwrap().view.as_deref(), Some("top"));
+        let front = json!({"view": "3d", "name": "bracket", "camera": "front"});
+        let job = job_of(&front).unwrap();
+        assert_eq!(job.view.as_deref(), Some("front"), "a link's camera");
+        assert_eq!(view_of(&front, &job, &[])["camera"], "front");
         assert!(job_of(&json!({"distance": "far"})).is_err());
         assert!(job_of(&json!({"section": "nonsense"})).is_err());
     }

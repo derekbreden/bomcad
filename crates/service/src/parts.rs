@@ -215,14 +215,14 @@ pub(crate) fn sections(service: &Service, handle: &str, project: &Project, name:
             .map(|i| {
                 let title = project.part(&i.part).map_or(i.part.clone(), |p| p.name.clone());
                 let unit = if i.unit == "ea" { "×".to_owned() } else { format!("{} of", i.unit) };
-                (format!("{} {unit} {title}", quantity(i.quantity)), json!({ "view": "3d", "name": i.part }))
+                (format!("{} {unit} {title}", quantity(i.quantity)), shown_as(project, &i.part))
             })
             .collect();
         contains.push(links("Contains", children));
     } else if let Some(solids) = solid_links(service, project, &part) {
         contains.push(solids);
     }
-    let parents: Vec<(String, Value)> = project.used_in(&part.id).iter().map(|p| (p.name.clone(), json!({ "view": "3d", "name": p.id }))).collect();
+    let parents: Vec<(String, Value)> = project.used_in(&part.id).iter().map(|p| (p.name.clone(), shown_as(project, &p.id))).collect();
     if !parents.is_empty() {
         contains.push(links("Used in", parents));
     }
@@ -256,6 +256,16 @@ pub(crate) fn sections(service: &Service, handle: &str, project: &Project, name:
 /// Sections as a reply gives them, each only when it has rows.
 pub(crate) fn sections_json(sections: Vec<(String, Vec<Value>)>) -> Vec<Value> {
     sections.into_iter().filter(|(_, rows)| !rows.is_empty()).map(|(title, rows)| json!({ "title": title, "rows": rows })).collect()
+}
+
+/// The view a part is shown in from another's details: its model in 3d, else its print, else
+/// the catalog, since a part with neither has no view of its own.
+fn shown_as(project: &Project, id: &str) -> Value {
+    match project.part(id) {
+        Some(p) if !p.models.is_empty() => json!({ "view": "3d", "name": id }),
+        Some(p) if !p.prints.is_empty() => json!({ "view": "print", "name": id }),
+        _ => json!({ "view": "parts" }),
+    }
 }
 
 pub(crate) fn details(service: &Service, request: &Request) -> Reply {

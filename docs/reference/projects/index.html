@@ -224,14 +224,27 @@ it names none), else the <code>solids</code> of the bom entries that name it in 
 <tr><td>Each <code>[[rule]]</code></td><td><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td><code>bomcad.rules.toml</code> (see <a href="../commands/"><code>COMMANDS.md</code></a>, <code>check</code>)</td></tr>
 <tr><td>Each <code>[[fit]]</code></td><td><code>fit:</code> and its id</td><td>above</td></tr>
 <tr><td>The catalog holds together</td><td><code>catalog</code></td><td>every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
-<tr><td>Each print is of the model as it is now</td><td><code>print:</code> and the part's id</td><td>a sliced file is newer than the model it was sliced from (or its <code>.mesh</code>)</td></tr>
+<tr><td>Each print is of the model as it is now</td><td><code>print:</code> and the part's id</td><td>the sliced file against the part's model, below</td></tr>
 <tr><td>Solids the catalog does not account for</td><td><code>solids:</code> and the part's id</td><td>an assembly's model against its <code>bom</code> and its model's <code>groups</code>, when the <code>bom</code> names <code>solids</code></td></tr>
 </tbody>
 </table></div>
 <p>The rules measure the rules file's <code>scene</code> (a <code>[scenes]</code> name, or a path from the rules file's
 folder), else the project's.</p>
-<p>The catalog and print checks read only names and times, and are measured whenever they are
-listed. The others load a model: they are measured in the background after the project opens
+<p>A print is of its model as it is now when the evidence says so, taken in this order, since file
+times alone say nothing after a clone or an unzip:</p>
+<ol><li>The model a sliced <code>.3mf</code> carries (Bambu Studio and its kin write each object's mesh beside the
+G-code): one of its objects, or of a body's solids together, has the volume and surface area of
+the part's model (its <code>solids</code>, when the catalog names them) within 0.5 %, measures a slicer's
+turning and arranging leave alone. A match passes; no match fails, naming what the slice
+carries against what the model is now.</li>
+<li>With no model to compare (a plain <code>.gcode</code>), the toolpaths' height against the model's sizes:
+a height no side of the model has fails; a match proves little, so the times decide.</li>
+<li>The two files' times, only when they lie more than 10 minutes apart: a slice older than the
+model fails, a newer one passes.</li></ol>
+<p>When none of these decides, the check is <code>unmeasured</code> and says why; it never fails on a guess.
+<code>bomcad print</code> and the <code>print</code> tool give the same verdict as <code>stale</code> and <code>slice</code>.</p>
+<p>The catalog check reads only names, and is measured whenever it is listed. The others load a
+model or a sliced file: they are measured in the background after the project opens
 and after its files change, one at a time at low priority. Each result is kept by a digest of
 everything it depends on (the check as written, and every file it reads), so a check whose
 inputs have not changed is not measured again, even after the app restarts. Until a check has

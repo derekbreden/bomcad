@@ -105,9 +105,6 @@ struct WelcomeAction: View {
         }
         .buttonStyle(.borderless)
         .controlSize(.large)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityHint(detail)
     }
 }
 
@@ -154,7 +151,6 @@ struct RecentProjects: View {
                     app.openRecent(path: selection)
                     return .handled
                 }
-                .accessibilityLabel("Recent projects")
             }
         }
         .frame(maxHeight: .infinity)

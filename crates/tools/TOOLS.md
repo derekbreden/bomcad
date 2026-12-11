@@ -2,10 +2,12 @@
 
 What an agent is offered over MCP, by `bomcad mcp` (stdio, any folder on the Mac) and by the
 Mac app's connection (loopback HTTP, only the folders the person has opened in the app). Every
-tool only reads; none changes a file or what the app shows.
+tool only reads; none changes a file or what the app shows. Every tool is also a command of the
+`bomcad` command line, asked through the same checks and code ([`listing`](src/lib.rs) is what
+the command line makes its commands from), so the two never answer differently.
 
-Each tool takes `project`, the project folder as an absolute path, opened when needed and read
-again when its files change. `link` and `picture` take a `3d` view's `compare`, `was` and `wipe`
+Each tool takes `project`, the project folder as an absolute path, opened when needed; the
+engine reads again whatever changed in it before each answer. `link` and `picture` take a `3d` view's `compare`, `was` and `wipe`
 ([links](../link/LINKS.md)), so an agent can show a person, or see for itself, what its own change did. `measure`, `link`, `picture` and `pick` take `scene`, one model
 file, instead. Paths in replies are from the project root; lengths are millimetres, volumes
 mm³, in the world frame with +Z up. Every reply that shows something carries the `link` to it
@@ -19,9 +21,9 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `link` | The link to any view: `3d`, `print`, `fit`, `check`, `change`, `guide` or `parts`, with the camera and how each solid is drawn. |
 | `picture` | A PNG of a `3d`, `print` or `fit` view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours, two versions compared), with its link in the caption. |
 | `measure` | `info`, `where`, `around`, `features`, `gap`, `overlap`, `move`, `section` and `ray` on a model ([`COMMANDS.md`](../cli/COMMANDS.md)). |
-| `compare` | What changed in a model since an earlier version the engine keeps (by default the one before its last change): solids changed, added and removed, volume added and removed, how far surfaces moved, the size before and after, in numbers and words, with the link to the compare view; `picture: true` draws that view instead (Difference unless `mode` says Wipe or Flip). |
+| `compare` | What changed in a model since an earlier version the engine keeps (by default the one before its last change): solids that changed shape, were added or removed, or were only re-meshed, whether the shape changed at all (`shape_changed`), volume added and removed to the precision the meshes allow, how far surfaces moved beyond what tessellation explains, the size before and after, in numbers and words, with the link to the compare view; `picture: true` draws that view instead (Difference unless `mode` says Wipe or Flip). |
 | `fit` | How two parts meet: least clearance against the range meant, interference, travel, a verdict. |
-| `print` | A sliced file's summary: layers, time, filament, and whether the slice is older than the model. |
+| `print` | A sliced file's summary: layers, time, filament, and whether the slice is of the part's model as it is now (`stale`, `slice`), judged as the `print:` check judges it. |
 | `checks` | Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; `measure: true` measures now and waits. |
 | `pick` | What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it. |
 | `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `rules`, `links`, `picks`. |

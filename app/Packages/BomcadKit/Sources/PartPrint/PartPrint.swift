@@ -112,15 +112,18 @@ struct PrintOverlay: View {
     var body: some View {
         ZStack {
             if let info = playback.info {
-                PrintSummary(info: info, tab: tab)
-                    .padding(Spacing.l)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                LayerRail(playback: playback, layers: info.layers)
-                    .padding(Spacing.l)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                PrintDock(playback: playback, info: info)
-                    .padding(Spacing.l)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                // The rail stands between the top and the dock, which grows when its legend wraps.
+                VStack(spacing: Spacing.s) {
+                    HStack(alignment: .top, spacing: Spacing.m) {
+                        PrintSummary(info: info, tab: tab)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                        LayerRail(playback: playback, layers: info.layers)
+                            .frame(maxHeight: .infinity)
+                    }
+                    .frame(maxHeight: .infinity)
+                    PrintDock(playback: playback, info: info)
+                }
+                .padding(Spacing.l)
             } else if let reading = playback.reading {
                 GlassCapsule {
                     ProgressView(value: reading) {

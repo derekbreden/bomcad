@@ -633,7 +633,13 @@ impl Companion for Fit {
             self.lock().pose = Pose::Seated;
             self.sync(false);
         }
-        if !self.refresh_if_changed() {
+        // A link's camera wins over where the stage stands; a changed file is read again by the
+        // watch.
+        let placed = CAMERA_KEYS.iter().any(|k| spec.view.get(*k).is_some_and(|v| !v.is_null()));
+        if placed {
+            self.lock().camera_given = true;
+            self.show(false);
+        } else if !self.refresh_if_changed() {
             self.show(true);
         }
         self.tell();

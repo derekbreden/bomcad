@@ -182,6 +182,10 @@ struct State {
     picks: Vec<String>,
     pick_marks: Marks,
     pick_paths: Vec<Arc<SolidBuffers>>,
+    /// Bodies a pick names whole, drawn as a selection is.
+    pick_bodies: Vec<usize>,
+    /// The picks that carry a label or words, with where each is pinned: what the host tags.
+    pick_tags: Vec<Value>,
     hover: Option<(f64, f64, Mode)>,
     hover_found: Option<Found>,
     hover_paths: Vec<Arc<SolidBuffers>>,
@@ -289,6 +293,8 @@ impl Viewport {
                 picks: Vec::new(),
                 pick_marks: Marks::default(),
                 pick_paths: Vec::new(),
+                pick_bodies: Vec::new(),
+                pick_tags: Vec::new(),
                 hover: None,
                 hover_found: None,
                 hover_paths: Vec::new(),
@@ -422,6 +428,8 @@ impl Viewport {
         st.picks = picks;
         st.pick_marks = Marks::default();
         st.pick_paths.clear();
+        st.pick_bodies.clear();
+        st.pick_tags.clear();
         st.hover_found = None;
         st.hover_paths.clear();
         st.arrived = false;
@@ -485,7 +493,7 @@ impl Viewport {
                     }
                 }
                 if pending {
-                    self.light_picks(true);
+                    self.light_now(true);
                 }
                 (self.emit)(json!({
                     "event": "view.loaded",
@@ -766,6 +774,8 @@ impl Viewport {
         st.picks.clear();
         st.pick_marks = Marks::default();
         st.pick_paths.clear();
+        st.pick_bodies.clear();
+        st.pick_tags.clear();
         st.hover_found = None;
         st.hover_paths.clear();
         st.arrived = false;
@@ -824,6 +834,8 @@ impl Viewport {
         st.picks = picks;
         st.pick_marks = Marks::default();
         st.pick_paths.clear();
+        st.pick_bodies.clear();
+        st.pick_tags.clear();
         let pending = !st.picks.is_empty();
         self.changed(&mut st);
         drop(st);
@@ -921,6 +933,7 @@ impl Viewport {
             "ortho": camera.ortho,
             "box": if b.is_empty() { Value::Null } else { json!({"min": b.min, "max": b.max}) },
             "section": st.job.section.as_ref().map(|s| json!({"at": s.at, "normal": s.normal})),
+            "picks": st.pick_tags,
         }))
     }
 
@@ -1151,7 +1164,18 @@ impl Viewport {
     fn light_picks(&self, frame: bool) {
         let me = self.me.clone();
         let _ = std::thread::Builder::new().name("bomcad picks".into()).spawn(move || {
-            let Some(view) = me.upgrade() else { return };
+            if let Some(view) = me.upgrade() {
+                view.light_now(frame);
+            }
+        });
+    }
+
+    /// Lights the View's picks as [`Self::light_picks`] does, on this thread: a View shown with
+    /// picks says it has loaded only once they are lit and framed, so a picture drawn then
+    /// shows them as the stage does.
+    fn light_now(&self, frame: bool) {
+        {
+            let view = self;
             let (model, picks, pinned_by_view) = {
                 let st = view.state();
                 let Some(shown) = st.shown.as_ref() else { return };
@@ -1162,12 +1186,14 @@ impl Viewport {
                 return;
             }
             let Some(gpu) = view.stage.gpu_now() else { return };
-            let (marks, paths, anchors) = light(&model, &picks);
+            let (marks, paths, anchors, bodies, tags) = light(&model, &picks);
             let mut st = view.state();
             if st.picks != picks {
                 return;
             }
             st.pick_marks = marks;
+            st.pick_bodies = bodies;
+            st.pick_tags = tags;
             st.pick_paths = paths.iter().map(|p| Arc::new(gpu.upload(&path_arrays(p)))).collect();
             if frame && !pinned_by_view && !anchors.is_empty() {
                 let subject = box_about(&anchors, 10.0);
@@ -1176,7 +1202,7 @@ impl Viewport {
                 }
             }
             view.changed(&mut st);
-        });
+        }
     }
 
     /// Draws one frame if anything changed since the last, and presents it. Returns whether an
@@ -1308,7 +1334,7 @@ impl Viewport {
                     .bodies
                     .iter()
                     .enumerate()
-                    .map(|(b, body)| any_glob(&job.select, &body.name) && !matches!(plan.roles[b], Role::Hidden | Role::Dropped))
+                    .map(|(b, body)| (any_glob(&job.select, &body.name) || st.pick_bodies.contains(&b)) && !matches!(plan.roles[b], Role::Hidden | Role::Dropped))
                     .collect();
                 let mut marks = st.pick_marks.clone();
                 let base = st.pick_paths.len();
@@ -1479,11 +1505,16 @@ fn nearest_edge(probe: &Probe, camera: &Camera, x: f64, y: f64, reach: f64, surf
     Some((probe::edge_kind(&points), points, at))
 }
 
-/// What a View's picks light: faces as triangle runs, edges as paths, and the points to frame.
-fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Vec<DVec3>) {
+/// What a View's picks light: faces as triangle runs, edges as paths, the points to frame, the
+/// bodies named whole, and a tag for each pick line with a label or words
+/// (`{"label", "words", "at"}`, pinned at the middle of what the line locates).
+#[allow(clippy::type_complexity)]
+fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Vec<DVec3>, Vec<usize>, Vec<Value>) {
     let mut marks = Marks::default();
     let mut paths: Vec<Vec<[[f32; 3]; 2]>> = Vec::new();
     let mut anchors = Vec::new();
+    let mut bodies = Vec::new();
+    let mut tags = Vec::new();
     let names: Vec<(String, String, Aabb)> = {
         let meta = model.meta();
         meta.meshes.iter().map(|m| (m.name.clone(), meta.bodies[m.body].name.clone(), m.bbox)).collect()
@@ -1522,6 +1553,7 @@ fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Ve
         };
         for pick in &parsed.picks {
             let f = |v: [f64; 3]| DVec3::from(v);
+            let before = anchors.len();
             match pick {
                 Pick::Straight { a, b, .. } => {
                     paths.push(vec![[f(*a).as_vec3().to_array(), f(*b).as_vec3().to_array()]]);
@@ -1573,10 +1605,38 @@ fn light(model: &Model, picks: &[String]) -> (Marks, Vec<Vec<[[f32; 3]; 2]>>, Ve
                 Pick::Box { lo, hi, .. } => anchors.extend([f(*lo), f(*hi)]),
                 Pick::View { .. } | Pick::Solid { .. } | Pick::Sources { .. } => {}
             }
+            if let Some(tag) = tag_of(pick, &anchors[before..]) {
+                tags.push(tag);
+            }
         }
         if marks.faces.is_empty() && paths.is_empty() && !solids.is_empty() {
-            marks.hover_mesh = candidates.first().copied();
+            let meta = model.meta();
+            for &i in &candidates {
+                let body = meta.meshes[i].body;
+                if !bodies.contains(&body) {
+                    bodies.push(body);
+                }
+            }
         }
     }
-    (marks, paths, anchors)
+    (marks, paths, anchors, bodies, tags)
+}
+
+/// The tag a viewer pins beside a pick line that has a label or words: the label (the kind's
+/// own when the line names none), the words, and the middle of the points it locates.
+fn tag_of(pick: &Pick, points: &[DVec3]) -> Option<Value> {
+    let value = serde_json::to_value(pick).ok()?;
+    let words = value["text"].as_str().map(str::to_owned);
+    let label = value["label"].as_str().map(str::to_owned);
+    if (words.is_none() && label.is_none()) || points.is_empty() {
+        return None;
+    }
+    let kind = match pick {
+        Pick::Straight { .. } | Pick::Arc { .. } | Pick::Circle { .. } => "edge",
+        Pick::Click { .. } => "click",
+        Pick::Box { .. } => "box",
+        _ => "face",
+    };
+    let at = points.iter().copied().sum::<DVec3>() / points.len() as f64;
+    Some(json!({ "label": label.unwrap_or_else(|| kind.to_owned()), "words": words, "at": at.to_array() }))
 }

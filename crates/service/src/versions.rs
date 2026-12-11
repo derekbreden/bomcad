@@ -54,6 +54,12 @@ impl Service {
 
     /// `scene` as it is now compared with its version `was`, made now unless already kept.
     pub fn comparison(&self, root: &Path, scene: &SceneFile, was: &str) -> Result<Arc<Compared>, Failure> {
+        self.comparison_with(root, scene, was, &mut |_, _| true)
+    }
+
+    /// [`Service::comparison`], telling `progress` how many solids are done of how many while
+    /// it is made; `progress` answering false stops it.
+    pub fn comparison_with(&self, root: &Path, scene: &SceneFile, was: &str, progress: &mut dyn FnMut(usize, usize) -> bool) -> Result<Arc<Compared>, Failure> {
         let before = self.held_version(root, &scene.path, was).ok_or_else(|| missing(&scene.path, root))?;
         let after = self.inner.digests.of(&scene.path).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
         let reading = crate::store::reading(&bomcad_io::LoadOptions { units: scene.units, up: scene.up });
@@ -79,7 +85,7 @@ impl Service {
                 let _ = used.and_then(|f| f.set_modified(std::time::SystemTime::now()));
                 c
             }
-            None => make(&dir, &key, &before, &after, scene).map_err(|e| Failure::new("could_not_measure", format!("{e:#}")))?,
+            None => make(&dir, &key, &before, &after, scene, progress).map_err(|e| Failure::new("could_not_measure", format!("{e:#}")))?,
         };
         let compared = Arc::new(compared);
         let mut held = comparisons.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,22 +101,21 @@ fn missing(path: &Path, root: &Path) -> Failure {
     not_found(format!("no earlier version of {file} is kept")).hint("the engine keeps a model's earlier versions once it has shown, drawn or measured it before a change")
 }
 
-/// Reads both versions, compares them and keeps the compare scene and the summary under `key`.
-fn make(dir: &Path, key: &str, before: &Held, after: &str, scene: &SceneFile) -> anyhow::Result<Compared> {
+/// Compares both versions a solid at a time and keeps the compare scene and the summary under
+/// `key`.
+fn make(dir: &Path, key: &str, before: &Held, after: &str, scene: &SceneFile, progress: &mut dyn FnMut(usize, usize) -> bool) -> anyhow::Result<Compared> {
     let started = std::time::Instant::now();
     std::fs::create_dir_all(dir)?;
-    let old = bomcad_io::load(&before.path, &Default::default()).with_context(|| format!("the earlier version of {}", scene.path.display()))?;
-    let new = bomcad_io::load(&scene.path, &bomcad_io::LoadOptions { units: scene.units, up: scene.up })?;
-    anyhow::ensure!(new.digest == after, "{} changed while it was read; ask again", scene.path.display());
     let base = bomcad_render::plan::table().color;
-    let mut compared = bomcad_compare::compare(&old, &new, &bomcad_compare::Options { base })?;
-    compared.scene.digest = after.to_owned();
     let out = dir.join(format!("{key}.mesh"));
-    let partial = out.with_extension("partial");
-    let bytes = bomcad_io::write_payload(&compared.scene)?;
-    let scene_digest = format!("{:x}", Sha256::digest(&bytes));
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, &out)?;
+    let options = bomcad_io::LoadOptions { units: scene.units, up: scene.up };
+    let compared = bomcad_compare::compare_files(&before.path, &scene.path, &options, &out, &bomcad_compare::Options { base }, progress)
+        .with_context(|| format!("comparing {} with its earlier version", scene.path.display()))?;
+    if bomcad_io::digest_file(&scene.path)? != after {
+        let _ = std::fs::remove_file(&out);
+        anyhow::bail!("{} changed while it was compared; ask again", scene.path.display());
+    }
+    let scene_digest = bomcad_io::digest_file(&out)?;
     let made = Compared {
         before: before.version.digest.clone(),
         seen: before.version.seen,
@@ -233,22 +238,28 @@ pub(crate) fn details(service: &Service, project: &Project, view: &Value) -> Opt
 fn compare_rows(c: &Compared) -> Vec<Value> {
     let s = &c.summary;
     let names = |change: Change| s.names(change).join(", ");
-    let mut rows = vec![row("Summary", s.words.clone()), row("Against", format!("The version read {}", crate::details::when(c.seen)))];
-    for (label, change) in [("Changed", Change::Changed), ("Added", Change::Added), ("Removed", Change::Removed)] {
+    let shape = if s.shape_changed { "Changed" } else if s.remeshed > 0 { "Unchanged: re-meshed" } else { "Unchanged" };
+    let mut rows = vec![row("Summary", s.words.clone()), row("Shape", shape), row("Against", format!("The version read {}", crate::details::when(c.seen)))];
+    for (label, change) in [("Changed", Change::Changed), ("Added", Change::Added), ("Removed", Change::Removed), ("Re-meshed", Change::Remeshed)] {
         let list = names(change);
         if !list.is_empty() {
             rows.push(row(label, list));
         }
     }
-    match (s.added_mm3, s.removed_mm3) {
-        (Some(a), Some(r)) => {
-            rows.push(row("Volume added", bomcad_compare::mm3(a)));
-            rows.push(row("Volume removed", bomcad_compare::mm3(r)));
+    if s.shape_changed {
+        match (s.added_mm3, s.removed_mm3) {
+            (Some(a), Some(r)) => {
+                rows.push(row("Volume added", bomcad_compare::volume(a, s.precision_mm3)));
+                rows.push(row("Volume removed", bomcad_compare::volume(r, s.precision_mm3)));
+            }
+            _ => rows.push(row("Volume", "Not measurable: a surface is open")),
         }
-        _ => rows.push(row("Volume", "Not measurable: a surface is open")),
     }
     if s.moved_mm > 0.0 {
         rows.push(row("Moved up to", format!("{} mm", bomcad_compare::mm(s.moved_mm))));
+    }
+    if !s.shape_changed && s.mesh_mm > 0.0 {
+        rows.push(row("Meshes differ by", format!("up to {} mm", bomcad_compare::mm(s.mesh_mm))));
     }
     if let Some(size) = s.size_after {
         rows.push(row("Size", bomcad_compare::size(size)));
@@ -257,6 +268,30 @@ fn compare_rows(c: &Compared) -> Vec<Value> {
         rows.push(row("Size before", bomcad_compare::size(size)));
     }
     rows
+}
+
+fn storage_json(service: &Service) -> Value {
+    json!({ "bytes": service.inner.history.bytes(), "limit": service.inner.history.budget() })
+}
+
+/// `versions.storage`: what the kept versions take, and their limit, set first when given.
+pub(crate) fn storage(service: &Service, request: &Request) -> Reply {
+    request.allow(&["limit"])?;
+    if let Some(limit) = request.whole("limit")? {
+        service.inner.history.set_budget(limit);
+        if limit == 0 {
+            service.inner.comparisons.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+    Ok(storage_json(service))
+}
+
+/// `versions.clear`: lets every kept version go, and every comparison made from them.
+pub(crate) fn clear(service: &Service, request: &Request) -> Reply {
+    request.allow(&[])?;
+    service.inner.history.clear();
+    service.inner.comparisons.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    Ok(storage_json(service))
 }
 
 /// Whether an earlier version of the model file `file` (from the root) is kept.

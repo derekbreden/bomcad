@@ -166,7 +166,6 @@ private struct EvidenceStage: View {
             StageBackdrop()
             if let model {
                 StageView(model: model)
-                    .accessibilityLabel("The evidence, drawn on a stage")
                 if model.isLoading {
                     ProgressView("Drawing the evidence")
                         .padding(Spacing.m)

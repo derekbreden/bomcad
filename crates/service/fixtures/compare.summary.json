@@ -7,12 +7,16 @@
     "ms": 1.0,
     "summary": {
       "added": 0,
-      "added_mm3": 3480.0000000000005,
+      "added_mm3": 3480.0,
       "changed": 1,
+      "mesh_mm": 2.0,
       "moved_mm": 2.0,
+      "precision_mm3": 0.0,
+      "remeshed": 0,
       "removed": 0,
       "removed_mm3": 0.0,
       "same": 0,
+      "shape_changed": true,
       "size_after": [
         42.0,
         40.0,
@@ -25,12 +29,15 @@
       ],
       "solids": [
         {
-          "added_mm3": 3480.0000000000005,
+          "added_mm3": 3480.0,
           "change": "changed",
           "closed": true,
+          "large": false,
+          "mesh_mm": 2.0,
           "moved_by": null,
           "moved_mm": 2.0,
           "name": "bracket",
+          "precision_mm3": 0.0,
           "removed_mm3": 0.0,
           "size_after": [
             42.0,
@@ -44,7 +51,7 @@
           ]
         }
       ],
-      "words": "1 solid changed: 3,480.0 mm³ added, 0.0 mm³ removed. Surfaces moved up to 2 mm. Size 42 × 40 × 43.5 mm, was 40 × 40 × 43.5 mm."
+      "words": "1 solid changed shape: 3,480.0 mm³ added, 0.0 mm³ removed. Surfaces moved up to 2 mm. Size 42 × 40 × 43.5 mm, was 40 × 40 × 43.5 mm."
     },
     "view": {
       "compare": "difference",

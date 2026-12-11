@@ -82,9 +82,7 @@ struct LayerRail: View {
         .padding(.horizontal, Spacing.s)
         .glassEffect(.regular, in: .capsule)
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.vertical, Spacing.xl * 3)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Layer \(playback.layer) of \(layers)")
+        .padding(.vertical, Spacing.xl * 2)
     }
 }
 

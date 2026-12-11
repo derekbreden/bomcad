@@ -277,14 +277,15 @@ pub(crate) fn summary(project: &Project, name: &str, plate: Option<u32>) -> Repl
     let plate = plate.unwrap_or(print.plate);
     let file = bomcad_print::PrintFile::open(&print.path).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
     let toolpath = file.read(plate).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
-    let sliced = bomcad_project::Stamp::of(&print.path).map(|s| s.modified);
-    let drawn = spec.scene.as_ref().and_then(|s| bomcad_project::Stamp::of(&s.path)).map(|s| s.modified);
     let mut out = serde_json::to_value(&toolpath.summary).map_err(|e| Failure::new("internal", e.to_string()))?;
     out["file"] = json!(print.path);
     out["plate"] = json!(plate);
-    out["stale"] = match (sliced, drawn) {
-        (Some(s), Some(m)) => json!(s < m),
-        _ => Value::Null,
+    let owner = project.parts.iter().find(|p| p.models.first().is_some() && p.prints.first().is_some_and(|r| project.path(&r.file) == print.path && r.plate == plate));
+    let judged = match owner {
+        Some(part) => crate::slices::judge(project, part, || toolpath.summary.build_volume.as_ref().map(|b| (b.min, b.max))),
+        None => crate::slices::Judged::unknown("could not tell: this plate is no part's print, so there is no model to compare"),
     };
+    out["stale"] = judged.stale();
+    out["slice"] = json!({ "state": judged.state(), "said": judged.said });
     Ok(out)
 }

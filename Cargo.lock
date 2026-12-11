@@ -206,6 +206,7 @@ name = "bomcad-compare"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bomcad-io",
  "bomcad-manifold",
  "bomcad-scene",
  "parry3d-f64",
@@ -295,7 +296,6 @@ dependencies = [
  "parry3d-f64",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]

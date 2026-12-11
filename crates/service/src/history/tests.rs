@@ -108,3 +108,25 @@ fn the_budget_lets_the_oldest_go_but_never_the_current_or_the_one_before() {
     roomy.record(&root, &file, &Default::default()).unwrap();
     assert_eq!(roomy.versions(&root, &file).len(), 3);
 }
+
+#[test]
+fn a_limit_of_nothing_keeps_nothing_and_clear_lets_every_version_go() {
+    let dir = folder("off");
+    let root = dir.join("project");
+    let file = root.join("part.stl");
+    let h = Arc::new(history(&dir, HISTORY_BYTES));
+    std::fs::write(&file, stl(10.0)).unwrap();
+    h.record(&root, &file, &Default::default()).unwrap();
+    std::fs::write(&file, stl(12.5)).unwrap();
+    assert!(h.find(&root, &file, "previous").is_some());
+    assert!(h.bytes() > 0);
+    h.clear();
+    assert_eq!(h.bytes(), 0);
+    assert!(h.find(&root, &file, "previous").is_none());
+    h.record(&root, &file, &Default::default()).unwrap();
+    h.set_budget(0);
+    assert_eq!(h.bytes(), 0);
+    h.remember(&root, &file, Default::default());
+    assert!(h.versions(&root, &file).is_empty(), "nothing is kept while the limit is nothing");
+    assert!(h.find(&root, &file, "previous").is_none());
+}

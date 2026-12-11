@@ -21,7 +21,6 @@ private struct ConnectionSwitch: View {
             }
         }
         .toggleStyle(.switch)
-        .accessibilityLabel("Let agents connect")
         if let failure = model.failure {
             Label(failure, systemImage: "exclamationmark.triangle.fill")
                 .font(.callout)
@@ -206,7 +205,6 @@ public struct AgentsStatusButton: View {
         }
         .buttonStyle(.plain)
         .help(model.isOn ? "Agent apps on this Mac can connect" : model.failure ?? "Agent apps can't connect")
-        .accessibilityLabel(model.isOn ? "Agents on" : "Agents off")
         .accessibilityHint("Shows the agent connection")
         .task { await model.refresh() }
         .popover(isPresented: $showing, arrowEdge: .top) {

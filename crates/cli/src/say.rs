@@ -1,0 +1,346 @@
+//! Answers as a person reads them: one line per fact, each number with its unit, the link last.
+use serde_json::Value;
+
+/// A number as replies print it: up to three decimals, no trailing zeros.
+pub fn num(value: &Value) -> String {
+    match value.as_f64() {
+        Some(v) if (v - v.round()).abs() < 5e-4 => format!("{:.0}", v.round()).replace("-0", "0"),
+        Some(v) => format!("{v:.3}").trim_end_matches('0').trim_end_matches('.').to_owned(),
+        None => text(value),
+    }
+}
+
+/// A point `[x, y, z]` as `x y z`.
+pub fn point(value: &Value) -> String {
+    match value.as_array() {
+        Some(items) => items.iter().map(num).collect::<Vec<_>>().join(" "),
+        None => text(value),
+    }
+}
+
+/// A value as words: text as it is, numbers as [`num`] writes them, lists joined by commas.
+pub fn text(value: &Value) -> String {
+    match value {
+        Value::Null => "none".to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => (if *b { "yes" } else { "no" }).to_owned(),
+        Value::Number(_) => num(value),
+        Value::Array(items) if items.iter().all(|i| i.is_number()) && !items.is_empty() => point(value),
+        Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => map.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| format!("{k} {}", text(v))).collect::<Vec<_>>().join(" · "),
+    }
+}
+
+/// Any answer as lines: each key with its value, objects indented under their key, the link last.
+pub fn lines(value: &Value) -> String {
+    fn walk(value: &Value, indent: usize, out: &mut String) {
+        let pad = "  ".repeat(indent);
+        let Some(map) = value.as_object() else {
+            out.push_str(&format!("{pad}{}\n", text(value)));
+            return;
+        };
+        for (key, v) in map {
+            if key == "link" || v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(|m| m.is_empty()) {
+                continue;
+            }
+            match v {
+                Value::Object(_) => {
+                    out.push_str(&format!("{pad}{key}:\n"));
+                    walk(v, indent + 1, out);
+                }
+                Value::Array(items) if items.iter().any(|i| i.is_object()) => {
+                    out.push_str(&format!("{pad}{key}:\n"));
+                    for item in items {
+                        out.push_str(&format!("{pad}  - {}\n", text(item)));
+                    }
+                }
+                _ => out.push_str(&format!("{pad}{key}: {}\n", text(v))),
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(value, 0, &mut out);
+    if let Some(link) = value["link"].as_str() {
+        out.push_str(&format!("link: {link}\n"));
+    }
+    out
+}
+
+/// The link line of a picture's caption.
+pub fn caption_link(result: &Value) -> Option<String> {
+    result["caption"].as_str()?.lines().find(|l| l.starts_with("https://") || l.starts_with("bomcad:")).map(str::to_owned)
+}
+
+/// A tool's answer as lines.
+pub fn tool(name: &str, result: &Value) -> String {
+    match name {
+        "reference" => {
+            let text = result["text"].as_str().unwrap_or_default();
+            format!("{text}{}", if text.ends_with('\n') { "" } else { "\n" })
+        }
+        "picture" | "compare" if result.get("out").is_some() => {
+            let caption = result["caption"].as_str().unwrap_or_default();
+            let mut lines = caption.lines();
+            let heading = lines.next().unwrap_or_default();
+            let link = caption_link(result).unwrap_or_default();
+            format!("{heading}\npicture: {} ({} bytes)\nlink: {link}\n", result["out"].as_str().unwrap_or_default(), num(&result["bytes"]))
+        }
+        "print" => print(result),
+        "fit" => fit(result),
+        "part" => part(result),
+        "pick" => pick(result),
+        "compare" => compare(result),
+        "link" => format!("{}{}\n", heading(result), result["link"].as_str().unwrap_or_default()),
+        _ => lines(result),
+    }
+}
+
+/// The link an answer carries, as its last line.
+pub fn link_line(result: &Value) -> String {
+    result["link"].as_str().map(|l| format!("link: {l}\n")).unwrap_or_default()
+}
+
+/// A view's title and subtitle as a line, when it has them.
+fn heading(result: &Value) -> String {
+    match (result["title"].as_str().filter(|t| !t.is_empty()), result["subtitle"].as_str().filter(|t| !t.is_empty())) {
+        (Some(t), Some(s)) => format!("{t} · {s}\n"),
+        (Some(t), None) => format!("{t}\n"),
+        _ => String::new(),
+    }
+}
+
+/// Seconds as hours, minutes and seconds.
+pub fn duration(value: &Value) -> String {
+    let Some(total) = value.as_f64() else { return text(value) };
+    let total = total.round() as u64;
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    match (h, m) {
+        (0, 0) => format!("{s} s"),
+        (0, _) => format!("{m} min {s} s"),
+        _ => format!("{h} h {m} min"),
+    }
+}
+
+fn print(r: &Value) -> String {
+    let mut out = format!("{} · plate {} of {}\n", text(&r["file"]), num(&r["plate"]), num(&r["plates"]));
+    out += &format!("time: {} ({} s) · {} layers\n", duration(&r["seconds"]), num(&r["seconds"]), num(&r["layers"]));
+    for f in r["filament"].as_array().into_iter().flatten() {
+        let material = f["material"].as_str().map(|m| format!(" {m}")).unwrap_or_default();
+        out += &format!("filament: {} g · {} m{material}\n", num(&f["grams"]), num(&f["metres"]));
+    }
+    let mut made = Vec::new();
+    for (key, label) in [("printer", ""), ("nozzle", "nozzle "), ("slicer", ""), ("sliced_at", "sliced ")] {
+        if let Some(v) = r.get(key).filter(|v| !v.is_null()) {
+            made.push(format!("{label}{}{}", text(v), if key == "nozzle" { " mm" } else { "" }));
+        }
+    }
+    if !made.is_empty() {
+        out += &format!("{}\n", made.join(" · "));
+    }
+    out += &match (r["stale"].as_bool(), r["slice"]["said"].as_str()) {
+        (_, Some(said)) => format!("slice: {said}\n"),
+        (Some(true), None) => "slice: older than the model\n".to_owned(),
+        (Some(false), None) => "slice: of the model as it is now\n".to_owned(),
+        _ => String::new(),
+    };
+    out + &link_line(r)
+}
+
+fn fit(r: &Value) -> String {
+    let mut out = format!("{}\n", text(&r["summary"]));
+    if let Some(at) = r["least"]["at"].as_array() {
+        out += &format!("least clearance: {} mm, at {} on a, {} on b\n", num(&r["least"]["mm"]), point(&Value::Array(at.clone())), point(&r["least"]["on_b"]));
+    }
+    if r["interference_mm3"].as_f64().is_some_and(|v| v > 0.0) {
+        out += &format!("they share {} mm³\n", num(&r["interference_mm3"]));
+    }
+    out + &link_line(r)
+}
+
+/// A part's details: each section's rows, links last.
+fn part(r: &Value) -> String {
+    let mut out = format!("{} · {} ({})\n", text(&r["name"]), text(&r["title"]), text(&r["kind"]));
+    for section in r["sections"].as_array().into_iter().flatten() {
+        out += &format!("{}:\n", text(&section["title"]));
+        for row in section["rows"].as_array().into_iter().flatten() {
+            let value = match row.get("links").and_then(Value::as_array) {
+                Some(links) => links.iter().map(|l| format!("{} {}", text(&l["title"]), text(&l["link"]))).collect::<Vec<_>>().join(", "),
+                None => text(&row["value"]),
+            };
+            out += &format!("  {}: {value}\n", text(&row["label"]));
+        }
+    }
+    for (view, link) in r["links"].as_object().into_iter().flatten() {
+        out += &format!("{view}: {}\n", text(link));
+    }
+    out
+}
+
+fn compare(r: &Value) -> String {
+    let summary = &r["summary"];
+    let mut out = format!("{}: {}\n", text(&r["file"]), text(&summary["words"]));
+    for solid in summary["solids"].as_array().into_iter().flatten() {
+        let moved = solid["moved_by"].as_array().map(|_| format!(", moved by {} mm", point(&solid["moved_by"]))).unwrap_or_default();
+        out += &format!(
+            "  {}: {}, {} mm³ added, {} mm³ removed, surfaces moved up to {} mm{moved}\n",
+            text(&solid["name"]),
+            text(&solid["change"]),
+            num(&solid["added_mm3"]),
+            num(&solid["removed_mm3"]),
+            num(&solid["moved_mm"])
+        );
+    }
+    if let Some(was) = r["was"]["digest"].as_str() {
+        out += &format!("against the version {}\n", was.chars().take(12).collect::<String>());
+    }
+    out + &link_line(r)
+}
+
+/// What a measured pick is, in one line.
+fn measured(m: &Value) -> String {
+    let kind = m["kind"].as_str().unwrap_or_default();
+    let region = |r: &Value| format!("{} of {} triangles · area {} mm² · from {} to {}", text(&r["kind"]), num(&r["triangles"]), num(&r["area"]), point(&r["lo"]), point(&r["hi"]));
+    match kind {
+        "plane" => format!(
+            "plane n {} · thru {} · flatness {} mm · {}° from the pick · {}",
+            point(&m["normal"]),
+            point(&m["thru"]),
+            num(&m["flatness"]),
+            num(&m["angle"]),
+            region(&m["region"])
+        ),
+        "face" => region(&m["region"]),
+        "straight" => format!("straight edge {} → {} · length {} mm · dir {}", point(&m["a"]), point(&m["b"]), num(&m["length"]), point(&m["dir"])),
+        "arc" => format!("arc r {} mm · centre {} · axis {} · length {} mm", num(&m["r"]), point(&m["center"]), point(&m["axis"]), num(&m["length"])),
+        "circle" => format!("circle ⌀{} mm · centre {} · axis {}", num(&m["d"]), point(&m["center"]), point(&m["axis"])),
+        "cylinder" => format!("cylinder r {} mm · axis {} · dir {} · from {} to {} mm along it", num(&m["r"]), point(&m["axis"]), point(&m["dir"]), num(&m["extent"][0]), num(&m["extent"][1])),
+        "nothing" => format!("not measured: {}", text(&m["reason"])),
+        _ => text(m),
+    }
+}
+
+fn pick(r: &Value) -> String {
+    let mut out = format!("model: {}\n", text(&r["model"]));
+    for p in r["picks"].as_array().into_iter().flatten() {
+        out += &format!("{}\n", text(&p["text"]));
+        for probe in p["drawn"]["probes"].as_array().into_iter().flatten() {
+            let on = &probe["on"];
+            if on.is_object() {
+                let face = on["face"].as_u64().map_or("no stated faces".to_owned(), |f| format!("face {f}"));
+                out += &format!("  {} {} is on {} ({face}), {} mm off\n", text(&probe["role"]), point(&probe["point"]), text(&on["solid"]), num(&on["distance"]));
+            } else if probe["nearest"].is_object() {
+                out += &format!("  {} {} is on no surface; the nearest is {}, {} mm away\n", text(&probe["role"]), point(&probe["point"]), text(&probe["nearest"]["solid"]), num(&probe["nearest"]["distance"]));
+            }
+        }
+        if p["drawn"]["measured"].is_object() {
+            out += &format!("  {}\n", measured(&p["drawn"]["measured"]));
+        }
+    }
+    out + &link_line(r)
+}
+
+/// A scene question's answer: `info`, `where`, `around`, `features`, `gap`, `overlap`, `move`,
+/// `section` or `ray`.
+pub fn scene(op: &str, r: &Value) -> String {
+    let d = if r["data"].is_object() { &r["data"] } else { r };
+    let solid = |s: &Value| s["name"].as_str().map(str::to_owned).unwrap_or_else(|| text(&s["id"]));
+    let place = |s: &Value| format!("{} to {} · size {} mm · {} triangles", point(&s["min_mm"]), point(&s["max_mm"]), point(&s["size_mm"]).replace(' ', " × "), num(&s["triangles"]));
+    match op {
+        "info" => format!(
+            "{} · {} · {}, +{} up · {} solids · {} triangles · bounds {} to {} mm · digest {}\n",
+            text(&r["scene"]),
+            text(&d["format"]),
+            text(&d["units"]),
+            text(&d["file_up"]).to_uppercase(),
+            num(&d["solids"]),
+            num(&d["triangles"]),
+            point(&d["bounds_mm"][0]),
+            point(&d["bounds_mm"][1]),
+            text(&r["digest"]).chars().take(12).collect::<String>()
+        ),
+        "where" => {
+            let parts = d["parts"].as_array().cloned().unwrap_or_default();
+            let width = parts.iter().map(|p| solid(p).chars().count()).max().unwrap_or(0);
+            let mut out = String::new();
+            for p in &parts {
+                out += &format!("{:<width$}  {}\n", solid(p), place(p));
+            }
+            if parts.is_empty() {
+                out += "no solid matches\n";
+            }
+            out
+        }
+        "around" => {
+            let mut out = format!("{} solids within reach, nearest first:\n", d["neighbors"].as_array().map_or(0, Vec::len));
+            for n in d["neighbors"].as_array().into_iter().flatten() {
+                out += &format!("  {}  clearance {} mm\n", solid(n), num(&n["distance_mm"]));
+            }
+            out
+        }
+        "gap" => {
+            let g = &d["gap"];
+            let mut out = format!(
+                "{} to {}: clearance {} mm · surface distance {} mm · closest points {} and {}\n",
+                solid(&d["a"]),
+                solid(&d["b"]),
+                num(&g["clearance_mm"]),
+                num(&g["surface_distance_mm"]),
+                point(&g["point_a"]),
+                point(&g["point_b"])
+            );
+            if g["intersection_volume_mm3"].as_f64().is_some_and(|v| v > 0.0) {
+                out += &format!("they share {} mm³\n", num(&g["intersection_volume_mm3"]));
+            }
+            out
+        }
+        "overlap" => format!("{} and {} share {} mm³\n", solid(&d["a"]), solid(&d["b"]), num(&d["volume_mm3"])),
+        "move" => {
+            let by = point(&d["translation_mm"]);
+            let hits: Vec<String> = d["overlaps"].as_array().into_iter().flatten().map(|o| format!("{} {} mm³", solid(&o["part"]), num(&o["volume_mm3"]))).collect();
+            let found = if hits.is_empty() { "cuts into nothing".to_owned() } else { format!("cuts into {}", hits.join(", ")) };
+            format!("{} moved by {by} mm {found} · then {} to {}\n", solid(&d["part"]), point(&d["bounds_mm"][0]), point(&d["bounds_mm"][1]))
+        }
+        "section" => {
+            let segments = d["section"]["segments"].as_array().cloned().unwrap_or_default();
+            let points: Vec<&Value> = segments.iter().flat_map(|s| s["points"].as_array().into_iter().flatten()).collect();
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &points {
+                for i in 0..3 {
+                    let v = p[i].as_f64().unwrap_or(0.0);
+                    lo[i] = lo[i].min(v);
+                    hi[i] = hi[i].max(v);
+                }
+            }
+            let extent = if points.is_empty() { "nothing".to_owned() } else { format!("{} to {}", point(&serde_json::json!(lo)), point(&serde_json::json!(hi))) };
+            format!("{} cut by the plane n {} at {} mm: {} segments, from {extent}\n", solid(&d["part"]), point(&d["section"]["normal"]), num(&d["section"]["offset_mm"]), segments.len())
+        }
+        "ray" => match d["closest"]["hit"].as_object() {
+            Some(_) => {
+                let hit = &d["closest"]["hit"];
+                format!("hits {} at {}, {} mm along the ray, normal {}\n", solid(&d["closest"]["part"]), point(&hit["point"]), num(&hit["distance_mm"]), point(&hit["normal"]))
+            }
+            None => "hits nothing\n".to_owned(),
+        },
+        _ => lines(d),
+    }
+}
+
+/// What `bomcad render` drew: each picture and its legend.
+pub fn render(r: &Value) -> String {
+    let mut out = String::new();
+    for report in r["reports"].as_array().into_iter().flatten() {
+        let size = match (report["width"].as_u64(), report["height"].as_u64()) {
+            (Some(w), Some(h)) => format!(" · {w} × {h} px"),
+            _ => String::new(),
+        };
+        out += &format!("picture: {}{size}\n", text(&report["out"]));
+    }
+    for line in r["text"].as_array().into_iter().flatten() {
+        out += &format!("{}\n", text(line));
+    }
+    if out.is_empty() {
+        out = lines(r);
+    }
+    out
+}

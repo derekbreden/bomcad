@@ -36,6 +36,9 @@ fn scratch(what: &str) -> PathBuf {
 
 struct Kit {
     server: Server,
+    /// The engine and stage the tools answer from, for drawing a link's view without them.
+    service: Service,
+    stage: Arc<Stage>,
     cache: PathBuf,
 }
 
@@ -47,8 +50,9 @@ impl Drop for Kit {
 
 fn kit_with(folders: Arc<dyn Folders>) -> Kit {
     let cache = scratch("cache");
-    let tools = Tools::new(Service::new(&cache).unwrap(), Stage::new(), folders);
-    Kit { server: Server::new("bomcad", "test", tools).unwrap(), cache }
+    let (service, stage) = (Service::new(&cache).unwrap(), Stage::new());
+    let tools = Tools::new(service.clone(), stage.clone(), folders);
+    Kit { server: Server::new("bomcad", "test", tools).unwrap(), service, stage, cache }
 }
 
 fn kit() -> Kit {
@@ -277,6 +281,91 @@ fn a_picture_is_a_png_of_the_view_with_its_link() {
     assert!(check.contains("no picture") && check.contains("https://bomcad.com/open#check?"), "{check}");
 }
 
+/// A PNG's pixels.
+fn pixels(png: &[u8]) -> Vec<u8> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    pixels.truncate(frame.buffer_size());
+    pixels
+}
+
+/// The share of two pictures' bytes that differ by more than a rounding.
+fn differ(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 2).count() as f64 / a.len() as f64
+}
+
+/// The picture tool's drawing of `arguments`, and the drawing of the link in its caption, read
+/// back and resolved as the app opens a link.
+fn picture_and_link(kit: &Kit, arguments: Value) -> (Vec<u8>, Vec<u8>, String) {
+    let (width, height) = (160, 120);
+    let mut arguments = arguments;
+    arguments["width"] = json!(width);
+    arguments["height"] = json!(height);
+    let drawn = kit.call("picture", arguments.clone());
+    assert_eq!(drawn["content"][0]["type"], "image", "{arguments} → {drawn}");
+    let caption = drawn["content"][1]["text"].as_str().unwrap();
+    let link = caption.lines().find(|l| l.starts_with("https://")).unwrap().to_owned();
+    let view = bomcad_link::parse(&link).unwrap();
+    let opened = kit.service.answer(&json!({"op": "project.open", "root": view["in"]})).unwrap();
+    let spec = kit.service.resolve_stage(opened["project"].as_str().unwrap(), &view).unwrap();
+    let again = bomcad_tools::picture::draw(&kit.stage, &kit.service, spec, width, height).unwrap();
+    (pixels(&base64(drawn["content"][0]["data"].as_str().unwrap())), pixels(&again), link)
+}
+
+#[test]
+fn a_picture_shows_what_its_link_shows_for_every_option() {
+    let kit = kit();
+    let root = pump_mount();
+    let three = |options: Value| {
+        let mut arguments = json!({"project": root, "view": "3d", "name": "PM-0001"});
+        arguments.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        arguments
+    };
+    let mut named = Vec::new();
+    for camera in ["front", "back", "left", "right", "top", "bottom", "iso"] {
+        let (tool, link, said) = picture_and_link(&kit, three(json!({"camera": camera})));
+        assert!(said.contains(&format!("camera={camera}")), "{said}");
+        assert!(differ(&tool, &link) < 0.001, "camera {camera}: the picture and its link differ");
+        named.push((camera, tool));
+    }
+    for (i, (a, one)) in named.iter().enumerate() {
+        for (b, other) in &named[i + 1..] {
+            assert!(differ(one, other) > 0.01, "camera {a} and camera {b} draw the same picture");
+        }
+    }
+    let (front_by_direction, _, _) = picture_and_link(&kit, three(json!({"cam": [0, -1, 0]})));
+    assert!(differ(&named[0].1, &named[6].1) > 0.01 && differ(&front_by_direction, &named[6].1) > 0.01, "front is not the default iso");
+    let cases = [
+        three(json!({"camera": "front", "xray": ["cover"]})),
+        three(json!({"hide": ["cover"]})),
+        three(json!({"only": ["pump", "bracket"]})),
+        three(json!({"ghost": ["cover"]})),
+        three(json!({"highlight": ["pump"]})),
+        three(json!({"select": ["bracket"]})),
+        three(json!({"section": {"at": [0, 30, 0], "normal": [0, 1, 0]}})),
+        three(json!({"clip": {"axis": "z", "lo": 0, "hi": 30}})),
+        three(json!({"pick": ["face: x=50.000 y=30.000 z=30.000"]})),
+        three(json!({"edges": false})),
+        three(json!({"cam": [1, -1, 0.6], "target": [50, 30, 25], "distance": 300})),
+        three(json!({"camera": "top", "span": 60})),
+        json!({"project": root, "view": "print", "name": "PM-0003", "layer": 40}),
+        json!({"project": root, "view": "print", "name": "PM-0003", "color": "speed", "plate": 1}),
+        json!({"project": root, "view": "print", "name": "PM-0003", "time": 600}),
+        json!({"project": root, "view": "fit", "name": "pump-on-bracket", "pose": "apart"}),
+        json!({"project": root, "view": "fit", "name": "pump-on-bracket", "map": false}),
+    ];
+    let plain = picture_and_link(&kit, three(json!({}))).0;
+    for arguments in cases {
+        let (tool, link, said) = picture_and_link(&kit, arguments.clone());
+        assert!(differ(&tool, &link) < 0.001, "{arguments}: the picture and its link {said} differ");
+        if arguments["view"] == "3d" {
+            assert!(differ(&tool, &plain) > 0.0005, "{arguments}: drawn as if the option were not there");
+        }
+    }
+}
+
 #[test]
 fn measure_answers_every_question_with_a_link() {
     let kit = kit();
@@ -427,10 +516,6 @@ struct Opened(PathBuf);
 impl Folders for Opened {
     fn check(&self, path: &Path) -> Result<(), String> {
         if path.starts_with(&self.0) { Ok(()) } else { Err(format!("Ask the person to open {} in bomcad once, then call again.", path.display())) }
-    }
-
-    fn watched(&self, root: &Path) -> bool {
-        root == self.0
     }
 }
 

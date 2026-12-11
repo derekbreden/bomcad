@@ -52,9 +52,14 @@ final class SettingsWindowController: NSWindowController {
 /// Settings › General.
 struct GeneralSettings: View {
     @AppStorage(Preferences.scrollPans) private var scrollPans = false
+    @AppStorage(Preferences.appearance) private var appearance = AppearanceChoice.system.rawValue
 
     var body: some View {
         Form {
+            Picker("Appearance", selection: $appearance) {
+                ForEach(AppearanceChoice.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            .onChange(of: appearance) { _, _ in AppearanceChoice.applySaved() }
             Picker("Two-finger scroll", selection: $scrollPans) {
                 Text("Zooms").tag(false)
                 Text("Pans").tag(true)
@@ -63,6 +68,7 @@ struct GeneralSettings: View {
             Text("Pinch always zooms. Drag with the right button or with Shift held to pan.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+            EarlierVersionsSettings()
         }
         .formStyle(.grouped)
         .frame(width: 480)

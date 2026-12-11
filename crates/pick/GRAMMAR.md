@@ -150,11 +150,11 @@ view: az=-70 el=25
 
 ## Links
 
-A link is `BASE?find=TEXT`, or `BASE&find=TEXT` when `BASE` already holds a `?`. `TEXT` is the
-pick text's trimmed, non-empty lines joined by `\n`, view line included, with every byte other
-than `A-Z a-z 0-9 - . _ ~` percent-encoded from its UTF-8 (`%C2%B7` for `·`). The text is
-checked against this grammar first. `BASE` is the viewer's URL: `--base`, or `viewer = "…"` in
-the nearest `bomcad.toml` at or above the working folder; there is no default site.
+Picks travel in a `3d` link as `pick` options, one per line that places geometry
+([links](../link/LINKS.md)), and the app lights and frames them.
+`bomcad pick link` checks the text against this grammar, then writes the link to a `3d` view
+of the file its `file:` line names (else the project's default scene) with each such line as a
+`pick`: the same link `bomcad link 3d FILE pick=LINE…` and the `pick` tool write.
 
 ## Reading
 

@@ -129,7 +129,7 @@ with the file as it is now from the same camera.
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `compare` | `wipe` `difference` `flip` | The file as it is now against `was`. **Wipe**: the earlier version left of a divider, the current right. **Difference**: the current version, with what was added in blue and what was removed faint in orange. **Flip**: one version at a time, swapped in place while the person holds Flip. |
+| `compare` | `wipe` `difference` `flip` | The file as it is now against `was`. **Wipe**: the earlier version left of a divider, the current right. **Difference**: the current version, blue where it stands outside the earlier one and orange where inside, with the earlier surface that stood outside it faint orange; a surface that was only re-meshed is not tinted. **Flip**: one version at a time, swapped in place while the person holds Flip. |
 | `was` | `previous`, or 8 to 64 lowercase hex digits of a version's digest | The earlier version. Without `compare`, the view shows it by itself. With `compare` it defaults to `previous`, the version the file had before it last changed, and a writer leaves `was=previous` out. |
 | `wipe` | a share from 0 to 1 | Where the wipe's divider stands across the frame, from the left. Default `0.5`. At `0` the picture is the current version alone; at `1`, the earlier one. |
 

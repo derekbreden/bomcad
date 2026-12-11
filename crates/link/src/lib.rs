@@ -129,6 +129,11 @@ fn option(key: &str) -> Option<&'static Opt> {
     OPTIONS.iter().find(|o| o.key == key)
 }
 
+/// Every option's key, in canonical order. A reader keeps any other key as text.
+pub fn keys() -> impl Iterator<Item = &'static str> {
+    OPTIONS.iter().map(|o| o.key)
+}
+
 /// The views an option belongs to, as a sentence names them.
 fn owners(views: &[&str]) -> String {
     match views {

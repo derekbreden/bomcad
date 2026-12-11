@@ -50,6 +50,7 @@ BambuStudio --datadir "$PWD/data" \
   --outputdir "$PWD/out" --export-3mf bracket.gcode.3mf bracket.stl
 ```
 
-The change's pictures are drawn from the assembly before and after it, with
-`bomcad render OUT.png --look --cam 1,-1.25,0.8 --size 800x600`; `python3 pump_mount.py --before
-before.obj` writes the assembly as it was before.
+The change's pictures are drawn from the assembly before and after it in the app's studio look,
+from the thumbnails' camera, with `bomcad-render SCENE OUT.png --stage --cam 1,-1.25,0.8 --size
+480x360`; `python3 pump_mount.py --before before.obj` writes the assembly as it was before
+(convert it to `.mesh` as above).

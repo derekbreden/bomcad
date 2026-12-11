@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppearanceChoice.applySaved()
         guard let model else { return }
         // The agent connection the person left on comes back on without a window asking for it.
         _ = AgentsModel.shared(for: model.engine)

@@ -95,7 +95,7 @@ The model fills the content area edge to edge, under the toolbar's glass.
   corner says "Updated just now", with **Compare** when the engine keeps the version before.
 - **Compare** (View › Compare with Previous Version, ⌥⌘P) shows the earlier version and the
   current one from the same camera: **Wipe** (a divider to drag, earlier on the left),
-  **Difference** (what was added in blue, what was removed faint orange) and **Flip** (hold, or
+  **Difference** (where the current surface stands outside the earlier one in blue, inside in orange, the earlier surface that stood out faint orange; re-meshing alone tints nothing) and **Flip** (hold, or
   ⌥⌘B, to see the earlier version in place); **Done** goes back. Details says what changed.
 
 ### Print

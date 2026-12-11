@@ -42,7 +42,6 @@ struct FindPanel: View {
                     return .handled
                 }
                 .onChange(of: query) { chosen = 0 }
-                .accessibilityLabel("Find a solid")
             if !found.isEmpty {
                 Divider()
                 ScrollViewReader { scroller in

@@ -102,6 +102,10 @@
     "printer": "Bambu Lab A1 mini",
     "seconds": 2211.0,
     "seconds_source": "plate",
+    "slice": {
+      "said": "the slice carries the model as it is now: 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
+      "state": "current"
+    },
     "sliced_at": "2026-12-11T08:53:48",
     "slicer": "BambuStudio 02.08.02.61",
     "stale": false,

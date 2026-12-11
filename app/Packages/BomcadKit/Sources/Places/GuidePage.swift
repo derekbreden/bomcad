@@ -263,8 +263,6 @@ private struct PartLinks: View {
                 .fixedSize()
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Parts this guide is about")
     }
 
     private func link(_ part: String) -> some View {

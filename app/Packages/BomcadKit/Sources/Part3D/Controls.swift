@@ -48,7 +48,6 @@ struct ControlsCapsule: View {
         .toggleStyle(StageToolStyle())
         .keyboardShortcut(key, modifiers: [.command, .option])
         .help("\(title) (⌥⌘\(String(key.character).uppercased()))")
-        .accessibilityLabel(title)
     }
 }
 
@@ -86,8 +85,6 @@ struct SelectionCapsule: View {
         }
         .fixedSize()
         .transition(.move(edge: .bottom).combined(with: .opacity))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Selected \(selection.label)")
     }
 }
 

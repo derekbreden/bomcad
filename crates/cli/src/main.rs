@@ -7,10 +7,12 @@ mod daemon;
 mod mcp;
 mod places;
 mod project;
+mod say;
+mod tools;
 
 use anyhow::{Context, Result, bail};
 use bomcad_query::Query;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use daemon::Client;
 use serde_json::{Value, json};
 use std::{
@@ -22,7 +24,7 @@ use std::{
 #[command(
     name = "bomcad",
     version,
-    about = "Measure, look at and point into any CAD export. Lengths in mm, volumes in mm³."
+    about = "Measure, look at and point into any CAD export. Lengths in mm, volumes in mm³.\n\nStart with `bomcad reference`: what bomcad answers, how a project folder is laid out, and the topics it prints in full. Every agent tool is a command of the same name with the same answer."
 )]
 struct Args {
     /// Scene alias from bomcad.toml, or a path. Defaults to BOMCAD_SCENE, then bomcad.toml.
@@ -49,7 +51,7 @@ struct Args {
     /// Minutes without a request before a daemon this call starts exits; 0 keeps it running.
     #[arg(long, global = true, default_value_t = 15.0)]
     idle_minutes: f64,
-    /// Print the engine's reply as JSON (open, parts, link, checks).
+    /// Print the whole reply as JSON instead of lines.
     #[arg(long, global = true)]
     json: bool,
     /// Print the link to what the command shows instead of the answer.
@@ -88,11 +90,14 @@ enum Action {
     Gap { a: String, b: String },
     /// Intersection volume of two solids in mm³, containment included.
     Overlap { a: String, b: String },
-    /// Test a translation of a part against the scene, changing nothing.
+    /// Test a translation of a part against the scene, changing nothing: `bomcad move pump -1 0 0`.
     Move {
         part: String,
         /// Translation in mm.
-        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        #[arg(num_args = 3, allow_negative_numbers = true, value_names = ["X", "Y", "Z"], required_unless_present = "by", conflicts_with = "by")]
+        at: Vec<f64>,
+        /// Translation in mm, as --by X Y Z.
+        #[arg(long, num_args = 3, allow_hyphen_values = true, value_names = ["X", "Y", "Z"])]
         by: Vec<f64>,
         /// Test only against this solid.
         #[arg(long)]
@@ -139,11 +144,8 @@ enum Action {
         /// Draw one PNG per failed rule into this directory.
         #[arg(long)]
         pictures: Option<PathBuf>,
-        /// One line per rule for a person instead of JSON.
-        #[arg(long)]
-        text: bool,
     },
-    /// Draw the scene to PNGs on the GPU (see `bomcad render --help`).
+    /// Draw the scene to PNGs on the GPU: the pictures written, their sizes and legends.
     Render(Box<bomcad_render::cli::RenderArgs>),
     /// Pick text: compose, link, read against the scene, or a demo of every kind.
     Pick(bomcad_pick::cli::PickArgs),
@@ -158,14 +160,49 @@ enum Action {
     /// This build's socket and executable; starts nothing.
     Endpoint,
     /// Open a project folder (default: the nearest bomcad.toml's, else here) and print what it
-    /// holds: places, counts and every problem with its file and line.
+    /// holds: places, counts and every problem with its file and line. The agent tool `project`.
+    #[command(alias = "project")]
     Open { folder: Option<PathBuf> },
+    /// The agent tool `part`.
+    Part {
+        words: Vec<String>,
+    },
+    /// The agent tool `picture`.
+    Picture {
+        words: Vec<String>,
+        /// Write the PNG here (default: picture-VIEW-NAME.png here).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// The agent tool `measure`.
+    Measure {
+        words: Vec<String>,
+    },
+    /// The agent tool `compare`.
+    Compare {
+        words: Vec<String>,
+        /// With picture=1: write the PNG here (default: compare-NAME.png here).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// The agent tool `fit`.
+    Fit {
+        words: Vec<String>,
+    },
+    /// The agent tool `print`.
+    Print {
+        words: Vec<String>,
+    },
+    /// The agent tool `reference`; with no topic, where to start and the topics.
+    Reference {
+        words: Vec<String>,
+    },
     /// The project's parts in the sidebar's sections; QUERY keeps those whose id, name,
     /// description, alias, maker number or model file holds it.
     Parts { query: Option<String> },
     /// The link to a view: `bomcad link 3d PM-0003 highlight=bracket cam=1,-1,0.6`. Options are
-    /// LINKS.md's keys, written KEY=VALUE without encoding. Inside a project the name is checked
-    /// and the link says which folder it is in.
+    /// written KEY=VALUE without encoding; `bomcad reference links` lists them. Inside a project
+    /// the name is checked and the link says which folder it is in. The agent tool `link`.
     Link {
         /// 3d, print, fit, check, change, guide, cost, build or parts.
         view: String,
@@ -260,7 +297,7 @@ fn convert(context: &Invocation, typed: &Path, started: Instant) -> Result<Value
     std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
     Ok(
         json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": {
-        "scene": spec.shown, "digest": scene.digest, "out": typed, "format": format, "bytes": bytes.len(),
+        "scene": spec.shown, "digest": scene.digest, "out": typed, "out_digest": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes)), "format": format, "bytes": bytes.len(),
         "solids": scene.solids.len(), "triangles": scene.triangle_count()}}),
     )
 }
@@ -351,8 +388,38 @@ fn read_rules(path: &Path) -> Result<bomcad_project::rules::RulesFile> {
 
 mod render;
 
+/// The command line, each agent tool's command described by the tool itself.
+fn cli() -> clap::Command {
+    let mut command = Args::command();
+    for tool in bomcad_tools::listing() {
+        if tools::COMMANDS.contains(&tool.name.as_str()) {
+            let about = tool.title.clone().unwrap_or_else(|| tool.name.clone());
+            let help = tools::help(&tool);
+            command = command.mut_subcommand(&tool.name, |c| c.about(about).long_about(help));
+        }
+    }
+    command
+}
+
+/// What `bomcad reference` prints without a topic: what an agent reads when it connects, and
+/// the topics.
+fn primer() -> String {
+    let topics = tools::tool("reference")
+        .and_then(|t| t.input_schema["properties"]["topic"]["enum"].as_array().map(|e| e.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()))
+        .unwrap_or_default();
+    format!(
+        "{}\n\nOn the command line, each tool is a command of the same name (project is `bomcad open`), \
+         its main arguments written as words and the rest as KEY=VALUE: `bomcad print PM-0003`, \
+         `bomcad fit pump-on-bracket`, `bomcad picture 3d PM-0001 camera=front xray=cover --out front.png`. \
+         `bomcad COMMAND --help` lists a command's keys. --json prints the whole reply; --link prints its link.\n\n\
+         Topics, each printed in full by `bomcad reference TOPIC`: {}.\n",
+        bomcad_tools::INSTRUCTIONS,
+        topics.join(", ")
+    )
+}
+
 fn run() -> Result<i32> {
-    let args = Args::parse();
+    let args = Args::from_arg_matches(&cli().get_matches()).unwrap_or_else(|e| e.exit());
     let started = Instant::now();
     let cwd = std::env::current_dir()?;
     let start = match &args.root {
@@ -401,12 +468,10 @@ fn run() -> Result<i32> {
             return Ok(0);
         }
         Action::Endpoint => {
-            print(
-                &json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": {
+            let response = json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": {
                 "build_id": daemon::build_id(), "socket": socket, "executable": executable,
-                "configuration": daemon::configuration(args.cache_mb), "running": client.running()}}),
-            );
-            return Ok(0);
+                "configuration": daemon::configuration(args.cache_mb), "running": client.running()}});
+            return Ok(show(&context, &response, say::lines));
         }
         Action::Status | Action::Stop => {
             let stop = matches!(args.command, Action::Stop);
@@ -416,12 +481,26 @@ fn run() -> Result<i32> {
                 json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                 "result": {"running": false, "socket": socket}})
             });
-            print(&response);
-            return Ok(if response["ok"] == true { 0 } else { 1 });
+            return Ok(show(&context, &response, |r| match (stop, r["stopping"] == true) {
+                (true, true) => "the daemon stops\n".to_owned(),
+                (true, false) => "no daemon was running\n".to_owned(),
+                _ => say::lines(r),
+            }));
         }
-        Action::Open { folder } => return printed(places::open_command(&client, &context, folder.as_deref()), started),
-        Action::Parts { query } => return printed(places::parts_command(&client, &context, query.as_deref()), started),
-        Action::Link { view, rest } => return printed(places::link_command(&client, &context, &view, &rest), started),
+        Action::Open { folder } => return printed(&context, places::open_command(&client, &context, folder.as_deref()), started),
+        Action::Reference { words } if words.is_empty() => {
+            print!("{}", primer());
+            return Ok(0);
+        }
+        Action::Part { words } => return printed(&context, tools::command(&client, &context, "part", &words, None), started),
+        Action::Measure { words } => return printed(&context, tools::command(&client, &context, "measure", &words, None), started),
+        Action::Fit { words } => return printed(&context, tools::command(&client, &context, "fit", &words, None), started),
+        Action::Print { words } => return printed(&context, tools::command(&client, &context, "print", &words, None), started),
+        Action::Reference { words } => return printed(&context, tools::command(&client, &context, "reference", &words, None), started),
+        Action::Picture { words, out } => return printed(&context, tools::command(&client, &context, "picture", &words, out.as_deref()), started),
+        Action::Compare { words, out } => return printed(&context, tools::command(&client, &context, "compare", &words, out.as_deref()), started),
+        Action::Parts { query } => return printed(&context, places::parts_command(&client, &context, query.as_deref()), started),
+        Action::Link { view, rest } => return printed(&context, places::link_command(&client, &context, &view, &rest), started),
         Action::Checks { id } => {
             return match places::checks_command(&client, &context, id.as_deref()) {
                 Ok(out) => {
@@ -429,7 +508,7 @@ fn run() -> Result<i32> {
                     Ok(out.code)
                 }
                 Err(e) => {
-                    print(&failure(&e, started));
+                    fail(context.json, &e, started);
                     Ok(2)
                 }
             };
@@ -437,8 +516,19 @@ fn run() -> Result<i32> {
         Action::Convert { out } => {
             let response =
                 convert(&context, &out, started).unwrap_or_else(|e| failure(&e, started));
-            print(&response);
-            return Ok(if response["ok"] == true { 0 } else { 1 });
+            return Ok(show(&context, &response, |r| {
+                format!(
+                    "wrote {} · {}, {} bytes · {} solids, {} triangles · digest {}\nread {} · digest {}\n",
+                    say::text(&r["out"]),
+                    say::text(&r["format"]),
+                    say::num(&r["bytes"]),
+                    say::num(&r["solids"]),
+                    say::num(&r["triangles"]),
+                    say::text(&r["out_digest"]),
+                    say::text(&r["scene"]),
+                    say::text(&r["digest"])
+                )
+            }));
         }
         Action::Render(args) if context.link => {
             let linked = (|| {
@@ -452,7 +542,7 @@ fn run() -> Result<i32> {
                     Ok(0)
                 }
                 Err(e) => {
-                    print(&failure(&e, started));
+                    fail(context.json, &e, started);
                     Ok(1)
                 }
             };
@@ -460,8 +550,17 @@ fn run() -> Result<i32> {
         Action::Render(args) => {
             let response = render::command(&client, &context, &args, started)
                 .unwrap_or_else(|e| failure(&e, started));
-            print(&response);
-            return Ok(if response["ok"] == true { 0 } else { 1 });
+            return Ok(show(&context, &response, say::render));
+        }
+        Action::Pick(bomcad_pick::cli::PickArgs { command: bomcad_pick::cli::PickCommand::Read { text, radius, printed: None, json } }) => {
+            let context = Invocation { json: context.json || json, ..context };
+            let read = std::fs::read_to_string(&text).or_else(|e| {
+                use std::io::Read;
+                let mut all = String::new();
+                if text.as_os_str() == "-" { std::io::stdin().read_to_string(&mut all).map(|_| all) } else { Err(e) }
+            });
+            let answered = read.with_context(|| format!("reading {}", text.display())).and_then(|t| tools::pick_read(&client, &context, &t, radius));
+            return printed(&context, answered, started);
         }
         Action::Pick(pick) => {
             let result = (|| {
@@ -478,7 +577,7 @@ fn run() -> Result<i32> {
                     }
                     _ => None,
                 };
-                bomcad_pick::cli::run(scene.as_ref(), &pick)
+                bomcad_pick::cli::run(scene.as_ref(), &pick, &|parsed| tools::pick_link(&client, &context, parsed))
             })();
             match result {
                 Ok(Value::String(text)) => {
@@ -495,7 +594,7 @@ fn run() -> Result<i32> {
                     return Ok(0);
                 }
                 Err(e) => {
-                    print(&failure(&e, started));
+                    fail(context.json, &e, started);
                     return Ok(1);
                 }
             }
@@ -503,7 +602,6 @@ fn run() -> Result<i32> {
         Action::Check {
             rules,
             pictures,
-            text,
         } => {
             let (response, code) = check(&client, &context, rules, pictures, started);
             if context.link && response["ok"] == true {
@@ -511,11 +609,11 @@ fn run() -> Result<i32> {
                 match spec.and_then(|spec| places::scene_link(&context, &spec, "check", &json!({}), &response["result"])) {
                     Ok(link) => println!("{link}"),
                     Err(e) => {
-                        print(&failure(&e, started));
+                        fail(context.json, &e, started);
                         return Ok(1);
                     }
                 }
-            } else if text && response["ok"] == true {
+            } else if !context.json && response["ok"] == true {
                 print!(
                     "{}",
                     bomcad_service::rules::text(
@@ -523,7 +621,7 @@ fn run() -> Result<i32> {
                         response["result"]["scene"].as_str().unwrap_or("")
                     )
                 );
-            } else if text {
+            } else if !context.json {
                 println!(
                     "ERROR    {} · exit {code}",
                     response["error"].as_str().unwrap_or("")
@@ -574,12 +672,13 @@ fn run() -> Result<i32> {
         Action::Overlap { a, b } => serde_json::to_value(Query::Overlap { a, b })?,
         Action::Move {
             part,
+            at,
             by,
             against,
             min_volume,
         } => serde_json::to_value(Query::Move {
             part,
-            by: triple(by)?,
+            by: triple(if by.is_empty() { at } else { by })?,
             against,
             min_volume,
         })?,
@@ -605,25 +704,47 @@ fn run() -> Result<i32> {
         })?,
     };
     let spec = context.spec()?;
+    let op = query["op"].as_str().unwrap_or("").to_owned();
     let response = ask(&client, &spec, &with_scene(&spec, query.clone()))?;
     if context.link && response["ok"] == true {
-        let op = query["op"].as_str().unwrap_or("");
-        println!("{}", places::scene_link(&context, &spec, op, &query, &response["result"])?);
+        println!("{}", places::scene_link(&context, &spec, &op, &query, &response["result"])?);
         return Ok(0);
     }
-    print(&response);
-    Ok(if response["ok"] == true { 0 } else { 1 })
+    Ok(show(&context, &response, |r| say::scene(&op, r)))
+}
+
+/// Prints a reply as every command answers: `lines` of its result, the whole reply with
+/// `--json`, or its error on stderr; returns the exit status it earns.
+fn show(context: &Invocation, response: &Value, lines: impl FnOnce(&Value) -> String) -> i32 {
+    let ok = response["ok"] == true;
+    if context.json {
+        print(response);
+    } else if ok {
+        print!("{}", lines(&response["result"]));
+    } else {
+        eprintln!("error: {}", places::error_text(response));
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// Prints a failure: on stderr as a line, or with `--json` as the reply on stdout.
+fn fail(json: bool, error: &anyhow::Error, started: Instant) {
+    if json {
+        print(&failure(error, started));
+    } else {
+        eprintln!("error: {error:#}");
+    }
 }
 
 /// Prints what a project command printed, or its error, and returns its exit status.
-fn printed(result: Result<places::Printed>, started: Instant) -> Result<i32> {
+fn printed(context: &Invocation, result: Result<places::Printed>, started: Instant) -> Result<i32> {
     match result {
         Ok(out) => {
             print!("{}", out.text);
             Ok(out.code)
         }
         Err(e) => {
-            print(&failure(&e, started));
+            fail(context.json, &e, started);
             Ok(1)
         }
     }
@@ -634,8 +755,47 @@ fn main() {
     match run() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            print(&failure(&e, started));
+            fail(std::env::args().any(|a| a == "--json"), &e, started);
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_agent_tool_is_a_command_with_help() {
+        let command = cli();
+        for tool in bomcad_tools::listing() {
+            let found = command.find_subcommand(&tool.name).unwrap_or_else(|| panic!("the tool {} is no command", tool.name));
+            let about = found.get_about().map(|a| a.to_string()).unwrap_or_default();
+            assert!(!about.is_empty(), "bomcad {} has no help", tool.name);
+            if tools::COMMANDS.contains(&tool.name.as_str()) {
+                let help = found.get_long_about().map(|a| a.to_string()).unwrap_or_default();
+                for key in tool.input_schema["properties"].as_object().unwrap().keys().filter(|k| !["project", "units", "up"].contains(&k.as_str())) {
+                    assert!(help.contains(&format!("\n  {key}: ")), "bomcad {} --help does not name {key}", tool.name);
+                }
+            }
+        }
+        command.debug_assert();
+    }
+
+    #[test]
+    fn help_and_primer_point_at_what_the_command_prints() {
+        let mut command = cli();
+        let help = command.render_long_help().to_string();
+        assert!(help.contains("Start with `bomcad reference`"), "{help}");
+        let primer = primer();
+        assert!(primer.starts_with(bomcad_tools::INSTRUCTIONS), "the primer is what an agent reads on connecting");
+        assert!(primer.contains("project, rules, links, picks"), "{primer}");
+        let mut text = help;
+        for sub in command.get_subcommands_mut() {
+            text += &sub.render_long_help().to_string();
+        }
+        for document in ["LINKS.md", "API.md", "COMMANDS.md", "LOOK.md", "PROJECT.md", "GRAMMAR.md", "TOOLS.md"] {
+            assert!(!text.contains(document), "help points at {document}, which a user of the command does not have");
         }
     }
 }

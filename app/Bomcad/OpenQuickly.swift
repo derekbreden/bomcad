@@ -120,11 +120,10 @@ struct OpenQuicklyView: View {
                     .font(.title2)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField("Open quickly", text: $model.query)
+                TextField("Find a part by name or id", text: $model.query, prompt: Text("Open quickly"))
                     .textFieldStyle(.plain)
                     .font(.title2)
                     .focused($focused)
-                    .accessibilityLabel("Find a part by name or id")
                     .onSubmit { openSelection(newTab: NSEvent.modifierFlags.contains(.command)) }
                     .onKeyPress(.downArrow) { move(1) }
                     .onKeyPress(.upArrow) { move(-1) }

@@ -43,6 +43,8 @@ pub struct Surface {
     pub cap: Option<String>,
     /// The side of the job's `wipe` divider these solids are drawn on.
     pub wipe: Option<Wipe>,
+    /// `false`: no feature edges on these solids, even where the job draws them.
+    pub edges: Option<bool>,
 }
 
 /// A side of a wipe's divider: the earlier version left of it, the current right.
@@ -72,6 +74,7 @@ impl Default for Surface {
             clearcoat_roughness: 0.0,
             cap: None,
             wipe: None,
+            edges: None,
         }
     }
 }

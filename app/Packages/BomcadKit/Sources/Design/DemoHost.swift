@@ -12,6 +12,7 @@ import SwiftUI
 /// - `--replies <folder>`: answers each op that has a file `<op>.json` there from the file.
 /// - `--snapshot <out.png>`: writes a PNG of the window's content once it has settled, and quits.
 /// - `--wait <seconds>`: how long to let it settle before the snapshot; default 2.
+/// - `--size <width>x<height>`: the window's content size in points, in place of the demo's own.
 /// - `--walk-accessibility <rounds>`: once settled, walks the window's accessibility tree in
 ///   process, has the engine read the project again (so every list reloads), and walks again,
 ///   `rounds` times; then says how many elements of the first walk are still alive, asks each of
@@ -36,7 +37,7 @@ public enum DemoHost {
         app.delegate = delegate
 
         let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: options.size ?? size),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false)
@@ -107,6 +108,7 @@ public enum DemoHost {
         var snapshot: String?
         var wait: Double = 2
         var walks = 0
+        var size: CGSize?
 
         init(_ arguments: [String]) {
             var rest = arguments.dropFirst()
@@ -120,6 +122,9 @@ public enum DemoHost {
                 case "--snapshot": snapshot = value.map(Self.absolute)
                 case "--wait": wait = value.flatMap(Double.init) ?? wait
                 case "--walk-accessibility": walks = value.flatMap(Int.init) ?? 1
+                case "--size":
+                    let sides = value?.split(separator: "x").compactMap { Double($0) } ?? []
+                    if sides.count == 2 { size = CGSize(width: sides[0], height: sides[1]) }
                 default: rest.insert(contentsOf: value.map { [$0] } ?? [], at: rest.startIndex)
                 }
             }

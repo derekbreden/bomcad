@@ -88,7 +88,7 @@ fn a_sliced_file_shows_the_slicers_picture_and_its_stated_facts() {
 
 /// A plain G-code file with no picture: `layers` layers of 0.3 mm, each a 20 mm square's wall.
 fn square_gcode(layers: usize) -> String {
-    let mut lines = vec![";FLAVOR:Marlin".to_owned(), "G28".into(), "G90".into(), "M83".into()];
+    let mut lines = vec![";FLAVOR:Marlin".to_owned(), format!(";LAYER_COUNT:{layers}"), "G28".into(), "G90".into(), "M83".into()];
     for layer in 0..layers {
         lines.push(format!(";LAYER:{layer}"));
         lines.push(format!("G1 Z{:.2} F3000", (layer + 1) as f64 * 0.3));

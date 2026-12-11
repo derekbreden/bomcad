@@ -10,6 +10,7 @@ pub mod json;
 pub mod rules;
 mod toml_lines;
 pub mod walk;
+mod watch;
 
 use bomcad_scene::{Units, Up};
 use serde::Serialize;
@@ -22,6 +23,7 @@ use std::{
 pub use changes::Change;
 pub use config::{Config, Fit, FitKind};
 pub use walk::{Index, Stamp};
+pub use watch::Watch;
 
 /// Something in a project that could not be read as written.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -229,6 +231,8 @@ pub struct Project {
     pub index: Index,
     pub problems: Vec<Problem>,
     pub took: Duration,
+    /// What this reading depended on, to tell whether the folder changed since.
+    pub watch: Watch,
 }
 
 /// What a name in a link finds.
@@ -294,6 +298,7 @@ impl Project {
     /// cannot be read is a problem in [`Project::problems`].
     pub fn open(root: &Path, options: &Options) -> Result<Project, String> {
         let started = Instant::now();
+        let began = watch::now();
         let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
             return Err(format!("{} is not a folder", root.display()));
@@ -344,6 +349,7 @@ impl Project {
             index,
             problems,
             took: Duration::ZERO,
+            watch: Watch::default(),
         };
         project.read_parts();
         project.read_prints();
@@ -357,8 +363,15 @@ impl Project {
         }
         project.read_guides();
         project.check_gltf_units();
+        project.watch = Watch::of(&project, &config_path, began);
         project.took = started.elapsed();
         Ok(project)
+    }
+
+    /// The files and folders that changed since this reading, from the root; `None` when the
+    /// folder is as it was read. Takes a stamp of each, and lists no folder.
+    pub fn stale(&self) -> Option<Vec<String>> {
+        self.watch.changed(&self.root)
     }
 
     fn file_named(&self, path: &str) -> bool {

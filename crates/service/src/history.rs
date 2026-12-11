@@ -63,7 +63,8 @@ struct Note {
 /// The kept versions of every project's model files.
 pub struct History {
     dir: PathBuf,
-    budget: u64,
+    /// The most the versions may take, bytes; 0 keeps none.
+    budget: std::sync::atomic::AtomicU64,
     digests: Arc<Digests>,
     /// One change to the folder at a time.
     writing: Mutex<()>,
@@ -107,7 +108,7 @@ impl History {
     }
 
     pub fn with_budget(cache_dir: &Path, digests: Arc<Digests>, budget: u64) -> History {
-        History { dir: cache_dir.join("history"), budget, digests, writing: Mutex::new(()), worker: Mutex::new(None), pending: Arc::default() }
+        History { dir: cache_dir.join("history"), budget: budget.into(), digests, writing: Mutex::new(()), worker: Mutex::new(None), pending: Arc::default() }
     }
 
     /// Where a project's versions are kept.
@@ -134,9 +135,35 @@ impl History {
         path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
     }
 
+    /// The most the versions may take, bytes; 0 when none are kept.
+    pub fn budget(&self) -> u64 {
+        self.budget.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Keeps the versions under `bytes` from now on, letting the oldest go; 0 lets every
+    /// version go and keeps none.
+    pub fn set_budget(&self, bytes: u64) {
+        self.budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        if bytes == 0 {
+            self.clear();
+        } else {
+            self.trim();
+        }
+    }
+
+    /// Lets every version go, and every comparison made from them.
+    pub fn clear(&self) {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
     /// Notes, on a low-priority thread, the bytes of `path` (a model file of the project at
-    /// `root`) as that file's current version. Returns at once.
+    /// `root`) as that file's current version. Returns at once; does nothing while no versions
+    /// are kept.
     pub fn remember(self: &Arc<Self>, root: &Path, path: &Path, options: bomcad_io::LoadOptions) {
+        if self.budget() == 0 {
+            return;
+        }
         if !self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf()) {
             return;
         }
@@ -237,6 +264,9 @@ impl History {
     /// The version `was` names of the file at `path`: `previous`, the version the file had
     /// before its bytes became what they are now, or the one whose digest starts with `was`.
     pub fn find(&self, root: &Path, path: &Path, was: &str) -> Option<Held> {
+        if self.budget() == 0 {
+            return None;
+        }
         let list = self.versions(root, path);
         let version = if was == "previous" {
             let current = self.digests.of(path).ok();
@@ -272,13 +302,14 @@ impl History {
                 }
             }
         }
-        if total <= self.budget {
+        let budget = self.budget();
+        if total <= budget {
             return;
         }
         all.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut drop: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new();
         for (_, bytes, root, file, digest) in all {
-            if total <= self.budget {
+            if total <= budget {
                 break;
             }
             total -= bytes;
@@ -299,7 +330,7 @@ impl History {
         }
     }
 
-    /// What the kept versions take on disk, bytes.
+    /// What the kept versions and the comparisons made from them take on disk, bytes.
     pub fn bytes(&self) -> u64 {
         let Ok(folders) = std::fs::read_dir(&self.dir) else { return 0 };
         folders
@@ -307,7 +338,7 @@ impl History {
             .filter_map(|f| std::fs::read_dir(f.path()).ok())
             .flatten()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "mesh"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mesh" || x == "json"))
             .filter_map(|e| e.metadata().ok())
             .map(|m| m.len())
             .sum()

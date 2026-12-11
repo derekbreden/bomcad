@@ -23,9 +23,11 @@
 <h1 id="the-agent-tools">The agent tools</h1>
 <p>What an agent is offered over MCP, by <code>bomcad mcp</code> (stdio, any folder on the Mac) and by the
 Mac app's connection (loopback HTTP, only the folders the person has opened in the app). Every
-tool only reads; none changes a file or what the app shows.</p>
-<p>Each tool takes <code>project</code>, the project folder as an absolute path, opened when needed and read
-again when its files change. <code>link</code> and <code>picture</code> take a <code>3d</code> view's <code>compare</code>, <code>was</code> and <code>wipe</code>
+tool only reads; none changes a file or what the app shows. Every tool is also a command of the
+<code>bomcad</code> command line, asked through the same checks and code (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/src/lib.rs"><code>listing</code></a> is what
+the command line makes its commands from), so the two never answer differently.</p>
+<p>Each tool takes <code>project</code>, the project folder as an absolute path, opened when needed; the
+engine reads again whatever changed in it before each answer. <code>link</code> and <code>picture</code> take a <code>3d</code> view's <code>compare</code>, <code>was</code> and <code>wipe</code>
 (<a href="../links/">links</a>), so an agent can show a person, or see for itself, what its own change did. <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code> take <code>scene</code>, one model
 file, instead. Paths in replies are from the project root; lengths are millimetres, volumes
 mm³, in the world frame with +Z up. Every reply that shows something carries the <code>link</code> to it
@@ -41,7 +43,7 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 <tr><td><code>measure</code></td><td><code>info</code>, <code>where</code>, <code>around</code>, <code>features</code>, <code>gap</code>, <code>overlap</code>, <code>move</code>, <code>section</code> and <code>ray</code> on a model (<a href="../commands/"><code>COMMANDS.md</code></a>).</td></tr>
 <tr><td><code>compare</code></td><td>What changed in a model since an earlier version the engine keeps (by default the one before its last change): solids changed, added and removed, volume added and removed, how far surfaces moved, the size before and after, in numbers and words, with the link to the compare view; <code>picture: true</code> draws that view instead (Difference unless <code>mode</code> says Wipe or Flip).</td></tr>
 <tr><td><code>fit</code></td><td>How two parts meet: least clearance against the range meant, interference, travel, a verdict.</td></tr>
-<tr><td><code>print</code></td><td>A sliced file's summary: layers, time, filament, and whether the slice is older than the model.</td></tr>
+<tr><td><code>print</code></td><td>A sliced file's summary: layers, time, filament, and whether the slice is of the part's model as it is now (<code>stale</code>, <code>slice</code>), judged as the <code>print:</code> check judges it.</td></tr>
 <tr><td><code>checks</code></td><td>Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; <code>measure: true</code> measures now and waits.</td></tr>
 <tr><td><code>pick</code></td><td>What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it.</td></tr>
 <tr><td><code>reference</code></td><td>The full text of a format: <code>project</code> (<a href="../projects/"><code>PROJECT.md</code></a>), <code>rules</code>, <code>links</code>, <code>picks</code>.</td></tr>

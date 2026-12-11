@@ -1,16 +1,13 @@
 //! The pick grammar: text a person copies from a 3D view and an agent reads as exact geometry.
 //!
 //! [`GRAMMAR.md`](../GRAMMAR.md) states the grammar. [`compose`] writes typed picks as text,
-//! [`parse`] reads text back, [`link`] turns text into a viewer URL, and [`read`] locates each
-//! pick on a [`bomcad_scene::Scene`].
+//! [`parse`] reads text back, and [`read`] locates each pick on a [`bomcad_scene::Scene`].
 pub mod format;
-pub mod link;
 pub mod math;
 pub mod parse;
 pub mod read;
 
 pub use format::{Compose, Pick, Source, Via, compose};
-pub use link::link;
 pub use parse::{parse, parse_lines};
 pub use read::{Options, Report, read};
 
@@ -39,21 +36,16 @@ pub mod cli {
             /// The request file, or `-` for standard input.
             #[arg(default_value = "-")]
             request: PathBuf,
-            /// Print a viewer URL that lights the picks instead of the text.
+            /// Print the link to a 3d view that lights the picks instead of the text.
             #[arg(long)]
             link: bool,
-            /// The viewer URL to link to; defaults to `viewer` in bomcad.toml.
-            #[arg(long)]
-            base: Option<String>,
         },
-        /// Turn pick text into a viewer URL that lights the picks.
+        /// The link to a 3d view of the file the text names (else the default scene) that
+        /// lights the picks: the link `bomcad link 3d FILE pick=…` writes.
         Link {
             /// The pick text file, or `-` for standard input.
             #[arg(default_value = "-")]
             text: PathBuf,
-            /// The viewer URL to link to; defaults to `viewer` in bomcad.toml.
-            #[arg(long)]
-            base: Option<String>,
         },
         /// Locate each pick on the scene: the solid and face it lies on, what made that face,
         /// and the values the mesh gives for it.
@@ -95,24 +87,18 @@ pub mod cli {
     /// Runs one pick command. A string reply is text to print as it stands; `read --json`
     /// replies with the reading as a JSON object.
     ///
-    /// `scene` is required by `read` and unused by the others.
-    pub fn run(scene: Option<&Arc<bomcad_scene::Scene>>, args: &PickArgs) -> Result<Value> {
+    /// `scene` is required by `read` and unused by the others. `link` writes the link that
+    /// lights checked pick text.
+    pub fn run(scene: Option<&Arc<bomcad_scene::Scene>>, args: &PickArgs, link: &dyn Fn(&crate::parse::Parsed) -> Result<String>) -> Result<Value> {
         Ok(match &args.command {
-            PickCommand::Compose { request, link, base } => {
+            PickCommand::Compose { request, link: linked } => {
                 let source = input(request)?;
                 let request: crate::Compose = serde_json::from_str(&source)
                     .with_context(|| format!("{}: not a pick request", request.display()))?;
                 let text = crate::compose(&request)?;
-                if *link {
-                    Value::String(crate::link(&crate::link::base(base.as_deref())?, &text)?)
-                } else {
-                    Value::String(text)
-                }
+                if *linked { Value::String(link(&crate::parse_lines(&text)?)?) } else { Value::String(text) }
             }
-            PickCommand::Link { text, base } => {
-                let text = input(text)?;
-                Value::String(crate::link(&crate::link::base(base.as_deref())?, &text)?)
-            }
+            PickCommand::Link { text } => Value::String(link(&crate::parse_lines(&input(text)?)?)?),
             PickCommand::Read { text, radius, printed, json } => {
                 let scene = scene.context("pick read needs a scene to read against")?;
                 let text = input(text)?;

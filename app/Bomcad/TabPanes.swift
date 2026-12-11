@@ -92,7 +92,6 @@ struct ProjectHeader: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .accessibilityLabel("Project \(name)")
         .accessibilityHint("Open another folder, a recent project, or reveal this one in Finder")
     }
 }

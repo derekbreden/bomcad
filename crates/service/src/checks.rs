@@ -120,24 +120,25 @@ fn solids_title(name: &str) -> String {
     format!("The bom of {name} accounts for every solid of its model")
 }
 
-fn print_checks(project: &Project) -> Vec<Value> {
-    let mut out = Vec::new();
-    for part in &project.parts {
-        let (Some(print), Some(model)) = (part.prints.first(), part.models.first()) else { continue };
-        let id = format!("print:{}", part.id);
-        let title = print_title(&part.name);
-        let meant = "the sliced file is newer than the model";
-        let sliced = bomcad_project::Stamp::of(&project.path(&print.file));
-        let drawn = [&model.file, &model.read].iter().filter_map(|f| bomcad_project::Stamp::of(&project.path(f))).map(|s| s.modified).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
-        let mut one = match (sliced, drawn) {
-            (None, _) => check(&id, "print", &title, "fail", Some(format!("{} does not exist", print.file)), meant),
-            (Some(_), None) => unmeasured(&id, "print", &title, meant, &format!("{} does not exist", model.file)),
-            (Some(s), Some(m)) if s.modified >= m => check(&id, "print", &title, "pass", Some("sliced after the model last changed".into()), meant),
-            (Some(s), Some(m)) => check(&id, "print", &title, "fail", Some(format!("sliced {:.0} minutes before the model last changed", (m - s.modified) / 60.0)), meant),
-        };
-        one["evidence_view"] = json!({ "view": "print", "name": part.id });
-        out.push(one);
-    }
+const PRINT_MEANT: &str = "the sliced file is of the model as it is now";
+
+/// The box a print's toolpaths span, read from its file.
+fn toolpath_extents(project: &Project, part: &bomcad_project::Part) -> Option<([f64; 3], [f64; 3])> {
+    let print = part.prints.first()?;
+    let file = bomcad_print::PrintFile::open(&project.path(&print.file)).ok()?;
+    let bounds = file.read(print.plate).ok()?.summary.build_volume?;
+    Some((bounds.min, bounds.max))
+}
+
+fn print_check(project: &Project, part_id: &str, id: &str, title: &str) -> Value {
+    let Some(part) = project.part(part_id) else { return unmeasured(id, "print", title, PRINT_MEANT, "the part is gone") };
+    let judged = crate::slices::judge(project, part, || toolpath_extents(project, part));
+    let mut out = match judged.verdict {
+        crate::slices::Verdict::Current => check(id, "print", title, "pass", Some(judged.said), PRINT_MEANT),
+        crate::slices::Verdict::Stale => check(id, "print", title, "fail", Some(judged.said), PRINT_MEANT),
+        crate::slices::Verdict::Unknown => unmeasured(id, "print", title, PRINT_MEANT, &judged.said),
+    };
+    out["evidence_view"] = json!({ "view": "print", "name": part_id });
     out
 }
 
@@ -180,11 +181,12 @@ pub(crate) struct Heavy {
 enum What {
     Rule(usize),
     Fit(String),
+    Print(String),
     Solids(String),
 }
 
-/// Every check of a project that loads a model, in the order they are listed: rules, fits, then
-/// the solids each bom accounts for.
+/// Every check of a project that loads a model, in the order they are listed: rules, fits,
+/// prints, then the solids each bom accounts for.
 pub(crate) fn heavy(project: &Project) -> Vec<Heavy> {
     let mut out = Vec::new();
     if let Some(file) = project.rules.as_ref() {
@@ -205,6 +207,12 @@ pub(crate) fn heavy(project: &Project) -> Vec<Heavy> {
         listed["evidence_view"] = listed["view"].clone();
         out.push(Heavy { id, listed, what: What::Fit(fit.id.clone()) });
     }
+    for part in project.parts.iter().filter(|p| !p.prints.is_empty() && !p.models.is_empty()) {
+        let id = format!("print:{}", part.id);
+        let mut listed = unmeasured(&id, "print", &print_title(&part.name), PRINT_MEANT, NOT_YET);
+        listed["evidence_view"] = json!({ "view": "print", "name": part.id });
+        out.push(Heavy { id, listed, what: What::Print(part.id.clone()) });
+    }
     for part in &project.parts {
         if part.models.is_empty() || !part.bom.iter().any(|i| !i.solids.is_empty()) {
             continue;
@@ -221,9 +229,6 @@ pub(crate) fn heavy(project: &Project) -> Vec<Heavy> {
 pub(crate) fn title_of(project: &Project, id: &str) -> Option<String> {
     if id == "catalog" {
         return project.catalog_file.as_ref().map(|_| CATALOG_TITLE.to_owned());
-    }
-    if let Some(part) = id.strip_prefix("print:").and_then(|p| project.part(p)) {
-        return (!part.prints.is_empty() && !part.models.is_empty()).then(|| print_title(&part.name));
     }
     heavy(project).into_iter().find(|h| h.id == id).and_then(|h| h.listed["title"].as_str().map(str::to_owned))
 }
@@ -249,6 +254,23 @@ fn key(service: &Service, project: &Project, heavy: &Heavy) -> Result<String, St
             let (Some(scene), Some(sides)) = (spec.scene, spec.fit) else { return Err(format!("fit {id} has no model to measure in")) };
             let file = scene.path.strip_prefix(&project.root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             format!("fit|{id}|{file}|{}|{:?}|{:?}|{sides:?}", digest(&file)?, scene.units, scene.up)
+        }
+        What::Print(id) => {
+            let part = project.part(id).ok_or("The part is gone.")?;
+            let (print, model) = part.prints.first().zip(part.models.first()).ok_or("The part has no print or no model.")?;
+            let time = |file: &str| bomcad_project::Stamp::of(&project.path(file)).map(|s| s.modified);
+            let held = |file: &str| if project.path(file).is_file() { digest(file) } else { Ok("missing".to_owned()) };
+            format!(
+                "print, judged by slices::judge|{id}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}",
+                print.file,
+                held(&print.file)?,
+                model.read,
+                held(&model.read)?,
+                reading(model),
+                model.solids,
+                time(&print.file),
+                (time(&model.read), time(&model.file))
+            )
         }
         What::Solids(id) => {
             let part = project.part(id).ok_or("The part is gone.")?;
@@ -317,6 +339,12 @@ fn measure(service: &Service, project: &Project, heavy: &Heavy) -> Value {
             out["view"] = json!({ "view": "fit", "name": fit });
             out["evidence_view"] = out["view"].clone();
             out
+        }
+        What::Print(part_id) => {
+            if let Some(model) = project.part(part_id).and_then(|p| p.models.first()) {
+                service.inner.history.remember(&project.root, &project.path(&model.read), bomcad_io::LoadOptions { units: model.units, up: model.up });
+            }
+            print_check(project, part_id, id, title)
         }
         What::Solids(part_id) => {
             let Some((part, model)) = project.part(part_id).and_then(|p| Some((p, p.models.first()?))) else {
@@ -508,7 +536,7 @@ pub(crate) fn list(service: &Service, request: &Request, run: bool) -> Reply {
     let only = request.text_or("id")?;
     let wanted = |id: &str| only.is_none_or(|o| o == id);
     let heavies = heavy(&project);
-    let cheap: Vec<Value> = catalog_check(&project).into_iter().chain(print_checks(&project)).collect();
+    let cheap: Vec<Value> = catalog_check(&project).into_iter().collect();
     if let Some(id) = only {
         if !heavies.iter().any(|h| h.id == id) && !cheap.iter().any(|c| c["id"] == id) {
             return Err(not_found(format!("no check named {id:?}")));
@@ -541,7 +569,7 @@ pub(crate) fn list(service: &Service, request: &Request, run: bool) -> Reply {
     let mut all: Vec<Value> = cheap.iter().filter(|c| c["kind"] == "catalog").cloned().collect();
     all.extend(of("rule").map(shown));
     all.extend(of("fit").map(shown));
-    all.extend(cheap.iter().filter(|c| c["kind"] == "print").cloned());
+    all.extend(of("print").map(shown));
     all.extend(of("solids").map(shown));
     let all: Vec<Value> = all.into_iter().filter(|c| !run || wanted(c["id"].as_str().unwrap_or_default())).collect();
     let counts: BTreeMap<&str, usize> = all.iter().fold(BTreeMap::new(), |mut m, c| {

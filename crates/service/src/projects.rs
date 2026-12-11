@@ -86,10 +86,14 @@ pub(crate) fn open(service: &Service, request: &Request) -> Reply {
     let root = absolute(request, "root")?.ok_or_else(|| bad("project.open needs root, an absolute folder path"))?;
     let config = absolute(request, "config")?;
     let root = root.canonicalize().map_err(|e| Failure::new("not_found", format!("{}: {e}", root.display())))?;
-    {
+    let known = {
         let projects = service.inner.projects.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = projects.iter().find(|o| o.project.root == root && o.options.config == config) {
-            return Ok(summary(open));
+        projects.iter().find(|o| o.project.root == root && o.options.config == config).map(|o| o.handle.clone())
+    };
+    if let Some(handle) = known {
+        service.keep_current(&handle);
+        if let Ok(reply) = service.with_open(&handle, |o| summary(o)) {
+            return Ok(reply);
         }
     }
     let options = Options { config };
@@ -118,18 +122,26 @@ pub(crate) fn close(service: &Service, request: &Request) -> Reply {
 pub(crate) fn refresh(service: &Service, request: &Request) -> Reply {
     request.allow(&["project", "paths"])?;
     let handle = request.text("project")?;
-    let (before, options) = service.with_open(handle, |o| (o.project.clone(), o.options.clone()))?;
+    let root = service.project(handle)?.root.clone();
     let mut paths = Vec::new();
     for path in request.texts("paths")?.unwrap_or_default() {
-        let relative = match Path::new(&path).strip_prefix(&before.root) {
+        let relative = match Path::new(&path).strip_prefix(&root) {
             Ok(rest) => rest.to_string_lossy().into_owned(),
-            Err(_) if Path::new(&path).is_absolute() => return Err(bad(format!("{path} is not inside the project at {}", before.root.display()))),
+            Err(_) if Path::new(&path).is_absolute() => return Err(bad(format!("{path} is not inside the project at {}", root.display()))),
             Err(_) => path.clone(),
         };
         paths.push(relative);
     }
+    let _reading = service.inner.reading.lock().unwrap_or_else(|e| e.into_inner());
+    reread(service, handle, &paths)
+}
+
+/// Reads the project behind `handle` again, `paths` (from the root) being files known to have
+/// changed; raises `project.changed` and measures the checks again when anything did.
+pub(crate) fn reread(service: &Service, handle: &str, paths: &[String]) -> Reply {
+    let (before, options) = service.with_open(handle, |o| (o.project.clone(), o.options.clone()))?;
     let after = Project::open(&before.root, &options).map_err(|e| Failure::new("unreadable", e))?;
-    let found = changed(&before, &after, &paths);
+    let found = changed(&before, &after, paths);
     let manifest = before.config != after.config;
     let disk = on_disk(service, &after);
     service.with_open(handle, |o| {

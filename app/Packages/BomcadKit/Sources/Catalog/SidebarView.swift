@@ -131,7 +131,6 @@ private struct ProjectHeader: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help(project.root)
-        .accessibilityLabel("Project \(project.name)")
     }
 }
 

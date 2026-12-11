@@ -128,6 +128,8 @@ const HOVER_FACE_OPACITY: f32 = 0.22;
 /// A picked face, and a picked edge's width.
 const PICK_FACE_OPACITY: f32 = 0.45;
 const PICK_EDGE_WIDTH: f32 = 3.0;
+/// A picked face seen through what stands in front of it.
+const PICK_THROUGH_OPACITY: f32 = 0.3;
 /// How far past the frame, in pixels, a solid's box may lie and still be drawn: its edges are
 /// wider than its triangles.
 const CULL_MARGIN_PX: f64 = 4.0;
@@ -198,11 +200,14 @@ impl Plan {
 
         let mut tints = vec![None; scene.bodies.len()];
         if job.tinted() {
-            let mut solid: Vec<usize> = (0..scene.bodies.len()).filter(|&b| roles[b] == Role::Solid).collect();
-            // Name order by code unit, so a body keeps its hue from one picture to the next.
-            solid.sort_by(|&a, &b| scene.bodies[a].name.cmp(&scene.bodies[b].name));
-            for (i, b) in solid.into_iter().enumerate() {
-                tints[b] = Some(TINTS[i % TINTS.len()]);
+            let mut every: Vec<usize> = (0..scene.bodies.len()).collect();
+            // Name order by code unit over every body, drawn solid or not, so a body keeps its
+            // hue from one picture of the scene to the next whatever else is hidden or seen through.
+            every.sort_by(|&a, &b| scene.bodies[a].name.cmp(&scene.bodies[b].name));
+            for (i, b) in every.into_iter().enumerate() {
+                if roles[b] == Role::Solid {
+                    tints[b] = Some(TINTS[i % TINTS.len()]);
+                }
             }
         }
 
@@ -544,7 +549,7 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
                 let slot = materials.slot(surface(cap, 1.0, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::BACK_ONLY | wipe));
                 opaque.push((spec.order, 1, slot, z, mi, Draw::Cap { mesh: mi, slot }));
             }
-            if job.edges || job.framing() == Framing::Look || preset.edges {
+            if (job.edges || job.framing() == Framing::Look || preset.edges) && spec.edges != Some(false) {
                 let color = if preset.edges && !job.edges { edge_shade(color) } else { color };
                 let slot = materials.slot(line(color, 1.0, EDGE_WIDTH, flag::NO_FOG | wipe));
                 opaque.push((spec.order, 2, slot, z, mi, Draw::Lines { mesh: mi, slot }));
@@ -639,6 +644,11 @@ pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit:
         let opacity = if hover { HOVER_FACE_OPACITY } else { PICK_FACE_OPACITY };
         let slot = materials.slot(surface(amber, opacity, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::NO_FOG));
         draws.push((Pass::Blend, Draw::Triangles { mesh, slot, first, count }));
+        if !hover {
+            // A picked face shows through what stands in front of it, as a selection does.
+            let slot = materials.slot(surface(amber, PICK_THROUGH_OPACITY, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::NO_FOG));
+            draws.push((Pass::Overlay, Draw::Triangles { mesh, slot, first, count }));
+        }
     }
     for &(path, hover) in &marks.paths {
         let width = if hover { HOVER_EDGE_WIDTH * 1.5 } else { PICK_EDGE_WIDTH };

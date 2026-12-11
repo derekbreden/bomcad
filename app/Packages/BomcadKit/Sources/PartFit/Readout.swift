@@ -25,10 +25,10 @@ struct ReadoutPanel: View {
             } else {
                 HStack(spacing: Spacing.s) {
                     ProgressView().controlSize(.small)
+                        .accessibilityHidden(true)
                     Text(FitWords.waiting(report))
                         .foregroundStyle(.secondary)
                 }
-                .accessibilityElement(children: .combine)
             }
         }
         .frame(width: 300, alignment: .leading)

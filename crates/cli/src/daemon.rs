@@ -4,6 +4,7 @@
 //!
 //! The socket carries one newline-terminated JSON request and one JSON reply per connection.
 use anyhow::{Context, Result, bail, ensure};
+use bomcad_mcp::{Server, ToolResult};
 use bomcad_service::{Service, scenes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -55,9 +57,10 @@ pub fn reply(result: Result<Value>, started: Instant) -> Value {
     }
 }
 
-/// The engine one process holds: the service, and who it is.
+/// The engine one process holds: the service, the agent tools over it, and who it is.
 pub struct Engine {
     service: Service,
+    tools: OnceLock<Server>,
     build_id: String,
     configuration: Value,
 }
@@ -66,7 +69,40 @@ impl Engine {
     pub fn new(cache_mb: u64) -> Result<Engine> {
         let cache = runtime_dir().join("cache");
         private_directory(&runtime_dir())?;
-        Ok(Engine { service: Service::with_budget(&cache, cache_mb)?, build_id: build_id(), configuration: configuration(cache_mb) })
+        Ok(Engine { service: Service::with_budget(&cache, cache_mb)?, tools: OnceLock::new(), build_id: build_id(), configuration: configuration(cache_mb) })
+    }
+
+    /// The agent tools over this engine's service, as `bomcad mcp` serves them.
+    pub fn tools(&self) -> &Server {
+        self.tools.get_or_init(|| crate::mcp::server(self.service.clone()).expect("the agent tools are a valid tool set"))
+    }
+
+    /// One agent tool's answer: `name`'s result, a picture written to `out`, or its error.
+    fn tool(&self, request: &Value, started: Instant) -> Value {
+        let name = request["name"].as_str().unwrap_or_default();
+        let empty = serde_json::Map::new();
+        let arguments = request["arguments"].as_object().unwrap_or(&empty);
+        let elapsed = || started.elapsed().as_secs_f64() * 1000.0;
+        let refused = |message: String, hint: String| json!({"ok": false, "elapsed_ms": elapsed(), "error": {"code": "tool", "message": message, "hint": hint}});
+        let result = match self.tools().answer(name, arguments) {
+            None => {
+                let names: Vec<String> = bomcad_tools::listing().into_iter().map(|t| t.name).collect();
+                return refused(format!("no tool named {name:?}"), format!("the tools are {}", names.join(", ")));
+            }
+            Some(ToolResult::Error { message, next }) => return refused(message, next.unwrap_or_default()),
+            Some(ToolResult::Json(value)) => value,
+            Some(ToolResult::Text(text)) => json!({"text": text}),
+            Some(ToolResult::Image { data, caption, .. }) => {
+                let Some(out) = request["out"].as_str().filter(|o| Path::new(o).is_absolute()) else {
+                    return refused("a picture needs out, an absolute path to write the PNG to".into(), "pass --out FILE.png".into());
+                };
+                if let Err(e) = fs::write(out, &data) {
+                    return refused(format!("writing {out}: {e}"), "pass --out with a folder that exists and can be written".into());
+                }
+                json!({"out": out, "bytes": data.len(), "caption": caption})
+            }
+        };
+        json!({"ok": true, "elapsed_ms": elapsed(), "result": result})
     }
 
     fn identity(&self) -> Value {
@@ -87,6 +123,7 @@ impl Engine {
                 reply(Ok(out), started)
             }
             Some("shutdown") => reply(Ok(json!({"stopping": true})), started),
+            Some("tool") => self.tool(request, started),
             Some(op) if scenes::OPS.contains(&op) => reply(self.service.scene_question(request), started),
             _ => serde_json::from_str(&self.service.call(&request.to_string())).unwrap_or_else(|e| reply(Err(e.into()), started)),
         }
@@ -150,7 +187,7 @@ fn read_message(stream: &mut UnixStream, limit: u64) -> Result<Value> {
 fn send(socket: &Path, request: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(socket)?;
     // A picture may wait on the GPU; a question is answered or stuck.
-    let wait = if matches!(request["op"].as_str(), Some("render" | "list" | "check" | "check.run" | "thumb")) {
+    let wait = if matches!(request["op"].as_str(), Some("render" | "list" | "check" | "check.run" | "thumb" | "tool")) {
         None
     } else {
         Some(Duration::from_secs(600))

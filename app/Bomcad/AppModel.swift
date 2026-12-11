@@ -32,6 +32,8 @@ final class AppModel {
         }
         bookmarks = Self.loadBookmarks()
         Self.shared = self
+        let limit = UserDefaults.standard.object(forKey: Preferences.earlierVersionsLimit) as? Int ?? Preferences.earlierVersionsDefault
+        Task { [engine] in _ = try? await engine.call("versions.storage", ["limit": limit], as: VersionStorage.self) }
     }
 
     var hasProjectWindows: Bool { sessions.values.contains { !$0.windows.isEmpty } }
@@ -264,17 +266,29 @@ final class AppModel {
         let destination = LinkRouting.destination(
             for: view, open: openProjects, grants: bookmarks, frontmost: frontmostSession?.root.path(percentEncoded: false))
         let tabView = LinkRouting.viewInProject(view)
+        // A link is the person asking to see it: the app comes forward with the link's tab key.
+        NSApp.activate()
         switch destination {
         case .openProject(let root):
             sessions[root]?.show(tabView, fromLink: true)
+            makeFrontTabKey()
         case .folder(let root, let grant):
             open(root: root, grant: grant, view: tabView)
+            makeFrontTabKey()
         case .chooseFolder(let suggested):
             NSApp.activate()
             let named = suggested.map { "This link was made in “\(($0 as NSString).lastPathComponent)”. " } ?? ""
             chooseFolder(
                 suggested: suggested, message: named + "Choose the project folder to open it in. Bomcad reads only the folders you open.",
                 then: tabView)
+        }
+    }
+
+    /// Makes the frontmost project tab key once the app has come forward, which it does after
+    /// the tab was ordered front.
+    private func makeFrontTabKey() {
+        DispatchQueue.main.async {
+            NSApp.orderedWindows.first { $0.windowController is ProjectWindowController }?.makeKeyAndOrderFront(nil)
         }
     }
 

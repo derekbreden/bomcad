@@ -27,6 +27,8 @@ const KEYS: [&str; 3] = ["compare", "was", "wipe"];
 const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// Where the divider stands unless a View says.
 pub const WIPE: f64 = 0.5;
+/// How often a comparison under way says how far it has got.
+const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 /// How many digits of a digest name the version compared against.
 const PREFIX: usize = 12;
 
@@ -51,6 +53,8 @@ struct State {
     /// When the stage was opened, and how long the comparison took to be ready, ms.
     opened: Instant,
     ready_ms: Option<f64>,
+    /// Solids compared so far, of how many.
+    progress: (usize, usize),
 }
 
 /// One comparison on one stage.
@@ -100,7 +104,7 @@ fn names_of(compared: &Compared) -> Names {
     let s = &compared.summary;
     Names {
         changed: s.names(Change::Changed),
-        open: s.solids.iter().filter(|c| c.change == Change::Changed && !c.closed).map(|c| c.name.clone()).collect(),
+        remeshed: s.names(Change::Remeshed),
         added: s.names(Change::Added),
         removed: s.names(Change::Removed),
     }
@@ -128,7 +132,7 @@ impl Comparing {
             label,
             view: Mutex::new(stripped(&spec.view)),
             layer: layer.clone(),
-            state: Mutex::new(State { status: Status::Comparing, compared: None, was, run: 0, stamp: None, opened: Instant::now(), ready_ms: None }),
+            state: Mutex::new(State { status: Status::Comparing, compared: None, was, run: 0, stamp: None, opened: Instant::now(), ready_ms: None, progress: (0, 0) }),
             me: me.clone(),
         });
         viewport.set_layers(vec![layer]);
@@ -176,13 +180,28 @@ impl Comparing {
             let mut st = self.lock();
             st.run += 1;
             st.status = Status::Comparing;
+            st.progress = (0, 0);
             st.stamp = stamp_of(&self.scene.path);
             (st.run, st.was.clone())
         };
         self.tell();
         let (me, service, root, scene) = (self.me.clone(), self.service.clone(), self.root.clone(), self.scene.clone());
         let spawned = std::thread::Builder::new().name("bomcad compare".into()).spawn(move || {
-            let made = service.comparison(&root, &scene, &was);
+            let mut told = Instant::now();
+            let made = service.comparison_with(&root, &scene, &was, &mut |done, total| {
+                let Some(comparing) = me.upgrade() else { return false };
+                let mut st = comparing.lock();
+                if st.run != run {
+                    return false;
+                }
+                st.progress = (done, total);
+                drop(st);
+                if told.elapsed() > PROGRESS_EVERY {
+                    told = Instant::now();
+                    comparing.viewport.tell(json!({ "event": "compare.changed" }));
+                }
+                true
+            });
             if let Some(comparing) = me.upgrade() {
                 comparing.arrived(run, made);
             }
@@ -300,6 +319,8 @@ impl Comparing {
             "wipe": picture.wipe,
             "flipped": picture.flipped,
             "file": self.label,
+            "done": st.progress.0,
+            "total": st.progress.1,
         });
         if let Some(c) = &st.compared {
             out["was"] = json!({ "digest": c.before, "seen": c.seen });

@@ -58,10 +58,6 @@ impl Folders for AppFolders {
             folder.display()
         ))
     }
-
-    fn watched(&self, root: &Path) -> bool {
-        self.roots().iter().any(|r| r == root)
-    }
 }
 
 /// A server that is listening.

@@ -108,8 +108,6 @@ struct ChangePage: View {
                         showingAfter.toggle()
                         return .handled
                     }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Before and after")
                 }
                 if let body = change.body, !body.isEmpty {
                     ProseView(blocks: prose(body))
@@ -167,7 +165,6 @@ private struct ChangeHeader: View {
                         .font(.system(.body, design: .monospaced))
                         .textSelection(.enabled)
                         .help(commit)
-                        .accessibilityLabel("Commit \(commit)")
                         .contextMenu { CopyButton("Copy Commit", text: commit) }
                 }
             }
@@ -186,7 +183,6 @@ private struct ChangeHeader: View {
                             Text(part).idRole()
                             Button("Open in 3D") { open(ViewSpec(view: "3d", name: part), in: tab, ClickIntent.current) }
                                 .contextMenu { LinkMenu(tab: tab, view: ViewSpec(view: "3d", name: part)) }
-                                .accessibilityLabel("Open \(titles[part] ?? part) in 3D")
                         }
                     }
                 }

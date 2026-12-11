@@ -16,11 +16,7 @@ use bomcad_mcp::{ToolResult, ToolSet};
 use bomcad_render::model::Stage;
 use bomcad_service::{Failure, Service};
 use serde_json::{Map, Value};
-use std::{
-    collections::HashSet,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 
 /// What an agent reads when it connects.
 pub const INSTRUCTIONS: &str = "\
@@ -33,24 +29,24 @@ bomcad answers questions about a hardware project on this Mac, and makes links t
 - A project is described by `bomcad.toml` (name, id, the default `scene`, `[scenes]`, `[[fit]]`s), the catalog `parts.json` (parts with id, name, kind, models, bom, prints, documents) and `bomcad.rules.toml` (gap, overlap and move rules). Nothing has to exist for bomcad to read a folder. `reference` returns each format in full, so you can write these files.
 - No tool changes a file or what the app shows.";
 
-/// Which paths the tools may read, and which projects something else keeps current.
+/// Every tool as an agent is offered it, in the order an agent should meet them: what the
+/// command line makes a command of each.
+pub fn listing() -> Vec<bomcad_mcp::Tool> {
+    schema::tools()
+}
+
+/// Which paths the tools may read.
 pub trait Folders: Send + Sync + 'static {
     /// `Ok` when the tools may read `path`, a folder or a file; otherwise what the agent should do.
     fn check(&self, path: &Path) -> Result<(), String>;
-    /// Whether the project at `root` is read again by someone else whenever its files change.
-    fn watched(&self, root: &Path) -> bool;
 }
 
-/// Every path on this Mac, each project read again before every answer: the command line.
+/// Every path on this Mac: the command line.
 pub struct AnyFolder;
 
 impl Folders for AnyFolder {
     fn check(&self, _path: &Path) -> Result<(), String> {
         Ok(())
-    }
-
-    fn watched(&self, _root: &Path) -> bool {
-        false
     }
 }
 
@@ -59,15 +55,12 @@ pub struct Tools {
     service: Service,
     stage: Arc<Stage>,
     folders: Arc<dyn Folders>,
-    /// Projects these tools have opened, by handle: each is read again before a later answer
-    /// unless `folders` says it is watched.
-    seen: Mutex<HashSet<String>>,
 }
 
 impl Tools {
     /// Tools over `service`, drawing pictures on `stage`'s GPU and reading what `folders` allows.
     pub fn new(service: Service, stage: Arc<Stage>, folders: Arc<dyn Folders>) -> Tools {
-        Tools { service, stage, folders, seen: Mutex::new(HashSet::new()) }
+        Tools { service, stage, folders }
     }
 
     /// One request to the service: its result, or the failure as a tool error.

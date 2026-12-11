@@ -150,7 +150,6 @@ private struct ChecksSummary: View {
             }
         }
         .padding(.vertical, Spacing.s)
-        .accessibilityElement(children: .contain)
     }
 }
 

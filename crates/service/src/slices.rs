@@ -1,0 +1,259 @@
+//! Whether a sliced file is of its part's model as it is now, decided from what the files hold
+//! rather than from their times, which a clone or an unzip sets anew.
+//!
+//! In order: the model a sliced `.3mf` carries, matched against the part's model by measures a
+//! slicer's turning and arranging leave alone (volume, surface area, the sorted sizes of the
+//! box), object by object; the toolpaths' height against the model's sizes (a mismatch proves the
+//! slice stale, a match proves little); the files' times, only when they lie further apart than
+//! a clone or an unzip leaves them. When none of these decides, the answer says so and why.
+use bomcad_project::{Part, Project, Stamp, glob};
+use bomcad_scene::Scene;
+use std::collections::BTreeMap;
+
+/// What the evidence says of a slice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Verdict {
+    Current,
+    Stale,
+    Unknown,
+}
+
+/// A verdict and the sentence that gives its evidence.
+pub(crate) struct Judged {
+    pub verdict: Verdict,
+    pub said: String,
+}
+
+impl Judged {
+    fn new(verdict: Verdict, said: String) -> Judged {
+        Judged { verdict, said }
+    }
+
+    pub fn unknown(said: &str) -> Judged {
+        Judged::new(Verdict::Unknown, said.to_owned())
+    }
+
+    /// `stale` as `print.summary` gives it: true, false, or null when it could not tell.
+    pub fn stale(&self) -> serde_json::Value {
+        match self.verdict {
+            Verdict::Current => serde_json::json!(false),
+            Verdict::Stale => serde_json::json!(true),
+            Verdict::Unknown => serde_json::Value::Null,
+        }
+    }
+
+    pub fn state(&self) -> &'static str {
+        match self.verdict {
+            Verdict::Current => "current",
+            Verdict::Stale => "stale",
+            Verdict::Unknown => "unknown",
+        }
+    }
+}
+
+/// How far apart, in seconds, a clone or an unzip may leave the times of two files written
+/// together, so that their order says nothing.
+const SETTLED: f64 = 600.0;
+
+/// The share two measures of one model may differ by after a slicer reads and writes it.
+const SAME: f64 = 0.005;
+
+/// What a slicer's turning and arranging leave alone.
+#[derive(Clone, Copy, Debug, Default)]
+struct Measures {
+    volume: f64,
+    area: f64,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl Measures {
+    fn add(&mut self, other: &Measures) {
+        self.volume += other.volume;
+        self.area += other.area;
+        for i in 0..3 {
+            self.lo[i] = self.lo[i].min(other.lo[i]);
+            self.hi[i] = self.hi[i].max(other.hi[i]);
+        }
+    }
+
+    /// The box's sizes, smallest first.
+    fn sizes(&self) -> [f64; 3] {
+        let mut s = [0, 1, 2].map(|i| self.hi[i] - self.lo[i]);
+        s.sort_by(f64::total_cmp);
+        s
+    }
+
+    fn same(&self, other: &Measures) -> bool {
+        let near = |a: f64, b: f64, floor: f64| (a - b).abs() <= (SAME * a.abs().max(b.abs())).max(floor);
+        let closed = self.volume.abs() > 1e-6 && other.volume.abs() > 1e-6;
+        let sizes = self.sizes().iter().zip(other.sizes()).all(|(a, b)| near(*a, b, 0.05));
+        (!closed || near(self.volume.abs(), other.volume.abs(), 0.01)) && near(self.area, other.area, 0.01) && (closed || sizes)
+    }
+
+    fn words(&self) -> String {
+        let [a, b, c] = self.sizes();
+        format!("{} mm³, {} mm², {} × {} × {} mm", n(self.volume.abs()), n(self.area), n(a), n(b), n(c))
+    }
+}
+
+/// A number to three decimals at most, without trailing zeros.
+fn n(v: f64) -> String {
+    let text = format!("{v:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn measures(solid: &bomcad_scene::Solid) -> Measures {
+    let mut m = Measures { lo: [f64::INFINITY; 3], hi: [f64::NEG_INFINITY; 3], ..Measures::default() };
+    for t in 0..solid.triangle_count() {
+        let [a, b, c] = solid.triangle(t).map(|p| p.map(f64::from));
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
+        m.area += (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt() / 2.0;
+        m.volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+        for p in [a, b, c] {
+            for i in 0..3 {
+                m.lo[i] = m.lo[i].min(p[i]);
+                m.hi[i] = m.hi[i].max(p[i]);
+            }
+        }
+    }
+    m
+}
+
+/// The measures of the solids of `scene` that `globs` name (all of them when there are none).
+fn of_solids(scene: &Scene, globs: &[String]) -> Option<Measures> {
+    let mut whole: Option<Measures> = None;
+    for solid in scene.solids.iter().filter(|s| globs.is_empty() || globs.iter().any(|g| glob(g, &s.name))) {
+        let m = measures(solid);
+        match &mut whole {
+            None => whole = Some(m),
+            Some(w) => w.add(&m),
+        }
+    }
+    whole
+}
+
+/// Each object on a sliced file's plates: each solid, and each body of several solids whole.
+fn objects(scene: &Scene) -> Vec<(String, Measures)> {
+    let mut bodies: BTreeMap<String, (Measures, usize)> = BTreeMap::new();
+    let mut out = Vec::new();
+    for solid in &scene.solids {
+        let m = measures(solid);
+        out.push((solid.name.clone(), m));
+        let body = solid.name.split('/').next().unwrap_or(&solid.name).to_owned();
+        let entry = bodies.entry(body).or_insert((m, 0));
+        if entry.1 > 0 {
+            entry.0.add(&m);
+        }
+        entry.1 += 1;
+    }
+    out.extend(bodies.into_iter().filter(|(_, (_, count))| *count > 1).map(|(name, (m, _))| (name, m)));
+    out
+}
+
+/// Whether `part`'s print is of its model as it is now. `extents` reads the box the print's
+/// toolpaths span; it is called only when the file carries no model to compare.
+pub(crate) fn judge(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Judged {
+    let (Some(print), Some(model)) = (part.prints.first(), part.models.first()) else {
+        return Judged::new(Verdict::Unknown, "the part has no print or no model".into());
+    };
+    let sliced = project.path(&print.file);
+    if !sliced.is_file() {
+        return Judged::new(Verdict::Stale, format!("{} does not exist", print.file));
+    }
+    if !project.path(&model.read).is_file() {
+        return Judged::new(Verdict::Unknown, format!("could not tell: {} does not exist", model.read));
+    }
+    let options = bomcad_io::LoadOptions { units: model.units, up: model.up };
+    let scene = match bomcad_io::load(&project.path(&model.read), &options) {
+        Ok(scene) => scene,
+        Err(e) => return Judged::new(Verdict::Unknown, format!("could not tell: {} cannot be read ({})", model.read, first_line(&format!("{e:#}"), &project.root))),
+    };
+    let (Some(drawn), bodies) = (of_solids(&scene, &model.solids), bodies(&scene, &model.solids)) else {
+        return Judged::new(Verdict::Unknown, format!("could not tell: {} holds none of the part's solids", model.read));
+    };
+    let carried = if print.file.to_ascii_lowercase().ends_with(".3mf") { bomcad_io::load(&sliced, &bomcad_io::LoadOptions::default()).ok() } else { None };
+    if let Some(carried) = carried.filter(|s| !s.solids.is_empty()) {
+        let found = objects(&carried);
+        let on_plate = |m: &Measures| found.iter().find(|(_, f)| f.same(m));
+        if let Some((name, m)) = on_plate(&drawn) {
+            let which = if found.len() > 1 { format!(" as {name}") } else { String::new() };
+            return Judged::new(Verdict::Current, format!("the slice carries the model as it is now{which}: {}", m.words()));
+        }
+        let missing: Vec<&(String, Measures)> = bodies.iter().filter(|(_, m)| on_plate(m).is_none()).collect();
+        if bodies.len() > 1 && missing.is_empty() {
+            return Judged::new(Verdict::Current, format!("the slice carries each of the model's {} objects as it is now", bodies.len()));
+        }
+        let nearest = |m: &Measures| {
+            found.iter().min_by(|a, b| (a.1.volume.abs() - m.volume.abs()).abs().total_cmp(&(b.1.volume.abs() - m.volume.abs()).abs())).map(|(_, f)| f.words()).unwrap_or_default()
+        };
+        if missing.len() < bodies.len() {
+            let names: Vec<&str> = missing.iter().map(|(n, _)| n.as_str()).collect();
+            return Judged::new(
+                Verdict::Unknown,
+                format!(
+                    "could not tell: the slice carries {} of the model's {} objects as they are now, but not {}, which changed since or was left off this plate",
+                    bodies.len() - missing.len(),
+                    bodies.len(),
+                    names.join(", ")
+                ),
+            );
+        }
+        let said = match (found.len(), bodies.len()) {
+            (1, 1) => format!("the slice carries a model of {}; the model is now {}", nearest(&drawn), drawn.words()),
+            (_, 1) => format!("none of the {} objects the slice carries is the model as it is now ({}); the nearest holds {}", found.len(), drawn.words(), nearest(&drawn)),
+            _ => format!("none of the model's {} objects is on the plate as it is now; the slice carries {} objects, none of them the model's", bodies.len(), found.len()),
+        };
+        return Judged::new(Verdict::Stale, said);
+    }
+    let extents = extents();
+    if let Some((_, hi)) = extents {
+        // Other objects on the plate may stand taller, so only a plate lower than the model's
+        // thinnest side proves the slice is of another model.
+        let [thin, _, _] = drawn.sizes();
+        if hi[2] < thin - 1.0_f64.max(0.05 * thin) {
+            return Judged::new(Verdict::Stale, format!("the toolpaths stand {} mm tall, lower than the model's thinnest side, {} mm", n(hi[2]), n(thin)));
+        }
+    }
+    let times = (Stamp::of(&sliced), [&model.file, &model.read].iter().filter_map(|f| Stamp::of(&project.path(f))).map(|s| s.modified).reduce(f64::max));
+    match times {
+        (Some(s), Some(m)) if m - s.modified > SETTLED => {
+            Judged::new(Verdict::Stale, format!("sliced {:.0} minutes before the model last changed, and the slice carries no model to compare", (m - s.modified) / 60.0))
+        }
+        (Some(s), Some(m)) if s.modified - m > SETTLED => {
+            Judged::new(Verdict::Current, format!("sliced {:.0} minutes after the model last changed; the slice carries no model to compare", (s.modified - m) / 60.0))
+        }
+        _ => Judged::new(
+            Verdict::Unknown,
+            format!(
+                "could not tell: the slice carries no model to compare, {}and the two files' times lie within {} minutes of each other, as a clone or an unzip leaves them",
+                if extents.is_some() { "its toolpaths stand no lower than the model, " } else { "" },
+                SETTLED as u64 / 60
+            ),
+        ),
+    }
+}
+
+/// The first line of an error, with paths inside `root` written from it.
+fn first_line(error: &str, root: &std::path::Path) -> String {
+    let line = error.lines().next().unwrap_or_default();
+    line.replace(&format!("{}/", root.display()), "")
+}
+
+/// The measures of each body of `scene` (its solids named `body` or `body/n`) that `globs` name.
+fn bodies(scene: &Scene, globs: &[String]) -> Vec<(String, Measures)> {
+    let mut out: BTreeMap<String, Measures> = BTreeMap::new();
+    for solid in scene.solids.iter().filter(|s| globs.is_empty() || globs.iter().any(|g| glob(g, &s.name))) {
+        let m = measures(solid);
+        let body = solid.name.split('/').next().unwrap_or(&solid.name).to_owned();
+        match out.get_mut(&body) {
+            Some(whole) => whole.add(&m),
+            None => {
+                out.insert(body, m);
+            }
+        }
+    }
+    out.into_iter().collect()
+}

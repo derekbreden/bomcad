@@ -6,4 +6,11 @@ public enum Preferences {
     public static let scrollPans = "scrollPans"
     /// The parts list's layout: `grid` (the default) or `list`.
     public static let partsLayout = "partsLayout"
+    /// `system` (the default), `light` or `dark`. A launch argument sets it for one run:
+    /// `-appearance dark`.
+    public static let appearance = "appearance"
+    /// The most the engine's earlier versions of models may take, in bytes; 0 keeps none.
+    public static let earlierVersionsLimit = "earlierVersionsLimit"
+    /// What `earlierVersionsLimit` is until the person sets it: 1 GB.
+    public static let earlierVersionsDefault = 1 << 30
 }

@@ -218,7 +218,6 @@ private struct ProblemsList: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button("Reveal in Finder") { reveal(problem.file) }
                             .controlSize(.small)
-                            .accessibilityLabel("Reveal \(problem.file) in Finder")
                     }
                 }
             }

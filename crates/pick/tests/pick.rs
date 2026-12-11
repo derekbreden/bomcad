@@ -242,7 +242,8 @@ fn every_cut_of_every_fixture_line_reads_or_refuses_without_panicking() {
 #[test]
 fn the_command_surface_runs() {
     use bomcad_pick::cli::{PickArgs, PickCommand, run};
-    let demo = run(None, &PickArgs { command: PickCommand::Demo }).unwrap();
+    let unlinked = |_: &bomcad_pick::parse::Parsed| -> anyhow::Result<String> { anyhow::bail!("no link was asked for") };
+    let demo = run(None, &PickArgs { command: PickCommand::Demo }, &unlinked).unwrap();
     assert_eq!(demo, Value::String(cases()[0].text.clone()));
     let dir = std::env::temp_dir().join(format!("bomcad-pick-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -250,12 +251,12 @@ fn the_command_surface_runs() {
     std::fs::write(&text, "face: plane · n x=0 y=0 z=1 · thru x=5 y=5 z=10\n").unwrap();
     let scene = std::sync::Arc::new(cube());
     let read = PickCommand::Read { text: text.clone(), radius: 1., printed: None, json: true };
-    let reply = run(Some(&scene), &PickArgs { command: read.clone() }).unwrap();
+    let reply = run(Some(&scene), &PickArgs { command: read.clone() }, &unlinked).unwrap();
     assert_eq!(reply["picks"][0]["drawn"]["probes"][0]["on"]["face"], 0);
-    assert!(run(None, &PickArgs { command: read }).is_err());
-    let link = PickCommand::Link { text, base: Some("http://localhost:8080/".into()) };
-    let url = run(None, &PickArgs { command: link }).unwrap();
-    assert!(url.as_str().unwrap().starts_with("http://localhost:8080/?find=face%3A%20plane"));
+    assert!(run(None, &PickArgs { command: read }, &unlinked).is_err());
+    let link = PickCommand::Link { text };
+    let linked = run(None, &PickArgs { command: link }, &|parsed| Ok(format!("{} pick", parsed.lines.len()))).unwrap();
+    assert_eq!(linked, Value::String("1 pick".into()), "the text is checked and handed to the link writer");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -183,6 +183,10 @@ pub fn link_command(client: &Client, context: &Invocation, view: &str, rest: &[S
     let mut pairs = Vec::new();
     for option in options {
         let (key, value) = option.split_once('=').with_context(|| format!("options are KEY=VALUE, not {option:?}"))?;
+        if !bomcad_link::keys().any(|k| k == key) {
+            let near = crate::tools::nearest(key, bomcad_link::keys()).map(|k| format!("; did you mean {k}?")).unwrap_or_default();
+            eprintln!("warning: {key} is not an option a link knows, so the app keeps it and does nothing with it{near} (bomcad reference links lists the options)");
+        }
         pairs.push(format!("{key}={}", bomcad_link::encode(value, false)));
     }
     if !pairs.is_empty() {

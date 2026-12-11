@@ -114,8 +114,7 @@ fn absolute(argument: &str, path: &str) -> Out<PathBuf> {
 }
 
 impl Tools {
-    /// Opens the project folder `folder`, reading it again first when these tools opened it
-    /// before and nothing else keeps it current.
+    /// Opens the project folder `folder`, as it is now.
     pub(crate) fn open(&self, folder: &str) -> Out<Opened> {
         let path = absolute("project", folder)?;
         self.folders.check(&path).map_err(|next| ToolResult::error(format!("bomcad cannot read {folder}."), next))?;
@@ -125,15 +124,9 @@ impl Tools {
                 "Pass the project folder: the one holding bomcad.toml, or the folder the model files are in.",
             ));
         }
-        let request = json!({ "op": "project.open", "root": path });
-        let mut summary = self.ask(request.clone())?;
+        let summary = self.ask(json!({ "op": "project.open", "root": path }))?;
         let handle = summary["project"].as_str().unwrap_or_default().to_owned();
         let root = PathBuf::from(summary["root"].as_str().unwrap_or(folder));
-        let first = self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.clone());
-        if !first && !self.folders.watched(&root) {
-            self.ask(json!({ "op": "project.refresh", "project": handle }))?;
-            summary = self.ask(request)?;
-        }
         let id = summary["id"].as_str().unwrap_or_default().to_owned();
         Ok(Opened { handle, root, id, summary })
     }

@@ -1,7 +1,7 @@
 //! The comparison's layer on the stage: which version of each solid is drawn where, the tints of
 //! the difference, and the wipe's divider.
 
-use bomcad_compare::{ADDED, KEPT, REMOVED, WAS, colors};
+use bomcad_compare::{REMOVED, TINTED, WAS, colors};
 use bomcad_render::gpu::{self, Layer, LayerKit, Phase};
 use bomcad_render::job::{Job, Side, Surface, Wipe};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -42,10 +42,10 @@ impl Mode {
 /// The solids of the compare scene, by what happened to them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Names {
-    /// Changed solids, by their names in the current version.
+    /// Solids that changed shape, by their names in the current version.
     pub changed: Vec<String>,
-    /// Of those, the ones open in either version: drawn coloured by distance.
-    pub open: Vec<String>,
+    /// Solids whose meshes differ but whose shape does not.
+    pub remeshed: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
 }
@@ -89,8 +89,8 @@ impl Layer for CompareLayer {
     fn adjust(&self, job: &mut Job) {
         let picture = self.picture().clone();
         let Some(names) = &picture.names else { return };
-        let pieces = [format!("{KEPT}*"), format!("{ADDED}*"), format!("{REMOVED}*")];
-        let after: Vec<String> = names.changed.iter().chain(&names.added).cloned().collect();
+        let pieces = [format!("{TINTED}*"), format!("{REMOVED}*")];
+        let after: Vec<String> = names.changed.iter().chain(&names.remeshed).chain(&names.added).cloned().collect();
         match (picture.mode, picture.flipped) {
             (Mode::Wipe, _) => {
                 job.wipe = Some(picture.wipe);
@@ -109,25 +109,22 @@ impl Layer for CompareLayer {
             (Mode::Difference, _) => {
                 job.hide.extend(names.changed.iter().cloned());
                 job.hide.extend(prefixed(WAS, &names.changed));
+                job.hide.extend(prefixed(WAS, &names.remeshed));
                 let added = css(colors::ADDED);
-                let removed = css(colors::REMOVED);
-                // Where what was removed meets what was kept, its faces look into the kept solid: drawn
-                // from the front alone, only the surface the earlier version stood out to shows.
+                // The earlier surface where it stood outside the current one, seen from outside.
                 let faint = |names: Vec<String>| Surface {
                     names,
-                    color: Some(removed.clone()),
+                    color: Some(css(colors::REMOVED)),
                     opacity: REMOVED_OPACITY,
                     depth_write: Some(false),
                     side: Side::Front,
+                    edges: Some(false),
                     ..Surface::default()
                 };
-                job.materials.push(Surface { names: names.added.clone(), color: Some(added.clone()), cap: Some(added.clone()), ..Surface::default() });
-                job.materials.push(Surface { names: vec![format!("{ADDED}*")], color: Some(added.clone()), cap: Some(added), ..Surface::default() });
+                job.materials.push(Surface { names: names.added.clone(), color: Some(added.clone()), cap: Some(added), ..Surface::default() });
+                job.materials.push(Surface { names: vec![format!("{TINTED}*")], vertex_colors: true, ..Surface::default() });
                 job.materials.push(faint(vec![format!("{REMOVED}*")]));
                 job.materials.push(faint(prefixed(WAS, &names.removed)));
-                if !names.open.is_empty() {
-                    job.materials.push(Surface { names: prefixed(KEPT, &names.open), vertex_colors: true, ..Surface::default() });
-                }
             }
         }
     }

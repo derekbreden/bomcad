@@ -312,6 +312,26 @@ fn the_sample_fits_are_measured_and_named_in_plain_words() {
     }
 }
 
+/// The direction from the stage's target to its camera.
+fn looking_from(rig: &Rig) -> DVec3 {
+    let dir: Vec<f64> = rig.viewport.camera_info().unwrap()["dir"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    DVec3::from_slice(&dir).normalize()
+}
+
+#[test]
+fn a_camera_in_the_link_wins_over_the_fits_framing() {
+    let rig = rig("camera");
+    let path = boxes(&rig.dir);
+    let fit = Fit::open(&rig.viewport, &rig.service, &spec(&path, [0.15, 0.35], "sliding", json!({ "camera": "top" })), false).unwrap();
+    rig.settle(&fit);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(looking_from(&rig).dot(DVec3::Z) > 0.99, "the named camera: {}", looking_from(&rig));
+
+    assert!(fit.retarget(&spec(&path, [0.15, 0.35], "sliding", json!({ "cam": [0, -1, 0], "target": [5, 5, 5], "distance": 80 }))));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(looking_from(&rig).dot(DVec3::NEG_Y) > 0.99, "a link to the fit already shown moves its camera: {}", looking_from(&rig));
+}
+
 #[test]
 fn tag_and_legend_numbers_read_as_measured() {
     assert_eq!(readout::mm(0.2234), "0.22 mm");

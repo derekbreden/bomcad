@@ -5,6 +5,17 @@ import simd
 /// The camera a stage's last frame was drawn through, with the box of what is shown and the
 /// section: what marks drawn over the stage (rulers, the section's handle, the view cube) are
 /// placed by.
+/// A pick line's label and words, pinned beside the geometry it locates.
+public struct PickTag: Equatable, Sendable {
+    public let label: String
+    public let words: String?
+    /// Where the tag is pinned, in millimetres.
+    public let at: SIMD3<Double>
+
+    /// What the tag says: the label, then the words.
+    public var text: String { [label, words].compactMap { $0 }.joined(separator: " · ") }
+}
+
 public struct StageCamera: Equatable, Sendable {
     /// World millimetres to clip space.
     public let viewProjection: simd_double4x4
@@ -19,11 +30,13 @@ public struct StageCamera: Equatable, Sendable {
     public let box: (min: SIMD3<Double>, max: SIMD3<Double>)?
     /// The section's point and normal, when there is a section.
     public let section: (at: SIMD3<Double>, normal: SIMD3<Double>)?
+    /// The view's picks that carry a label or words, each where it is pinned.
+    public let tags: [PickTag]
 
     public static func == (a: StageCamera, b: StageCamera) -> Bool {
         a.viewProjection == b.viewProjection && a.width == b.width && a.height == b.height
             && a.box?.min == b.box?.min && a.box?.max == b.box?.max
-            && a.section?.at == b.section?.at && a.section?.normal == b.section?.normal
+            && a.section?.at == b.section?.at && a.section?.normal == b.section?.normal && a.tags == b.tags
     }
 
     /// Reads the reply to `{"do": "camera"}`.
@@ -53,6 +66,10 @@ public struct StageCamera: Equatable, Sendable {
             self.section = (at, normal)
         } else {
             section = nil
+        }
+        tags = (result["picks"] as? [[String: Any]] ?? []).compactMap { tag in
+            guard let label = tag["label"] as? String, let at = Self.vector(tag["at"]) else { return nil }
+            return PickTag(label: label, words: tag["words"] as? String, at: at)
         }
     }
 

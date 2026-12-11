@@ -121,7 +121,7 @@ fn one_shot_answers_print_one_json_object() {
     let here = repo();
     let scene = bracket();
     let scene = scene.to_str().unwrap();
-    let out = bomcad(&here, &["--no-daemon", "-s", scene, "where", "screw_1"]);
+    let out = bomcad(&here, &["--json", "--no-daemon", "-s", scene, "where", "screw_1"]);
     assert!(out.status.success());
     let reply = json_of(&out);
     assert_eq!(reply["ok"], true);
@@ -134,7 +134,7 @@ fn one_shot_answers_print_one_json_object() {
 
     let out = bomcad(
         &here,
-        &["--no-daemon", "-s", scene, "gap", "screw", "base_plate"],
+        &["--json", "--no-daemon", "-s", scene, "gap", "screw", "base_plate"],
     );
     assert_eq!(out.status.code(), Some(1));
     let reply = json_of(&out);
@@ -150,7 +150,7 @@ fn one_shot_answers_print_one_json_object() {
     let out = bomcad(
         &here,
         &[
-            "--no-daemon",
+            "--json", "--no-daemon",
             "-s",
             scene,
             "move",
@@ -169,7 +169,7 @@ fn one_shot_answers_print_one_json_object() {
 
     let out = bomcad(
         &here,
-        &["--no-daemon", "-s", "/nowhere/at/all.mesh", "info"],
+        &["--json", "--no-daemon", "-s", "/nowhere/at/all.mesh", "info"],
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(
@@ -190,12 +190,12 @@ fn the_project_file_and_environment_choose_the_scene() {
         "scene = \"main\"\n[scenes]\nmain = \"b.mesh\"\n",
     )
     .unwrap();
-    let out = bomcad(&d.0.join("deep/er"), &["--no-daemon", "info"]);
+    let out = bomcad(&d.0.join("deep/er"), &["--json", "--no-daemon", "info"]);
     assert_eq!(json_of(&out)["result"]["solids"], 10);
     let out = Command::new(env!("CARGO_BIN_EXE_bomcad"))
         .current_dir(d.0.join("deep/er"))
         .env("BOMCAD_SCENE", "elsewhere")
-        .args(["--no-daemon", "info"])
+        .args(["--json", "--no-daemon", "info"])
         .output()
         .unwrap();
     assert!(
@@ -206,7 +206,7 @@ fn the_project_file_and_environment_choose_the_scene() {
     );
     let out = bomcad(
         &std::env::temp_dir(),
-        &["--no-daemon", "--root", d.0.to_str().unwrap(), "info"],
+        &["--json", "--no-daemon", "--root", d.0.to_str().unwrap(), "info"],
     );
     assert_eq!(json_of(&out)["result"]["solids"], 10);
 }
@@ -218,7 +218,7 @@ fn convert_writes_a_glb_that_reads_back() {
     let out = bomcad(
         &d.0,
         &[
-            "--no-daemon",
+            "--json", "--no-daemon",
             "-s",
             scene.to_str().unwrap(),
             "convert",
@@ -231,13 +231,13 @@ fn convert_writes_a_glb_that_reads_back() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-    let back = json_of(&bomcad(&d.0, &["--no-daemon", "-s", "out.glb", "info"]));
+    let back = json_of(&bomcad(&d.0, &["--json", "--no-daemon", "-s", "out.glb", "info"]));
     assert_eq!(back["result"]["solids"], 10);
     assert_eq!(back["result"]["triangles"], 11076);
     let out = bomcad(
         &d.0,
         &[
-            "--no-daemon",
+            "--json", "--no-daemon",
             "-s",
             scene.to_str().unwrap(),
             "convert",
@@ -258,6 +258,7 @@ fn the_daemon_keeps_scenes_warm_and_reloads_changed_files() {
     let first = json_of(&bomcad(
         &d.0,
         &[
+            "--json",
             "--socket",
             s,
             "--idle-minutes",
@@ -269,18 +270,18 @@ fn the_daemon_keeps_scenes_warm_and_reloads_changed_files() {
         ],
     ));
     assert_eq!(first["result"]["resident"], false, "{first}");
-    let again = json_of(&bomcad(&d.0, &["--socket", s, "-s", f, "where", "cover"]));
+    let again = json_of(&bomcad(&d.0, &["--json", "--socket", s, "-s", f, "where", "cover"]));
     assert_eq!(again["result"]["resident"], true);
     assert_eq!(again["result"]["digest"], first["result"]["digest"]);
     fs::copy(repo().join("examples/scenes/tube-collar.mesh"), &file).unwrap();
-    let changed = json_of(&bomcad(&d.0, &["--socket", s, "-s", f, "info"]));
+    let changed = json_of(&bomcad(&d.0, &["--json", "--socket", s, "-s", f, "info"]));
     assert_eq!(changed["result"]["resident"], false);
     assert_ne!(changed["result"]["digest"], first["result"]["digest"]);
-    let status = json_of(&bomcad(&d.0, &["--socket", s, "status"]));
+    let status = json_of(&bomcad(&d.0, &["--json", "--socket", s, "status"]));
     assert_eq!(status["result"]["cache"]["scene_loads"], 2);
-    let stop = json_of(&bomcad(&d.0, &["--socket", s, "stop"]));
+    let stop = json_of(&bomcad(&d.0, &["--json", "--socket", s, "stop"]));
     assert_eq!(stop["result"]["stopping"], true);
-    let gone = json_of(&bomcad(&d.0, &["--socket", s, "status"]));
+    let gone = json_of(&bomcad(&d.0, &["--json", "--socket", s, "status"]));
     assert_eq!(gone["result"]["running"], false);
 }
 
@@ -295,6 +296,7 @@ fn the_daemon_lets_the_oldest_scene_go_past_its_budget() {
         json_of(&bomcad(
             &d.0,
             &[
+                "--json",
                 "--socket",
                 s,
                 "--cache-mb",
@@ -310,10 +312,10 @@ fn the_daemon_lets_the_oldest_scene_go_past_its_budget() {
     assert_eq!(ask(&a)["result"]["resident"], false);
     let status = json_of(&bomcad(
         &d.0,
-        &["--socket", s, "--cache-mb", "0", "status"],
+        &["--json", "--socket", s, "--cache-mb", "0", "status"],
     ));
     assert_eq!(status["result"]["cache"]["resident_scenes"], 1);
-    bomcad(&d.0, &["--socket", s, "stop"]);
+    bomcad(&d.0, &["--json", "--socket", s, "stop"]);
 }
 
 #[test]
@@ -327,7 +329,7 @@ fn an_idle_daemon_exits_and_no_daemon_starts_none() {
         &[
             "--socket",
             s,
-            "--no-daemon",
+            "--json", "--no-daemon",
             "-s",
             f.to_str().unwrap(),
             "info",
@@ -413,7 +415,7 @@ fn rules(d: &Dir, text: &str) {
 }
 
 fn check(d: &Dir) -> (i32, Value) {
-    let out = bomcad(&d.0, &["--no-daemon", "check"]);
+    let out = bomcad(&d.0, &["--no-daemon", "--json", "check"]);
     (out.status.code().unwrap(), json_of(&out))
 }
 
@@ -444,7 +446,7 @@ fn check_meets_a_designed_gap_within_its_tolerance() {
     let worst = &out["result"]["rules"][0]["worst"];
     assert_eq!(worst["a"]["name"], "base_plate", "{worst}");
     assert_eq!(worst["b"]["name"], "limit_switch");
-    let text = bomcad(&d.0, &["--no-daemon", "check", "--text"]);
+    let text = bomcad(&d.0, &["--no-daemon", "check"]);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(
         text.starts_with(
@@ -547,7 +549,7 @@ fn check_exit_codes() {
 #[test]
 fn render_lists_bodies_through_the_service() {
     let scene = bracket();
-    let out = bomcad(&repo(), &["--no-daemon", "-s", scene.to_str().unwrap(), "render", "--list"]);
+    let out = bomcad(&repo(), &["--json", "--no-daemon", "-s", scene.to_str().unwrap(), "render", "--list"]);
     let reply = json_of(&out);
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["bodies"].as_array().unwrap().len(), 10);
@@ -635,9 +637,14 @@ fn link_writes_and_checks_a_view() {
     assert_eq!(text_of(&out), format!("bomcad:print/bracket?in={root}&project=pump-mount&layer=12\n"));
     let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0099"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(json_of(&out)["error"].as_str().unwrap().starts_with("no part or file named \"PM-0099\" (nearest: PM-0001"));
-    let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0003", "layer=2"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.starts_with("error: no part or file named \"PM-0099\" (nearest: PM-0001"), "{said}");
+    let out = bomcad(&pump, &["--no-daemon", "--json", "link", "3d", "PM-0003", "layer=2"]);
     assert_eq!(json_of(&out)["error"], "layer is an option of print views, not 3d");
+    let out = bomcad(&pump, &["--no-daemon", "link", "3d", "PM-0003", "camra=front"]);
+    assert!(text_of(&out).contains("&camra=front"), "an unknown key is kept");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.starts_with("warning: camra is not an option a link knows") && said.contains("did you mean camera?"), "{said}");
     let d = dir();
     let out = bomcad(&d.0, &["--no-daemon", "--json", "link", "fit", "a+b", "pose=apart"]);
     assert_eq!(json_of(&out)["result"]["link"], "https://bomcad.com/open#fit/a+b?pose=apart", "outside a project nothing is added");
@@ -688,4 +695,90 @@ fn request_passes_any_op_to_the_engine() {
     let out = bomcad(&repo(), &["--no-daemon", "request", r#"{"op":"parts.list","project":"p9"}"#]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(json_of(&out)["error"]["code"], "not_found");
+}
+
+#[test]
+fn every_tool_answers_as_a_command_in_lines() {
+    let pump = example("pump-mount");
+    let root = pump.display().to_string();
+    let lines = |args: &[&str]| {
+        let out = bomcad(&pump, args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        text_of(&out)
+    };
+    let print = lines(&["--no-daemon", "print", "PM-0003"]);
+    assert!(print.contains("time: 36 min 51 s (2211 s) · 156 layers\nfilament: 8.81 g · 2.93 m PETG\n"), "{print}");
+    assert!(print.contains("slice: the slice carries the model as it is now"), "{print}");
+    let fit = lines(&["--no-daemon", "fit", "pump-on-bracket"]);
+    assert!(fit.starts_with("Fits. Least clearance 0.200 mm (meant 0.05 to 0.30)."), "{fit}");
+    assert!(fit.ends_with(&format!("link: https://bomcad.com/open#fit/pump-on-bracket?in={root}&project=pump-mount\n")), "{fit}");
+    let part = lines(&["--no-daemon", "part", "PM-0005"]);
+    assert!(part.starts_with("PM-0005 · Screw, M4 × 10, socket head (bought)\n") && !part.contains("\n3d: "), "{part}");
+    let gap = lines(&["--no-daemon", "measure", "gap", "pump", "cover"]);
+    assert!(gap.starts_with("pump to cover: clearance 1.5 mm"), "{gap}");
+    let moved = lines(&["--no-daemon", "measure", "move", "pump", "by=-1,0,0"]);
+    assert!(moved.starts_with("pump moved by -1 0 0 mm cuts into bracket 563.873 mm³"), "{moved}");
+    assert_eq!(lines(&["--no-daemon", "move", "pump", "-1", "0", "0"]).lines().next(), moved.lines().next());
+    let json = json_of(&bomcad(&pump, &["--no-daemon", "--json", "print", "PM-0003", "plate=1"]));
+    assert_eq!((json["result"]["seconds"].as_f64(), json["result"]["stale"].as_bool()), (Some(2211.0), Some(false)), "{json}");
+    let primer = lines(&["--no-daemon", "reference"]);
+    assert!(primer.starts_with("bomcad answers questions") && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, rules, links, picks."), "{primer}");
+    assert!(lines(&["--no-daemon", "reference", "links"]).starts_with("# Links, version 1"));
+    let wrong = bomcad(&pump, &["--no-daemon", "print", "PM-0003", "plat=2"]);
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("print takes no plat; did you mean plate?"), "{}", String::from_utf8_lossy(&wrong.stderr));
+
+    let d = dir();
+    let out = d.0.join("front.png");
+    let picture = lines(&["--no-daemon", "picture", "3d", "PM-0001", "camera=front", "xray=cover", "width=320", "height=240", "--out", out.to_str().unwrap()]);
+    assert!(out.is_file(), "{picture}");
+    assert!(picture.contains(&format!("link: https://bomcad.com/open#3d/PM-0001?in={root}&project=pump-mount&camera=front&xray=cover")), "{picture}");
+    let linked = lines(&["--no-daemon", "link", "3d", "PM-0001", "camera=front", "xray=cover"]);
+    assert!(picture.ends_with(&format!("link: {linked}")), "the picture's link is the link: {picture} {linked}");
+
+    let pick = d.0.join("pick.txt");
+    fs::write(&pick, "file: cad/pump-mount.mesh\nsolid: bracket\nface: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000\n").unwrap();
+    let read = lines(&["--no-daemon", "pick", "read", pick.to_str().unwrap()]);
+    assert!(read.contains("area 1740 mm² · from 50 10 5 to 50 50 48.5"), "{read}");
+    let by_pick = lines(&["--no-daemon", "pick", "link", pick.to_str().unwrap()]);
+    let by_link = lines(&["--no-daemon", "link", "3d", "cad/pump-mount.mesh", "pick=face: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000"]);
+    assert_eq!(by_pick, by_link, "one link writer");
+    assert!(read.ends_with(&format!("link: {by_link}")), "{read}");
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            copy_tree(&path, &to.join(entry.file_name()));
+        } else {
+            fs::copy(&path, to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_daemon_answers_from_the_folder_as_it_is_now() {
+    let d = dir();
+    let (_held, sock) = socket();
+    let s = sock.to_str().unwrap();
+    copy_tree(&example("pump-mount"), &d.0);
+    let ask = |args: &[&str]| {
+        let mut all = vec!["--socket", s];
+        all.extend(args);
+        text_of(&bomcad(&d.0, &all))
+    };
+    assert!(ask(&["checks"]).ends_with("8 passed, 0 failed, 0 unmeasured\n"));
+    let rules = d.0.join("bomcad.rules.toml");
+    let text = fs::read_to_string(&rules).unwrap();
+    fs::write(&rules, format!("{text}\n[[rule]]\nname = \"pump slides out 30 mm along x\"\nmove = \"pump\"\nby = [30.0, 0.0, 0.0]\nagainst = \"*\"\nmax = 0.0\n")).unwrap();
+    let checks = ask(&["checks"]);
+    assert!(checks.contains("rule:pump-slides-out-30-mm-along-x") && checks.ends_with("9 passed, 0 failed, 0 unmeasured\n"), "{checks}");
+    let change = d.0.join("changes/2026-12-11-1200-longer-screws");
+    fs::create_dir_all(&change).unwrap();
+    fs::write(change.join("entry.md"), "---\ntitle: Longer screws\n---\n").unwrap();
+    assert!(ask(&["open"]).contains("changes 2 ·"));
+    assert!(ask(&["link", "change", "2026-12-11-1200-longer-screws"]).starts_with("https://bomcad.com/open#change/2026-12-11-1200-longer-screws?"));
+    let _ = bomcad(&d.0, &["--socket", s, "stop"]);
 }

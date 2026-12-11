@@ -42,5 +42,10 @@ let package = Package(
         .testTarget(name: "Part3DTests", dependencies: ["Part3D", "Stage", "Engine"]),
     ]
         + areas.map { .target(name: $0, dependencies: $0 == "Catalog" ? ["Engine", "Design", "Stage", "Agents"] : ["Engine", "Design", "Stage"]) }
-        + areas.map { .executableTarget(name: $0 + "Demo", dependencies: [.target(name: $0), "Engine", "Design", "Stage"]) }
+        + areas.map {
+            // The 3D demo also stands its stage in the app's own sidebar and Details.
+            .executableTarget(
+                name: $0 + "Demo",
+                dependencies: [.target(name: $0), "Engine", "Design", "Stage"] + ($0 == "Part3D" ? ["Catalog", "Details", "PartPrint"] : []))
+        }
 )

@@ -142,11 +142,11 @@ face: x=4.000 y=5.000 z=6.000 "upper keeper"
 skin: curved · near x=7.000 y=8.000 z=9.000
 view: az=-70 el=25</code></pre>
 <h2 id="links"><a class="anchor" href="#links">Links</a></h2>
-<p>A link is <code>BASE?find=TEXT</code>, or <code>BASE&amp;find=TEXT</code> when <code>BASE</code> already holds a <code>?</code>. <code>TEXT</code> is the
-pick text's trimmed, non-empty lines joined by <code>\n</code>, view line included, with every byte other
-than <code>A-Z a-z 0-9 - . _ ~</code> percent-encoded from its UTF-8 (<code>%C2%B7</code> for <code>·</code>). The text is
-checked against this grammar first. <code>BASE</code> is the viewer's URL: <code>--base</code>, or <code>viewer = "…"</code> in
-the nearest <code>bomcad.toml</code> at or above the working folder; there is no default site.</p>
+<p>Picks travel in a <code>3d</code> link as <code>pick</code> options, one per line that places geometry
+(<a href="../links/">links</a>), and the app lights and frames them.
+<code>bomcad pick link</code> checks the text against this grammar, then writes the link to a <code>3d</code> view
+of the file its <code>file:</code> line names (else the project's default scene) with each such line as a
+<code>pick</code>: the same link <code>bomcad link 3d FILE pick=LINE…</code> and the <code>pick</code> tool write.</p>
 <h2 id="reading"><a class="anchor" href="#reading">Reading</a></h2>
 <p><code>bomcad pick read</code> locates each pick on a scene ("drawn") and, with <code>--printed FILE.stl</code>, on a
 printed STL too:</p>

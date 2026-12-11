@@ -240,12 +240,20 @@ impl Server {
                 return Err(Fault::params("tools/call params.arguments must be an object"));
             }
         };
-        let Some(tool) = self.inner.tools.iter().find(|t| t.name == name) else {
+        let Some(result) = self.answer(name, arguments) else {
             report(false);
             let names = self.inner.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
             return Err(Fault::new(INVALID_PARAMS, &format!("Unknown tool: {name}"))
                 .data(json!({"tools": names, "hint": "call tools/list for the tools and their arguments"})));
         };
+        report(!result.is_error());
+        Ok(render(result, modern))
+    }
+
+    /// One tool's answer, its arguments checked against its input schema and its answer against
+    /// its output schema, as `tools/call` answers it; `None` when no tool has that name.
+    pub fn answer(&self, name: &str, arguments: &Map<String, Value>) -> Option<ToolResult> {
+        let tool = self.inner.tools.iter().find(|t| t.name == name)?;
         let result = match schema::check(&tool.input_schema, &Value::Object(arguments.clone()), "") {
             Err(problem) => ToolResult::Error {
                 message: format!("{name} was not called: {problem}."),
@@ -259,7 +267,7 @@ impl Server {
                 },
             },
         };
-        let result = match (&result, &tool.output_schema) {
+        Some(match (&result, &tool.output_schema) {
             (ToolResult::Json(value), Some(output)) => match schema::check(output, value, "") {
                 Ok(()) => result,
                 Err(problem) => ToolResult::Error {
@@ -268,9 +276,7 @@ impl Server {
                 },
             },
             _ => result,
-        };
-        report(!result.is_error());
-        Ok(render(result, modern))
+        })
     }
 }
 

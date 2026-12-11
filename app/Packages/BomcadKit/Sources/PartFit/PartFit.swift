@@ -152,7 +152,6 @@ struct FitControls: View {
                 }
                 .toggleStyle(StageToolStyle())
                 .help("Clearance colours on the surfaces that meet")
-                .accessibilityLabel("Clearance colours")
             }
         }
         .fixedSize()

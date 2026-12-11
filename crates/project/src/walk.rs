@@ -99,6 +99,8 @@ pub struct Index {
     pub guide_facts: BTreeMap<String, Stamp>,
     /// Files seen in all, of every kind.
     pub files: usize,
+    /// Every folder walked, from the root; `""` is the root.
+    pub dirs: Vec<String>,
 }
 
 fn globs(patterns: &[String]) -> Option<GlobSet> {
@@ -130,10 +132,16 @@ pub fn walk(root: &Path, files: &Files) -> Index {
         .threads(std::thread::available_parallelism().map_or(2, |n| n.get().min(8)))
         .build_parallel();
     walker.run(|| {
-        let mut batch = Batch { index: &index, found: Vec::new(), count: 0 };
+        let mut batch = Batch { index: &index, found: Vec::new(), dirs: Vec::new(), count: 0 };
         let (include, exclude) = (&include, &exclude);
         Box::new(move |entry| {
             let Ok(entry) = entry else { return ignore::WalkState::Continue };
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                if let Some(relative) = entry.path().strip_prefix(root).ok().and_then(|r| r.to_str()) {
+                    batch.dirs.push(relative.replace('\\', "/"));
+                }
+                return ignore::WalkState::Continue;
+            }
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 return ignore::WalkState::Continue;
             }
@@ -165,6 +173,7 @@ pub fn walk(root: &Path, files: &Files) -> Index {
 struct Batch<'a> {
     index: &'a Mutex<Index>,
     found: Vec<(Found, String, Stamp)>,
+    dirs: Vec<String>,
     count: usize,
 }
 
@@ -172,6 +181,7 @@ impl Batch<'_> {
     fn flush(&mut self) {
         let Ok(mut index) = self.index.lock() else { return };
         index.files += std::mem::take(&mut self.count);
+        index.dirs.append(&mut self.dirs);
         for (kind, path, stamp) in self.found.drain(..) {
             let map = match kind {
                 Found::Model(_) => &mut index.models,

@@ -352,11 +352,11 @@ fn checks_are_measured_in_the_background_and_listed_at_once() {
     let events: Vec<Value> = heard.lock().unwrap().iter().filter(|e| e["event"] == "checks.changed").cloned().collect();
     assert_eq!(
         events[0],
-        json!({"event": "checks.changed", "project": p, "measuring": 6, "ids": ["rule:pump-clears-the-cover-by-1-mm", "rule:no-part-cuts-into-another", "rule:pump-slides-out-20-mm-along-x", "fit:pump-on-bracket", "fit:cover-over-pump", "solids:PM-0001"]}),
+        json!({"event": "checks.changed", "project": p, "measuring": 7, "ids": ["rule:pump-clears-the-cover-by-1-mm", "rule:no-part-cuts-into-another", "rule:pump-slides-out-20-mm-along-x", "fit:pump-on-bracket", "fit:cover-over-pump", "print:PM-0003", "solids:PM-0001"]}),
         "the first event names every check to be measured"
     );
-    assert_eq!(events.len(), 7, "then one event a check");
-    assert_eq!(events[6]["measuring"], 0);
+    assert_eq!(events.len(), 8, "then one event a check");
+    assert_eq!(events[7]["measuring"], 0);
     let listed = &reply["result"]["checks"];
     let one = |id: &str| listed.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
     assert_eq!(one("rule:pump-clears-the-cover-by-1-mm")["evidence_view"], json!({"view": "3d", "name": "cad/pump-mount.mesh", "highlight": ["pump", "cover"]}));
@@ -841,12 +841,32 @@ fn an_earlier_version_is_kept_and_compared() {
     assert_eq!((s["changed"].as_u64(), s["same"].as_u64()), (Some(1), Some(0)), "{s}");
     assert!(s["added_mm3"].as_f64().unwrap() > 0.0 && s["removed_mm3"].as_f64().unwrap().abs() < 1e-6, "{s}");
     assert!((s["moved_mm"].as_f64().unwrap() - 2.0).abs() < 1e-4, "{s}");
+    assert_eq!(s["shape_changed"], true);
     assert_eq!(summary["result"]["view"], json!({"view": "3d", "name": "PM-0003", "compare": "difference", "was": &before[..12]}));
 
     let earlier = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "3d", "name": "PM-0003", "was": "previous"}}));
     assert!(earlier["stage"]["scene"]["file"].as_str().unwrap().starts_with(e.cache.join("history").to_str().unwrap()), "{earlier}");
     let details = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "3d", "name": "PM-0003", "compare": "wipe"}}));
-    assert!(value(section(&details, "Compare"), "Summary").starts_with("1 solid changed:"), "{details}");
+    assert!(value(section(&details, "Compare"), "Summary").starts_with("1 solid changed shape:"), "{details}");
     let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "PM-0003", "px": 64, "was": "previous"}));
     assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
+}
+
+#[test]
+fn kept_versions_have_a_limit_the_person_sets_and_can_clear() {
+    let e = engine();
+    let (root, p) = e.sample();
+    e.ask(json!({"op": "info", "project": p, "name": "PM-0003"}));
+    versions(&e, &p, "PM-0003", 1);
+    let storage = e.reply(json!({"op": "versions.storage"}));
+    e.fixture("versions.storage", &storage, &root);
+    assert!(storage["result"]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(storage["result"]["limit"], 1u64 << 30);
+    let cleared = e.reply(json!({"op": "versions.clear"}));
+    e.fixture("versions.clear", &cleared, &root);
+    assert_eq!(cleared["result"]["bytes"], 0);
+    let off = e.ask(json!({"op": "versions.storage", "limit": 0}));
+    assert_eq!(off, json!({"bytes": 0, "limit": 0}));
+    e.ask(json!({"op": "info", "project": p, "name": "PM-0003"}));
+    assert_eq!(e.ask(json!({"op": "versions.list", "project": p, "name": "PM-0003"}))["versions"], json!([]));
 }

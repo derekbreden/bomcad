@@ -42,25 +42,49 @@ struct PrintDock: View {
                 .help("Playback speed: seconds of printing each second")
             }
 
-            HStack(spacing: Spacing.m) {
-                StageSegments(
-                    "Color by", help: "What the toolpath colours mean",
-                    selection: Binding(get: { playback.coloring }, set: { playback.color(by: $0) }),
-                    choices: [("type", "Type"), ("height", "Height"), ("speed", "Speed"), ("filament", "Filament")])
-
-                Divider().frame(height: 18)
-
-                Legend(playback: playback, info: info)
-
-                Spacer(minLength: Spacing.m)
-
-                PrintButton(file: URL(fileURLWithPath: info.file))
+            // One row where the stage is wide enough; else the legend wraps under the rest.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Spacing.m) {
+                    coloring
+                    Divider().frame(height: 18)
+                    legend
+                    Spacer(minLength: Spacing.m)
+                    printButton
+                }
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    HStack(spacing: Spacing.m) {
+                        coloring
+                        Spacer(minLength: Spacing.m)
+                        printButton
+                    }
+                    legend
+                }
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    coloring
+                    legend
+                    printButton
+                }
             }
         }
         .padding(.horizontal, Spacing.l)
         .padding(.vertical, Spacing.m)
         .glassEffect(.regular, in: .rect(cornerRadius: Spacing.l + Spacing.xs))
         .frame(maxWidth: 1040)
+    }
+
+    private var coloring: some View {
+        StageSegments(
+            "Color by", help: "What the toolpath colours mean",
+            selection: Binding(get: { playback.coloring }, set: { playback.color(by: $0) }),
+            choices: [("type", "Type"), ("height", "Height"), ("speed", "Speed"), ("filament", "Filament")])
+    }
+
+    private var legend: some View {
+        Legend(playback: playback, info: info)
+    }
+
+    private var printButton: some View {
+        PrintButton(file: URL(fileURLWithPath: info.file))
     }
 
     /// The speeds offered, with the one playing among them.
@@ -76,7 +100,7 @@ struct Legend: View {
     let info: PrintInfo
 
     var body: some View {
-        HStack(spacing: Spacing.m) {
+        WrappingRow(spacing: Spacing.m, lineSpacing: Spacing.xs) {
             ForEach(info.legend) { entry in
                 Toggle(isOn: Binding(get: { playback.isShown(entry.group) }, set: { playback.set(entry.group, shown: $0) })) {
                     HStack(spacing: Spacing.xs) {
@@ -111,6 +135,56 @@ struct Legend: View {
         entry.group == "travel"
             ? "Show the moves that carry the nozzle without printing"
             : "\(entry.title): \(PrintFormat.duration(entry.seconds)), \(PrintFormat.grams(entry.grams))"
+    }
+}
+
+/// Its views side by side, starting a new line where the next would not fit the width offered.
+struct WrappingRow: Layout {
+    var spacing: CGFloat
+    var lineSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let lines = self.lines(subviews, width: proposal.width)
+        let width = lines.map(\.width).max() ?? 0
+        let height = lines.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(lines.count - 1, 0))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for line in lines(subviews, width: bounds.width) {
+            var x = bounds.minX
+            for index in line.members {
+                let size = subviews[index].sizeThatFits(.unspecified)
+                subviews[index].place(at: CGPoint(x: x, y: y + (line.height - size.height) / 2), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+            }
+            y += line.height + lineSpacing
+        }
+    }
+
+    private struct Line {
+        var members: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func lines(_ subviews: Subviews, width: CGFloat?) -> [Line] {
+        var lines: [Line] = []
+        var line = Line()
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            let grown = line.members.isEmpty ? size.width : line.width + spacing + size.width
+            if let width, !line.members.isEmpty, grown > width {
+                lines.append(line)
+                line = Line()
+            }
+            line.width = line.members.isEmpty ? size.width : line.width + spacing + size.width
+            line.height = max(line.height, size.height)
+            line.members.append(index)
+        }
+        if !line.members.isEmpty { lines.append(line) }
+        return lines
     }
 }
 

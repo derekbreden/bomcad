@@ -19,19 +19,24 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#choosing-a-scene">Choosing a scene</a></li><li><a href="#selectors">Selectors</a></li><li><a href="#the-resident-daemon">The resident daemon</a></li><li><a href="#info">info</a></li><li><a href="#where">where</a></li><li><a href="#around">around</a></li><li><a href="#features">features</a></li><li><a href="#gap">gap</a></li><li><a href="#overlap">overlap</a></li><li><a href="#move">move</a></li><li><a href="#section">section</a></li><li><a href="#ray">ray</a></li><li><a href="#render">render</a></li><li><a href="#convert">convert</a></li><li><a href="#request">request</a></li><li><a href="#check">check</a></li><li><a href="#check-json">check (JSON)</a></li><li><a href="#open">open</a></li><li><a href="#parts">parts</a></li><li><a href="#link">link</a></li><li><a href="#checks">checks</a></li><li><a href="#links">links</a></li><li><a href="#pick">pick</a></li><li><a href="#mcp">mcp</a></li><li><a href="#status">status</a></li><li><a href="#endpoint">endpoint</a></li><li><a href="#stop">stop</a></li><li><a href="#stop-none-running">stop (none running)</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#choosing-a-scene">Choosing a scene</a></li><li><a href="#selectors">Selectors</a></li><li><a href="#the-resident-daemon">The resident daemon</a></li><li><a href="#info">info</a></li><li><a href="#where">where</a></li><li><a href="#around">around</a></li><li><a href="#features">features</a></li><li><a href="#gap">gap</a></li><li><a href="#overlap">overlap</a></li><li><a href="#move">move</a></li><li><a href="#section">section</a></li><li><a href="#ray">ray</a></li><li><a href="#render">render</a></li><li><a href="#convert">convert</a></li><li><a href="#request">request</a></li><li><a href="#check">check</a></li><li><a href="#check-json">check (JSON)</a></li><li><a href="#open">open</a></li><li><a href="#parts">parts</a></li><li><a href="#link">link</a></li><li><a href="#checks">checks</a></li><li><a href="#links">links</a></li><li><a href="#agent-tools-as-commands">Agent tools as commands</a></li><li><a href="#pick">pick</a></li><li><a href="#mcp">mcp</a></li><li><a href="#status">status</a></li><li><a href="#endpoint">endpoint</a></li><li><a href="#stop">stop</a></li><li><a href="#stop-none-running">stop (none running)</a></li></ol></nav>
 <article>
 <h1 id="bomcad-commands">bomcad commands</h1>
-<p>A scene command prints one JSON object on stdout: <code>{"ok":true,"elapsed_ms":N,"result":{...}}</code>,
-or <code>{"ok":false,"error":"..."}</code> and exit status 1. Lengths are millimetres and volumes cubic
-millimetres, in the world frame (+Z up). Every scene reply names the file's SHA-256 <code>digest</code>.
-The project commands (<a href="#open"><code>open</code></a>, <a href="#parts"><code>parts</code></a>, <a href="#link"><code>link</code></a>, <a href="#checks"><code>checks</code></a>)
-print lines for a person, or with <code>--json</code> the engine's reply (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>)
-unchanged. Every command that shows a thing prints the link to it instead with <code>--link</code>
-(<a href="#links">links</a>); <code>--direct</code> writes <code>bomcad:</code> links.</p>
+<p>Start with <code>bomcad reference</code>: it prints what an agent reads when it connects over MCP, and the
+topics <code>bomcad reference TOPIC</code> prints in full (<code>project</code>, <code>rules</code>, <code>links</code>, <code>picks</code>).</p>
+<p>Every command prints a short answer for a person or an agent: one line per fact, each number
+with its unit. <code>--json</code> prints the whole reply instead, as one JSON object:
+<code>{"ok":true,"elapsed_ms":N,"result":{...}}</code>, or <code>{"ok":false,"error":...}</code>. Without <code>--json</code> an
+error is one line on stderr, starting <code>error:</code>, with what to do next; the exit status is 1.
+Lengths are millimetres and volumes cubic millimetres, in the world frame (+Z up). Every scene
+reply names the file's SHA-256 <code>digest</code>. Every command that shows a thing prints the link to it
+instead with <code>--link</code> (<a href="#links">links</a>); <code>--direct</code> writes <code>bomcad:</code> links.</p>
+<p>Every agent tool is a command of the same name with the same answer
+(<a href="#agent-tools-as-commands">agent tools as commands</a>): <code>project</code> is <code>open</code>, and <code>parts</code>, <code>link</code>,
+<code>checks</code> and <code>pick read</code> are commands of their own.</p>
 <p>The examples run from the repository root on <code>examples/bracket/bracket.mesh</code>, through the
-resident daemon. Long arrays are cut to their first two entries (<code>… N more</code>); everything else
-is the real output.</p>
+resident daemon. Most show the <code>--json</code> reply, with long arrays cut to their first two entries
+(<code>… N more</code>); everything else is the real output.</p>
 <h2 id="choosing-a-scene"><a class="anchor" href="#choosing-a-scene">Choosing a scene</a></h2>
 <p><code>--scene &lt;alias|path&gt;</code> (<code>-s</code>), else the environment variable <code>BOMCAD_SCENE</code>, else <code>scene</code> in
 the nearest <code>bomcad.toml</code> above the working directory:</p>
@@ -62,6 +67,8 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 <h2 id="info"><a class="anchor" href="#info">info</a></h2>
 <p>What the scene file is: its format, SHA-256 digest, the unit and up axis it was read in, and what it holds. <code>bounds_mm</code> is the lowest and highest corner in world millimetres, +Z up.</p>
 <pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh info</code></pre>
+<pre><code class="language-text">examples/bracket/bracket.mesh · payload · mm, +Z up · 10 solids · 11076 triangles · bounds 0 0 0 to 120 80 59.8 mm · digest 66d5a7e74fdd</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh info</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 1.700375,
   "ok": true,
@@ -89,7 +96,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="where"><a class="anchor" href="#where">where</a></h2>
 <p>Solids by name or <code>#index</code>: world bounds, size, colour (linear RGB), triangle and face counts. Names match ignoring case, an exact name beats a partial one, and an empty pattern lists every solid. <code>body::feature</code> lists that feature instead.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh where cover</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh where cover</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.032334,
   "ok": true,
@@ -122,7 +129,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="around"><a class="anchor" href="#around">around</a></h2>
 <p>Solids whose solid clearance to a part is at most <code>--within</code> mm (default 25), nearest first. Boxes are compared first; only solids whose boxes come that close are measured. A solid whose clearance cannot be measured is listed under <code>unresolved</code>, never dropped.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh around carriage --within 2</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh around carriage --within 2</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 2.036792,
   "ok": true,
@@ -177,7 +184,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="features"><a class="anchor" href="#features">features</a></h2>
 <p>Named construction features (<code>body::feature</code>) with what made them and their bounds. The sample files carry none, so the list is empty.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh features</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh features</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.015083,
   "ok": true,
@@ -197,7 +204,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="gap"><a class="anchor" href="#gap">gap</a></h2>
 <p>Between two solids: the shortest distance between their surfaces with the closest point on each (<code>point_a</code>, <code>point_b</code>), the intersection volume, and the solid clearance. Clearance is 0 when the solids intersect or one is inside the other, even though the surfaces are apart. A value that cannot be measured (a solid that is not closed) is <code>null</code> and named under <code>unknown</code>, with the reason in <code>volume_error</code>. A feature selects surfaces only: its reply sets <code>surface_only</code> and gives no volume.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh gap motor carriage</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh gap motor carriage</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.116916,
   "ok": true,
@@ -233,7 +240,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="overlap"><a class="anchor" href="#overlap">overlap</a></h2>
 <p>The intersection volume of two solids in mm³, a solid inside another included. <code>null</code>, listed under <code>unknown</code>, when a solid is not closed.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh overlap base_plate limit_switch</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh overlap base_plate limit_switch</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 2.4507499999999998,
   "ok": true,
@@ -260,8 +267,8 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="move"><a class="anchor" href="#move">move</a></h2>
-<p>Tries a translation in mm and lists every solid the moved part would then intersect, with the volume. Nothing changes. <code>--against</code> tests one solid only; <code>--min-volume</code> (default 1e-6 mm³) hides contact residue. <code>unknown</code> lists solids that could not be tested and <code>complete</code> says whether there were none.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh move cover --by 0 0 -2</code></pre>
+<p>Tries a translation in mm, written <code>move PART X Y Z</code> or <code>move PART --by X Y Z</code>, and lists every solid the moved part would then intersect, with the volume. Nothing changes. <code>--against</code> tests one solid only; <code>--min-volume</code> (default 1e-6 mm³) hides contact residue. <code>unknown</code> lists solids that could not be tested and <code>complete</code> says whether there were none.</p>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh move cover --by 0 0 -2</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 3.8047910000000003,
   "ok": true,
@@ -300,7 +307,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="section"><a class="anchor" href="#section">section</a></h2>
 <p>Cuts a part with the plane normal·point = offset. Each segment is one triangle's crossing, in mm, with its triangle and face; segments are not joined into outlines. Triangles lying in the plane are listed in <code>coplanar_triangles</code>.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh section carriage --normal 0 0 1 --offset 10</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh section carriage --normal 0 0 1 --offset 10</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.031416,
   "ok": true,
@@ -346,7 +353,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="ray"><a class="anchor" href="#ray">ray</a></h2>
 <p>The nearest surface hit along a ray: distance in mm, point, surface normal, the solid, triangle and face. The direction need not be unit length. <code>--part</code> tests one solid or feature; <code>--max-distance</code> (default 1e6 mm) bounds the search. <code>closest</code> is <code>null</code> on a miss.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh ray --origin 77 40 100 --direction 0 0 -1</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh ray --origin 77 40 100 --direction 0 0 -1</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.028291,
   "ok": true,
@@ -377,7 +384,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="render"><a class="anchor" href="#render">render</a></h2>
 <p>Draws the scene on the GPU (Metal on a Mac, Vulkan elsewhere) and writes a PNG, through the daemon's warm renderer. The file is read a solid at a time onto the GPU and let go after the picture, so a large assembly costs about what showing it does; <code>--pick</code> and <code>--ray</code> read the scene whole. <code>--look</code> frames the solid set with a hue per body, labels, legend, grid and scale bar; <code>--only</code>, <code>--xray</code>, <code>--highlight</code>, <code>--near</code>, <code>--section</code>, <code>--views</code> and the other flags are listed by <code>bomcad render --help</code>. <code>--list</code> names every body and its box without drawing. Every picture of <code>--jobs</code> is drawn from one reading of the file, as one <code>render</code> request whose <code>jobs</code> holds them all. The report says what was drawn and from where.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh render /tmp/bracket.png --look --view iso</code></pre>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh render /tmp/bracket.png --look --view iso</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 195.662541,
   "ok": true,
@@ -487,8 +494,8 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="convert"><a class="anchor" href="#convert">convert</a></h2>
-<p>Writes the scene as binary glTF (<code>.glb</code>) or as a <code>.mesh</code> scene file, read here and written out.</p>
-<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh convert /tmp/bracket.glb</code></pre>
+<p>Writes the scene as binary glTF (<code>.glb</code>) or as a <code>.mesh</code> scene file, read here and written out. <code>digest</code> is the file read; <code>out_digest</code> is the file written, which <code>bomcad -s OUT info</code> reports as its own.</p>
+<pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh convert /tmp/bracket.glb</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 2.62175,
   "ok": true,
@@ -503,8 +510,8 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="request"><a class="anchor" href="#request">request</a></h2>
-<p>Sends one request as the socket protocol reads it: <code>op</code> plus the question's fields. For a scene question <code>scene</code> may be an alias or a path; without it the default scene is used. Any other op of <a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>, and a scene question that names <code>project</code> and <code>name</code>, goes to the engine as written and prints its reply unchanged; a project stays open in the daemon between calls.</p>
-<pre><code class="language-sh">bomcad request '{"op": "gap", "a": "#2", "b": "#4", "scene": "examples/bracket/bracket.mesh"}'</code></pre>
+<p>Sends one request as the socket protocol reads it: <code>op</code> plus the question's fields, and prints the reply as JSON, since a request is already the protocol. For a scene question <code>scene</code> may be an alias or a path; without it the default scene is used. Any other op, and a scene question that names <code>project</code> and <code>name</code>, goes to the engine as written and prints its reply unchanged; a project stays open in the daemon between calls. An op the engine does not answer is an error that lists every op.</p>
+<pre><code class="language-sh">bomcad --json request '{"op": "gap", "a": "#2", "b": "#4", "scene": "examples/bracket/bracket.mesh"}'</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.144875,
   "ok": true,
@@ -540,16 +547,16 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="check"><a class="anchor" href="#check">check</a></h2>
 <p>Checks the rules in a rules file (default <code>bomcad.rules.toml</code> beside <code>bomcad.toml</code>). A rule holds a <code>gap</code> to <code>min</code>/<code>max</code> mm of solid clearance, an <code>overlap</code> to <code>max</code> mm³ (globs <code>*</code> and <code>?</code> on both sides, every pair whose boxes touch, minus <code>allow</code> pairs), or a <code>move</code> by <code>by</code> mm to <code>max</code> mm³ against <code>against</code> (default every other solid), testing <code>steps</code> positions along the way (default 1: the end position only). A value meets its limit within a tolerance of 1e-6 (mm or mm³), stated as <code>tolerance</code> in the result, so a gap designed as exactly 1 mm passes <code>min = 1.0</code>.</p>
-<p>Exit 0: every rule ran and passed. 1: a rule failed (this wins over 3). 2: the rules file or the scene could not be read. 3: a rule could not be measured (a selector matched nothing, or a solid is not closed). <code>--text</code> prints one line per rule; <code>--pictures DIR</code> draws one PNG per failed rule when the renderer is built in.</p>
-<pre><code class="language-sh">bomcad check crates/cli/examples/bracket.rules.toml --text</code></pre>
+<p>Exit 0: every rule ran and passed. 1: a rule failed (this wins over 3). 2: the rules file or the scene could not be read. 3: a rule could not be measured (a selector matched nothing, or a solid is not closed). It prints one line per rule; <code>--pictures DIR</code> draws one PNG per failed rule when the renderer is built in.</p>
+<pre><code class="language-sh">bomcad check crates/cli/examples/bracket.rules.toml</code></pre>
 <pre><code class="language-text">PASS     the carriage clears the plate   1.000 mm (min 1.0)
 FAIL     no part cuts into another       base_plate ∩ limit_switch 40.000 mm³ (max 0.001), 1 of 5 pairs
 PASS     the cover lifts straight off    no pair touches 0.000 mm³ (max 0.0), 0 of 0 pairs
 2 passed, 1 failed, 0 unknown · scene examples/bracket/bracket.mesh 66d5a7e74fdd · exit 1</code></pre>
 <p>Exit status 1.</p>
 <h2 id="check-json"><a class="anchor" href="#check-json">check (JSON)</a></h2>
-<p>The same check as JSON, the default: every rule with <code>status</code> (<code>pass</code>, <code>fail</code> or <code>unknown</code>), the measured <code>value</code>, the closest points or the worst pairs, and the scene digest.</p>
-<pre><code class="language-sh">bomcad check crates/cli/examples/bracket.rules.toml</code></pre>
+<p>The same check with <code>--json</code>: every rule with <code>status</code> (<code>pass</code>, <code>fail</code> or <code>unknown</code>), the measured <code>value</code>, the closest points or the worst pairs, and the scene digest.</p>
+<pre><code class="language-sh">bomcad --json check crates/cli/examples/bracket.rules.toml</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 10.539542,
   "ok": true,
@@ -679,7 +686,9 @@ PASS     the cover lifts straight off    no pair touches 0.000 mm³ (max 0.0), 0
 <p>Opens a project folder (default: the folder of the nearest <code>bomcad.toml</code>, else the working
 directory) and prints what it holds: its places, its parts by kind, and every problem with its
 file and line. <code>--config FILE</code> reads the manifest from another file. <code>--json</code> prints the
-<code>project.open</code> reply.</p>
+<code>project.open</code> reply. <code>bomcad project</code> is the same command, named as the agent tool is. The
+answer is about the folder as it is now: the engine checks before every answer whether any file
+or folder it read changed, and reads again what did.</p>
 <pre><code class="language-sh">bomcad open examples/pump-mount</code></pre>
 <pre><code class="language-text">Pump mount (pump-mount) · /path/to/bomcad/examples/pump-mount
 places: parts, checks, changes, guides
@@ -701,10 +710,11 @@ Tools
   PM-0007  tool                   Drill jig</code></pre>
 <p><code>--link</code> prints one link per part that has a view.</p>
 <h2 id="link"><a class="anchor" href="#link">link</a></h2>
-<p><code>bomcad link VIEW [NAME] [KEY=VALUE…]</code> prints the link to a view (<a href="../links/"><code>LINKS.md</code></a>).
-Options are the link's keys, written without percent-encoding. Inside a project the name is
-looked up first (a name that finds nothing is an error with the nearest names), and the link
-gets <code>in</code> and the project's <code>id</code>. <code>--direct</code> writes the <code>bomcad:</code> carrier.</p>
+<p><code>bomcad link VIEW [NAME] [KEY=VALUE…]</code> prints the link to a view; <code>bomcad reference links</code> gives
+every view and option. Options are the link's keys, written without percent-encoding. Inside a
+project the name is looked up first (a name that finds nothing is an error with the nearest
+names), and the link gets <code>in</code> and the project's <code>id</code>. A key no link knows is kept, as links keep
+it, with a warning on stderr naming the nearest key. <code>--direct</code> writes the <code>bomcad:</code> carrier.</p>
 <pre><code class="language-sh">bomcad --root examples/pump-mount link 3d PM-0003 highlight=bracket cam=1,-1,0.6
 bomcad --root examples/pump-mount --direct link fit pump-on-bracket pose=apart</code></pre>
 <pre><code class="language-text">https://bomcad.com/open#3d/PM-0003?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount&amp;cam=1,-1,0.6&amp;highlight=bracket
@@ -734,8 +744,45 @@ from its own folder.</p>
 bomcad --root examples/pump-mount --link render out.png --view top --only pump,cover</code></pre>
 <pre><code class="language-text">https://bomcad.com/open#fit/pump+bracket?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount
 https://bomcad.com/open#3d/cad/pump-mount.mesh?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount&amp;camera=top&amp;only=pump,cover</code></pre>
+<h2 id="agent-tools-as-commands"><a class="anchor" href="#agent-tools-as-commands">Agent tools as commands</a></h2>
+<p><code>bomcad part</code>, <code>picture</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code> and <code>reference</code> each ask the agent
+tool of that name through the same checks and code as MCP does, so the two answer alike. The
+tool's main arguments are written as words, in order; every other argument as <code>KEY=VALUE</code>, its
+value as the tool's schema types it (numbers, <code>x,y,z</code>, globs separated by commas, <code>1</code> or <code>0</code>,
+<code>section</code> and <code>clip</code> as links write them). <code>bomcad TOOL --help</code> lists the keys. The project is
+the folder of the nearest <code>bomcad.toml</code>, else the working folder; <code>-s</code> gives <code>measure</code>,
+<code>picture</code> and <code>pick</code> one model file instead. A picture is written to <code>--out FILE.png</code>.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Command</th><th scope="col">Words</th><th scope="col">Example</th></tr></thead>
+<tbody>
+<tr><td><code>part</code></td><td>name</td><td><code>bomcad part PM-0003</code></td></tr>
+<tr><td><code>picture</code></td><td>view, name</td><td><code>bomcad picture 3d PM-0001 camera=front xray=cover --out front.png</code></td></tr>
+<tr><td><code>measure</code></td><td>question, then its solids</td><td><code>bomcad measure gap pump cover</code>, <code>bomcad measure move pump by=30,0,0</code></td></tr>
+<tr><td><code>compare</code></td><td>name</td><td><code>bomcad compare PM-0001</code>; <code>picture=1 --out diff.png</code> draws it</td></tr>
+<tr><td><code>fit</code></td><td>fit</td><td><code>bomcad fit pump-on-bracket</code>, <code>bomcad fit a=pump b=cover</code></td></tr>
+<tr><td><code>print</code></td><td>name</td><td><code>bomcad print PM-0003 plate=1</code></td></tr>
+<tr><td><code>reference</code></td><td>topic</td><td><code>bomcad reference links</code>; no topic prints where to start</td></tr>
+</tbody>
+</table></div>
+<pre><code class="language-sh">bomcad --root examples/pump-mount print PM-0003</code></pre>
+<pre><code class="language-text">prints/bracket.gcode.3mf · plate 1 of 1
+time: 36 min 51 s (2211 s) · 156 layers
+filament: 8.81 g · 2.93 m PETG
+Bambu Lab A1 mini · nozzle 0.4 mm · BambuStudio 02.08.02.61 · sliced 2026-12-11T08:53:48
+slice: the slice carries the model as it is now: 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm
+link: https://bomcad.com/open#print/PM-0003?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount</code></pre>
+<pre><code class="language-sh">bomcad --root examples/pump-mount fit pump-on-bracket</code></pre>
+<pre><code class="language-text">Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of a; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for 100.00 mm.
+least clearance: 0.2 mm, at 50.2 26.812 23.284 on a, 50 26.812 23.284 on b
+link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount</code></pre>
 <h2 id="pick"><a class="anchor" href="#pick">pick</a></h2>
-<p>Pick text: <code>compose</code> writes typed picks as text, <code>link</code> turns text into a viewer URL, <code>read</code> locates each pick on the scene, <code>demo</code> prints one pick of every kind. Text replies print as they stand; <code>read --json</code> prints the JSON envelope.</p>
+<p>Pick text: <code>compose</code> writes typed picks as text, <code>link</code> writes the link that lights the picks (a <code>3d</code> view of the text's <code>file:</code>, else the default scene, with each line as a <code>pick</code>: the link <code>bomcad link 3d FILE pick=…</code> writes), <code>read</code> is the <code>pick</code> tool: the solid and face each pick lies on, how far, and what the mesh measures there (a plane's normal, flatness, area and box; an edge's length; a circle's diameter), against the text's <code>file:</code> else the default scene (<code>--printed FILE.stl</code> reads against a printed STL too, as the pick crate's own reading). <code>demo</code> prints one pick of every kind. <code>--json</code> prints the reading whole.</p>
+<pre><code class="language-sh">bomcad --root examples/pump-mount pick read pick.txt</code></pre>
+<pre><code class="language-text">model: cad/pump-mount.mesh
+face: plane · n x=1.000 y=0.000 z=0.000 · thru x=50.000 y=30.000 z=30.000
+  thru 50 30 30 is on bracket (no stated faces), 0 mm off
+  plane n 1 0 0 · thru 50 30 26.75 · flatness 0 mm · 0° from the pick · flat region of 2 triangles · area 1740 mm² · from 50 10 5 to 50 50 48.5
+link: https://bomcad.com/open#3d/cad/pump-mount.mesh?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount&amp;pick=face:%20plane%20%C2%B7%20n%20x%3D1.000%20y%3D0.000%20z%3D0.000%20%C2%B7%20thru%20x%3D50.000%20y%3D30.000%20z%3D30.000</code></pre>
 <pre><code class="language-sh">bomcad pick demo</code></pre>
 <pre><code class="language-text">file: models/bracket.step
 edge: x=-10.000 y=-5.000 z=-2.000 → x=7.000 y=-5.000 z=-2.000 · len 17.000 · straight · dir x=1.000 y=0.000 z=0.000
@@ -752,16 +799,17 @@ solid: bracket
 view: az=-70 el=25</code></pre>
 <h2 id="mcp"><a class="anchor" href="#mcp">mcp</a></h2>
 <p>Serves the agent tools over MCP in this process: newline-delimited JSON-RPC on stdin and stdout,
-nothing else on stdout. Tools: <code>project</code>, <code>parts</code>, <code>part</code>, <code>link</code>, <code>picture</code>, <code>measure</code>, <code>fit</code>,
-<code>print</code>, <code>checks</code>, <code>pick</code> and <code>reference</code>, each about a project folder (<code>project</code>, an absolute
-path) or, for <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code>, one model file (<code>scene</code>). Every reply that
-shows something carries its link; <a href="../agent-tools/"><code>TOOLS.md</code></a> describes each tool.</p>
+nothing else on stdout. Tools: <code>project</code>, <code>parts</code>, <code>part</code>, <code>link</code>, <code>picture</code>, <code>measure</code>,
+<code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code> and <code>reference</code>, each about a project folder
+(<code>project</code>, an absolute path) or, for <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code>, one model file
+(<code>scene</code>). Every reply that shows something carries its link; <a href="../agent-tools/"><code>TOOLS.md</code></a>
+describes each tool. Each is also a command (<a href="#agent-tools-as-commands">below</a>).</p>
 <pre><code class="language-sh">printf '%s\n' '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "sh", "version": "1"}}}' "{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/call\", \"params\": {\"name\": \"measure\", \"arguments\": {\"question\": \"gap\", \"a\": \"motor\", \"b\": \"carriage\", \"scene\": \"$PWD/examples/bracket/bracket.mesh\"}}}" | bomcad mcp</code></pre>
 <p>The second reply's <code>structuredContent</code> is the measure with its link:</p>
 <pre><code class="language-json">{"data": {"a": {"id": "#2", "name": "motor"}, "b": {"id": "#4", "name": "carriage"}, "gap": {"clearance_mm": 11.15, "...": "..."}}, "link": "https://bomcad.com/open#3d/bracket.mesh?in=/path/to/bomcad/examples/bracket&amp;highlight=motor,carriage", "scene": "bracket.mesh", "...": "..."}</code></pre>
 <h2 id="status"><a class="anchor" href="#status">status</a></h2>
 <p>The resident daemon's state: build, process, configuration and the scenes it holds, with their estimated memory. Starts nothing.</p>
-<pre><code class="language-sh">bomcad status</code></pre>
+<pre><code class="language-sh">bomcad --json status</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.013708,
   "ok": true,
@@ -801,7 +849,7 @@ shows something carries its link; <a href="../agent-tools/"><code>TOOLS.md</code
 }</code></pre>
 <h2 id="endpoint"><a class="anchor" href="#endpoint">endpoint</a></h2>
 <p>This build's socket, executable and configuration, and whether a daemon answers there. Starts nothing.</p>
-<pre><code class="language-sh">bomcad endpoint</code></pre>
+<pre><code class="language-sh">bomcad --json endpoint</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.08429199999999999,
   "ok": true,
@@ -817,7 +865,7 @@ shows something carries its link; <a href="../agent-tools/"><code>TOOLS.md</code
 }</code></pre>
 <h2 id="stop"><a class="anchor" href="#stop">stop</a></h2>
 <p>Stops the resident daemon.</p>
-<pre><code class="language-sh">bomcad stop</code></pre>
+<pre><code class="language-sh">bomcad --json stop</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.004,
   "ok": true,
@@ -827,7 +875,7 @@ shows something carries its link; <a href="../agent-tools/"><code>TOOLS.md</code
 }</code></pre>
 <h2 id="stop-none-running"><a class="anchor" href="#stop-none-running">stop (none running)</a></h2>
 <p>With no daemon running:</p>
-<pre><code class="language-sh">bomcad stop</code></pre>
+<pre><code class="language-sh">bomcad --json stop</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.100542,
   "ok": true,
