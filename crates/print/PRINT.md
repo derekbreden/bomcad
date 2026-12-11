@@ -11,6 +11,18 @@ let drawn = toolpath.moves_until(seconds);  // moves[..drawn] have finished
 let layer = toolpath.layer_moves(240);      // moves of layer 240
 ```
 
+## Recorded previews
+
+If a print catalog names a missing sliced file, Bomcad can play a recording stored
+beside the catalog as `<sha256>.json.gz`. The `sha256` field is the digest of the
+uncompressed JSON. The recording holds sampled paths for the specified plate.
+Its layer count and timing describe the saved run. Filament weight and the current
+model’s printability remain unknown.
+
+On Mac, choose **Print…** to open the matching model in a slicer. The arrow next to
+the button also offers the slicer project when available. Slice the model again
+before printing. Bomcad never sends a recording to the printer.
+
 ## Containers
 
 | File | What is read |

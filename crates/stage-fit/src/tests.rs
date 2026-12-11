@@ -297,6 +297,37 @@ fn a_captive_part_cannot_be_drawn_apart_and_says_why() {
 }
 
 #[test]
+fn a_picked_pair_keeps_the_assembly_identity_and_remeasures_when_changed() {
+    let rig = rig("picked");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/pump-mount").canonicalize().unwrap();
+    let opened = rig.service.answer(&json!({ "op": "project.open", "root": root })).unwrap();
+    let project = opened["project"].as_str().unwrap();
+    let screws = rig.service.resolve_stage(project, &json!({"view": "fit", "name": "PM-0005"})).unwrap();
+    assert_eq!(screws.solids, ["screw-*"], "a part represented only by a BOM entry remains selectable");
+    let resolve = |fixed: &str| {
+        rig.service.resolve_stage(project, &json!({ "view": "fit", "name": "PM-0004", "moving": "pump", "fixed": fixed })).unwrap()
+    };
+    let fit = Fit::open(&rig.viewport, &rig.service, &resolve("cover"), false).unwrap();
+    let report = rig.settle(&fit);
+    assert_eq!(report["status"], "measured");
+    assert!((report["least"]["mm"].as_f64().unwrap() - 1.5).abs() < 0.001);
+    let view = rig.viewport.view_state();
+    assert_eq!(view["name"], "PM-0004");
+    assert_eq!(view["moving"], "pump");
+    assert_eq!(view["fixed"], "cover");
+    for pose in ["apart", "seated"] {
+        let reply = fit.command(&json!({"do": "pose", "pose": pose})).unwrap().unwrap();
+        assert_eq!(reply["pose"], pose);
+    }
+    let next = resolve("bracket");
+    assert!(!fit.retarget(&next));
+    let changed = Fit::open(&rig.viewport, &rig.service, &next, false).unwrap();
+    let updated = rig.settle(&changed);
+    assert_eq!(updated["b"], json!(["bracket"]));
+    assert!((updated["least"]["mm"].as_f64().unwrap() - 0.2).abs() < 0.001);
+}
+
+#[test]
 fn the_sample_fits_are_measured_and_named_in_plain_words() {
     let rig = rig("sample");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/pump-mount").canonicalize().unwrap();

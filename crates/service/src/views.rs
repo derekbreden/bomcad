@@ -136,6 +136,68 @@ fn with_fit_defaults(mut view: Value) -> Value {
     view
 }
 
+/// A pair picked on screen belongs to the open model. Its solid names must never
+/// resolve as catalog aliases, or against a different assembly's default scene.
+fn model_fit(project: &Project, name: &str, mut view: Value, mut spec: StageSpec) -> Result<StageSpec, Failure> {
+    let (id, title, model) = match project.find(name) {
+        Found::Part(part) => {
+            let model = if let Some(model) = part.models.first() {
+                model.clone()
+            } else {
+                // Some bought components exist only as BOM entries in the main assembly.
+                let mut scene = fit_scene(project, None, std::slice::from_ref(&part.id))?;
+                scene.solids = part_solids(project, part, &scene.file)?;
+                scene
+            };
+            (part.id.clone(), part.name.clone(), model)
+        }
+        Found::File(path) => (path.clone(), path.rsplit('/').next().unwrap_or(&path).to_owned(), model_of(project, &path)?),
+        Found::Ambiguous(ambiguity) => return Err(Failure::new("ambiguous", ambiguity.message(name)).hint("name one of them as it is listed")),
+        Found::Nothing => {
+            let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
+            let failure = not_found(format!("no fit or part named {name:?}"));
+            return Err(if known.is_empty() { failure.hint("compare two solids with fit/A+B") } else { failure.hint(format!("the fits are {}", known.join(", "))) });
+        }
+    };
+    spec.title = title;
+    spec.subtitle = subtitle(project, &id, &spec.title);
+    spec.scene = Some(scene_file(project, &model));
+    let moving = view["moving"].as_str();
+    let fixed = view["fixed"].as_str();
+    if [moving, fixed].into_iter().flatten().any(|s| s.trim().is_empty() || s.contains(['*', '?'])) {
+        return Err(bad("choose a named solid on each side of the fit"));
+    }
+    match (moving, fixed) {
+        (Some(a), Some(b)) => {
+            if a.to_lowercase() == b.to_lowercase() {
+                return Err(bad("choose two different solids for the fit"));
+            }
+            spec.solids = vec![a.to_owned(), b.to_owned()];
+            spec.fit = Some(FitSides {
+                a: vec![a.to_owned()],
+                b: vec![b.to_owned()],
+                pull: None,
+                // Distinguish overlap from clearance without inventing a design tolerance.
+                meant: Some([0.0, f64::INFINITY]),
+                kind: None,
+                travel: None,
+            });
+        }
+        (None, Some(_)) => return Err(bad("choose the moving solid before the fixed solid")),
+        (Some(a), None) => view["select"] = json!([a]),
+        (None, None) => {
+            spec.solids = model.solids;
+            // For a component defined by a subset of an assembly, expose the
+            // surrounding solids so the user can pick its counterpart.
+            if !spec.solids.is_empty() && view.get("only").is_none() {
+                view["only"] = json!(["*"]);
+            }
+        }
+    }
+    spec.view = with_fit_defaults(view);
+    Ok(spec)
+}
+
 fn subtitle(project: &Project, id: &str, title: &str) -> String {
     if id == title { project.name.clone() } else { format!("{id} · {}", project.name) }
 }
@@ -171,7 +233,14 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
         },
         ("print", Some(name)) => {
             let (title, id, print, model) = match part(project, name)? {
-                Found::Part(part) => (part.name.clone(), part.id.clone(), part.prints.first().cloned(), part.models.first().cloned()),
+                Found::Part(part) => {
+                    let target = crate::slices::selected(project, part, view)?;
+                    if target.id != part.id {
+                        resolved["component"] = json!(target.id);
+                    }
+                    let print = target.prints.first().filter(|p| project.path(&p.file).is_file()).cloned();
+                    (part.name.clone(), part.id.clone(), print, target.models.first().cloned())
+                }
                 Found::File(path) => {
                     let sliced = walk::classify(&path) == Some(walk::Found::Sliced);
                     let print = sliced.then(|| bomcad_project::PrintRef { file: path.clone(), plate: 1, title: None, from: bomcad_project::PrintSource::Discovery, more: Default::default() });
@@ -186,6 +255,14 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             spec.solids = model.map(|m| m.solids).unwrap_or_default();
             if let Some(print) = print {
                 let plate = view.get("plate").and_then(Value::as_u64).map_or(print.plate, |p| p as u32);
+                if print.file.ends_with(".json.gz") {
+                    if plate != print.plate {
+                        return Err(bad(format!("the recording shows plate {}", print.plate)));
+                    }
+                    if matches!(view["color"].as_str(), Some("filament" | "speed")) {
+                        resolved["color"] = json!("type");
+                    }
+                }
                 spec.print = Some(PrintFile { path: project.path(&print.file), plate });
                 resolved["plate"] = json!(plate);
             }
@@ -194,6 +271,9 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             }
         }
         ("fit", Some(name)) => {
+            if view.get("moving").is_some() || view.get("fixed").is_some() {
+                return model_fit(project, name, resolved, spec);
+            }
             let declared = declared_fit(project, name);
             let (title, a, b, scene, pull, meant, kind, travel) = match (declared, name.split_once('+')) {
                 (Some(fit), _) => {
@@ -206,24 +286,7 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
                     let scene = fit_scene(project, None, &a)?;
                     (format!("{} + {}", a[0], b[0]), a, b, scene, None, None, None, None)
                 }
-                (None, None) => match project.find(name) {
-                    Found::Part(part) => {
-                        let first = vec![part.id.clone()];
-                        let scene = fit_scene(project, None, &first)?;
-                        spec.title = part.name.clone();
-                        spec.subtitle = subtitle(project, &part.id, &part.name);
-                        spec.solids = side(project, &first, &scene.file)?;
-                        spec.scene = Some(scene_file(project, &scene));
-                        spec.view = with_fit_defaults(resolved);
-                        return Ok(spec);
-                    }
-                    Found::Ambiguous(ambiguity) => return Err(Failure::new("ambiguous", ambiguity.message(name)).hint("name one of them as it is listed")),
-                    _ => {
-                        let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
-                        let failure = not_found(format!("no fit or part named {name:?}"));
-                        return Err(if known.is_empty() { failure.hint("compare two solids with fit/A+B") } else { failure.hint(format!("the fits are {}", known.join(", "))) });
-                    }
-                },
+                (None, None) => return model_fit(project, name, resolved, spec),
             };
             let a = side(project, &a, &scene.file)?;
             let b = side(project, &b, &scene.file)?;
@@ -256,7 +319,10 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             spec.subtitle = subtitle(project, &id, &title);
             spec.title = title;
         }
-        ("cost", _) | ("build", _) => return Err(Failure::new("unsupported", format!("the {kind} view is not answered by this build"))),
+        ("cost", _) | ("build", _) => {
+            spec.title = "Materials".into();
+            spec.subtitle = project.name.clone();
+        }
         _ => return Err(bad(format!("a {kind} view needs a name"))),
     }
     spec.view = resolved;
@@ -292,6 +358,32 @@ pub(crate) fn resolve(service: &Service, request: &Request) -> Reply {
     let project = service.project(handle)?;
     let view = request.get("view").ok_or_else(|| bad("view.resolve needs view"))?;
     let mut out = stage_json(&crate::versions::resolved(service, &project, stage(&project, view)?)?);
+    if let (Some("print"), Some(name)) = (view["view"].as_str(), view["name"].as_str()) {
+        let (model, job) = match project.find(name) {
+            Found::Part(root) => {
+                let choices = crate::slices::choices(&project, root);
+                let selected = out["view"]["component"].as_str().and_then(|id| project.part(id)).unwrap_or(root);
+                let print = selected.prints.first();
+                out["prints"] = json!(choices.iter().map(|p| {
+                    let entry = &p.prints[0];
+                    let field = |key: &str| entry.more.get("process")?.get(key)?.as_str();
+                    json!({ "id": p.id, "name": p.name, "plate": entry.plate, "recording": entry.file.ends_with(".json.gz"),
+                        "printer": field("Printer"), "material": field("Material") })
+                }).collect::<Vec<_>>());
+                out["printPart"] = json!(selected.id);
+                if let Some(solid) = view["solid"].as_str()
+                    && selected.id != root.id && !crate::slices::matches_solid(root, selected, solid)
+                {
+                    out["unmatchedSolid"] = json!(solid);
+                }
+                selected.models.first().map(|m| crate::slices::sources(&project, m, print)).unwrap_or_default()
+            }
+            Found::File(file) => crate::slices::sources(&project, &project.model_file(&file), None),
+            _ => (None, None),
+        };
+        out["modelFile"] = json!(model);
+        out["slicerProject"] = json!(job);
+    }
     if let (Some("fit"), Some(name)) = (view["view"].as_str(), view["name"].as_str()) {
         if let (None, false, Found::Part(part)) = (project.fits.iter().find(|f| f.id == name), name.contains('+'), project.find(name)) {
             out["fits"] = json!(fits_naming(&project, &part.id).iter().map(|f| fit_choice(service, handle, f)).collect::<Vec<_>>());

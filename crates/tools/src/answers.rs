@@ -7,9 +7,9 @@ use bomcad_mcp::ToolResult;
 use serde_json::{Map, Value, json};
 
 /// The keys of a View that are options, in the order `LINKS.md` lists them.
-pub(crate) const OPTIONS: [&str; 26] = [
+pub(crate) const OPTIONS: [&str; 30] = [
     "camera", "cam", "up", "target", "distance", "span", "only", "hide", "xray", "ghost", "highlight", "select", "section", "clip",
-    "edges", "pick", "compare", "was", "wipe", "plate", "layer", "time", "color", "pose", "map", "page",
+    "edges", "pick", "compare", "was", "wipe", "component", "solid", "plate", "layer", "time", "color", "moving", "fixed", "pose", "map", "page",
 ];
 
 /// A view the arguments name, checked against the project, with the place it is in.
@@ -135,8 +135,10 @@ pub(crate) fn part(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolRes
 
 pub(crate) fn bom(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let opened = tools.open(text(arguments, "project").unwrap_or_default())?;
-    let mut request = json!({ "op": "bom", "project": opened.handle });
+    let op = if arguments.get("plan").and_then(Value::as_bool) == Some(true) { "build.plan" } else { "bom" };
+    let mut request = json!({ "op": op, "project": opened.handle });
     for key in ["name", "quantity", "tree"] {
+        if key == "tree" && op == "build.plan" { continue; }
         if let Some(value) = arguments.get(key) {
             request[key] = value.clone();
         }
@@ -325,18 +327,22 @@ pub(crate) fn measure(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
 
 pub(crate) fn fit(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let (fit, a, b) = (text(arguments, "fit"), text(arguments, "a"), text(arguments, "b"));
+    let model = text(arguments, "model");
     let opened = tools.open(text(arguments, "project").unwrap_or_default())?;
     let mut request = json!({ "op": "fit.measure", "project": opened.handle });
     match (fit, a, b) {
-        (Some(fit), None, None) => request["fit"] = json!(fit),
+        (Some(fit), None, None) if model.is_none() => request["fit"] = json!(fit),
         (None, Some(a), Some(b)) => {
             request["a"] = json!(a);
             request["b"] = json!(b);
+            if let Some(model) = model {
+                request["model"] = json!(model);
+            }
         }
         _ => {
             return Err(ToolResult::error(
                 "fit takes fit (a [[fit]] id), or a and b (two sides), not both",
-                "Pass fit, or a and b. The checks tool lists the project's fits as fit:<id>.",
+                "Pass fit alone, or a and b with the optional model. The checks tool lists the project's fits as fit:<id>.",
             ));
         }
     }
@@ -356,11 +362,16 @@ pub(crate) fn print(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolRe
     let name = text(arguments, "name").unwrap_or_default();
     let mut request = json!({ "op": "print.summary", "project": opened.handle, "name": name });
     let mut view = json!({ "view": "print", "name": name });
-    if let Some(plate) = arguments.get("plate") {
-        request["plate"] = plate.clone();
-        view["plate"] = plate.clone();
+    for key in ["component", "solid", "plate"] {
+        if let Some(value) = arguments.get(key) {
+            request[key] = value.clone();
+            view[key] = value.clone();
+        }
     }
     let reply = tools.ask(request)?;
+    if let Some(component) = reply.get("component") {
+        view["component"] = component.clone();
+    }
     let place = Place::Project(opened);
     let link = place.link(&view)?;
     Ok(object(reply, &place, Some(link)))

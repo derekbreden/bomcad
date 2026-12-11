@@ -182,6 +182,10 @@ fn project_says_what_the_folder_holds() {
 fn parts_are_found_and_described_with_links() {
     let kit = kit();
     let root = pump_mount();
+    let plan = kit.ok("bom", json!({"project": root, "plan": true, "quantity": 2}));
+    assert_eq!(plan["quantity"], 2);
+    assert!(link_of(&plan).contains("#build/PM-0001?"));
+    assert!(plan["rows"].as_array().unwrap().iter().any(|row|row["id"]=="PM-0005" && row["quantity"]==4.));
     let found = kit.ok("parts", json!({"project": root, "query": "screw"}));
     let parts: Vec<&Value> = found["sections"].as_array().unwrap().iter().flat_map(|s| s["parts"].as_array().unwrap()).collect();
     assert!(parts.iter().any(|p| p["name"] == "PM-0005" && p["kind"] == "bought"), "{found}");
@@ -450,12 +454,23 @@ fn fit_print_and_checks_answer_with_links() {
     assert!(link_of(&fit).contains("#fit/pump-on-bracket?"));
     let sides = kit.ok("fit", json!({"project": root, "a": "pump", "b": "cover"}));
     assert!(link_of(&sides).contains("#fit/pump+cover?"), "{sides}");
+    let pair = kit.ok("fit", json!({"project": root, "model": "PM-0001", "a": "pump", "b": "cover"}));
+    assert!((pair["least"]["mm"].as_f64().unwrap() - 1.5).abs() < 1e-3, "{pair}");
+    assert!(pair["meant"].is_null());
+    assert!(link_of(&pair).contains("#fit/PM-0001?") && link_of(&pair).contains("moving=pump&fixed=cover"), "{pair}");
+    let link = kit.ok("link", json!({"project": root, "view": "fit", "name": "PM-0001", "moving": "pump", "fixed": "cover"}));
+    assert_eq!(link_of(&link), link_of(&pair));
     assert!(kit.refused("fit", json!({"project": root, "fit": "pump-in-bore"})).contains("pump-on-bracket"));
 
     let print = kit.ok("print", json!({"project": root, "name": "PM-0003"}));
     assert_eq!(print["layers"], 156);
     assert_eq!(print["file"], "prints/bracket.gcode.3mf");
     assert!(link_of(&print).contains("#print/PM-0003?"));
+    let assembly = kit.ok("print", json!({"project": root, "name": "PM-0001", "component": "PM-0003"}));
+    assert_eq!(assembly["layers"], print["layers"]);
+    assert!(link_of(&assembly).contains("#print/PM-0001?") && link_of(&assembly).contains("component=PM-0003"));
+    let picked = kit.ok("link", json!({"project": root, "view": "print", "name": "PM-0001", "solid": "bracket"}));
+    assert!(link_of(&picked).contains("component=PM-0003&solid=bracket"));
     assert!(kit.refused("print", json!({"project": root, "name": "PM-0002"})).contains("no sliced file"));
 
     let listed = kit.ok("checks", json!({"project": root}));

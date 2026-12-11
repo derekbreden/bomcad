@@ -153,7 +153,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
                 if previous?.showsSameThing(as: current) != true {
                     self?.resolved = nil
                     self?.readableTitle = nil
-                    self?.modes = []
+                    self?.modes = stageModes.contains(current.view) ? stageModes : []
                     self?.updateChrome()
                     self?.resolveTitle()
                     previous = current
@@ -182,11 +182,11 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
             let resolved = try? await engine.call(
                 "view.resolve", ["project": project, "view": JSONValue.object(view.object).any], as: ResolvedView.self)
             let readable = await ViewTitles.readable(view, resolved: resolved?.title, project: project, engine: engine)
-            var modes = [view.view]
-            if stageModes.contains(view.view), let name = view.name,
+            var modes = view.view == "3d" ? stageModes : [view.view]
+            if ["print", "fit"].contains(view.view), let name = view.name,
                 let details = try? await engine.call("part.details", ["project": project, "name": name], as: PartDetails.self)
             {
-                modes = details.item.views
+                modes = details.item.views.contains("3d") ? stageModes : details.item.views
             }
             guard !Task.isCancelled, let self else { return }
             self.resolved = resolved
@@ -231,7 +231,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         window.tab.toolTip = title
     }
 
-    /// The mode picker: one segment for each mode the item has, shown only when it has more than one.
+    /// All three modes stay in place as the user moves between models.
     private func setModes(_ modes: [String], selected: String?) {
         guard let modeGroup else {
             shownModes = modes
@@ -253,7 +253,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     private func show(mode: String) {
         guard let tab, stageModes.contains(mode), tab.current.view != mode else { return }
-        tab.show(ViewSpec(view: mode, name: tab.current.name))
+        tab.switchMode(to: mode)
     }
 
     // MARK: Window
@@ -481,6 +481,8 @@ extension ProjectWindowController: NSToolbarDelegate {
                 itemIdentifier: identifier, titles: titles, selectionMode: .selectOne, labels: titles, target: self,
                 action: #selector(modeChosen(_:)))
             group.label = "Mode"
+            group.controlRepresentation = .expanded
+            group.visibilityPriority = .user
             group.paletteLabel = "Mode"
             group.toolTip = "Show this part in 3D, as a print, or where it fits"
             group.autovalidates = false
@@ -536,7 +538,7 @@ enum Place {
         case "change", "changes": "Changes"
         case "guide", "guides": "Guides"
         case "cost": "Cost"
-        case "build": "Build"
+        case "build": "Materials"
         default: viewOrPlace.capitalized
         }
     }
@@ -548,7 +550,7 @@ enum Place {
         case "changes": "clock.arrow.circlepath"
         case "guides": "book"
         case "cost": "dollarsign.circle"
-        case "build": "hammer"
+        case "build": "list.bullet.rectangle"
         default: "circle"
         }
     }

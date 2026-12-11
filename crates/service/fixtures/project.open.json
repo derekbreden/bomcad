@@ -24,6 +24,7 @@
     "name": "Pump mount",
     "places": [
       "parts",
+      "build",
       "checks",
       "changes",
       "guides"

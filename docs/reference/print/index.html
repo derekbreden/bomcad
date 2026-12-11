@@ -19,7 +19,7 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#containers">Containers</a></li><li><a href="#dialects">Dialects</a></li><li><a href="#time">Time</a></li><li><a href="#the-move-store">The move store</a></li><li><a href="#summary">Summary</a></li><li><a href="#test-file">Test file</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#recorded-previews">Recorded previews</a></li><li><a href="#containers">Containers</a></li><li><a href="#dialects">Dialects</a></li><li><a href="#time">Time</a></li><li><a href="#the-move-store">The move store</a></li><li><a href="#summary">Summary</a></li><li><a href="#test-file">Test file</a></li></ol></nav>
 <article>
 <h1 id="sliced-prints">Sliced prints</h1>
 <p><code>bomcad-print</code> reads a sliced file into a toolpath that plays back layer by layer: every move in
@@ -29,6 +29,15 @@ time and filament.</p>
 let toolpath = file.read(1)?;               // one streaming pass over plate 1
 let drawn = toolpath.moves_until(seconds);  // moves[..drawn] have finished
 let layer = toolpath.layer_moves(240);      // moves of layer 240</code></pre>
+<h2 id="recorded-previews"><a class="anchor" href="#recorded-previews">Recorded previews</a></h2>
+<p>If a print catalog names a missing sliced file, Bomcad can play a recording stored
+beside the catalog as <code>&lt;sha256&gt;.json.gz</code>. The <code>sha256</code> field is the digest of the
+uncompressed JSON. The recording holds sampled paths for the specified plate.
+Its layer count and timing describe the saved run. Filament weight and the current
+model’s printability remain unknown.</p>
+<p>On Mac, choose <strong>Print…</strong> to open the matching model in a slicer. The arrow next to
+the button also offers the slicer project when available. Slice the model again
+before printing. Bomcad never sends a recording to the printer.</p>
 <h2 id="containers"><a class="anchor" href="#containers">Containers</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">File</th><th scope="col">What is read</th></tr></thead>

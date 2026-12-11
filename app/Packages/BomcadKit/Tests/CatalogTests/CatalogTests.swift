@@ -255,3 +255,36 @@ private func fixture(_ op: String) -> URL {
     #expect(tile?.width == 384)
     #expect(nextRow?.width == 384)
 }
+
+@MainActor @Test func stageSwitchingRemembersPoseAndTheAgentGetsTheExactPick() async throws {
+    let p = try project(places: ["parts", "build"])
+    let engine = try Engine(cacheDirectory: FileManager.default.temporaryDirectory.appending(path: "bomcad-engine-tests"))
+    let tab = TabModel(engine: engine, project: p, view: ViewSpec(view: "3d", name: "Rig"))
+    tab.stageState = { ViewSpec(view: "3d", name: "Rig", options: ["hide": .array([.string("clamp")])]) }
+    let pick = "file: rig.mesh\nsolid: jaw-4\nclick: x=1 y=2 z=3"
+    tab.pick = pick
+    let brief = AgentBrief(project: p, view: tab.current, title: "Clamping jig", pick: pick, note: nil)
+    let link = try #require(await brief.link(using: engine))
+    #expect(link.hasPrefix("bomcad:"))
+    #expect(brief.context(link: link).contains(pick))
+    tab.switchMode(to: "print")
+    #expect(tab.current.options["solid"] == .string("jaw-4"))
+    tab.update(options: ["solid": .string("jaw-4"), "time": .number(6)])
+    tab.pick = nil
+    tab.switchMode(to: "fit")
+    #expect(tab.current.options["moving"] == .string("jaw-4"))
+    tab.show(ViewSpec(view: "fit", name: "Rig", options: ["moving": .string("jaw-4"), "fixed": .string("jaw-2")]))
+    tab.switchMode(to: "print")
+    #expect(tab.current.options["time"] == .number(6))
+    tab.switchMode(to: "fit")
+    #expect(tab.current.options["fixed"] == .string("jaw-2"))
+    tab.switchMode(to: "3d")
+    #expect(tab.current.options["hide"]?.array == [.string("clamp")])
+    tab.pick = pick
+    tab.switchMode(to: "fit")
+    #expect(tab.current.options["moving"] == .string("jaw-4"))
+    tab.show(ViewSpec(view: "3d", name: "Other"))
+    tab.pick = nil
+    tab.switchMode(to: "print")
+    #expect(tab.current.options.isEmpty)
+}

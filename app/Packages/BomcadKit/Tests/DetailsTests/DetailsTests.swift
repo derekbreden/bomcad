@@ -115,3 +115,117 @@ private func details() throws -> PartDetails {
     #expect(componentLabel("M4 × 10").quantity == nil)
     #expect(componentLabel("0.25 × Wire").quantity == "0.25")
 }
+
+@Test func inspectorRowsTurnFilesAndGroupsIntoActionsAndKeepDocumentsInReach() throws {
+    let part = try details().item
+    let guide = ViewSpec(view: "guide", name: "docs/assembly.pdf")
+    let raw: [PartDetails.Section] = [
+        .init(title: "Identity", rows: [.init(label: "Aliases", value: "a, b, c"), .init(label: "Folder", value: "cad/parts")]),
+        .init(title: "Model", rows: [
+            .init(label: "File", value: "cad/part.step"), .init(label: "Triangles from", value: "cad/part.step.mesh"),
+            .init(label: "Size", value: "80 × 20 × 30 mm"), .init(label: "Triangles", value: "42000"),
+            .init(label: "Group Seals", value: "o-ring-*, gasket-*"),
+        ]),
+        .init(title: "Contains and used in", rows: [.init(label: "Contains", links: [.init(title: "3 × Base", view: .init(view: "3d", name: "base"))])]),
+        .init(title: "Documents", rows: [
+            .init(label: "Guides", links: [.init(title: "Assembly", view: guide)]),
+            .init(label: "Group instructions", value: "docs/notes.md"),
+        ]),
+        .init(title: "More", rows: [.init(label: "relations", value: "[{}]")]),
+    ]
+    let panel = inspectorSections(shownSections(raw, pick: nil), item: part)
+    #expect(panel.map(\.title) == ["Model", "Documents", "Contains", "Groups", "Files"])
+    #expect(panel[0].rows == [.value(label: "Size", "80 × 20 × 30 mm")])
+    #expect(panel[1].rows == [
+        .file(label: "Assembly", path: "docs/assembly.pdf", guide: guide),
+        .file(label: "Group instructions", path: "docs/notes.md", guide: nil),
+    ])
+    let only = ViewSpec(view: "3d", name: part.name, options: ["only": .array([.string("o-ring-*"), .string("gasket-*")])])
+    #expect(panel[3].rows == [.links(label: "Groups", [.init(title: "Seals", view: only)], more: nil)])
+    #expect(panel[4].rows == [.file(label: "Model", path: "cad/part.step", guide: nil)])
+}
+
+@Test func aPickedComponentOpensItsOwnModelAndPrintWithoutLosingTheAssembly() throws {
+    let pick = "file: cad/mount.mesh\nsolid: top_cover\nface: plane · n x=0.000 y=0.000 z=1.000\nclick: x=0.000 y=0.000 z=1.000"
+    let selection = SelectionSummary(pick)
+    #expect(selection.title == "top cover · Flat face")
+    let reply = try JSONDecoder().decode(ViewDetails.self, from: Data(#"""
+    {"sections":[],"components":[
+      {"solids":["TOP_*"], "link":{"title":"Cover","view":{"view":"3d","name":"C"}},
+       "print":{"view":"print","name":"Assembly","component":"C"}}
+    ]}
+    """#.utf8))
+    let components = try #require(reply.components)
+    let rows = inspectorSections(shownSections([], pick: pick), item: nil, components: components)[0].rows
+    #expect(rows[0] == .copy(label: "Pick", pick))
+    guard case .links(_, let actions, _) = rows[1] else {
+        Issue.record("No selected component actions")
+        return
+    }
+    #expect(actions.map(\.title) == ["Cover", "Print Cover"])
+    #expect(actions[0].view == ViewSpec(view: "3d", name: "C"))
+    #expect(actions[1].view == ViewSpec(view: "print", name: "Assembly", options: ["component": .string("C")]))
+    let conflict = AssemblyComponent(solids: ["top_cover"], link: .init(title: "Other", view: .init(view: "parts", name: "other")), print: nil)
+    #expect(AssemblyComponent.matching("top_cover", in: components + [conflict]) == nil)
+    #expect(SelectionSummary("solid: A\nsolid: B").title == "2 solids")
+    #expect(SelectionSummary("edge: circle ⌀8.000 · center x=0.000").title == "Circle · ⌀8.000 mm")
+}
+
+@Test func filesStayInTheProjectAndOnlyKnownTextCanBeRead() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? manager.removeItem(at: folder) }
+    let project = folder.appending(path: "project")
+    let notes = project.appending(path: "notes")
+    try manager.createDirectory(at: notes, withIntermediateDirectories: true)
+    let outside = folder.appending(path: "private.md")
+    try "Outside".write(to: outside, atomically: true, encoding: .utf8)
+    let unsupported = project.appending(path: "tool.command")
+    try "Not a document".write(to: unsupported, atomically: true, encoding: .utf8)
+    try manager.createSymbolicLink(at: project.appending(path: "escape.md"), withDestinationURL: outside)
+    try manager.createSymbolicLink(at: project.appending(path: "fake.md"), withDestinationURL: unsupported)
+    for path in ["../private.md", outside.path, "/etc/hosts", "notes/../fake.md", "escape.md", "fake.md", "notes", "missing.md"] {
+        #expect(throws: ProjectFile.Problem.self) { try ProjectFile(root: project.path, path: path) }
+    }
+    let command = try ProjectFile(root: project.path, path: "tool.command")
+    #expect(throws: ProjectFile.Problem.self) { try command.read() }
+    try "Helpful context".write(to: project.appending(path: "Intro.md"), atomically: true, encoding: .utf8)
+    let body = """
+    # Fasteners
+    Read the [introduction](../Intro.md).
+
+    - Fit the cover
+
+    | Part | Qty |
+    | ---- | --- |
+    | Bolt | 2   |
+    """
+    let url = notes.appending(path: "Instructions.md")
+    try body.write(to: url, atomically: true, encoding: .utf8)
+    let item = try ProjectFile(root: project.path, path: "notes/Instructions.md")
+    #expect(try item.read() == body)
+    let prose = try ReadingBlock.read(item)
+    guard case .heading(let text, 1) = prose[0], case .paragraph(let paragraph) = prose[1],
+          case .table(let table) = prose[3] else {
+        Issue.record("Missing headings, lists or table")
+        return
+    }
+    #expect(String(text.characters) == "Fasteners")
+    #expect(prose[0].anchor == "fasteners")
+    #expect(table.map { $0.map { String($0.characters) } } == [["Part", "Qty"], ["Bolt", "2"]])
+    let link = try #require(paragraph.runs.compactMap(\.link).first)
+    #expect(try item.linked(link).read() == "Helpful context")
+    let rooted = try #require(URL(string: "/Intro.md", relativeTo: item.url))
+    #expect(try item.linked(rooted).read() == "Helpful context")
+    try "Folder guide".write(to: notes.appending(path: "README.md"), atomically: true, encoding: .utf8)
+    let folderLink = try #require(URL(string: "/notes/", relativeTo: item.url))
+    #expect(try item.linked(folderLink).read() == "Folder guide")
+    #expect(throws: ProjectFile.Problem.self) { try item.linked(outside) }
+    for path in ["../../private.md", "/escape.md", "/fake.md", "file://remote.example/file.md", "data:text/plain,hidden"] {
+        let unsafe = try #require(URL(string: path, relativeTo: item.url))
+        #expect(throws: ProjectFile.Problem.self) { try item.linked(unsafe) }
+    }
+    try manager.removeItem(at: url)
+    try manager.createSymbolicLink(at: url, withDestinationURL: outside)
+    #expect(throws: ProjectFile.Problem.self) { try item.read() }
+}

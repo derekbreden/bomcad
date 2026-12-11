@@ -14,6 +14,8 @@ pub const DEFAULT_DIAMETER: f64 = 1.75;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeSource {
+    /// A sampled preview saved alongside the project's print catalog.
+    Recording,
     /// The container's own figure for the plate (what the slicer shows for it).
     Plate,
     /// The G-code header's total.
@@ -137,7 +139,7 @@ pub(crate) struct Times {
 
 /// The box spanned by the extruding moves of the layers, leaving out the slicer's custom G-code
 /// (purge lines, nozzle wipes) and anything before the first layer.
-fn build_volume(moves: &[Move], origin: [f64; 3], start: [f64; 3]) -> Option<Bounds> {
+pub(crate) fn build_volume(moves: &[Move], origin: [f64; 3], start: [f64; 3]) -> Option<Bounds> {
     let mut bounds: Option<Bounds> = None;
     let mut from = start;
     for m in moves {

@@ -18,7 +18,7 @@ enum Place: String, CaseIterable, Identifiable, Sendable {
         case .changes: "Changes"
         case .guides: "Guides"
         case .cost: "Cost"
-        case .build: "Build"
+        case .build: "Materials"
         }
     }
 
@@ -38,7 +38,7 @@ enum Place: String, CaseIterable, Identifiable, Sendable {
         case .changes: "clock.arrow.circlepath"
         case .guides: "book.closed"
         case .cost: "dollarsign.circle"
-        case .build: "hammer"
+        case .build: "list.bullet.rectangle"
         }
     }
 
@@ -50,7 +50,7 @@ enum Place: String, CaseIterable, Identifiable, Sendable {
         case .changes: ["change"]
         case .guides: ["guide"]
         case .cost: ["cost"]
-        case .build: ["build"]
+        case .build: ["build", "cost"]
         }
     }
 
@@ -64,7 +64,7 @@ enum Place: String, CaseIterable, Identifiable, Sendable {
     /// Overviews already show their full index in the main pane. Keep parts at hand
     /// until the user drills into a check, change or guide.
     static func browser(for view: ViewSpec, among places: [Place]) -> Place? {
-        if view.name == nil, places.contains(.parts) { return .parts }
+        if view.name == nil || ["build", "cost"].contains(view.view), places.contains(.parts) { return .parts }
         return holding(view, among: places)
     }
 

@@ -19,7 +19,7 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#materials">Materials</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
 <article>
 <h1 id="a-project-folder">A project folder</h1>
 <p>A project is a folder, usually a git checkout. bomcad reads the files already in it. Nothing
@@ -158,9 +158,8 @@ path as its id.</p>
 <tr><td><code>parts[].maker_number</code></td><td>text</td><td>The maker's or seller's number for it.</td></tr>
 </tbody>
 </table></div>
-<p>Keys bomcad does not name are kept and shown under <strong>More</strong> in the part's details, so a
-project can carry its own facts; so are the keys of an object-form <code>bom</code> besides <code>items</code>, and
-those of a model, document, print or bom entry. A part with no <code>id</code>, an <code>id</code> used twice, or no
+<p>Project-specific fields stay available to tools through part details. The inspector presents
+named relationships and opens project documents. A part with no <code>id</code>, an <code>id</code> used twice, or no
 name (nor description) is left out and reported; a part whose <code>kind</code> is missing or is none of
 the four is kept, of kind <code>other</code>, and reported. A <code>bom</code> entry naming no part, a part that contains itself, and a
 root that is not a part are each reported with their line. A path that leaves the project is
@@ -182,6 +181,26 @@ reported and left out.</p>
 <tr><td><code>manufacturer_number</code></td><td><code>maker_number</code></td></tr>
 </tbody>
 </table></div>
+<h2 id="materials"><a class="anchor" href="#materials">Materials</a></h2>
+<p>Select a part with a bill of materials and open <strong>Materials</strong>. The list rolls quantities
+through every assembly and keeps shared parts on a single line. The optional <code>cost_root</code>
+catalog ID sets the default build. Without it, Bomcad selects a product with a parts list.</p>
+<p>A <code>bom</code> object can also contain <code>imports</code> with a <code>source</code> JSON path relative to the parts
+base and mappings under <code>parts</code> and <code>hardware</code>. Each key matches a <code>name</code> in the corresponding
+source array. A mapping supplies a <code>material</code> ID and optional <code>bodies</code>. The source supplies
+<code>quantity</code> and <code>role</code>. A mapping with <code>relationship</code> links a related item such as a reusable
+tool and leaves it out of the build totals.</p>
+<p>For projects with a cost root, Bomcad reads sibling <code>bom.md</code> and <code>labor.md</code> tables under
+numbered headings. A price row carries <code>&lt;!--@category--&gt;</code> and a dollar amount in the last
+cell. Labor rows end in minutes. <code>&lt;!--parts A B:2--&gt;</code> allocates the row to A and B, weighted
+by the quantity in the cost root unless an explicit weight follows the ID. Unallocated
+amounts stay on the cost root. A <code>[$60](LABOR_RATE)</code> entry supplies an optional hourly rate.
+Direct prices exclude the costs of child parts. Missing prices stay unknown.</p>
+<p>A sibling <code>stock.json</code> supplies project resources. Available stock excludes reservations
+and orders still in transit. Balances may use reported counts, purchase lots from
+<code>purchases.export.json</code> and <code>purchases.md</code>, and recorded receipts, counts and completions.
+An allowance under <code>planning</code> gives the <code>root</code> and <code>perUnit</code> needed for a particular build.
+The app reads these records without changing them.</p>
 <h2 id="names"><a class="anchor" href="#names">Names</a></h2>
 <p>Wherever bomcad takes a name (a link, a request, a tool, a fit's side, <code>--scene</code>), one lookup
 finds it, in this order: a part's <code>id</code> (exactly, else ignoring case), a file path from the

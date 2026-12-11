@@ -63,7 +63,7 @@ second <code>#</code>.</p>
 <tbody>
 <tr><td><code>3d</code></td><td>a part or a model file</td><td>The model, live.</td></tr>
 <tr><td><code>print</code></td><td>a part, a sliced file, or a model file</td><td>The sliced toolpaths, layer by layer, with the Print button. A model that is not sliced shows that it is not.</td></tr>
-<tr><td><code>fit</code></td><td>a fit's id, or <code>A+B</code> (two solids)</td><td>The two parts where they meet: clearances, sections, seated and apart.</td></tr>
+<tr><td><code>fit</code></td><td>a part, model file, fit's id, or <code>A+B</code> (two solids)</td><td>The two parts where they meet: clearances, sections, seated and apart.</td></tr>
 <tr><td><code>check</code></td><td>a check's id, or none</td><td>One check with its evidence, or every check.</td></tr>
 <tr><td><code>change</code></td><td>a change's id, or none</td><td>Before and after, or the list of changes.</td></tr>
 <tr><td><code>guide</code></td><td>a document's path, or none</td><td>A guide or drawing, or the shelf of them.</td></tr>
@@ -160,16 +160,25 @@ opens the file as it is now and says the earlier version is no longer kept.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>plate</code></td><td>a number from 1</td><td>Which plate of a sliced file. Default 1.</td></tr>
+<tr><td><code>component</code></td><td>a part ID</td><td>Print a component in the named assembly without leaving that assembly.</td></tr>
+<tr><td><code>solid</code></td><td>a solid name</td><td>Prefer the component matching the 3D selection when no component is specified.</td></tr>
+<tr><td><code>plate</code></td><td>a number from 1</td><td>Which plate of a sliced file. Defaults to the component’s catalog plate.</td></tr>
 <tr><td><code>layer</code></td><td>a number from 1</td><td>The layer shown.</td></tr>
 <tr><td><code>time</code></td><td>seconds</td><td>The moment shown; wins over <code>layer</code>.</td></tr>
 <tr><td><code>color</code></td><td><code>type</code> <code>height</code> <code>speed</code> <code>filament</code></td><td>What the toolpath colours mean. Default <code>type</code>.</td></tr>
 </tbody>
 </table></div>
 <h3 id="fit"><a class="anchor" href="#fit">Fit</a></h3>
+<p>A part opens its first declared fit if it has one. Otherwise choose two solids
+in the open model. For example, <code>fit/PM-0001?moving=pump&amp;fixed=cover</code>
+compares those solids directly in the pump mount. The pair takes precedence
+over the part's declared fits. The shorter <code>fit/A+B</code> form uses the project's
+default scene when one is set.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
+<tr><td><code>moving</code></td><td>a solid name</td><td>Select this solid in the named model and choose a second one.</td></tr>
+<tr><td><code>fixed</code></td><td>a different solid name</td><td>Measure <code>moving</code> against this solid in the same model.</td></tr>
 <tr><td><code>pose</code></td><td><code>seated</code> or <code>apart</code></td><td>Parts as assembled, or drawn apart along the fit's pull. Default <code>seated</code>.</td></tr>
 <tr><td><code>map</code></td><td><code>1</code> or <code>0</code></td><td>Clearance colours on the meeting surfaces. Default <code>1</code>.</td></tr>
 </tbody>
@@ -200,9 +209,9 @@ is <code>{"axis": "z", "lo": 0, "hi": 40}</code>; <code>edges</code>, <code>rule
 times and <code>wipe</code> are numbers; everything else is text.</p>
 <pre><code class="language-json">{ "view": "3d", "name": "bracket", "cam": [1, -1, 0.6], "highlight": ["motor"], "edges": false }</code></pre>
 <h2 id="same-view-same-tab"><a class="anchor" href="#same-view-same-tab">Same view, same tab</a></h2>
-<p>Two links show the same thing when their view, name and project match. Opening such a link
-brings forward the tab that already shows it and applies the link's options there; any other
-link opens a new tab.</p>
+<p>Two links show the same thing when their view, name and project match. Fit also compares the
+moving and fixed solids. Print compares the component and solid. A matching link brings the
+existing tab forward and applies the link's options. Any other link opens a new tab.</p>
 <h2 id="what-the-web-page-does"><a class="anchor" href="#what-the-web-page-does">What the web page does</a></h2>
 <p><code>https://bomcad.com/open</code> is a static page. It reads the text after <code>#</code> in the browser, never
 sends it anywhere, tries <code>bomcad:BODY</code> once, and shows what the link names with a button that

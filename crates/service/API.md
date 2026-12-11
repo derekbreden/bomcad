@@ -141,18 +141,19 @@ it was read; a version not kept is `not_found`. With `compare`, `scene` stays th
 now and `view.was` names the version compared against when one is kept; when none is, the view
 resolves as it is and the stage says the earlier version is no longer kept. Resolving a view
 notes the model file it reads as that file's current version. `stage` is `null` for a view with
-nothing to draw (`check`, `change`, `guide`, `parts`); `cost` and `build` are `unsupported`.
+nothing to draw (checks, changes, guides, parts and materials).
 `title` is what a tab shows: a part's name, a fit's name, a check's statement (the title
 `checks.list` gives it; a check that does not exist is `not_found`), a change's or a guide's
 title.
 
-`fit/NAME` is a declared fit's id, `A+B`, or a part. For a part, the view shows the part's first
-declared fit (the fits whose `a` or `b` names it, in `bomcad.toml` order), and the reply's
-`fits` lists all of them, `[{ "id", "name", "state" }]` with each check's last state, so the
-app can offer the others; `view.name` stays the part's id. A part with no declared fit
-resolves with `fits: []`, `stage.fit` `null` and `stage.solids` the part's solids in the scene,
-titled with the part's name: the app shows the part and asks what to check it against
-(`fit.choices`). `fits` is present only for a part.
+`fit/NAME` accepts a declared fit ID, `A+B`, a part or a model file. A part opens its
+first declared fit in `bomcad.toml` order. Its `fits` array lists every matching fit
+as `{ "id", "name", "state" }`. With no declared fit, `stage.fit` is `null` and
+`stage.scene` is the same model as the part’s 3D view. The app lists its solids and
+lets the user pick two. The `moving` option selects the first solid. Adding `fixed`
+measures the pair in that model, even when the part has a declared fit. The part ID
+stays in `view.name`. For an ad hoc pair the range `[0, null]` distinguishes overlap
+from clearance without assuming a target tolerance.
 `scene.file` is the file read (an `X.step.mesh` for `X.step`); `units` and `up` are `null` when
 the project states none. `solids` are the globs of the thing viewed, empty for all of the file.
 `print` is `null` for a part that has no sliced file. `fit.meant[1]` is `null` when the fit
@@ -177,13 +178,14 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 | `check.run` | `project`, `id` (optional) | The same, measured now and waited for: every check, or the one named. |
 | `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate`, `stale` (`true` when the slice is not of the part's model as it is now, `false` when it is, `null` when that could not be told) and `slice` (`state`: `current`, `stale` or `unknown`; `said`: the evidence in a sentence). How it is decided is the `print:` check's rule, below. |
 | `print.targets` | | `unsupported`: the app finds what on the Mac can print or slice. |
-| `fit.measure` | `project`, `fit` (a fit's id, or a part with a declared fit) or `a` and `b` (part ids or solid globs) | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "a", "b", "reasons", "view": View, "report" }`: `a` and `b` are the two sides' solids as the summary names them: `report` is the [fit crate's](../fit) whole report. |
+| `fit.measure` | `project`, `fit` (a fit's id, or a part with a declared fit) or `a` and `b` (part ids or solid globs). Add `model` (part ID or file) to choose two named solids in that assembly and get `meant: null`. | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "a", "b", "reasons", "view": View, "report" }`: `a` and `b` are the two sides' solids as the summary names them: `report` is the [fit crate's](../fit) whole report. |
 | `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name", "state" }] }`. `fits` comes first in what the app offers: the declared fits that name the same part, each with the state its check last had (`pass`, `fail`, `measuring` or `unmeasured`). `side` is what the name's part (`A`, the fit's `a`, or the part named) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first. Of a flat scene file only the side and the solids whose boxes come within 25 mm of it are read. |
 | `bom` | `project`, `name` (optional: an assembly; default the products, else every assembly no other contains), `quantity` (optional: units to build, default 1), `tree` (optional, default `false`) | `{ "of": [{ "id", "name", "kind", "maker_number", "quantity" }], "make": [Line], "buy": [Line], "tools": [Line], "other": [Line], "view" }`, each `Line` being `{ "id", "name", "kind", "maker_number", "quantity", "unit", "used_in": [{ "id", "name", "quantity" }] }`: every part the assemblies take, rolled up through their sub-assemblies (a part whose catalog entry has a bom, or of kind `assembly`), one line per part and unit with the total and each assembly it is used in. A tool no bom names is listed with `quantity` `null`. With `tree`, `{ "of", "tree": [{ ...part, "quantity", "unit", "items": [...] }], "view" }` keeps the nesting, each quantity for the whole build. |
 | `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "label", "number", "caption", "before", "after" }], "pictures", "view" }], "on_disk": [{ "file", "name", "modified", "previous" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project; `previous` is `true` when an earlier version of that file is kept, so it can be compared. A pair is `<label>-before` and `<label>-after` ([`PROJECT.md`](../project/PROJECT.md)), in the order `views.json` lists them, with its `caption` (else `null`); `number` is the label's leading number, else `null`; `before` or `after` is `null` when that picture is missing. `pictures` is every picture in the change's folder whose name ends in `-before` or `-after`, sorted by name. |
 | `change.get` | `project`, `id` | One change as above, with `body` (the prose), `views` (`views.json`), `more` and `dir`. |
 | `guides.list` | `project` | `{ "guides": [{ "name", "title", "summary", "pages", "section", "parts": [...], "path", "modified", "more", "view" }] }`: `pages` is `null` when the PDF's page objects are packed out of sight; the app draws covers. `section` is the shelf a guide is shown on: its folder from the root, two folders deep at most, or the project's name for a guide at the root. |
-| `cost.summary`, `build.plan` | `project`, ... | `unsupported` by this build. |
+| `build.plan` | `project`, optional `name` of an assembly and `quantity` (1 to 1,000,000) | `id`, `name`, `quantity`, `assemblies`, `rows`, `stock`, `usd`, `minutes`, `hourlyRate`, `missing`, `unpriced`, `unpricedLines`, `partial`, `costRoot`, `view`. Rows give distinct part totals, direct allocated costs, assembly links and where each is used. Null cost or stock means unknown. Stock covers the whole project. Only supplies with an allowance for this root have `needed` and `shortage`. |
+| `cost.summary` | Same as `build.plan` | The plan for a priced project. Returns `unsupported` if there is no priced ledger. |
 
 `checks.list` answers at once. It measures what reads only names (`catalog`); every other
 check (rules, fits, prints, solids) is measured in the background after

@@ -67,12 +67,16 @@ public struct SearchField: NSViewRepresentable {
     @Binding private var text: String
     private let prompt: String
     private let onMoveDown: (() -> Void)?
+    private let onMoveUp: (() -> Void)?
+    private let onSubmit: (() -> Void)?
 
-    /// `onMoveDown` runs when the person presses ↓ in the field, to move into the results.
-    public init(text: Binding<String>, prompt: String = "Search", onMoveDown: (() -> Void)? = nil) {
+    public init(text: Binding<String>, prompt: String = "Search", onMoveDown: (() -> Void)? = nil,
+                onMoveUp: (() -> Void)? = nil, onSubmit: (() -> Void)? = nil) {
         _text = text
         self.prompt = prompt
         self.onMoveDown = onMoveDown
+        self.onMoveUp = onMoveUp
+        self.onSubmit = onSubmit
     }
 
     public func makeNSView(context: Context) -> NSSearchField {
@@ -108,8 +112,15 @@ public struct SearchField: NSViewRepresentable {
         }
 
         public func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-            guard selector == #selector(NSResponder.moveDown(_:)), let onMoveDown = parent.onMoveDown else { return false }
-            onMoveDown()
+            let action: (() -> Void)?
+            switch selector {
+            case #selector(NSResponder.moveDown(_:)): action = parent.onMoveDown
+            case #selector(NSResponder.moveUp(_:)): action = parent.onMoveUp
+            case #selector(NSResponder.insertNewline(_:)): action = parent.onSubmit
+            default: return false
+            }
+            guard let action else { return false }
+            action()
             return true
         }
     }

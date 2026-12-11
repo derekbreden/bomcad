@@ -1,3 +1,4 @@
+import Engine
 import Foundation
 import Testing
 
@@ -80,4 +81,60 @@ private func report(_ extra: String) throws -> FitReport {
 @Test func partsThatDoNotMeetSayNothingOfTravel() throws {
     let apartFar = try report(#""state": "unmeasured", "meets": false, "pull": {"frees": false}, "apart": {"available": false, "why": "Apart needs a way out."}"#)
     #expect(FitWords.travel(apartFar) == nil)
+}
+
+@Test func fitPicksStayInTheAssemblyAndNeverCompareASolidToItself() throws {
+    var pair = FitPair(ViewSpec(view: "fit", name: "PM-0001"))
+    let first = pair.pick("pump")
+    #expect(first == nil)
+    #expect(pair.moving == "pump")
+    let repeated = pair.pick("PUMP")
+    #expect(repeated == nil)
+    let cover = pair.pick("cover")
+    let measured = try #require(cover)
+    #expect(measured.name == "PM-0001")
+    #expect(measured.options == ["moving": .string("pump"), "fixed": .string("cover")])
+    var next = FitPair(pair.replacingFixed)
+    #expect(next.moving == "pump" && next.fixed == nil)
+    let bracket = next.pick("bracket")
+    let again = try #require(bracket)
+    #expect(!again.showsSameThing(as: measured))
+    #expect(!pair.swapped.showsSameThing(as: measured))
+    #expect(FitPair(pair.swapped).swapped == measured)
+    var zoomed = measured
+    zoomed.options["distance"] = .number(32)
+    #expect(zoomed.showsSameThing(as: measured))
+    #expect(FitPair(zoomed) == pair)
+}
+
+@Test func aSolidAlreadySelectedIn3DOnlyNeedsOneMorePick() throws {
+    let original = ViewSpec(view: "fit", name: "assembly.step", options: ["moving": .string("part/2")])
+    var pair = FitPair(original)
+    let picked = pair.pick("plug+1")
+    let next = try #require(picked)
+    #expect(next.name == original.name)
+    #expect(next.options["fixed"] == .string("plug+1"))
+    #expect(!next.showsSameThing(as: original))
+}
+
+@Test func namedSolidsAppearOnlyOnceAcrossRepeatedBodies() {
+    let solids: [JSONValue] = ["core", "cavity", "core", "CORE", "rod"].map { .object(["name": .string($0)]) }
+    #expect(FitPair.names(in: .object(["solids": .array(solids)])) == ["core", "cavity", "rod"])
+}
+
+@Test func aMeasurementForThePreviousPairCannotOverwriteTheNext() throws {
+    let data = Data(#"{"stage":{"fit":{"a":["PM-0004"],"b":["PM-0003"]},"solids":["PM-0004","PM-0003"]}}"#.utf8)
+    let resolved = try JSONDecoder().decode(FitResolution.self, from: data)
+    var result = try report(#""state": "fits", "least": {"mm": 0.201, "on_a": [0,0,0], "on_b": [0,0,0]}"#)
+    #expect(resolved.matches(result))
+    #expect(FitWords.agentNote(result) == "PM-0004 against PM-0003, seated · Minimum gap 0.20 mm · Target 0.15 to 0.35 mm · Fits")
+    result.meant = []
+    #expect(FitWords.agentNote(result) == "PM-0004 against PM-0003, seated · Minimum gap 0.20 mm")
+    #expect(FitWords.measurement(result) == "Minimum gap")
+    result.least?.mm = -0.02
+    #expect(FitWords.measurement(result) == "Overlap")
+    result.b = ["PM-0006"]
+    #expect(!resolved.matches(result))
+    result.status = "measuring"
+    #expect(FitWords.agentNote(result) == nil)
 }

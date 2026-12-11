@@ -92,7 +92,7 @@ fn exists(project: &Project, file: &str) -> bool {
 fn catalog_check(project: &Project) -> Option<Value> {
     let file = project.catalog_file.as_ref()?;
     let parts: Vec<_> = project.parts.iter().filter(|p| !p.other && p.folder.is_none()).cloned().collect();
-    let read = catalog::Catalog { roots: None, parts };
+    let read = catalog::Catalog { parts, ..Default::default() };
     let mut evidence: Vec<String> = catalog::integrity(&read, file).into_iter().map(|p| p.message).collect();
     for part in &read.parts {
         let models = part.models.iter().filter(|m| !exists(project, &m.read)).map(|m| &m.file);

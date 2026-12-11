@@ -11,6 +11,7 @@ pub struct Catalog {
     /// The roots it names, with their lines; `None` when it names none.
     pub roots: Option<Vec<(String, u32)>>,
     pub parts: Vec<Part>,
+    pub cost_root: Option<String>,
 }
 
 struct Reader<'a> {
@@ -320,7 +321,7 @@ pub fn read(text: &str, file: &str, base: &str) -> (Option<Catalog>, Vec<Problem
             return (None, reader.problems);
         }
     }
-    let mut catalog = Catalog::default();
+    let mut catalog = Catalog { cost_root: top.get("cost_root").and_then(Node::as_str).map(str::to_owned), ..Catalog::default() };
     if let Some(roots) = top.get("roots") {
         let items = reader.list(roots, "roots", "roots");
         catalog.roots = Some(items.iter().filter_map(|r| reader.text(r, "roots", "a root").ok().map(|id| (id, r.line))).collect());

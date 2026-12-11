@@ -63,7 +63,7 @@ fn view_properties() -> Vec<(&'static str, Value)> {
         ("project", project()),
         ("scene", scene()),
         ("view", json!({ "enum": ["3d", "print", "fit", "check", "change", "guide", "parts"], "description": "What the view shows. 3d: a model, live. print: a sliced file's toolpaths, layer by layer. fit: two parts where they meet, with clearance colours. check: one check and its evidence, or every check. change: a recorded change before and after, or the list. guide: a PDF guide, or the shelf. parts: the catalog." })),
-        ("name", text("What the view shows. 3d and print: a part (id, name or alias), a [scenes] name, or a model file (path from the root, with or without its extension, or its bare name); print also takes a sliced file. fit: a [[fit]] id, or two solids as \"A+B\". check: a check id. change: a change id. guide: a PDF from the root. Not used by parts. With scene it defaults to that file.")),
+        ("name", text("What the view shows. 3d and print: a part (id, name or alias), a [scenes] name, or a model file (path from the root, with or without its extension, or its bare name); print also takes a sliced file. fit: a part or model file with moving and fixed, a [[fit]] id, or two solids as \"A+B\". check: a check id. change: a change id. guide: a PDF from the root. Not used by parts. With scene it defaults to that file.")),
         ("camera", json!({ "enum": ["front", "back", "left", "right", "top", "bottom", "iso"], "description": "A named camera (+Z up, -Y front)." })),
         ("cam", point("The direction from the target to the camera, [x, y, z]. Example: [1, -1, 0.6].")),
         ("up", point("The camera's up direction, [x, y, z]. Default [0, 0, 1].")),
@@ -96,10 +96,14 @@ fn view_properties() -> Vec<(&'static str, Value)> {
         ("compare", json!({ "enum": ["difference", "wipe", "flip"], "description": "3d: the model as it is now against an earlier version (was, default the version before its last change), from the same camera. difference: the current surface blue where it stands outside the earlier one, orange where inside; re-meshing alone tints nothing. wipe: the earlier version left of a divider, the current right. flip: one version at a time." })),
         ("was", text("3d: an earlier version of the model the engine keeps: \"previous\" (the version before the file last changed) or the first digits of a version's digest, as compare's reply gives it. Without compare, the view shows that version by itself.")),
         ("wipe", json!({ "type": "number", "minimum": 0, "maximum": 1, "description": "3d with compare wipe: where the divider stands across the picture, from 0 (left) to 1. Default 0.5." })),
+        ("component", text("Printable component ID in the assembly named by a print view.")),
+        ("solid", text("Prefer the printable component for this solid in the assembly.")),
         ("plate", count("print: which plate of a sliced file, from 1.")),
         ("layer", count("print: the layer shown, from 1.")),
         ("time", json!({ "type": "number", "minimum": 0, "description": "print: the moment shown, in seconds from the start; wins over layer." })),
         ("color", json!({ "enum": ["type", "height", "speed", "filament"], "description": "print: what the toolpath colours mean. Default type." })),
+        ("moving", text("First solid in the model named by a fit view. Pair with fixed.")),
+        ("fixed", text("Second solid in the same model. Use the solid names displayed in Fit.")),
         ("pose", json!({ "enum": ["seated", "apart"], "description": "fit: the parts as assembled (default), or drawn apart along the fit's pull." })),
         ("map", json!({ "type": "boolean", "description": "fit: clearance colours on the meeting surfaces, on (default) or off." })),
         ("page", count("guide: the page shown, from 1.")),
@@ -160,6 +164,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     ("project", project()),
                     ("name", text("The assembly: a part id, name or alias. Default: the project's products. Example: \"PM-0001\".")),
                     ("quantity", count("How many of the assembly to build. Default 1.")),
+                    ("plan", json!({ "type": "boolean", "description": "Open Materials for one assembly. Include quantities, project ledger costs, labor and stock when available. Defaults to the cost root. Overrides tree." })),
                     ("tree", json!({ "type": "boolean", "description": "Keep the nesting of sub-assemblies instead of rolling them up. Default false." })),
                 ],
                 &["project"],
@@ -256,17 +261,17 @@ pub(crate) fn tools() -> Vec<Tool> {
         .annotations(reads),
         Tool::new(
             "fit",
-            "How two parts meet, measured from the geometry now: the least clearance and where it is, against the \
-             range meant, the volume they share when they cut into each other, how far `a` can travel along the pull, \
-             and one verdict: fits, tight, loose, cuts or unmeasured. Name a [[fit]] of bomcad.toml with `fit`, or any \
-             two sides with `a` and `b` (compared as a clear fit, in the project's default scene). Returns the link to \
-             the fit view. Example: {\"project\": \"/path/to/pump-mount\", \"fit\": \"pump-on-bracket\"}.",
+            "Measure clearance, overlap volume and travel from the current geometry. Use `fit` for a declared fit, \
+             or `a` and `b` for a pair in the default scene. To measure the two solids seen in the app, pass `model` \
+             with their names in `a` and `b`. An explicit model reports geometric clearance without a target tolerance. \
+             The result links back to the same pair. Example: {\"project\": \"/path/to/pump-mount\", \"model\": \"PM-0001\", \"a\": \"pump\", \"b\": \"cover\"}.",
             object(
                 vec![
                     ("project", project()),
                     ("fit", text("A [[fit]] id from bomcad.toml. Example: \"pump-on-bracket\".")),
-                    ("a", text("Instead of fit: the first side, a part (id, name or alias) or solid globs separated by commas. Example: \"PM-0004\" or \"pump\".")),
-                    ("b", text("Instead of fit: the second side. Example: \"bracket\".")),
+                    ("model", text("Optional assembly part ID or model file. Use with a and b to choose solids within this assembly.")),
+                    ("a", text("The moving solid's name. In the default scene this may also be a part ID, alias or solid glob.")),
+                    ("b", text("The fixed solid's name. In the default scene this may also be a part ID, alias or solid glob.")),
                 ],
                 &["project"],
             ),
@@ -278,11 +283,13 @@ pub(crate) fn tools() -> Vec<Tool> {
             "A sliced print's summary, read from the file: plates, layers, time in seconds, filament (grams, metres, \
              material), time by feature, nozzle, printer, slicer, and whether the slice is of the part's model as it is now: \
              `stale` (true, false, or null when that could not be told) and `slice.said`, the evidence (the model the \
-             sliced file carries against the model now; file times only when nothing else decides). Returns the link to the print view. Example: {\"project\": \"/path/to/pump-mount\", \"name\": \"PM-0003\"}.",
+             sliced file carries against the model now; file times only when nothing else decides). A recording is preview only and has no filament weight. Returns the link to the print view. Example: {\"project\": \"/path/to/pump-mount\", \"name\": \"PM-0003\"}.",
             object(
                 vec![
                     ("project", project()),
                     ("name", text("A part that has a print, or a sliced file from the root (.gcode, .gcode.3mf). Example: \"PM-0003\".")),
+                    ("component", text("A printable component ID within the named assembly.")),
+                    ("solid", text("Prefer the component for this solid if component is omitted.")),
                     ("plate", count("Which plate of the file, from 1. Default: the part's.")),
                 ],
                 &["project", "name"],

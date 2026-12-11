@@ -115,10 +115,14 @@ const OPTIONS: &[Opt] = &[
     Opt { key: "compare", kind: Kind::Choice(&["wipe", "difference", "flip"], None), views: &["3d"] },
     Opt { key: "was", kind: Kind::Version, views: &["3d"] },
     Opt { key: "wipe", kind: Kind::Share(0.5), views: &["3d"] },
+    Opt { key: "component", kind: Kind::Text, views: &["print"] },
+    Opt { key: "solid", kind: Kind::Text, views: &["print"] },
     Opt { key: "plate", kind: Kind::Count(Some(1)), views: &["print"] },
     Opt { key: "layer", kind: Kind::Count(None), views: &["print"] },
     Opt { key: "time", kind: Kind::Seconds, views: &["print"] },
     Opt { key: "color", kind: Kind::Choice(&["type", "height", "speed", "filament"], Some("type")), views: &["print"] },
+    Opt { key: "moving", kind: Kind::Text, views: &["fit"] },
+    Opt { key: "fixed", kind: Kind::Text, views: &["fit"] },
     Opt { key: "pose", kind: Kind::Choice(&["seated", "apart"], Some("seated")), views: &["fit"] },
     Opt { key: "map", kind: Kind::Switch(true), views: &["fit"] },
     Opt { key: "page", kind: Kind::Count(Some(1)), views: &["guide"] },
@@ -661,14 +665,29 @@ pub fn format(view: &Value, carrier: Carrier) -> Result<String, Refused> {
     })
 }
 
-/// Whether two views show the same thing: their view, name and project match.
+/// View identity includes the selected print component or pair of solids.
 pub fn same_thing(a: &Value, b: &Value) -> bool {
-    ["view", "name", "project"].iter().all(|k| a.get(*k) == b.get(*k))
+    let matches = |k: &str| a.get(k) == b.get(k);
+    ["view", "name", "project"].into_iter().all(matches)
+        && match a["view"].as_str() {
+            Some("fit") => matches("moving") && matches("fixed"),
+            Some("print") => matches("component") && matches("solid"),
+            _ => true,
+        }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_pair_is_a_different_view_of_the_same_model() {
+        let first = parse("bomcad:fit/part?moving=pin&fixed=base").unwrap();
+        let apart = parse("bomcad:fit/part?moving=pin&fixed=base&pose=apart").unwrap();
+        let other = parse("bomcad:fit/part?moving=pin&fixed=cover").unwrap();
+        assert!(same_thing(&first, &apart));
+        assert!(!same_thing(&first, &other));
+    }
 
     #[test]
     fn numbers_are_written_short() {

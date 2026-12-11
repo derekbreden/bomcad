@@ -1,7 +1,7 @@
 # Bomcad
 
-[Bomcad](https://bomcad.com) is a Mac app for reviewing mechanical designs with a coding agent.
-Open a project folder, turn the assembly, check clearances and play a sliced print one layer at a time.
+**Build your product with your agent.** [Bomcad](https://bomcad.com) opens a hardware project
+on your Mac. Choose a part, check how it fits, preview a print and plan what to make or buy.
 
 ![Bomcad showing the pump mount, its parts and their quantities](docs/images/hero-3d-1600.webp)
 
@@ -10,12 +10,14 @@ Open a project folder, turn the assembly, check clearances and play a sliced pri
 Choose **File → Open the Sample**. The [sample project](examples/pump-mount) includes the assembly,
 the parts catalog, the sliced bracket, eight checks and a one-page assembly guide.
 
-- Choose **Face** and click the pump. **Copy Pick** gives your agent [the exact geometry](crates/pick/GRAMMAR.md).
-- Select **Bracket** in the sidebar. Switch between **3D**, **Print** and **Fit** in the toolbar.
-- Open **Checks** to see the measurements behind a result. **Changes** compares the two versions
-  of the bracket from the same angle.
+- Pick the pump in **3D**, then choose **Fit** and select the cover. Compare Seated and Apart.
+- Open **Print** on the assembly to play the bracket’s layers. **Print…** opens your slicer.
+- In **Materials**, increase the build quantity and check how many screws you need.
+- Select a face and choose **Ask your agent…**. Edit the question, copy it and paste it into
+  your agent’s chat. It includes the [exact geometry](crates/pick/GRAMMAR.md) and a view link.
+- Open **Project review** for Checks, Changes and Guides.
 
-[See the fit](docs/images/fit-1600.webp) · [Inspect a print](docs/images/print-1600.webp) · [Mac interface](app/DESIGN.md)
+[See the fit](docs/images/fit-1600.webp) · [Inspect a print](docs/images/print-1600.webp) · [Plan a build](docs/images/materials-1600.webp) · [Mac interface](app/DESIGN.md)
 
 A [project](crates/project/PROJECT.md) can start as a folder of models, prints and PDFs.
 Add a parts catalog and a `bomcad.toml` to describe assemblies and the fits that matter.

@@ -26,10 +26,11 @@ pub(crate) fn item(service: &Service, project: &Project, part: &Part, checks: &B
     if !part.models.is_empty() {
         views.push("3d");
     }
-    if !part.prints.is_empty() {
+    let printable = !crate::slices::choices(project, part).is_empty();
+    if printable || !part.prints.is_empty() {
         views.push("print");
     }
-    if !fits_of(project, part).is_empty() {
+    if (!part.models.is_empty() && !part.bom.is_empty()) || !fits_of(project, part).is_empty() {
         views.push("fit");
     }
     let failing = check_ids(project, part).iter().any(|id| checks.get(id).is_some_and(|c| c["state"] == "fail" && !measuring.contains(id)));
@@ -38,8 +39,11 @@ pub(crate) fn item(service: &Service, project: &Project, part: &Part, checks: &B
         "title": part.name,
         "kind": part.kind.name(),
         "views": views,
-        "marks": { "print": !part.prints.is_empty(), "failing": failing },
+        "marks": { "print": printable, "failing": failing },
     });
+    if !part.bom.is_empty() {
+        out["marks"]["assembly"] = json!(true);
+    }
     if part.id != part.name {
         out["subtitle"] = json!(part.id);
     }

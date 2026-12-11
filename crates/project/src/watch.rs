@@ -94,7 +94,9 @@ fn watched(project: &Project, config: &Path) -> Vec<PathBuf> {
     files.extend(named(&project.config.prints_file, "prints.json"));
     files.extend(project.config.rules_file.as_deref().and_then(|f| join("", f)).or_else(|| Some(crate::rules::FILE.to_owned())));
     files.extend(project.catalog_file.clone());
+    files.extend(project.ledger_paths());
     for part in &project.parts {
+        files.extend(crate::imports::source(project.config.parts_base.as_deref().unwrap_or("."), part));
         for model in &part.models {
             files.insert(model.file.clone());
             files.insert(model.read.clone());

@@ -18,6 +18,7 @@ struct ShownDetails: Hashable {
     var picture: Item?
     /// As the engine gave them; `shownSections` makes them what is shown.
     var sections: [PartDetails.Section]
+    var components: [AssemblyComponent] = []
 }
 
 /// A section as the inspector shows it.
@@ -30,6 +31,7 @@ struct DetailSection: Hashable, Identifiable {
 /// One line of details: a value, links to follow, or text to copy.
 enum DetailRow: Hashable {
     case value(label: String, String)
+    case file(label: String, path: String, guide: ViewSpec?)
     case links(label: String, [PartDetails.Link], more: String?)
     case copy(label: String, String)
     /// Code, such as a digest, set in monospaced type.
@@ -54,7 +56,7 @@ enum DetailRow: Hashable {
 
     var label: String {
         switch self {
-        case .value(let label, _), .links(let label, _, _), .copy(let label, _), .code(let label, _): label
+        case .file(let label, _, _), .value(let label, _), .links(let label, _, _), .copy(let label, _), .code(let label, _): label
         }
     }
 }
@@ -70,7 +72,7 @@ func shownSections(_ sections: [PartDetails.Section], pick: String?) -> [DetailS
     var out: [DetailSection] = []
     for section in sections {
         let rows = section.rows.compactMap(DetailRow.init)
-        let groups = rows.filter { $0.label.hasPrefix(groupPrefix) && $0.label.count > groupPrefix.count }
+        let groups = rows.filter { section.title == "Model" && $0.label.hasPrefix(groupPrefix) && $0.label.count > groupPrefix.count }
         let rest = rows.filter { !groups.contains($0) }
         if !rest.isEmpty { out.append(DetailSection(title: section.title, rows: rest)) }
         if !groups.isEmpty {
@@ -90,6 +92,7 @@ func shownSections(_ sections: [PartDetails.Section], pick: String?) -> [DetailS
 private func renamedGroup(_ row: DetailRow) -> DetailRow {
     let name = String(row.label.dropFirst(groupPrefix.count))
     switch row {
+    case .file(_, let path, let guide): return .file(label: name, path: path, guide: guide)
     case .value(_, let value): return .value(label: name, value)
     case .links(_, let links, let more): return .links(label: name, links, more: more)
     case .copy(_, let text): return .copy(label: name, text)
@@ -159,6 +162,7 @@ struct ViewDetails: Decodable, Hashable, Sendable {
     let subtitle: String?
     let item: Item?
     let sections: [PartDetails.Section]
+    let components: [AssemblyComponent]?
 }
 
 /// A check's details, read from its entry in `checks.list`.
@@ -228,33 +232,154 @@ func changeSections(_ change: ChangesList.Change) -> [PartDetails.Section] {
     return sections
 }
 
-/// Keep the inspector focused on the active selection and the assembly's actual contents.
-/// The part heading already presents its identity.
-func inspectorSections(_ sections: [DetailSection], item: Item?) -> [DetailSection] {
-    var result = [DetailSection]()
-    for section in sections {
-        switch section.title {
-        case "Selection":
-            result.insert(section, at: 0)
-        case "Identity" where item != nil:
-            let rows = section.rows.filter { !["Name", "Kind", "Description", "Id"].contains($0.label) }
-            if !rows.isEmpty { result.append(DetailSection(title: "Part details", rows: rows)) }
-        case "Check", "Guide", "Change":
-            let rows = section.rows.filter { !["Title", "Statement"].contains($0.label) }
-            if !rows.isEmpty { result.append(DetailSection(title: section.title, rows: rows)) }
-        case "Contains and used in":
-            for row in section.rows { result.append(DetailSection(title: row.label, rows: [row])) }
-        case "Model":
-            let rows = section.rows.filter { $0.label != "File" } + section.rows.filter { $0.label == "File" }
-            result.append(DetailSection(title: section.title, rows: rows))
-        default:
-            result.append(section)
-        }
-    }
-    return result.filter { $0.title != "Groups" } + result.filter { $0.title == "Groups" }
-}
-
 func componentLabel(_ text: String) -> (title: String, quantity: String?) {
     guard let divider = text.range(of: " × "), Double(text[..<divider.lowerBound]) != nil else { return (text, nil) }
     return (String(text[divider.upperBound...]), String(text[..<divider.lowerBound]))
+}
+
+/// A pick belongs to a component only when a single catalog item matches. In particular,
+/// assemblies can have two items that claim the same solid.
+struct AssemblyComponent: Decodable, Hashable, Sendable {
+    let solids: [String]
+    let link: PartDetails.Link
+    let print: ViewSpec?
+
+    static func matching(_ solid: String, in components: [Self]) -> Self? {
+        var match: Self?
+        for component in components {
+            guard component.solids.contains(where: { pattern in
+                if pattern.contains("*") || pattern.contains("?") {
+                    return NSPredicate(format: "SELF LIKE[c] %@", pattern).evaluate(with: solid)
+                }
+                return pattern.caseInsensitiveCompare(solid) == .orderedSame
+            }) else { continue }
+            if let match, match.link.view != component.link.view { return nil }
+            match = component
+        }
+        return match
+    }
+}
+
+/// The exact pick text goes to the pasteboard. The inspector names the solid and describes
+/// the selected feature in millimetres, leaving out file names and coordinates.
+struct SelectionSummary: Equatable {
+    let solid: String?
+    let feature: String?
+
+    init(_ pick: String) {
+        let lines = pick.components(separatedBy: .newlines)
+        let names = Set(lines.filter { $0.hasPrefix("solid: ") }.map { String($0.dropFirst(7)) })
+        solid = names.count == 1 ? names.first : nil
+        if names.count > 1 {
+            feature = "\(names.count) solids"
+            return
+        }
+        feature = lines.compactMap { line -> String? in
+            let items = line.components(separatedBy: " · ")
+            if line.hasPrefix("face: ") {
+                if items[0] == "face: plane" { return "Flat face" }
+                if items[0] == "face: curved" { return "Curved face" }
+                if items[0] == "face: cylinder", let radius = items.first(where: { $0.hasPrefix("r=") }) {
+                    return "Cylinder · radius \(radius.dropFirst(2)) mm"
+                }
+                return "Face"
+            }
+            if line.hasPrefix("edge: ") {
+                if items[0].hasPrefix("edge: circle ⌀") {
+                    return "Circle · \(items[0].dropFirst(13)) mm"
+                }
+                if let length = items.first(where: { $0.hasPrefix("len ") }) {
+                    let kind = items.contains(where: { $0.hasPrefix("arc ") }) ? "Arc" : "Edge"
+                    return "\(kind) · \(length.dropFirst(4)) mm"
+                }
+                return "Edge"
+            }
+            return nil
+        }.first
+    }
+
+    var title: String {
+        let name = solid.map { $0.replacingOccurrences(of: "_", with: " ") }
+        let labels = [name, feature].compactMap { $0 }
+        return labels.isEmpty ? "Selected geometry" : labels.joined(separator: " · ")
+    }
+}
+
+/// Catalog metadata remains available to tools through part.details. Only values with a
+/// specific home in the inspector become facts, navigation, or document actions.
+func inspectorSections(_ sections: [DetailSection], item: Item?, components: [AssemblyComponent] = []) -> [DetailSection] {
+    var result = [DetailSection]()
+    var files = [DetailRow]()
+    var groups = [PartDetails.Link]()
+    for section in sections {
+        var rows = section.rows
+        switch section.title {
+        case "More":
+            continue
+        case "Selection":
+            for case .copy("Pick", let pick) in section.rows {
+                guard let solid = SelectionSummary(pick).solid,
+                      let component = AssemblyComponent.matching(solid, in: components) else { continue }
+                var links = [component.link]
+                if let print = component.print {
+                    let action = PartDetails.Link(title: "Print \(component.link.title)", view: print)
+                    if component.link.view.view == "print" { links = [action] }
+                    else { links.append(action) }
+                }
+                rows.append(.links(label: "Selection", links, more: nil))
+            }
+            result.insert(DetailSection(title: section.title, rows: rows), at: 0)
+            continue
+        case "Identity" where item != nil:
+            let useful = rows.filter { $0.label == "Maker number" }
+            if !useful.isEmpty { result.append(DetailSection(title: "Part details", rows: useful)) }
+            continue
+        case "Documents":
+            rows = section.rows.flatMap { row -> [DetailRow] in
+                switch row {
+                case .value(let label, let path):
+                    return [.file(label: label, path: path, guide: nil)]
+                case .links(_, let guides, _):
+                    return guides.compactMap { link in
+                        guard let path = link.view.name, link.view.view == "guide" else { return nil }
+                        return .file(label: link.title, path: path, guide: link.view)
+                    }
+                default: return []
+                }
+            }
+        case "Check", "Change":
+            rows.removeAll { ["Title", "Statement"].contains($0.label) }
+        case "Contains and used in", "Related parts":
+            for row in rows { result.append(DetailSection(title: row.label, rows: [row])) }
+            continue
+        case "Groups":
+            for row in rows {
+                switch row {
+                case .links(_, let links, _):
+                    groups += links
+                case .value(let name, let selectors):
+                    guard let item else { continue }
+                    let only = selectors.components(separatedBy: ", ").map(JSONValue.string)
+                    groups.append(.init(title: name, view: .init(view: "3d", name: item.name, options: ["only": .array(only)])))
+                default: break
+                }
+            }
+            continue
+        case "Model", "File", "Guide", "Print", "Fit":
+            let sources = ["Model": "Model", "File": "Source", "Guide": "Guide", "Print": "Print", "Fit": "Model"]
+            for case .value(let key, let path) in rows where ["File", "Path", "Scene"].contains(key) {
+                if section.title == "Print" && path.hasSuffix(".json.gz") { continue }
+                files.append(.file(label: sources[section.title] ?? key, path: path, guide: nil))
+            }
+            rows.removeAll {
+                ["File", "Path", "Scene", "Title", "Found in", "Triangles", "Triangles from", "Also drawn by"].contains($0.label)
+            }
+        default: break
+        }
+        if !rows.isEmpty { result.append(DetailSection(title: section.title, rows: rows)) }
+    }
+    if !groups.isEmpty { result.append(DetailSection(title: "Groups", rows: [.links(label: "Groups", groups, more: nil)])) }
+    if !files.isEmpty { result.append(DetailSection(title: "Files", rows: files)) }
+    let priority = ["Selection", "Print", "Model", "Documents"]
+    return result.sorted { (priority.firstIndex(of: $0.title) ?? priority.count) < (priority.firstIndex(of: $1.title) ?? priority.count) }
 }

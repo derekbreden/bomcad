@@ -298,3 +298,40 @@ fn a_gltf_too_long_to_be_metres_asks_for_its_unit() {
     assert_eq!(project.problems, vec![]);
     assert_eq!(project.model_file("cad/bracket.glb").units, Some(bomcad_scene::Units::Millimetre));
 }
+
+#[test]
+fn imported_parts_and_reusable_tools_are_distinct_and_watched() {
+    let Dir(ref root) = dir();
+    put(root, "parts.json", r#"{"schema":1,"cost_root":"rig","parts":[
+        {"id":"rig","name":"Rig","kind":"tool","bom":{"items":[],"imports":{"source":"fixture/list.json","parts":{"plate":{"material":"P","bodies":["base"]}},"hardware":{"vise":{"part":"V","relationship":"used-with"}}}}},
+        {"id":"P","name":"Plate","kind":"made"},{"id":"V","name":"Vise","kind":"tool"}]}"#);
+    let rows = r#"{"parts":[{"name":"plate","quantity":2,"role":"base"}],"hardware":[{"name":"vise","quantity":1}]}"#;
+    put(root, "fixture/list.json", rows);
+    let before = open(root);
+    assert!(before.problems.is_empty(), "{:?}", before.problems);
+    assert_eq!(before.cost_root.as_deref(), Some("rig"));
+    let part = before.part("rig").unwrap();
+    assert_eq!(part.bom.len(), 1);
+    assert_eq!(part.bom[0].solids, ["base"]);
+    assert_eq!(part.bom[0].quantity, 2.);
+    assert_eq!(part.more["relations"][0]["kind"], "used-with");
+    put(root, "fixture/list.json", &rows.replace(":2", ":12"));
+    assert!(before.watch.changed(&before.root).unwrap().contains(&"fixture/list.json".to_owned()));
+    let updated = open(root);
+    assert_eq!(updated.part("rig").unwrap().bom[0].quantity, 12.);
+    let changes = changed(&before, &updated, &[]);
+    assert_eq!(changes[0].kind, "catalog");
+    assert_eq!(changes[0].names, ["rig"]);
+    let ledger = changed(&updated, &updated, &["stock.json".into()]);
+    assert_eq!(ledger[0].kind, "materials");
+    #[cfg(unix)]
+    {
+        let other = dir();
+        put(&other.0, "outside.json", rows);
+        fs::remove_file(root.join("fixture/list.json")).unwrap();
+        std::os::unix::fs::symlink(other.0.join("outside.json"), root.join("fixture/list.json")).unwrap();
+        let p = open(root);
+        assert!(p.part("rig").unwrap().bom.is_empty());
+        assert!(p.problems.iter().any(|issue| issue.key.as_deref() == Some("bom.imports")));
+    }
+}

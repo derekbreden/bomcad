@@ -17,6 +17,7 @@ final class TabSlot {
         case ready(TabModel)
     }
 
+    let materials = MaterialsWorkspace()
     var phase: Phase = .waiting("Opening the project…")
     /// The project's folder name, shown before the engine answers.
     var folderName = ""
@@ -120,7 +121,7 @@ struct ContentPane: View {
                 Button("Close Tab") { slot.close() }
             }
         case .ready(let tab):
-            TabContent(tab: tab)
+            TabContent(tab: tab).environment(slot.materials)
         }
     }
 }
@@ -146,7 +147,11 @@ struct InspectorPane: View {
 
     var body: some View {
         if let tab = slot.tab {
-            DetailsView(tab: tab)
+            if ["build", "cost"].contains(tab.current.view) {
+                MaterialsInspector(tab: tab, workspace: slot.materials)
+            } else {
+                DetailsView(tab: tab)
+            }
         } else {
             Color.clear
         }

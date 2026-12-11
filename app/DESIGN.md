@@ -6,8 +6,8 @@
 
 Open a folder to browse its files. A project can provide a parts catalog, checks, changes
 and guides. Its name and folder menu sit above the destinations in the sidebar.
-The window title identifies the item in the active tab. A mode picker appears when an item
-supports more than one of 3D, Print and Fit. The inspector shows the part number, dimensions,
+The window title identifies the item in the active tab. A model keeps 3D, Print and Fit together
+in the toolbar. The inspector shows the part number, dimensions,
 relationships and linked documents.
 
 - A click opens an item here. Use ⌘-click, a middle click or a double click to open another tab.
@@ -26,13 +26,18 @@ name, a symbol and a count when available.
 - **Parts** opens the catalog with category filters. Select a part to see its model, print or
   catalog record. The compact browser groups parts by category or folder. Search matches
   names, IDs, aliases and filenames. Switch to tiles beside the search field or in View.
-  A printer marks sliced parts. A red dot flags a failed check.
+  A printer marks parts or assemblies with print previews. A red dot flags a failed check.
+- **Materials** opens the selected assembly’s bill of materials. Choose a product and quantity
+  to see what to make and buy. With a project ledger, check priced rows, labor and stock.
+- **Project review** contains Checks, Changes and Guides. The Go menu also opens each one.
 - **Checks** groups results by status, with failures first. Run Again repeats the checks.
 - **Changes** lists changes on disk and recorded versions. Review a pair with the wipe,
   side by side or by flipping the images.
 - **Guides** shows document covers and opens PDFs with search, zoom, print and links to parts.
   A page strip appears for multi-page guides.
-- **Agents** in the footer shows connection status and opens the connection controls.
+- **Ask your agent…** prepares an editable question with the selection, a local view link
+  and the current measurement, print or build when available. Copy it to share in chat.
+  **Agent connection** opens the connection controls.
 
 ## The stage
 
@@ -70,22 +75,33 @@ a layer or use playback, the timeline and speed below the plate. Choose Type, He
 or Filament to color the paths. The legend toggles individual paths. Initial framing accounts
 for the playback bar, summary and layer slider.
 
-Print opens the sliced file in a printer app or slicer chosen from the menu. A model without
-a slice offers to open in a slicer. Bomcad flags stale slices.
+Choose a printable component in the assembly or select it in 3D before opening Print.
+**Print…** opens a sliced file in the chosen app. For a recorded preview, open the source
+model or the matching project in a slicer to prepare a new slice. Bomcad flags stale slices.
 
 ### Fit
 
-![Pump clearance and target](../docs/images/fit-960.webp)
+![Minimum gap between the pump and its cover](../docs/images/fit-960.webp)
 
-The readout shows the result, the minimum gap and the target range. Locate gap frames the
+Choose two solids in the current model, by clicking them or searching their names.
+The readout shows the gap and any target range defined by the project. Locate gap frames the
 tightest point. Details opens the travel report and clearance chart. Switch between Seated
 and Apart, cut a section through the tightest point or check against another solid.
+
+## Materials
+
+![Quantities for one pump mount](../docs/images/materials-960.webp)
+
+Choose the assembly and set the number to build. The plan totals each component across
+subassemblies. A project ledger adds material costs, labor and a Stock tab. Estimated
+balances and unknown quantities have separate labels. The plan leaves the ledger unchanged.
 
 ## Details
 
 The inspector leads with the part kind, ID and description. A selection adds a copyable pick.
 Components have individual links and quantities. A catalog record links back to the assemblies
-that use it, including for parts without geometry.
+that use it, including for parts without geometry. Open a document by its title or reveal
+the file in Finder. Related parts link directly to their models or catalog records.
 
 ## Colour and type
 

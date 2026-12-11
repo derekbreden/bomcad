@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod changes;
 pub mod config;
+mod imports;
 pub mod json;
 pub mod names;
 pub mod rules;
@@ -172,7 +173,7 @@ pub struct Part {
     /// Keys of an object-form `bom` besides `items`.
     pub bom_more: Map<String, Value>,
     pub maker_number: Option<String>,
-    /// Keys bomcad does not name, shown under More.
+    /// Extension fields retained for project tools.
     pub more: Map<String, Value>,
     /// Its line in the catalog.
     pub line: Option<u32>,
@@ -221,6 +222,7 @@ pub struct Project {
     /// The catalog read, from the root, when there was one.
     pub catalog_file: Option<String>,
     pub catalog_stamp: Option<Stamp>,
+    pub cost_root: Option<String>,
     pub parts: Vec<Part>,
     /// Ids of the parts listed first.
     pub roots: Vec<String>,
@@ -342,6 +344,7 @@ impl Project {
             config_file,
             catalog_file: None,
             catalog_stamp: None,
+            cost_root: None,
             parts: Vec::new(),
             roots: Vec::new(),
             fits: Vec::new(),
@@ -475,7 +478,9 @@ impl Project {
         let base = self.config.parts_base.clone().unwrap_or_else(|| ".".into());
         let (catalog, found) = catalog::read(&text, &file, &base);
         self.problems.extend(found);
-        let Some(catalog) = catalog else { return };
+        let Some(mut catalog) = catalog else { return };
+        self.cost_root = catalog.cost_root.clone();
+        self.problems.extend(imports::expand(&self.root, &base, &file, &mut catalog.parts));
         self.problems.extend(catalog::integrity(&catalog, &file));
         let named: BTreeSet<String> = catalog.parts.iter().flat_map(|p| p.models.iter().map(|m| m.file.clone())).collect();
         self.roots = match &catalog.roots {
@@ -649,16 +654,29 @@ impl Project {
                 self.problems.push(problem(entry.line, id, format!("{id:?} is not a part")));
                 continue;
             };
+            // A print catalog can carry a single-plate preview next to it for a
+            // sliced archive that isn't checked into the project.
+            let recording = || {
+                let hash = entry.get("sha256")?.as_str()?;
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let file = join(walk::folder(&path), &format!("{hash}.json.gz"))?;
+                let local = self.path(&file).canonicalize().ok()?;
+                (local.is_file() && local.starts_with(self.root.canonicalize().ok()?)).then_some(file)
+            };
             let file = match (entry.get("file"), entry.get("slice")) {
                 (Some(f), None) | (None, Some(f)) => match f.as_str() {
-                    Some(name) if !name.is_empty() && !name.contains('/') => match self.sliced_named("", name) {
+                    Some(name) if !name.is_empty() && !name.contains('/') => match self.sliced_named("", name).or_else(recording) {
                         Some(found) => Some(found),
                         None => {
                             self.problems.push(problem(entry.line, id, format!("the print of {id}: no sliced file named {name:?} was found; give its path from the root")));
                             continue;
                         }
                     },
-                    other => other.and_then(|f| join("", f)),
+                    other => other.and_then(|f| join("", f)).map(|file| {
+                        if self.path(&file).is_file() { file } else { recording().unwrap_or(file) }
+                    }),
                 },
                 (Some(_), Some(_)) => {
                     self.problems.push(problem(entry.line, id, format!("the print of {id} gives file and slice together; give one")));
@@ -679,7 +697,10 @@ impl Project {
                 }
             };
             let title = entry.get("title").and_then(|t| t.as_str()).map(str::to_owned);
-            let more = entry.as_object().unwrap_or_default().iter().filter(|(k, _)| !["file", "slice", "plate", "title"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.to_value())).collect();
+            let mut more: Map<String, Value> = entry.as_object().unwrap_or_default().iter().filter(|(k, _)| !["file", "slice", "plate", "title"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.to_value())).collect();
+            if file.ends_with(".json.gz") && let Some(slice) = entry.get("slice").or_else(|| entry.get("file")) {
+                more.insert("slice".into(), slice.to_value());
+            }
             if self.parts[index].prints.is_empty() {
                 self.parts[index].prints.push(PrintRef { file, plate, title, from: PrintSource::Prints, more });
             }
@@ -861,6 +882,9 @@ impl Project {
         if !self.parts.is_empty() {
             places.push("parts");
         }
+        if self.parts.iter().any(|part| !part.bom.is_empty()) {
+            places.push("build");
+        }
         let prints = self.parts.iter().any(|p| !p.prints.is_empty() && !p.models.is_empty());
         if self.rules.as_ref().is_some_and(|r| !r.rules.is_empty()) || !self.fits.is_empty() || self.catalog_file.is_some() || prints {
             places.push("checks");
@@ -872,6 +896,12 @@ impl Project {
             places.push("guides");
         }
         places
+    }
+
+    fn ledger_paths(&self) -> impl Iterator<Item = String> + '_ {
+        let folder = self.catalog_file.as_deref().and_then(|file| Path::new(file).parent());
+        ["bom.md", "labor.md", "stock.json", "purchases.export.json", "purchases.md"]
+            .into_iter().filter_map(move |name| Some(folder?.join(name).to_string_lossy().into_owned()))
     }
 
     /// The absolute path of a file from the root.
@@ -928,10 +958,13 @@ pub fn changed(before: &Project, after: &Project, paths: &[String]) -> Vec<Chang
     models.extend(before.parts.iter().filter(|p| !p.models.is_empty() && after.part(&p.id).is_none()).map(|p| p.id.clone()));
     add("model", models);
     let catalog_touched = after.catalog_file.as_deref().is_some_and(touched) || before.catalog_stamp != after.catalog_stamp;
-    if catalog_touched || before.catalog_file != after.catalog_file {
+    let imported_changed = after.parts.iter().filter(|part| part.bom_more.contains_key("imports")).any(|part| before.part(&part.id) != Some(part));
+    if catalog_touched || before.catalog_file != after.catalog_file || imported_changed {
         let ids: BTreeSet<&str> = before.parts.iter().chain(&after.parts).map(|p| p.id.as_str()).collect();
         add("catalog", ids.into_iter().filter(|id| before.part(id) != after.part(id)).map(str::to_owned).collect());
     }
+    let ledger_changes: Vec<_> = after.ledger_paths().filter(|file| touched(file)).collect();
+    add("materials", ledger_changes);
     let prints = |p: &Project| -> BTreeMap<String, Option<Stamp>> {
         p.parts.iter().flat_map(|part| part.prints.iter().map(|r| (r.file.clone(), p.index.sliced.get(&r.file).copied().or_else(|| Stamp::of(&p.path(&r.file)))))).collect()
     };

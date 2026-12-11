@@ -4,8 +4,8 @@ import Stage
 import SwiftUI
 
 /// Two parts where they meet: the clearance colours, seated and apart, a section through the
-/// tightest point, and a readout of what was measured. A part named by itself opens on its first
-/// declared fit; a part with none is shown alone, with a list of what to check it against.
+/// tightest point, and a readout of what was measured. Open a declared fit or
+/// pick the two sides directly in this assembly.
 public struct PartFitView: View {
     private let tab: TabModel
 
@@ -16,6 +16,7 @@ public struct PartFitView: View {
     public var body: some View {
         TabStage(tab: tab) { model in
             FitOverlay(tab: tab, stage: model)
+                .id(FitPair(tab.current))
         }
     }
 }
@@ -24,14 +25,24 @@ public struct PartFitView: View {
 /// named by itself, the fits declared for it.
 struct FitResolution: Decodable, Equatable, Sendable {
     struct Stage: Decodable, Equatable, Sendable {
-        let fit: JSONValue?
+        struct Sides: Decodable, Equatable, Sendable {
+            let a: [String]
+            let b: [String]
+        }
+
+        let fit: Sides?
+        let solids: [String]
     }
 
     let stage: Stage?
     let fits: [FitChoices.Named]?
 
-    /// Whether the stage shows two sides meeting, rather than one part by itself.
-    var showsFit: Bool { stage?.fit.map { $0 != .null } ?? false }
+    var showsFit: Bool { stage?.fit != nil }
+
+    func matches(_ report: FitReport) -> Bool {
+        guard let fit = stage?.fit else { return false }
+        return report.a == fit.a && report.b == fit.b
+    }
 }
 
 /// Everything floating over a fit's stage.
@@ -41,14 +52,18 @@ struct FitOverlay: View {
     @State private var resolution: FitResolution?
     @State private var report: FitReport?
     @State private var refused: String?
+    @State private var error: EngineError?
 
     var body: some View {
         ZStack {
-            if let resolution, !resolution.showsFit, let part = tab.current.name {
-                FitChooser(tab: tab, part: part)
+            if let error {
+                FailureState("Couldn't open this fit", error: error)
                     .padding(Spacing.l)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            } else {
+            } else if let resolution, !resolution.showsFit {
+                FitChooser(tab: tab, stage: stage, selection: resolution.stage?.solids ?? [])
+                    .padding(Spacing.l)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            } else if resolution?.showsFit == true {
                 ReadoutPanel(tab: tab, report: report, frameTightest: { await send(["do": "frame", "on": "tightest"]) })
                     .padding(Spacing.l)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -65,16 +80,34 @@ struct FitOverlay: View {
             }
         }
         .animation(.snappy, value: refused)
-        .task(id: tab.current.name) { await follow() }
+        .task(id: stage.isLoading) {
+            guard !stage.isLoading else { return }
+            await follow()
+        }
+        .onChange(of: report) { _, report in
+            guard tab.current.view == "fit" else { return }
+            tab.agentNote = report.flatMap(FitWords.agentNote)
+        }
+        .onDisappear {
+            if let note = report.flatMap(FitWords.agentNote), tab.agentNote == note { tab.agentNote = nil }
+        }
     }
 
     /// Keeps the readout current: asks while the measurement runs, then whenever the engine says
     /// the fit changed (a file saved, a pose chosen). A part shown by itself has no readout.
     private func follow() async {
         let events = tab.engine.events()
-        resolution = try? await tab.engine.call(
-            "view.resolve", ["project": tab.project.project, "view": ["view": "fit", "name": tab.current.name ?? ""]], as: FitResolution.self)
-        guard resolution?.showsFit != false else { return }
+        do {
+            let resolved = try await tab.engine.call(
+                "view.resolve", ["project": tab.project.project, "view": tab.current.object.mapValues(\.any)], as: FitResolution.self)
+            guard !Task.isCancelled else { return }
+            resolution = resolved
+            error = nil
+            guard resolved.showsFit else { return }
+        } catch {
+            if !Task.isCancelled { self.error = EngineError(error) }
+            return
+        }
         await refresh()
         while !Task.isCancelled, report == nil || report?.status == "measuring" {
             try? await Task.sleep(for: .milliseconds(250))
@@ -91,7 +124,10 @@ struct FitOverlay: View {
     }
 
     private func take(_ value: JSONValue) {
-        guard let data = try? JSONEncoder().encode(value), let next = try? FitReport.decode(data) else { return }
+        guard !Task.isCancelled, let data = try? JSONEncoder().encode(value), var next = try? FitReport.decode(data),
+            resolution?.matches(next) == true
+        else { return }
+        if tab.current.options["fixed"] != nil { next.meant = [] }
         if next != report { report = next }
     }
 
@@ -152,14 +188,22 @@ struct FitControls: View {
                 .menuStyle(.button)
                 .buttonStyle(.borderless)
                 .fixedSize()
-                .disabled(report?.state == nil)
+                .disabled((report?.sections ?? 0) == 0 && report?.section != "plane")
                 .help("Cut through the tightest point")
 
                 Toggle(isOn: Binding(get: { report?.map ?? true }, set: { on in Task { await send(["do": "map", "on": on]) } })) {
                     Label("Clearance", systemImage: "paintpalette")
                 }
                 .toggleStyle(StageToolStyle())
+                .disabled(report?.meets == false)
                 .help("Clearance colours on the surfaces that meet")
+
+                Button("Frame pair", systemImage: "viewfinder") {
+                    Task { await send(["do": "frame", "on": "parts"]) }
+                }
+                .buttonStyle(.borderless)
+                .disabled(report?.status != "measured")
+                .help("Show both solids after locating a gap")
             }
         }
         .fixedSize()

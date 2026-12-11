@@ -576,15 +576,14 @@ pass.run("select a part") {
     }
     pause(1.5)
     _ = pass.capture("selected", window)
-    let capsule = window.all().first { $0.role == kAXStaticTextRole && !$0.text.isEmpty && $0.frame.map { f in abs(f.midX - (pass.button("Copy Pick")?.frame?.midX ?? 0)) < 400 } == true }
     let texts = pass.detailsText(window)
-    let pick = texts.first { $0.hasPrefix("file:") || $0.contains("solid: ") }
-    selectedSolid = pick.flatMap { $0.split(separator: "\n").first { $0.hasPrefix("solid: ") }.map { String($0.dropFirst(7)) } }
+    guard texts.contains("Selection"), !texts.contains(where: { $0.hasPrefix("file:") || $0.contains("solid: ") }) else {
+        return ("FAIL", "Details should identify the selection without displaying the raw pick")
+    }
     let count = AX.readWhole(pass.pid)
     pause(1)
     guard driver.running else { return ("FAIL", "the app quit while its accessibility tree was read (\(count) elements)") }
-    guard pick != nil else { return ("FAIL", "Details does not show the pick (capsule: \(capsule?.text ?? "?")); read \(count) elements and the app is still running") }
-    return ("PASS", "selected \(selectedSolid ?? "?"), Details shows its pick; \(count) elements read from outside and the app is still running")
+    return ("PASS", "Selection visible with Copy Pick available. Read \(count) elements.")
 }
 
 // MARK: 4. Copy Pick
@@ -596,6 +595,8 @@ pass.run("Copy Pick") {
     pause(0.5)
     guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return ("FAIL", "the clipboard is empty") }
     copiedPick = text
+    selectedSolid = text.split(separator: "\n").first { $0.hasPrefix("solid: ") }.map { String($0.dropFirst(7)) }
+    guard selectedSolid != nil else { return ("FAIL", "No selected solid in the copied pick") }
     let (read, status) = run(options.bomcad, ["--root", sampleRoot, "--no-daemon", "pick", "read", "--json", text])
     guard status == 0, let reply = try? JSONSerialization.jsonObject(with: Data(read.utf8)) as? [String: Any] else {
         return ("FAIL", "bomcad pick read refused it (exit \(status)): \(text.replacingOccurrences(of: "\n", with: " | "))")
@@ -1174,7 +1175,8 @@ pass.run("Print press") {
         return ("FAIL", "no Print button")
     }
     // What the button's menu offers; with --print-press-in, the one item chosen from it.
-    AXUIElementPerformAction(print.element, kAXShowMenuAction as CFString)
+    let optionsButton = pass.button("Print options") ?? print
+    AXUIElementPerformAction(optionsButton.element, kAXShowMenuAction as CFString)
     pause(1)
     let items = driver.ax.all(depth: 8).filter { $0.role == kAXMenuItemRole && !$0.title.isEmpty }
     let offered = items.map(\.title)

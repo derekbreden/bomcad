@@ -61,9 +61,17 @@ private struct CatalogSidebar: View {
 
             if !model.places.isEmpty {
                 VStack(spacing: 1) {
-                    ForEach(model.places) { place in
-                        DestinationRow(place: place, count: model.count(for: place), selected: place == Place.holding(tab.current, among: model.places)) {
-                            model.open(place.overview, $0)
+                    let active = Place.holding(tab.current, among: model.places)
+                    ForEach(model.places.filter { $0 == .parts || $0 == .build }) { place in
+                        DestinationRow(place: place, count: model.count(for: place), selected: place == active) { intent in
+                            let current = tab.current
+                            if place == .build, Place.parts.views.contains(current.view),
+                               let item = model.parts.value?.lazy.flatMap(\.items).first(where: { $0.name == current.name }),
+                               item.marks?.assembly == true {
+                                model.open(ViewSpec(view: "build", name: item.name), intent)
+                            } else {
+                                model.open(place.overview, intent)
+                            }
                         }
                     }
                 }
@@ -99,10 +107,33 @@ private struct CatalogSidebar: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider().padding(.horizontal, 16)
-            AgentsStatusButton(engine: tab.engine)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
+            VStack(spacing: 11) {
+                let tools = model.places.filter { $0 != .parts && $0 != .build && $0 != .cost }
+                if !tools.isEmpty {
+                    let active = Place.holding(tab.current, among: tools)
+                    Menu {
+                        ForEach(tools) { tool in
+                            let label = tool.title + (model.count(for: tool).map { "  (\($0.formatted()))" } ?? "")
+                            Button(label, systemImage: tool.systemImage) { model.open(tool.overview, .show) }
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: active?.systemImage ?? "tray.full").frame(width: 18)
+                            Text(active?.title ?? "Project review")
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        }
+                        .foregroundStyle(active == nil ? Color.secondary : Palette.marine)
+                        .contentShape(.rect)
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                    .help("Checks, changes and guides")
+                }
+                AgentBriefButton(tab: tab, model: model)
+                AgentsStatusButton(engine: tab.engine)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
         }
         .task {
             model.requests = requests ?? .engine(tab.engine)
@@ -244,7 +275,7 @@ private struct DestinationRow: View {
                     .foregroundStyle(selected ? Palette.marine : Color.secondary)
                     .accessibilityHidden(true)
                 Text(place.title)
-                    .font(.body.weight(selected ? .semibold : .regular))
+                    .font(.body.weight(.medium))
                 Spacer()
                 if let count {
                     Text(count.formatted())

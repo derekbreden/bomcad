@@ -75,3 +75,36 @@ private let apps = [
     #expect(info.end(ofLayer: 1) == 40)
     #expect(info.end(ofLayer: 3) == 100)
 }
+
+@Test func componentSwitchKeepsAssemblyAndClearsPlateAndPlayback() throws {
+    let json = #"""
+    {"title":"Assembly","view":{"view":"print","name":"kit","component":"lid","plate":2,"time":45,"solid":"lid"},
+     "stage":{"print":{"file":"/work/recording.json.gz","plate":2}},
+     "prints":[{"id":"body","name":"Body","plate":1,"recording":false},
+               {"id":"lid","name":"Lid","plate":2,"recording":true,"material":"PETG","printer":"Shop"}],
+     "printPart":"lid","modelFile":"/work/lid.stl","slicerProject":"/work/kit.3mf"}
+    """#
+    let print = try JSONDecoder().decode(PrintResolution.self, from: Data(json.utf8))
+    #expect(print.current?.id == "lid")
+    #expect(print.model?.lastPathComponent == "lid.stl")
+    #expect(print.project?.lastPathComponent == "kit.3mf")
+    let body = try #require(print.prints?.first)
+    let next = print.selection(body)
+    #expect(next.name == "kit")
+    #expect(next.options == ["component": .string("body")])
+
+    let playback = #"""
+    {"file":"/work/recording.json.gz","plate":2,"seconds":100,"layers":3,
+     "summary":{"plates":1,"layers":3,"seconds":100,"seconds_source":"recording","grams":0},
+     "legend":[],"ramps":{"height":{"colors":[],"low":0,"high":1},"speed":{"colors":[],"low":0,"high":1}},
+     "filaments":[],"speed":10,"speeds":[1,10],"layer_starts":[5,40,70]}
+    """#
+    let info = try JSONDecoder().decode(PrintInfo.self, from: Data(playback.utf8))
+    #expect(info.recording)
+    let brief = print.brief(info: info)
+    #expect(brief.contains("Lid (lid)"))
+    #expect(brief.contains("Plate 2"))
+    #expect(brief.contains("PETG"))
+    #expect(brief.contains("Recorded preview"))
+    #expect(!brief.contains(".json.gz"))
+}

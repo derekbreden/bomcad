@@ -153,9 +153,8 @@ path as its id.
 | `bom[].note` | text | |
 | `parts[].maker_number` | text | The maker's or seller's number for it. |
 
-Keys bomcad does not name are kept and shown under **More** in the part's details, so a
-project can carry its own facts; so are the keys of an object-form `bom` besides `items`, and
-those of a model, document, print or bom entry. A part with no `id`, an `id` used twice, or no
+Project-specific fields stay available to tools through part details. The inspector presents
+named relationships and opens project documents. A part with no `id`, an `id` used twice, or no
 name (nor description) is left out and reported; a part whose `kind` is missing or is none of
 the four is kept, of kind `other`, and reported. A `bom` entry naming no part, a part that contains itself, and a
 root that is not a part are each reported with their line. A path that leaves the project is
@@ -176,6 +175,31 @@ A reader also accepts these spellings, and a writer never writes them:
 | `documents[].path` | `documents[].file` |
 | `models[].componentGroups[]` with `bodyPrefixes` | `groups[]`, each prefix `p` as the glob `p*` |
 | `manufacturer_number` | `maker_number` |
+
+## Materials
+
+Select a part with a bill of materials and open **Materials**. The list rolls quantities
+through every assembly and keeps shared parts on a single line. The optional `cost_root`
+catalog ID sets the default build. Without it, Bomcad selects a product with a parts list.
+
+A `bom` object can also contain `imports` with a `source` JSON path relative to the parts
+base and mappings under `parts` and `hardware`. Each key matches a `name` in the corresponding
+source array. A mapping supplies a `material` ID and optional `bodies`. The source supplies
+`quantity` and `role`. A mapping with `relationship` links a related item such as a reusable
+tool and leaves it out of the build totals.
+
+For projects with a cost root, Bomcad reads sibling `bom.md` and `labor.md` tables under
+numbered headings. A price row carries `<!--@category-->` and a dollar amount in the last
+cell. Labor rows end in minutes. `<!--parts A B:2-->` allocates the row to A and B, weighted
+by the quantity in the cost root unless an explicit weight follows the ID. Unallocated
+amounts stay on the cost root. A `[$60](LABOR_RATE)` entry supplies an optional hourly rate.
+Direct prices exclude the costs of child parts. Missing prices stay unknown.
+
+A sibling `stock.json` supplies project resources. Available stock excludes reservations
+and orders still in transit. Balances may use reported counts, purchase lots from
+`purchases.export.json` and `purchases.md`, and recorded receipts, counts and completions.
+An allowance under `planning` gives the `root` and `perUnit` needed for a particular build.
+The app reads these records without changing them.
 
 ## Names
 

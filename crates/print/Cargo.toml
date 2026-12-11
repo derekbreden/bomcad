@@ -10,6 +10,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 roxmltree = "0.21.2"
 zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

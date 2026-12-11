@@ -52,7 +52,7 @@ second `#`.
 | --- | --- | --- |
 | `3d` | a part or a model file | The model, live. |
 | `print` | a part, a sliced file, or a model file | The sliced toolpaths, layer by layer, with the Print button. A model that is not sliced shows that it is not. |
-| `fit` | a fit's id, or `A+B` (two solids) | The two parts where they meet: clearances, sections, seated and apart. |
+| `fit` | a part, model file, fit's id, or `A+B` (two solids) | The two parts where they meet: clearances, sections, seated and apart. |
 | `check` | a check's id, or none | One check with its evidence, or every check. |
 | `change` | a change's id, or none | Before and after, or the list of changes. |
 | `guide` | a document's path, or none | A guide or drawing, or the shelf of them. |
@@ -159,15 +159,25 @@ opens the file as it is now and says the earlier version is no longer kept.
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `plate` | a number from 1 | Which plate of a sliced file. Default 1. |
+| `component` | a part ID | Print a component in the named assembly without leaving that assembly. |
+| `solid` | a solid name | Prefer the component matching the 3D selection when no component is specified. |
+| `plate` | a number from 1 | Which plate of a sliced file. Defaults to the component’s catalog plate. |
 | `layer` | a number from 1 | The layer shown. |
 | `time` | seconds | The moment shown; wins over `layer`. |
 | `color` | `type` `height` `speed` `filament` | What the toolpath colours mean. Default `type`. |
 
 ### Fit
 
+A part opens its first declared fit if it has one. Otherwise choose two solids
+in the open model. For example, `fit/PM-0001?moving=pump&fixed=cover`
+compares those solids directly in the pump mount. The pair takes precedence
+over the part's declared fits. The shorter `fit/A+B` form uses the project's
+default scene when one is set.
+
 | Key | Value | Meaning |
 | --- | --- | --- |
+| `moving` | a solid name | Select this solid in the named model and choose a second one. |
+| `fixed` | a different solid name | Measure `moving` against this solid in the same model. |
 | `pose` | `seated` or `apart` | Parts as assembled, or drawn apart along the fit's pull. Default `seated`. |
 | `map` | `1` or `0` | Clearance colours on the meeting surfaces. Default `1`. |
 
@@ -206,9 +216,9 @@ times and `wipe` are numbers; everything else is text.
 
 ## Same view, same tab
 
-Two links show the same thing when their view, name and project match. Opening such a link
-brings forward the tab that already shows it and applies the link's options there; any other
-link opens a new tab.
+Two links show the same thing when their view, name and project match. Fit also compares the
+moving and fixed solids. Print compares the component and solid. A matching link brings the
+existing tab forward and applies the link's options. Any other link opens a new tab.
 
 ## What the web page does
 

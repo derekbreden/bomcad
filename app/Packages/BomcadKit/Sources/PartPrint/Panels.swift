@@ -8,9 +8,33 @@ import SwiftUI
 struct PrintSummary: View {
     let info: PrintInfo
     let tab: TabModel
+    let resolution: PrintResolution
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
+            if let solid = resolution.unmatchedSolid {
+                Label("No matching plate for “\(solid)”. Showing another component.", systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let choices = resolution.prints, let current = resolution.current {
+                if choices.count > 1 {
+                    Picker("Print component", selection: Binding(get: { current.id }, set: { id in
+                        guard let choice = choices.first(where: { $0.id == id }), choice.id != current.id else { return }
+                        tab.show(resolution.selection(choice))
+                    })) {
+                        ForEach(choices) { choice in
+                            Text("\(choice.name) · Plate \(choice.plate)").tag(choice.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .lineLimit(1)
+                    .help("Choose a printable component of \(resolution.title)")
+                } else if current.name != resolution.title {
+                    Text(current.name).font(.headline)
+                }
+            }
             Text("\(PrintFormat.count(info.summary.layers)) layers · \(PrintFormat.duration(info.summary.seconds))")
                 .font(.headline)
                 .numberRole()
@@ -18,14 +42,21 @@ struct PrintSummary: View {
                 Text(PrintFormat.filament(material: filament.material, grams: filament.grams))
                     .numberRole()
             }
-            if let printer = info.summary.printer {
+            if info.filaments.isEmpty, let material = resolution.current?.material {
+                Text(material)
+            }
+            if let printer = info.summary.printer ?? resolution.current?.printer {
                 Text(printer).foregroundStyle(.secondary)
             }
             if let disagreement = info.summary.timeDisagreement {
                 Label(PrintFormat.disagreement(disagreement), systemImage: "clock.badge.exclamationmark")
                     .foregroundStyle(Palette.warning)
             }
-            if let slice = info.slice, slice.state == "stale" {
+            if info.recording {
+                Label("Recorded preview · Plate \(info.plate)", systemImage: "film")
+                    .foregroundStyle(.secondary)
+                    .help("This recording shows sampled layers. Print opens the model in a slicer.")
+            } else if let slice = info.slice, slice.state == "stale" {
                 Label(PrintFormat.sentence(slice.next.map { "Not of the model as it is now. Next, \($0)." } ?? slice.said), systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Palette.warning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -35,7 +66,7 @@ struct PrintSummary: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if info.summary.plates > 1 {
+            if !info.recording && info.summary.plates > 1 {
                 Picker("Plate", selection: Binding(get: { info.plate }, set: { show(plate: $0) })) {
                     ForEach(1...info.summary.plates, id: \.self) { plate in
                         Text("Plate \(plate)").tag(plate)
@@ -56,7 +87,7 @@ struct PrintSummary: View {
 
     private func show(plate: Int) {
         var next = tab.current
-        next.options["plate"] = plate == 1 ? nil : .number(Double(plate))
+        next.options["plate"] = .number(Double(plate))
         for key in ["time", "layer", "playing"] { next.options[key] = nil }
         tab.show(next)
     }

@@ -572,7 +572,7 @@ fn open_prints_what_a_project_holds() {
     let text = text_of(&out);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], format!("Pump mount (pump-mount) · {}", pump.display()));
-    assert_eq!(lines[1], "places: parts, checks, changes, guides");
+    assert_eq!(lines[1], "places: parts, build, checks, changes, guides");
     assert_eq!(lines[2], "parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1");
     assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 16 · read in "), "{text}");
     assert_eq!(lines[4], "catalog: parts.json");

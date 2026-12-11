@@ -5,6 +5,7 @@ import Foundation
 /// legend and the ramps the toolpaths are coloured by, and the playback speeds.
 struct PrintInfo: Decodable, Hashable, Sendable {
     let file: String
+    var recording: Bool { summary.secondsSource == "recording" || file.hasSuffix(".json.gz") }
     let plate: Int
     let summary: Summary
     /// The slice is not of its part's model as it is now; `nil` when that could not be told.
@@ -55,6 +56,7 @@ struct PrintInfo: Decodable, Hashable, Sendable {
 
     struct Summary: Decodable, Hashable, Sendable {
         let plates: Int
+        let secondsSource: String?
         let layers: Int
         /// The total the slicer states, seconds.
         let seconds: Double
@@ -65,6 +67,7 @@ struct PrintInfo: Decodable, Hashable, Sendable {
 
         enum CodingKeys: String, CodingKey {
             case plates, layers, seconds, grams, printer, nozzle
+            case secondsSource = "seconds_source"
             case timeDisagreement = "time_disagreement"
         }
     }

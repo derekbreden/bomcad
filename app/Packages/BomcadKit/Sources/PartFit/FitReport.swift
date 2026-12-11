@@ -101,6 +101,22 @@ public struct FitReport: Decodable, Equatable, Sendable {
 
 /// What the readout says, in plain words, from the numbers the engine measured.
 public enum FitWords {
+    /// A freely chosen pair has no declared engineering tolerance.
+    static func measurement(_ report: FitReport) -> String {
+        guard let least = report.least else { return "No measurement" }
+        if least.mm < 0 || (report.interferenceMm3 ?? 0) > 0 { return "Overlap" }
+        return "Minimum gap"
+    }
+
+    static func agentNote(_ report: FitReport) -> String? {
+        guard report.status == "measured" else { return nil }
+        var pieces = ["\(side(report.a)) against \(side(report.b)), seated"]
+        if let gap = least(report) { pieces.append(gap) }
+        if let overlap = interference(report.interferenceMm3) { pieces.append(overlap) }
+        if !report.meant.isEmpty || report.state == "unmeasured" { pieces.append(verdict(report.state)) }
+        return pieces.joined(separator: " · ")
+    }
+
     /// The verdict: Fits, Too tight, Too loose, Cuts in, or Could not measure.
     public static func verdict(_ state: String?) -> String {
         switch state {

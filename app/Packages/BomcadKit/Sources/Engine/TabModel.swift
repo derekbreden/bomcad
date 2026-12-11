@@ -36,6 +36,7 @@ public final class TabModel: Identifiable {
         guard view != current else { return }
         if !view.showsSameThing(as: current) {
             behind.append(viewAsItStands)
+            agentNote = nil
             ahead.removeAll()
         }
         current = view
@@ -47,18 +48,39 @@ public final class TabModel: Identifiable {
         current.options = options
     }
 
+    public var pickedSolid: String? {
+        guard current.view == "3d" else { return nil }
+        return pick?.split(separator: "\n").first { $0.hasPrefix("solid: ") }.map { String($0.dropFirst(7)) }
+    }
+
+    /// Return to the last camera, layer or pair for this part unless a fresh pick takes priority.
+    public func switchMode(to mode: String) {
+        guard Self.stageViews.contains(mode), Self.stageViews.contains(current.view), mode != current.view, let name = current.name else { return }
+        let recent = behind.reversed().prefix { $0.name == name && Self.stageViews.contains($0.view) }.first { $0.view == mode }
+        let source = current.options
+        let carried = mode == "fit" ? source["solid"] : (mode == "print" ? source["moving"] : nil)
+        let key = mode == "fit" ? "moving" : "solid"
+        if let solid = pickedSolid ?? carried?.string, recent?.options[key]?.string != solid {
+            show(ViewSpec(view: mode, name: name, options: [key: .string(solid)]))
+            return
+        }
+        show(recent ?? ViewSpec(view: mode, name: name))
+    }
+
     public var canGoBack: Bool { !behind.isEmpty }
     public var canGoForward: Bool { !ahead.isEmpty }
 
     public func goBack() {
         guard let view = behind.popLast() else { return }
-        ahead.append(current)
+        ahead.append(viewAsItStands)
+        agentNote = nil
         current = view
     }
 
     public func goForward() {
         guard let view = ahead.popLast() else { return }
-        behind.append(current)
+        behind.append(viewAsItStands)
+        agentNote = nil
         current = view
     }
 
@@ -72,6 +94,9 @@ public final class TabModel: Identifiable {
     /// The pick text of what is selected on the stage, for Copy Pick. The stage sets it; `nil`
     /// when nothing is selected.
     public var pick: String?
+
+    /// Facts about the live print, fit or build that a link alone cannot convey.
+    public var agentNote: String?
 
     /// The current view as the stage stands now (camera, section, layer), for Copy Link and
     /// relaunch. The stage sets it while it is shown and clears it when it goes away.

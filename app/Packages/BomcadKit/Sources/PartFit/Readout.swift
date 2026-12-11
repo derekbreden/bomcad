@@ -43,17 +43,32 @@ private struct Sides: View {
     let report: FitReport?
 
     var body: some View {
-        if let report {
-            HStack(spacing: 14) {
-                side(report.a, swatch: Palette.fitA, role: "Moves")
-                side(report.b, swatch: Palette.fitB, role: "Against")
+        let pair = FitPair(tab.current)
+        if let moving = pair.moving, let fixed = pair.fixed {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                side([moving], swatch: Palette.fitA, role: "Moves")
+                side([fixed], swatch: Palette.fitB, role: "Against")
             }
+            HStack(spacing: Spacing.s) {
+                Button("Change pair") { tab.show(pair.replacingFixed) }
+                    .help("Choose another solid in this assembly")
+                Button("Swap", systemImage: "arrow.left.arrow.right") { tab.show(pair.swapped) }
+                    .help("Move the other solid when drawing the pair apart")
+            }
+            .controlSize(.small)
+        } else {
+            if let report {
+                HStack(spacing: 14) {
+                    side(report.a, swatch: Palette.fitA, role: "Moves")
+                    side(report.b, swatch: Palette.fitB, role: "Against")
+                }
+            }
+            HStack(spacing: Spacing.s) {
+                OtherSideButton(tab: tab, side: report?.a ?? [])
+                OtherFitsMenu(tab: tab)
+            }
+            .controlSize(.small)
         }
-        HStack(spacing: Spacing.s) {
-            OtherSideButton(tab: tab, side: report?.a ?? [])
-            OtherFitsMenu(tab: tab)
-        }
-        .controlSize(.small)
     }
 
     private func side(_ globs: [String], swatch: Swatch, role: String) -> some View {
@@ -81,15 +96,18 @@ private struct Measured: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
             HStack(spacing: Spacing.s) {
-                VerdictMark(state: report.state)
-                Text(FitWords.verdict(report.state))
-                    .font(.title3.weight(.semibold))
+                if report.meant.isEmpty {
+                    Text(FitWords.measurement(report)).font(.title3.weight(.semibold))
+                } else {
+                    VerdictMark(state: report.state)
+                    Text(FitWords.verdict(report.state))
+                        .font(.title3.weight(.semibold))
+                }
                 Spacer(minLength: 0)
                 if let least = report.least {
                     Text("\(FitWords.mm(least.mm)) mm")
                         .font(.title3.weight(.semibold).monospacedDigit())
                         .textSelection(.enabled)
-                        .accessibilityLabel("Minimum clearance, \(FitWords.mm(least.mm)) millimetres")
                 }
             }
             if !FitWords.range(report.meant).isEmpty {
@@ -112,7 +130,7 @@ private struct Measured: View {
                     Button("Locate gap", systemImage: "viewfinder") { Task { await frameTightest() } }
                         .help("Show where the fit is tightest")
                 }
-                if FitWords.travel(report) != nil || report.histogram != nil {
+                if FitWords.travel(report) != nil || report.histogram?.areaMm2.contains(where: { $0 > 0 }) == true {
                     Button("Details", systemImage: "chart.bar") { showingReport.toggle() }
                         .help("Show travel and clearance distribution")
                         .popover(isPresented: $showingReport) {
@@ -214,7 +232,7 @@ struct ClearanceChart: View {
                 }
             }
             .frame(height: 72)
-            Text("The shaded band marks the target clearance in mm.")
+            Text(meant.isEmpty ? "Clearance in mm" : "The shaded band marks the target clearance in mm.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

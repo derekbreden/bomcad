@@ -5,7 +5,7 @@ import Stage
 import SwiftUI
 
 /// The glass bar along the bottom: Play, the timeline, elapsed and total time, speed; colour by;
-/// the legend, each entry a switch; Print.
+/// the legend, each entry a switch.
 struct PrintDock: View {
     let playback: PrintPlayback
     let info: PrintInfo
@@ -43,28 +43,17 @@ struct PrintDock: View {
                 .help("Playback speed: seconds of printing each second")
             }
 
-            // One row where the stage is wide enough; else the legend wraps under the rest.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: Spacing.m) {
                     coloring
                     Divider().frame(height: 18)
                     legend
-                    Spacer(minLength: Spacing.m)
-                    printButton
-                }
-                VStack(alignment: .leading, spacing: Spacing.s) {
-                    HStack(spacing: Spacing.m) {
-                        coloring
-                        Spacer(minLength: Spacing.m)
-                        printButton
-                    }
-                    legend
+                    Spacer(minLength: 0)
                 }
                 VStack(alignment: .leading, spacing: Spacing.s) {
                     coloring
                     legend
-                    printButton
-                }
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, Spacing.l)
@@ -77,15 +66,13 @@ struct PrintDock: View {
         StageSegments(
             "Color by", help: "What the toolpath colours mean",
             selection: Binding(get: { playback.coloring }, set: { playback.color(by: $0) }),
-            choices: [("type", "Type"), ("height", "Height"), ("speed", "Speed"), ("filament", "Filament")])
+            choices: info.recording
+                ? [("type", "Type"), ("height", "Height")]
+                : [("type", "Type"), ("height", "Height"), ("speed", "Speed"), ("filament", "Filament")])
     }
 
     private var legend: some View {
         Legend(playback: playback, info: info)
-    }
-
-    private var printButton: some View {
-        PrintButton(file: URL(fileURLWithPath: info.file))
     }
 
     /// The speeds offered, with the one playing among them.
@@ -133,7 +120,8 @@ struct Legend: View {
     }
 
     private func help(_ entry: PrintInfo.LegendEntry) -> String {
-        entry.group == "travel"
+        if info.recording { return "Show or hide \(entry.title.lowercased())" }
+        return entry.group == "travel"
             ? "Show the moves that carry the nozzle without printing"
             : "\(entry.title): \(PrintFormat.duration(entry.seconds)), \(PrintFormat.grams(entry.grams))"
     }
@@ -224,20 +212,14 @@ struct PrintButton: View {
     var body: some View {
         Group {
             if let main = PrintTargets.main(of: installed, chosen: chosen) {
-                Menu {
-                    ForEach(PrintTargets.others(of: installed, chosen: chosen)) { target in
+                PrintActions(hint: "Open the sliced file in \(main.name)", action: { open(in: main) }) {
+                    ForEach(installed) { target in
                         Button("Open in \(target.name)") { open(in: target) }
                     }
                     Divider()
                     Button("Reveal in Finder") { PrintTargets.reveal(file) }
-                    Divider()
                     Button("Printing Settings…", action: Self.showPrintingSettings)
-                } label: {
-                    Label("Print", systemImage: "printer")
-                } primaryAction: {
-                    open(in: main)
                 }
-                .help("Open the sliced file in \(main.name)")
             } else {
                 Menu {
                     Text("No app on this Mac prints or slices this file")
@@ -247,11 +229,10 @@ struct PrintButton: View {
                 } label: {
                     Label("Print", systemImage: "printer")
                 }
+                .menuStyle(.button)
                 .help("No printer app or slicer was found on this Mac")
             }
         }
-        .menuStyle(.button)
-        .buttonStyle(.borderedProminent)
         .fixedSize()
         .task { installed = PrintTargets.installed() }
         .alert(failure ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {

@@ -96,10 +96,17 @@ public struct ViewSpec: Codable, Hashable, Sendable {
         return all
     }
 
-    /// Whether two views show the same thing, whatever their cameras and options: the test for
-    /// bringing a tab forward instead of opening another.
+    /// The model, print component or pair of solids stays the same while its camera changes.
     public func showsSameThing(as other: ViewSpec) -> Bool {
-        view == other.view && name == other.name
+        guard view == other.view, name == other.name else { return false }
+        switch view {
+        case "fit":
+            return options["moving"] == other.options["moving"] && options["fixed"] == other.options["fixed"]
+        case "print":
+            return options["component"] == other.options["component"] && options["solid"] == other.options["solid"]
+        default:
+            return true
+        }
     }
 }
 
@@ -184,6 +191,7 @@ public struct Item: Decodable, Hashable, Sendable, Identifiable {
     public struct Marks: Decodable, Hashable, Sendable {
         public let print: Bool?
         public let failing: Bool?
+        public let assembly: Bool?
     }
 }
 

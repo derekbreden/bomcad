@@ -2,10 +2,11 @@
 //! fit's are its two sides, kind, range meant, what was measured, pull and travel; a check's are
 //! its statement, what was measured against what was meant, and when; a print's are the slice's
 //! summary, then its part's.
-use crate::parts::{links, row, sections, sections_json, timed};
+use crate::parts::{links, row, sections, sections_json, shown_as, timed};
 use crate::{Failure, Reply, Request, Service, bad, checks, measures, views};
-use bomcad_project::{Found, Project};
+use bomcad_project::{Found, Kind, Part, Project};
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 type Sections = Vec<(String, Vec<Value>)>;
 
@@ -127,16 +128,22 @@ fn all_checks(service: &Service, handle: &str) -> Result<Vec<Value>, Failure> {
 
 fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, spec: &crate::StageSpec) -> Result<Sections, Failure> {
     let Some(sides) = &spec.fit else {
+        if let Some(first) = spec.view["moving"].as_str() {
+            return Ok(vec![("Fit".into(), vec![row("Moves", first), row("Against", "Choose the second solid.")])]);
+        }
         return Ok(vec![("Fit".into(), vec![row("Against", "Nothing yet: choose what to check this part against.")])]);
     };
+    let local = spec.view.get("moving").is_some();
     let mut fit = Vec::new();
     if let Some(kind) = &sides.kind {
         fit.push(row("Kind", capital(kind)));
     }
-    if let Some([lo, hi]) = sides.meant {
-        fit.push(row("Meant", if hi.is_finite() { format!("{} to {}", mm(lo), mm(hi)) } else { format!("{} or more", mm(lo)) }));
-    } else {
-        fit.push(row("Meant", format!("{} or more (clear)", mm(0.5))));
+    if !local {
+        if let Some([lo, hi]) = sides.meant {
+            fit.push(row("Meant", if hi.is_finite() { format!("{} to {}", mm(lo), mm(hi)) } else { format!("{} or more", mm(lo)) }));
+        } else {
+            fit.push(row("Meant", format!("{} or more (clear)", mm(0.5))));
+        }
     }
     fit.push(row("Pull", sides.pull.map_or("found from the geometry".to_owned(), direction)));
     if let Some(t) = sides.travel {
@@ -145,12 +152,12 @@ fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, 
     if let Some(scene) = &spec.scene {
         fit.push(row("Scene", scene.path.strip_prefix(&project.root).unwrap_or(&scene.path).display().to_string()));
     }
-    let declared = views::declared_fit(project, name).filter(|f| !name.contains('+') || f.id == name);
+    let declared = if local { None } else { views::declared_fit(project, name).filter(|f| !name.contains('+') || f.id == name) };
     let (a, b) = match declared {
         Some(f) => (f.a.clone(), f.b.clone()),
         None => (sides.a.clone(), sides.b.clone()),
     };
-    let sides_rows = vec![side_row(project, "Moves", &a), side_row(project, "Against", &b)];
+    let sides_rows = if local { vec![row("Moves", a.join(", ")), row("Against", b.join(", "))] } else { vec![side_row(project, "Moves", &a), side_row(project, "Against", &b)] };
     let mut measured = Vec::new();
     match declared {
         Some(f) => {
@@ -189,13 +196,18 @@ fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, 
 /// The print section, its file from the project's root.
 fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     let mut rows = Vec::new();
+    let recording = summary["seconds_source"] == "recording" || summary["file"].as_str().is_some_and(|f| f.ends_with(".json.gz"));
     if let Some(file) = summary["file"].as_str() {
         let path = std::path::Path::new(file);
         rows.push(row("File", path.strip_prefix(root).unwrap_or(path).display().to_string()));
     }
-    rows.push(row("Plate", format!("{} of {}", summary["plate"], summary["plates"])));
+    rows.push(row("Plate", if recording { summary["plate"].to_string() } else { format!("{} of {}", summary["plate"], summary["plates"]) }));
     if let Some(layers) = summary["layers"].as_u64() {
         rows.push(row("Layers", layers.to_string()));
+    }
+    if recording {
+        rows.push(row("Source", "Recorded layers"));
+        return rows;
     }
     if let Some(seconds) = summary["seconds"].as_f64() {
         rows.push(row("Time", duration(seconds)));
@@ -227,6 +239,94 @@ fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     rows
 }
 
+/// Surface recognized catalog relationships without turning arbitrary metadata into UI.
+fn related_parts(project: &Project, part: &Part) -> Vec<Value> {
+    let mut groups = BTreeMap::<&str, Vec<(String, Value)>>::new();
+    let mut seen = BTreeSet::new();
+    for key in ["relations", "contexts"] {
+        for rel in part.more.get(key).and_then(Value::as_array).into_iter().flatten() {
+            let id = rel["part"].as_str().or_else(|| rel["material"].as_str());
+            let Some(target) = id.and_then(|id| project.part(id)) else {
+                continue;
+            };
+            let label = match rel["kind"].as_str() {
+                Some("tool-for") => "Tool for",
+                Some("used-with") => "Used with",
+                Some("variant") => "Variants",
+                Some("installation-context") => "Installed in",
+                _ if key == "contexts" => "Shown in",
+                _ => "Related parts",
+            };
+            if target.id != part.id && seen.insert((label, &target.id)) {
+                groups.entry(label).or_default().push((target.name.clone(), shown_as(project, &target.id)));
+            }
+        }
+    }
+    groups.into_iter().map(|(label, targets)| links(label, targets)).collect()
+}
+
+/// The inspector can isolate a group and read the source list without working out a path
+/// from the catalog's base or reparsing a comma-separated list of display names.
+fn inspector_actions(project: &Project, part: &Part, sections: &mut Sections) {
+    sections.retain(|(title, _)| title != "More");
+    for (title, rows) in sections.iter_mut() {
+        match title.as_str() {
+            "Model" => {
+                if let Some(model) = part.models.first()
+                    && model.read != model.file
+                    && !project.path(&model.file).is_file()
+                    && let Some(file) = rows.iter_mut().find(|r| r["label"] == "File")
+                {
+                    file["value"] = json!(model.read);
+                }
+            }
+            "Groups" => {
+                let Some(model) = part.models.first() else {
+                    continue;
+                };
+                for (r, group) in rows.iter_mut().zip(&model.groups) {
+                    r["links"] = json!([{ "title": group.name, "view": { "view": "3d", "name": part.id, "only": group.solids } }]);
+                }
+            }
+            "Documents" => {
+                let base = project.config.parts_base.as_deref().unwrap_or(".");
+                let Some(path) = part.bom_more.get("source").and_then(Value::as_str).and_then(|s| bomcad_project::join(base, s)) else {
+                    continue;
+                };
+                if !part.documents.iter().any(|d| d.file == path) && project.path(&path).canonicalize().is_ok_and(|p| p.starts_with(&project.root) && p.is_file()) {
+                    rows.push(row("Parts list", path));
+                }
+            }
+            _ => (),
+        }
+    }
+    sections.push(("Related parts".into(), related_parts(project, part)));
+}
+
+/// One response covers any pick on this model, including a solid picked after the view loads.
+fn components(project: &Project, part: &Part) -> Vec<Value> {
+    part.bom
+        .iter()
+        .filter(|entry| !entry.solids.is_empty() && entry.part != part.id)
+        .filter_map(|entry| {
+            let child = project.part(&entry.part)?;
+            let mut component = json!({
+                "solids": entry.solids,
+                "link": { "title": child.name, "view": shown_as(project, &child.id) }
+            });
+            if child.prints.first().is_some_and(|p| project.path(&p.file).is_file()) {
+                component["print"] = json!({ "view": "print", "name": part.id, "component": child.id });
+            } else if matches!(child.kind, Kind::Made | Kind::Tool)
+                && child.bom.is_empty()
+                && child.models.first().is_some_and(|m| crate::slices::sources(project, m, child.prints.first()).0.is_some())
+            {
+                component["print"] = json!({ "view": "print", "name": child.id });
+            }
+            Some(component)
+        })
+        .collect()
+}
+
 pub(crate) fn op(service: &Service, request: &Request) -> Reply {
     request.allow(&["project", "view"])?;
     let handle = request.text("project")?;
@@ -252,10 +352,12 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
             found.extend(rows);
         }
         ("print", Some(name)) => {
-            let plate = view["plate"].as_u64().map(|p| p as u32);
-            match measures::summary(&project, name, plate) {
-                Ok(summary) => found.push(("Print".into(), print_rows(&summary, &project.root))),
-                Err(e) => found.push(("Print".into(), vec![row("Could not read", e.to_string())])),
+            let name = spec.view["component"].as_str().unwrap_or(name);
+            if let Some(print) = &spec.print {
+                match measures::summary(&project, name, Some(print.plate)) {
+                    Ok(summary) => found.push(("Print".into(), print_rows(&summary, &project.root))),
+                    Err(e) => found.push(("Print".into(), vec![row("Could not read", e.to_string())])),
+                }
             }
             if let Ok(Found::Part(_)) = views::part(&project, name) {
                 let (i, rows) = sections(service, handle, &project, name)?;
@@ -320,7 +422,19 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
         }
         _ => (),
     }
-    let mut out = json!({ "title": spec.title, "subtitle": spec.subtitle, "sections": sections_json(found) });
+    let mut out = json!({ "title": spec.title, "subtitle": spec.subtitle });
+    if matches!(kind, "parts" | "3d" | "print")
+        && let Some(part) = item["name"].as_str().and_then(|id| project.part(id))
+    {
+        inspector_actions(&project, part, &mut found);
+        if kind == "3d" {
+            let targets = components(&project, part);
+            if !targets.is_empty() {
+                out["components"] = Value::Array(targets);
+            }
+        }
+    }
+    out["sections"] = Value::Array(sections_json(found));
     if !item.is_null() {
         out["item"] = item;
     }
@@ -347,5 +461,14 @@ mod tests {
         assert_eq!(crate::parts::file_size(950), "950 bytes");
         assert_eq!(crate::parts::file_size(12_400), "12 KB");
         assert_eq!(crate::parts::file_size(1_234_567), "1.2 MB");
+    }
+
+    #[test]
+    fn a_layer_recording_does_not_predict_print_time_or_weight() {
+        let summary = json!({
+            "plate": 2, "plates": 1, "layers": 120, "seconds_source": "recording",
+            "seconds": 88, "grams": 6, "sliced_at": "2026-01-05", "slice": { "said": "stale" }
+        });
+        assert_eq!(print_rows(&summary, std::path::Path::new(".")), vec![row("Plate", "2"), row("Layers", "120"), row("Source", "Recorded layers")]);
     }
 }

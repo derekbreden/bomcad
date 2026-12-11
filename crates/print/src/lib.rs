@@ -11,6 +11,7 @@ use std::{io::BufRead, ops::Range};
 mod container;
 mod gcode;
 mod planner;
+mod recording;
 mod store;
 mod summary;
 mod thumbnail;
@@ -19,6 +20,7 @@ mod time;
 pub use container::{Member, Plate, PrintFile, SlicedFrom, SourceObject, StatedFilament};
 pub use gcode::Dialect;
 pub use planner::{Limits, trapezoid};
+pub use recording::read_playback;
 pub use store::{ArcMove, Feature, Layer, Move, UNITS_PER_MM, dequantise, flags};
 pub use summary::{
     Bed, Bounds, DEFAULT_DENSITY, DEFAULT_DIAMETER, FeatureTotal, Filament, Source, Summary, TimeDisagreement,

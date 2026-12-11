@@ -146,7 +146,7 @@ private struct PartRow: View {
                 .frame(width: 42, height: 32)
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
-                    .font(.body.weight(selected ? .semibold : .regular))
+                    .font(.body)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -203,6 +203,15 @@ private struct PartMenu: View {
     var body: some View {
         let view = model.view(for: item)
         Button("Open in New Tab") { model.tab.openTab(view) }
+        if item.marks?.print == true {
+            Button("Show Print") { model.tab.show(ViewSpec(view: "print", name: item.name)) }
+        }
+        if item.views.contains("3d") {
+            Button("Check Fit") { model.tab.show(ViewSpec(view: "fit", name: item.name)) }
+        }
+        if item.marks?.assembly == true {
+            Button("Show Materials") { model.tab.show(ViewSpec(view: "build", name: item.name)) }
+        }
         Button("Copy Link") { model.tab.copyLink(view) }
         Divider()
         Button("Reveal in Finder") { model.reveal(view) }

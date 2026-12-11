@@ -8,14 +8,17 @@
           {
             "kind": "assembly",
             "marks": {
+              "assembly": true,
               "failing": false,
-              "print": false
+              "print": true
             },
             "name": "PM-0001",
             "subtitle": "PM-0001",
             "title": "Pump mount",
             "views": [
-              "3d"
+              "3d",
+              "print",
+              "fit"
             ]
           }
         ],

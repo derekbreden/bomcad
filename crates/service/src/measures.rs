@@ -16,21 +16,18 @@ pub(crate) struct Measured {
     pub b: String,
 }
 
-fn kind(kind: bomcad_project::FitKind) -> Kind {
-    Kind::parse(kind.name()).unwrap_or_default()
-}
-
 /// Measures the fit a `fit` view names (a fit's id, or `A+B`).
 pub(crate) fn measure(service: &Service, project: &Project, name: &str) -> Result<Measured, Failure> {
-    let view = json!({ "view": "fit", "name": name });
-    let spec = views::stage(project, &view)?;
+    measure_view(service, project, &json!({ "view": "fit", "name": name }))
+}
+
+fn measure_view(service: &Service, project: &Project, view: &Value) -> Result<Measured, Failure> {
+    let spec = views::stage(project, view)?;
     let (Some(scene), Some(sides)) = (spec.scene.as_ref(), spec.fit.as_ref()) else {
+        let name = view["name"].as_str().unwrap_or_default();
         return Err(Failure::new("could_not_measure", format!("{name} names one part and no fit of it is declared")).hint(format!("name what to measure it against: {name}+OTHER, or declare a [[fit]] in bomcad.toml")));
     };
-    let meant = match views::declared_fit(project, name) {
-        Some(fit) => Meant { kind: kind(fit.kind), gap: fit.gap, pull: fit.pull, travel: fit.travel },
-        None => Meant::default(),
-    };
+    let meant = meant_of(sides);
     let measured = |inputs: FitInputs| bomcad_fit::measure(&inputs.prepared, &inputs.a, &inputs.b, &inputs.around, &meant, &Options::default()).map_err(|e| bad(format!("{e:#}")));
     let mut along = sides.pull;
     if along.is_none() {
@@ -237,24 +234,31 @@ pub(crate) fn choices(service: &Service, request: &Request) -> Reply {
 }
 
 pub(crate) fn op(service: &Service, request: &Request) -> Reply {
-    request.allow(&["project", "fit", "a", "b"])?;
+    request.allow(&["project", "fit", "a", "b", "model"])?;
     let project = service.project(request.text("project")?)?;
-    let name = match (request.text_or("fit")?, request.text_or("a")?, request.text_or("b")?) {
-        (Some(fit), None, None) => fit.to_owned(),
-        (None, Some(a), Some(b)) if !a.contains('+') && !b.contains('+') => format!("{a}+{b}"),
-        _ => return Err(bad("fit.measure takes fit (a fit's id), or a and b (part ids or solid globs, without +)")),
+    let model = request.text_or("model")?;
+    let measured = match (model, request.text_or("fit")?, request.text_or("a")?, request.text_or("b")?) {
+        (None, Some(fit), None, None) => measure(service, &project, fit)?,
+        (None, None, Some(a), Some(b)) if !a.contains('+') && !b.contains('+') => measure(service, &project, &format!("{a}+{b}"))?,
+        (Some(name), None, Some(a), Some(b)) => measure_view(service, &project, &json!({ "view": "fit", "name": name, "moving": a, "fixed": b }))?,
+        _ => return Err(bad("fit.measure takes fit (a fit's id), or a and b with an optional model")),
     };
-    let measured = measure(service, &project, &name)?;
     let r = &measured.report;
     let finite = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
+    let summary = if let Some(model) = model {
+        let gap = r.least.as_ref().map(|l| format!("Minimum clearance {:.3} mm.", l.mm)).unwrap_or_else(|| "Clearance unavailable.".into());
+        format!("{} against {} in {model}. {gap} No target clearance specified.", measured.a, measured.b)
+    } else {
+        r.summary_of(&measured.a, &measured.b)
+    };
     Ok(json!({
         "state": r.state.name(),
         "least": r.least.as_ref().map(|l| json!({ "mm": l.mm, "at": l.on_a, "on_b": l.on_b })),
-        "meant": [r.meant[0], finite(r.meant[1])],
+        "meant": model.is_none().then(|| json!([r.meant[0], finite(r.meant[1])])),
         "interference_mm3": r.interference_mm3,
         "travel": r.travel.as_ref().map(|t| json!({ "free_mm": t.free_mm, "meant_mm": t.meant_mm })),
         "pull": r.pull.direction,
-        "summary": r.summary_of(&measured.a, &measured.b),
+        "summary": summary,
         "a": measured.a,
         "b": measured.b,
         "reasons": r.reasons_of(&measured.a, &measured.b),
@@ -265,27 +269,48 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
 
 /// `print.summary`: what a part's sliced file holds, read from the file.
 pub(crate) fn print_summary(service: &Service, request: &Request) -> Reply {
-    request.allow(&["project", "name", "plate"])?;
+    request.allow(&["project", "name", "component", "solid", "plate"])?;
     let project = service.project(request.text("project")?)?;
     let plate = match request.whole("plate")? {
         Some(0) => return Err(bad("plate counts from 1")),
         Some(p) => Some(p as u32),
         None => None,
     };
-    summary(&project, request.text("name")?, plate)
+    let name = request.text("name")?;
+    let mut view = json!({ "view": "print", "name": name });
+    for key in ["component", "solid"] {
+        if let Some(value) = request.text_or(key)? {
+            view[key] = json!(value);
+        }
+    }
+    summary_in(&project, &view, plate)
 }
 
 /// The summary of one plate (the print's own when `plate` is `None`) of the sliced file a name shows.
 pub(crate) fn summary(project: &Project, name: &str, plate: Option<u32>) -> Reply {
-    let spec = views::stage(project, &json!({ "view": "print", "name": name }))?;
+    summary_in(project, &json!({ "view": "print", "name": name }), plate)
+}
+
+fn summary_in(project: &Project, view: &Value, plate: Option<u32>) -> Reply {
+    let name = view["name"].as_str().unwrap_or_default();
+    let spec = views::stage(project, view)?;
     let print = spec.print.ok_or_else(|| Failure::new("not_found", format!("{name} has no sliced file")).hint("slice its model, or name the sliced file in the catalog's prints"))?;
     let plate = plate.unwrap_or(print.plate);
-    let file = bomcad_print::PrintFile::open(&print.path).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
-    let toolpath = file.read(plate).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
+    if print.path.to_string_lossy().ends_with(".json.gz") && plate != print.plate {
+        return Err(bad(format!("the recording shows plate {}", print.plate)));
+    }
+    let toolpath = bomcad_print::read_playback(&print.path, plate, &mut |_| {}).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
     let mut out = serde_json::to_value(&toolpath.summary).map_err(|e| Failure::new("internal", e.to_string()))?;
     out["file"] = json!(print.path);
     out["plate"] = json!(plate);
-    if out["sliced_at"].is_null()
+    if let Some(component) = spec.view.get("component") {
+        out["component"] = component.clone();
+    }
+    if toolpath.summary.seconds_source == bomcad_print::TimeSource::Recording {
+        for key in ["grams", "planner_seconds", "plates"] {
+            out[key] = Value::Null;
+        }
+    } else if out["sliced_at"].is_null()
         && let Some(stamp) = bomcad_project::Stamp::of(&print.path)
     {
         // The archive states no time of its own: the file's is the best there is.

@@ -156,7 +156,7 @@ pub(crate) fn reread(service: &Service, handle: &str, paths: &[String]) -> Reply
     if !found.is_empty() {
         service.emit(&json!({ "event": "project.changed", "project": handle, "changed": found }));
     }
-    if manifest || found.iter().any(|c| c.kind != "guide" && c.kind != "change") {
+    if manifest || found.iter().any(|c| !matches!(c.kind, "guide" | "change" | "materials")) {
         service.measure_checks(handle);
     }
     Ok(json!({ "changed": found }))

@@ -16,20 +16,19 @@ public struct DetailsView: View {
     }
 }
 
-/// What a view is, for the inspector: its kind and name, and the earlier version it shows or
-/// compares with, whatever its camera or other options.
+/// Only options that change the inspected object require another service request.
 private struct Shown: Hashable {
     let view: String
     let name: String?
-    let versions: [String: JSONValue]
+    let options: [String: JSONValue]
 
     init(_ view: ViewSpec) {
         self.view = view.view
         name = view.name
-        versions = view.options.filter { ["compare", "was"].contains($0.key) }
+        options = view.options.filter { ["compare", "was", "moving", "fixed", "plate", "component", "solid"].contains($0.key) }
     }
 
-    var spec: ViewSpec { ViewSpec(view: view, name: name, options: versions) }
+    var spec: ViewSpec { ViewSpec(view: view, name: name, options: options) }
 }
 
 /// The body of a catalog record, also available for parts with no model or print.
@@ -105,7 +104,7 @@ private struct Inspector: View {
             let sections = shown.name == nil ? reply.sections + projectSections(tab.project) : reply.sections
             return ShownDetails(
                 title: reply.title ?? reply.item?.title ?? fallbackTitle(shown), subtitle: reply.subtitle ?? reply.item?.subtitle,
-                picture: reply.item, sections: sections)
+                picture: reply.item, sections: sections, components: reply.components ?? [])
         } catch let error as EngineError where error.code == "unsupported" || error.code == "bad_request" || partViews.contains(shown.view) {
             return try await readWithoutViewDetails(shown)
         }
@@ -118,7 +117,7 @@ private struct Inspector: View {
         let title = fallbackTitle(shown)
         switch shown.view {
         case "3d", "print":
-            guard let name = shown.name else { break }
+            guard let name = shown.spec.options["component"]?.string ?? shown.name else { break }
             let reply: PartDetails = try await requests.call("part.details", ["project": project, "name": .string(name)])
             return ShownDetails(title: reply.item.title, subtitle: reply.item.subtitle, picture: reply.item, sections: reply.sections)
         case "check", "fit":
@@ -176,7 +175,14 @@ private struct DetailsContent: View {
     var body: some View {
         let pick = pickText(stage: tab.pick, view: tab.current)
         let sections = shownSections(details.sections, pick: pick)
-        let content = inspectorSections(sections, item: details.picture)
+        let content = inspectorSections(sections, item: details.picture, components: details.components).compactMap { section -> DetailSection? in
+            guard tab.current.view == "fit", tab.current.options["fixed"] != nil else { return section }
+            if section.title == "Measured" {
+                return tab.agentNote.map { DetailSection(title: "Seated fit", rows: [.value(label: "Result", $0)]) }
+            }
+            if section.title == "Fit", section.rows.allSatisfy({ $0.label == "Pull" }) { return nil }
+            return section
+        }
         ScrollView {
             VStack(alignment: .leading, spacing: record ? 22 : 15) {
                 if details.picture != nil || content.isEmpty { heading }
@@ -207,7 +213,7 @@ private struct DetailsContent: View {
                         .font(.system(size: 14, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
-                    if item.name != item.title {
+                    if item.name != item.title && item.kind != "file" {
                         Text(item.name)
                             .font(.system(.callout, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -217,9 +223,9 @@ private struct DetailsContent: View {
                             .help(item.name)
                     }
                 }
-                if record {
+                if record || tab.current.view == "print" && tab.current.name != item.name {
                     Text(item.title)
-                        .font(.largeTitle.weight(.semibold))
+                        .font(record ? .largeTitle.weight(.semibold) : .headline)
                         .textSelection(.enabled)
                 }
                 if let description = details.sections.first(where: { $0.title == "Identity" })?.rows.first(where: { $0.label == "Description" })?.value,
@@ -245,6 +251,8 @@ private struct DetailSectionView: View {
     let tab: TabModel
     let section: DetailSection
 
+    @State private var expanded = false
+
     private func factTitle(_ label: String) -> String {
         switch label {
         case "Meant": "Target"
@@ -261,32 +269,58 @@ private struct DetailSectionView: View {
                 .accessibilityAddTraits(.isHeader)
             ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
                 switch row {
+                case .file(let label, let path, let guide):
+                    ProjectFileButton(tab: tab, title: label, path: path, guide: guide, source: section.title == "Files")
                 case .value(let label, let value):
-                    Fact(label: factTitle(label), value: value, code: false)
+                    if section.title == "Fit", label == "Against", section.rows.count == 1 {
+                        Text("Pick two solids in the model or choose by name.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Fact(label: factTitle(label), value: value, code: false)
+                    }
                 case .code(let label, let value):
                     Fact(label: label, value: value, code: true)
                 case .links(let label, let links, let more):
                     VStack(alignment: .leading, spacing: 2) {
-                        if label != section.title && label != "Open" && !(section.title == "Documents" && label == "Guides") {
+                        if label != section.title && label != "Open" {
                             Text(label).font(.callout).foregroundStyle(.secondary)
                         }
-                        ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                        ForEach(Array(links.prefix(expanded ? links.count : 6).enumerated()), id: \.offset) { _, link in
                             LinkButton(tab: tab, link: link, component: label == "Contains")
+                        }
+                        if links.count > 6 {
+                            Button(expanded ? "Show fewer" : "Show all \(links.count)") { expanded.toggle() }
+                                .buttonStyle(.link)
+                                .font(.callout)
+                                .padding(.top, 4)
                         }
                         if let more { Text(more).foregroundStyle(.secondary) }
                     }
                 case .copy(let label, let text):
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(label).foregroundStyle(.secondary)
-                        Spacer()
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if label == "Pick" {
+                            Text(SelectionSummary(text).title)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(label).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
                         CopyButton("Copy \(label)", text: text)
                             .buttonStyle(.borderless)
                             .controlSize(.small)
+                            .fixedSize()
+                            .help(label == "Pick" ? "Copy the exact geometry and location for your agent" : "Copy \(label)")
                     }
-                    Text(text)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if label != "Pick" {
+                        Text(text)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
@@ -377,6 +411,7 @@ private struct LinkButton: View {
 
     private var icon: String {
         switch link.view.view {
+        case "3d" where link.view.options["only"] != nil: "cube.transparent"
         case "guide": "doc.text"
         case "fit": "arrow.left.and.right"
         case "print": "printer"

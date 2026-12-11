@@ -197,7 +197,7 @@ public struct AgentsStatusButton: View {
             HStack(spacing: Spacing.s) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
                     .font(.system(size: 15))
-                Text("Agents")
+                Text("Agent connection")
                 Spacer()
                 Circle()
                     .fill(model.isOn ? AnyShapeStyle(Palette.pass) : AnyShapeStyle(.tertiary))

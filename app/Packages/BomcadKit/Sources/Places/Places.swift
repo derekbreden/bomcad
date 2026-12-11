@@ -21,10 +21,7 @@ public struct PlaceView: View {
             case ("guide", nil): GuidesPage(tab: tab)
             case ("guide", let name?): GuidePage(tab: tab, name: name)
             case ("parts", _): CatalogPage(tab: tab)
-            case ("cost", _):
-                EmptyState("Nothing for Cost", systemImage: "dollarsign.circle", message: "This project has nothing for Cost.")
-            case ("build", _):
-                EmptyState("Nothing for Build", systemImage: "hammer", message: "This project has nothing for Build.")
+            case ("cost", _), ("build", _): MaterialsPage(tab: tab)
             default:
                 EmptyState("Nothing to show", systemImage: "questionmark.square.dashed", message: "This tab's view, “\(view.view)”, is not one this app shows.")
             }

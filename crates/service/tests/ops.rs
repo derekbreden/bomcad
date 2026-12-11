@@ -159,7 +159,7 @@ fn the_sample_opens_with_everything_in_its_place() {
     e.fixture("project.open", &reply, &root);
     let open = &reply["result"];
     assert_eq!((open["id"].as_str(), open["name"].as_str()), (Some("pump-mount"), Some("Pump mount")));
-    assert_eq!(open["places"], json!(["parts", "checks", "changes", "guides"]));
+    assert_eq!(open["places"], json!(["parts", "build", "checks", "changes", "guides"]));
     assert_eq!(open["problems"], json!([]));
     assert_eq!(open["counts"]["parts"], 7);
     assert_eq!(open["counts"]["kinds"], json!({"assembly": 1, "made": 3, "bought": 2, "tool": 1}));

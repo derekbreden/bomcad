@@ -7,7 +7,7 @@ import SwiftUI
 public struct PartPrintView: View {
     private let tab: TabModel
     @Environment(\.requests) private var requests
-    @State private var resolved: Loadable<ResolvedView> = .loading
+    @State private var resolved: Loadable<PrintResolution> = .loading
 
     public init(tab: TabModel) {
         self.tab = tab
@@ -21,42 +21,52 @@ public struct PartPrintView: View {
             case .failed(let error):
                 FailureState("Couldn't show \(tab.current.name ?? "the print")", error: error)
             case .loaded(let view) where view.printFile == nil:
-                NoSliceView(title: view.title, model: view.sceneFile.map(URL.init(fileURLWithPath:)))
-            case .loaded:
+                NoSliceView(resolution: view)
+                    .onAppear { tab.agentNote = view.brief(info: nil) }
+                    .onDisappear {
+                        if tab.agentNote == view.brief(info: nil) { tab.agentNote = nil }
+                    }
+            case .loaded(let view):
                 TabStage(tab: tab) { stage in
-                    PrintOverlay(tab: tab, stage: stage)
+                    PrintOverlay(tab: tab, stage: stage, resolution: view)
                 }
             }
         }
-        .task(id: tab.current.name) { await resolve() }
+        .task(id: selection) { await resolve() }
+    }
+
+    private var selection: ViewSpec {
+        ViewSpec(view: tab.current.view, name: tab.current.name, options: tab.current.options.filter {
+            ["component", "solid", "plate"].contains($0.key)
+        })
     }
 
     private func resolve() async {
-        let view = ViewSpec(view: tab.current.view, name: tab.current.name)
+        let view = selection
+        guard view.view == "print" else { return }
+        if let previous = resolved.value, previous.view.name == view.name,
+           previous.view.options["component"] == view.options["component"],
+           previous.view.options["solid"] == view.options["solid"],
+           previous.view.options["plate"] == view.options["plate"] { return }
+        resolved = .loading
         do {
-            resolved = .loaded(
-                try await (requests ?? .engine(tab.engine)).call(
-                    "view.resolve", ["project": .string(tab.project.project), "view": .object(view.object)], as: ResolvedView.self))
+            let result = try await (requests ?? .engine(tab.engine)).call(
+                "view.resolve", ["project": .string(tab.project.project), "view": .object(view.object)], as: PrintResolution.self)
+            guard !Task.isCancelled, view == selection else { return }
+            // Keep the exact component in shared links and the agent's current view.
+            var options = tab.current.options
+            for key in ["component", "plate"] { options[key] = result.view.options[key] }
+            if options != tab.current.options { tab.update(options: options) }
+            resolved = .loaded(result)
         } catch {
+            guard !Task.isCancelled else { return }
             resolved = .failed(EngineError(error))
         }
     }
 }
 
-extension ResolvedView {
-    /// The sliced file the stage plays, when the view has one.
-    var printFile: String? {
-        guard case .object(let stage) = stage, case .object(let print)? = stage["print"] else { return nil }
-        return print["file"]?.string
-    }
-}
-
-/// A part with no sliced file: says so, and offers to open its model in a slicer.
 struct NoSliceView: View {
-    let title: String
-    let model: URL?
-    @State private var slicers: [PrintTarget] = []
-    @State private var failure: String?
+    let resolution: PrintResolution
 
     var body: some View {
         ZStack {
@@ -64,35 +74,18 @@ struct NoSliceView: View {
             ContentUnavailableView {
                 Label("Not sliced yet", systemImage: "printer")
             } description: {
-                Text("\(title) has no sliced file. Slice its model to see the toolpaths here.")
-            } actions: {
-                if let model {
-                    if slicers.isEmpty {
-                        Button("Reveal Model in Finder") { PrintTargets.reveal(model) }
-                    } else {
-                        ForEach(slicers) { slicer in
-                            Button("Open in \(slicer.name)") { open(model, in: slicer) }
-                        }
-                    }
+                if resolution.model != nil || resolution.project != nil {
+                    Text("Open \(resolution.title) in a slicer. Save the sliced file in this project to preview its layers here.")
+                } else {
+                    Text("Ask your agent to add a printable model or a sliced file for \(resolution.title).")
                 }
+            } actions: {
+                SlicerButton(resolution: resolution)
             }
             .padding(Spacing.xl)
             .glassEffect(.regular, in: .rect(cornerRadius: Spacing.xl))
-            .fixedSize()
-        }
-        .task { slicers = PrintTargets.slicers(of: PrintTargets.installed()) }
-        .alert(failure ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("OK") { failure = nil }
-        }
-    }
-
-    private func open(_ file: URL, in slicer: PrintTarget) {
-        Task {
-            do {
-                try await PrintTargets.open(file, in: slicer)
-            } catch {
-                failure = "Couldn't open the model in \(slicer.name)."
-            }
+            .frame(maxWidth: 420)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -101,9 +94,12 @@ struct NoSliceView: View {
 struct PrintOverlay: View {
     let tab: TabModel
     let stage: StageModel
+    let resolution: PrintResolution
+    @State private var note: String?
     @State private var playback: PrintPlayback
 
-    init(tab: TabModel, stage: StageModel) {
+    init(tab: TabModel, stage: StageModel, resolution: PrintResolution) {
+        self.resolution = resolution
         self.tab = tab
         self.stage = stage
         _playback = State(initialValue: PrintPlayback(stage: stage))
@@ -115,7 +111,8 @@ struct PrintOverlay: View {
                 // The rail stands between the top and the dock, which grows when its legend wraps.
                 VStack(spacing: Spacing.s) {
                     HStack(alignment: .top, spacing: Spacing.m) {
-                        PrintSummary(info: info, tab: tab)
+                        PrintSummary(info: info, tab: tab, resolution: resolution)
+                            .padding(.trailing, 90)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                                 stage.framingInsets.top = $0 + 2 * Spacing.l
@@ -134,6 +131,17 @@ struct PrintOverlay: View {
                         }
                 }
                 .padding(Spacing.l)
+                Group {
+                    if info.recording {
+                        SlicerButton(resolution: resolution)
+                    } else {
+                        PrintButton(file: URL(fileURLWithPath: info.file))
+                    }
+                }
+                .controlSize(.large)
+                .tint(Palette.enamel)
+                .padding(Spacing.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             } else if let reading = playback.reading {
                 GlassCapsule {
                     ProgressView(value: reading) {
@@ -148,6 +156,14 @@ struct PrintOverlay: View {
         }
         .background { PrintKeys(playback: playback) }
         .onAppear { playback.start() }
+        .onChange(of: playback.info, initial: true) { _, info in
+            guard let info, resolution.printFile == info.file else { return }
+            note = resolution.brief(info: info)
+            tab.agentNote = note
+        }
+        .onDisappear {
+            if tab.agentNote == note { tab.agentNote = nil }
+        }
         .task(id: stage.isLoading) {
             if !stage.isLoading && stage.failure == nil && stage.isShowing { await playback.loaded() }
         }

@@ -12,7 +12,7 @@ pub mod palette;
 pub mod plan;
 
 use anyhow::{Context, Result, bail, ensure};
-use bomcad_print::{PrintFile, Summary, Toolpath};
+use bomcad_print::{Summary, Toolpath};
 use bomcad_render::gpu::Gpu;
 use bomcad_render::scene::Aabb;
 use bomcad_render::viewport::Viewport;
@@ -159,17 +159,8 @@ impl Load {
             || path.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let file = PrintFile::open(path)
-            .with_context(|| format!("{name} could not be opened as a sliced file"))?;
-        let plates = file.plates().len() as u32;
-        ensure!(
-            plate >= 1 && plate <= plates,
-            "{name} has {plates} plate{}; there is no plate {plate}",
-            if plates == 1 { "" } else { "s" }
-        );
         let mut told = 0.0;
-        let mut toolpath = file
-            .read_watched(plate, &mut |share| {
+        let mut toolpath = bomcad_print::read_playback(path, plate, &mut |share| {
                 if share - told >= 0.02 {
                     told = share;
                     self.tell(Progress::Reading(share * 0.8));

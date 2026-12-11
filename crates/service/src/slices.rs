@@ -9,6 +9,68 @@
 use bomcad_project::{Part, Project, Stamp, glob};
 use bomcad_scene::Scene;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Each printable part once, direct prints first and then components in BOM order.
+pub(crate) fn choices<'a>(project: &'a Project, root: &'a Part) -> Vec<&'a Part> {
+    let mut parts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![root];
+    while let Some(part) = pending.pop() {
+        if !seen.insert(&part.id) {
+            continue;
+        }
+        if part.prints.first().is_some_and(|p| project.path(&p.file).is_file()) {
+            parts.push(part);
+        }
+        pending.extend(part.bom.iter().rev().filter_map(|item| project.part(&item.part)));
+    }
+    parts
+}
+
+pub(crate) fn matches_solid(root: &Part, part: &Part, solid: &str) -> bool {
+    root.bom.iter().any(|item| item.part == part.id && item.solids.iter().any(|pattern| glob(pattern, solid)))
+        || part.models.iter().any(|model| {
+            model.solids.iter().any(|pattern| glob(pattern, solid))
+                || Path::new(&model.file).file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(solid))
+        })
+}
+
+pub(crate) fn selected<'a>(project: &'a Project, root: &'a Part, view: &serde_json::Value) -> Result<&'a Part, crate::Failure> {
+    let parts = choices(project, root);
+    if let Some(id) = view["component"].as_str() {
+        return parts.into_iter().find(|p| p.id == id).ok_or_else(|| crate::not_found(format!("{id} has no print in {}", root.name)));
+    }
+    if let Some(solid) = view["solid"].as_str() {
+        if let Some(part) = parts.iter().find(|p| matches_solid(root, p, solid)) {
+            return Ok(part);
+        }
+    }
+    Ok(parts.first().copied().unwrap_or(root))
+}
+
+fn local_source(project: &Project, source: PathBuf) -> Option<PathBuf> {
+    let file = source.canonicalize().ok()?;
+    let ext = file.extension()?.to_str()?.to_lowercase();
+    (file.is_file() && file.starts_with(project.root.canonicalize().ok()?)
+        && matches!(ext.as_str(), "step" | "stp" | "stl" | "obj" | "3mf" | "amf")
+        && !file.to_string_lossy().to_ascii_lowercase().ends_with(".gcode.3mf")).then_some(file)
+}
+
+/// Send the selected part's geometry or its complete slicer project to a slicer.
+/// The triangle sidecar used by the viewer cannot be opened in the slicer.
+pub(crate) fn sources(project: &Project, model: &bomcad_project::Model, print: Option<&bomcad_project::PrintRef>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let path = project.path(&model.file);
+    let source = model.solids.is_empty().then(|| {
+        local_source(project, path.with_extension("stl")).or_else(|| local_source(project, path.clone()))
+    }).flatten();
+    let job = print.and_then(|print| {
+        let slice = print.more.get("slice").and_then(|v| v.as_str()).unwrap_or(&print.file);
+        let name = Path::new(slice).file_name()?.to_str()?.strip_suffix(".gcode.3mf")?;
+        local_source(project, path.with_file_name(format!("{name}.3mf")))
+    });
+    (source, job)
+}
 
 /// What the evidence says of a slice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,6 +220,9 @@ fn objects(scene: &Scene) -> Vec<(String, Measures)> {
 /// Whether `part`'s print is of its model as it is now. `extents` reads the box the print's
 /// toolpaths span; it is called only when the file carries no model to compare.
 pub(crate) fn judge(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Judged {
+    if part.prints.first().is_some_and(|p| p.file.ends_with(".json.gz")) {
+        return Judged::unknown("Recorded preview only. Open the model in a slicer to prepare a print.");
+    }
     let mut judged = evidence(project, part, extents);
     if let (Verdict::Stale, Some(print), Some(model)) = (judged.verdict, part.prints.first(), part.models.first()) {
         let again = if project.path(&print.file).is_file() { "again " } else { "" };
