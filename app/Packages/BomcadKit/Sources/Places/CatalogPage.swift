@@ -1,0 +1,301 @@
+import AppKit
+import Design
+import Engine
+import SwiftUI
+
+/// What a new tab shows: the project's name, what it holds, the problems it reported on opening,
+/// and every part as a large tile, with search.
+struct CatalogPage: View {
+    let tab: TabModel
+    @Environment(\.requests) private var injected
+    @State private var sections: Loadable<[PartsList.Section]> = .loading
+    @State private var query = ""
+    @State private var engineMatches: Set<String> = []
+    @State private var thumbs: Thumbs?
+
+    private var requests: PageRequests { PageRequests(injected: injected, tab: tab) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.xl) {
+                header
+                if !tab.project.problems.isEmpty {
+                    ProblemsList(root: tab.project.root, problems: tab.project.problems)
+                }
+                parts
+            }
+            .padding(Spacing.xl)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task {
+            if thumbs == nil { thumbs = Thumbs(requests: requests) }
+            await reload(clearing: false)
+        }
+        .task(id: tab.id) {
+            for await event in tab.engine.events() where event.name == "thumb.ready" {
+                guard let notice = try? event.decode(ThumbNotice.self), notice.project == tab.project.project else { continue }
+                thumbs?.ready(notice.name, path: notice.path)
+            }
+        }
+        .onProjectChanged(tab) {
+            thumbs?.forgetAsked()
+            await reload(clearing: false)
+        }
+        .task(id: query) { await searchEngine() }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            Text(tab.project.name)
+                .font(.largeTitle.weight(.bold))
+                .textSelection(.enabled)
+            if let counts = tab.project.counts {
+                Text(holdings(counts))
+                    .font(.title3)
+                    .numberRole()
+                    .foregroundStyle(.secondary)
+            }
+            SearchField(text: $query, prompt: "Search parts")
+                .frame(maxWidth: 320)
+                .padding(.top, Spacing.s)
+        }
+    }
+
+    @ViewBuilder private var parts: some View {
+        switch sections {
+        case .loading:
+            ProgressView("Reading the parts")
+                .frame(maxWidth: .infinity)
+                .padding(.top, Spacing.xl)
+        case .failed(let error):
+            FailureState("Couldn't list the parts", error: error) { Task { await reload(clearing: true) } }
+        case .loaded(let all):
+            let shown = filtered(all)
+            if all.allSatisfy(\.items.isEmpty) {
+                EmptyState(
+                    "No parts", systemImage: "square.grid.2x2",
+                    message: "Add model files (STEP, STL, 3MF, glTF) to this folder, or a parts.json catalog, and parts appear here.")
+            } else if shown.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else {
+                LazyVStack(alignment: .leading, spacing: Spacing.xl) {
+                    ForEach(shown) { section in
+                        VStack(alignment: .leading, spacing: Spacing.m) {
+                            Text(section.title)
+                                .font(.headline)
+                                .accessibilityAddTraits(.isHeader)
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: Spacing.l, alignment: .top)],
+                                alignment: .leading, spacing: Spacing.l
+                            ) {
+                                ForEach(section.items) { item in
+                                    PartTile(tab: tab, item: item, thumbs: thumbs)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func filtered(_ all: [PartsList.Section]) -> [PartSection] {
+        all.compactMap { section in
+            let items = section.items.filter { engineMatches.contains($0.name) || matches(query, [$0.title, $0.name, $0.subtitle]) }
+            return items.isEmpty ? nil : PartSection(title: section.title, items: items)
+        }
+    }
+
+    private func reload(clearing: Bool) async {
+        if clearing { sections = .loading }
+        do {
+            let list: PartsList = try await requests.current.call("parts.list", ["project": requests.project])
+            sections = .loaded(list.sections)
+        } catch is CancellationError {
+        } catch {
+            if sections.value == nil { sections = .failed(EngineError(error)) }
+        }
+    }
+
+    /// Asks the engine which parts match, after a pause in typing: it also matches aliases,
+    /// maker numbers and model files.
+    private func searchEngine() async {
+        let text = query.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else {
+            engineMatches = []
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !Task.isCancelled else { return }
+        let list = try? await requests.current.call("parts.list", ["project": requests.project, "query": .string(text)], as: PartsList.self)
+        guard !Task.isCancelled else { return }
+        engineMatches = Set(list?.sections.flatMap { $0.items.map(\.name) } ?? [])
+    }
+}
+
+/// A section of the catalog as the search leaves it.
+struct PartSection: Identifiable {
+    let title: String
+    let items: [Item]
+    var id: String { title }
+}
+
+/// A part: its picture, its name and its id; a click shows it in this tab.
+private struct PartTile: View {
+    let tab: TabModel
+    let item: Item
+    let thumbs: Thumbs?
+
+    private var view: ViewSpec { ViewSpec(view: item.views.first ?? "3d", name: item.name) }
+
+    var body: some View {
+        Button {
+            open(view, in: tab, ClickIntent.current)
+        } label: {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                ThumbnailTile(path: thumbs?.path(for: item), version: thumbs?.version(for: item) ?? 0, label: item.title)
+                    .overlay(alignment: .topTrailing) {
+                        HStack(spacing: Spacing.xs) {
+                            if item.marks?.failing == true {
+                                Circle().fill(Palette.fail).frame(width: 8, height: 8)
+                                    .accessibilityLabel("Has a failing check")
+                            }
+                            if item.marks?.print == true {
+                                Image(systemName: "printer.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Palette.stageInk)
+                                    .accessibilityLabel("Has a print")
+                            }
+                        }
+                        .padding(Spacing.s)
+                    }
+                Text(item.title)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let subtitle = item.subtitle {
+                    Text(subtitle)
+                        .idRole()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onMiddleClick { tab.openTab(view) }
+        .contextMenu { LinkMenu(tab: tab, view: view) }
+        .onAppear { thumbs?.want(item) }
+        .onDisappear { thumbs?.unwant(item) }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Shows this part")
+    }
+}
+
+/// The problems a project reported on opening: each file and line, the message, and Reveal in
+/// Finder.
+private struct ProblemsList: View {
+    let root: String
+    let problems: [ProjectInfo.Problem]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            Label(problems.count == 1 ? "1 problem opening the project" : "\(problems.count) problems opening the project", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .symbolRenderingMode(.multicolor)
+                .accessibilityAddTraits(.isHeader)
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Spacing.m, verticalSpacing: Spacing.s) {
+                ForEach(Array(problems.enumerated()), id: \.offset) { _, problem in
+                    GridRow {
+                        Text(problem.line.map { "\(problem.file), line \($0)" } ?? problem.file)
+                            .font(.system(.body, design: .monospaced))
+                            .numberRole()
+                            .textSelection(.enabled)
+                        Text(problem.message)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Reveal in Finder") { reveal(problem.file) }
+                            .controlSize(.small)
+                            .accessibilityLabel("Reveal \(problem.file) in Finder")
+                    }
+                }
+            }
+        }
+    }
+
+    private func reveal(_ file: String) {
+        let url = file.hasPrefix("/") ? URL(fileURLWithPath: file) : URL(fileURLWithPath: root).appending(path: file)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+}
+
+/// The `thumb.ready` event.
+private struct ThumbNotice: Decodable, Sendable {
+    let project: String?
+    let name: String
+    let path: String
+}
+
+/// Thumbnails asked for as tiles come on screen, a few at a time.
+@MainActor
+@Observable
+final class Thumbs {
+    @ObservationIgnored private let requests: PageRequests
+    private var drawn: [String: String] = [:]
+    private var versions: [String: Int] = [:]
+    @ObservationIgnored private var wanted: [String] = []
+    @ObservationIgnored private var asked: Set<String> = []
+    @ObservationIgnored private var inFlight = 0
+    @ObservationIgnored private var unavailable = false
+    private static let atOnce = 3
+    private static let pixels = 480
+
+    init(requests: PageRequests) {
+        self.requests = requests
+    }
+
+    func path(for item: Item) -> String? { drawn[item.name] ?? item.thumb }
+    func version(for item: Item) -> Int { versions[item.name] ?? 0 }
+
+    func want(_ item: Item) {
+        guard path(for: item) == nil, !unavailable, !asked.contains(item.name) else { return }
+        wanted.removeAll { $0 == item.name }
+        wanted.append(item.name)
+        pump()
+    }
+
+    func unwant(_ item: Item) {
+        wanted.removeAll { $0 == item.name }
+    }
+
+    func ready(_ name: String, path: String) {
+        ImageCache.shared.forget(path)
+        drawn[name] = path
+        versions[name, default: 0] += 1
+    }
+
+    func forgetAsked() {
+        asked.removeAll()
+    }
+
+    private func pump() {
+        while inFlight < Self.atOnce, let name = wanted.popLast() {
+            asked.insert(name)
+            inFlight += 1
+            Task {
+                defer {
+                    inFlight -= 1
+                    pump()
+                }
+                do {
+                    let reply: Thumb = try await requests.current.call(
+                        "thumb", ["project": requests.project, "name": .string(name), "px": .number(Double(Self.pixels))])
+                    drawn[name] = reply.path
+                } catch let error as EngineError where error.code == "unsupported" {
+                    unavailable = true
+                    wanted.removeAll()
+                } catch {}
+            }
+        }
+    }
+}

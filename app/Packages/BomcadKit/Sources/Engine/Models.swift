@@ -113,14 +113,33 @@ public struct ProjectInfo: Decodable, Hashable, Sendable {
     /// The places the project has anything for, in the order shown.
     public let places: [String]
     public let problems: [Problem]
+    /// How many of each thing the project holds.
+    public let counts: Counts?
 
-    public init(project: String, id: String, name: String, root: String, places: [String], problems: [Problem] = []) {
+    public init(project: String, id: String, name: String, root: String, places: [String], problems: [Problem] = [], counts: Counts? = nil) {
         self.project = project
         self.id = id
         self.name = name
         self.root = root
         self.places = places
         self.problems = problems
+        self.counts = counts
+    }
+
+    public struct Counts: Decodable, Hashable, Sendable {
+        public let parts: Int
+        public let fits: Int
+        public let rules: Int
+        public let changes: Int
+        public let guides: Int
+
+        public init(parts: Int, fits: Int = 0, rules: Int = 0, changes: Int = 0, guides: Int = 0) {
+            self.parts = parts
+            self.fits = fits
+            self.rules = rules
+            self.changes = changes
+            self.guides = guides
+        }
     }
 
     public struct Problem: Decodable, Hashable, Sendable {
