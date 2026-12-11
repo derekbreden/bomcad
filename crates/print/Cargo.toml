@@ -9,3 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
+serde.workspace = true
+roxmltree = "0.21.2"
+zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
