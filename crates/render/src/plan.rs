@@ -1,9 +1,10 @@
 //! What each body becomes in a picture, and the draws that make it: the role a job gives a body,
 //! the material for that role, and the order the draws are made in: opaque by material and
-//! front to back, then transparent back to front, then the selection overlay.
+//! front to back, then transparent back to front, then the selection overlay. A solid wholly
+//! outside the frame is not drawn.
 
 use crate::camera::Camera;
-use crate::gpu::{Draw, Layer, MAX_CLIPS, Material, ViewUniform, flag};
+use crate::gpu::{Draw, MAX_CLIPS, Material, Pass, ViewUniform, flag};
 use crate::job::{Framing, Job, Side, any_glob, parse_color};
 use crate::scene::{Aabb, Scene};
 use crate::shadow::{self, ShadowMap};
@@ -100,6 +101,10 @@ pub const TINTS: [u32; 12] = [
 ];
 /// The selection amber.
 pub const AMBER: u32 = 0xffa733;
+/// The stage's selection amber.
+pub const STAGE_AMBER: u32 = 0xffb224;
+/// The stage's backdrop: its colour at the top centre, halfway out, and at the edges.
+pub const STAGE_BACKDROP: [u32; 3] = [0x75838b, 0x66737a, 0x4f5b62];
 const GHOST_EDGE: u32 = 0x8fa3bd;
 /// A cut face is the solid's colour most of the way to a steel blue-grey, and a highlighted
 /// solid cuts a darker amber.
@@ -116,6 +121,16 @@ const SHELL_OPACITY: f32 = 0.16;
 const GHOST_OPACITY: f32 = 0.34;
 const SELECT_EDGE_OPACITY: f32 = 0.95;
 const SELECT_SHELL_OPACITY: f32 = 0.18;
+/// What a click would pick: its edges, or its face, in the selection colour.
+const HOVER_EDGE_OPACITY: f32 = 0.9;
+const HOVER_EDGE_WIDTH: f32 = 1.6;
+const HOVER_FACE_OPACITY: f32 = 0.22;
+/// A picked face, and a picked edge's width.
+const PICK_FACE_OPACITY: f32 = 0.45;
+const PICK_EDGE_WIDTH: f32 = 3.0;
+/// How far past the frame, in pixels, a solid's box may lie and still be drawn: its edges are
+/// wider than its triangles.
+const CULL_MARGIN_PX: f64 = 4.0;
 /// A tinted body's edges are its tint at this fraction, in linear light.
 const TINT_EDGE: f64 = 0.42;
 
@@ -318,12 +333,50 @@ fn line(color: [f64; 3], opacity: f32, width: f32, flags: u32) -> Material {
 pub struct Built {
     pub materials: Vec<Material>,
     pub textures: Vec<PathBuf>,
-    pub edge_slot: Vec<u32>,
-    pub draws: Vec<(Layer, Draw)>,
+    pub draws: Vec<(Pass, Draw)>,
     pub view: ViewUniform,
     pub shadow: Option<Arc<ShadowMap>>,
     /// Keep where dot(xyz, p) + w >= 0.
     pub clips: Vec<[f64; 4]>,
+    /// The clear colour, as stored: sRGB-encoded.
+    pub clear: [f64; 3],
+}
+
+/// The named looks a picture is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Preset {
+    /// The selection colour.
+    pub amber: u32,
+    /// What distance fades toward.
+    pub fog: u32,
+    /// A gradient behind the model (centre top, halfway, edges), else the job's flat background.
+    pub backdrop: Option<[u32; 3]>,
+    /// Feature edges on every solid body, a shade off its own colour.
+    pub edges: bool,
+}
+
+impl Preset {
+    /// The command line's look (`LOOK.md`).
+    pub const PICTURE: Preset = Preset { amber: AMBER, fog: FOG_COLOR, backdrop: None, edges: false };
+    /// The app's stage (`app/DESIGN.md`): a slate backdrop, a soft contact shadow, feature edges
+    /// on, the selection in amber `#FFB224`.
+    pub const STAGE: Preset = Preset { amber: STAGE_AMBER, fog: STAGE_BACKDROP[1], backdrop: Some(STAGE_BACKDROP), edges: true };
+
+    pub fn of(job: &Job) -> Preset {
+        if job.stage { Preset::STAGE } else { Preset::PICTURE }
+    }
+}
+
+/// What a stage marks over the model beyond the job's own roles: what a click would pick, and
+/// faces and edges that were picked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Marks {
+    /// A solid whose edges are outlined.
+    pub hover_mesh: Option<usize>,
+    /// Faces as triangle runs `(mesh, first, count)`, and whether each is hovered or picked.
+    pub faces: Vec<(usize, u32, u32, bool)>,
+    /// Paths of the frame (picked edges), and whether each is hovered or picked.
+    pub paths: Vec<(usize, bool)>,
 }
 
 /// The planes a job cuts by: each clip band's two faces, and the section's.
@@ -364,33 +417,57 @@ pub fn build(
     camera: &Camera,
     lit: &[bool],
 ) -> Result<Built> {
+    build_marked(scene, job, plan, camera, lit, &Marks::default())
+}
+
+/// Whether any of `bbox` can land within the frame, or within `margin_px` of it.
+pub fn in_frame(camera: &Camera, bbox: &Aabb, margin_px: f64) -> bool {
+    if bbox.is_empty() {
+        return false;
+    }
+    let m = camera.view_proj();
+    let (mx, my) = (1.0 + 2.0 * margin_px / camera.width as f64, 1.0 + 2.0 * margin_px / camera.height as f64);
+    let corners: Vec<glam::DVec4> = (0..8)
+        .map(|i| {
+            let p = [0, 1, 2].map(|a| if i >> a & 1 == 1 { bbox.max[a] } else { bbox.min[a] });
+            m * glam::DVec4::new(p[0], p[1], p[2], 1.0)
+        })
+        .collect();
+    let outside = |test: &dyn Fn(&glam::DVec4) -> bool| corners.iter().all(test);
+    !(outside(&|c| c.x < -mx * c.w)
+        || outside(&|c| c.x > mx * c.w)
+        || outside(&|c| c.y < -my * c.w)
+        || outside(&|c| c.y > my * c.w)
+        || outside(&|c| c.z < 0.0)
+        || outside(&|c| c.z > c.w))
+}
+
+/// `build`, with a stage's marks drawn over the selection.
+pub fn build_marked(scene: &Scene, job: &Job, plan: &Plan, camera: &Camera, lit: &[bool], marks: &Marks) -> Result<Built> {
     let clips = clip_planes(job)?;
+    let preset = Preset::of(job);
     let section = job.section.is_some();
-    let n = scene.meshes.len();
-    let total = scene.segment_count();
     let mut materials = Materials::default();
-    let mut edge_slot = vec![0u32; 2 * n];
     let mut opaque: Vec<(i32, u8, u32, f64, usize, Draw)> = Vec::new();
-    let mut blend: Vec<(i32, f64, u8, usize, Draw, Layer)> = Vec::new();
+    let mut blend: Vec<(i32, f64, u8, usize, Draw, Pass)> = Vec::new();
     let mut textures: Vec<PathBuf> = Vec::new();
     let mut overlay: Vec<(u8, f64, usize, Draw)> = Vec::new();
     let table = table();
     let default_color = table.color;
-    let amber = hex_linear(AMBER);
+    let amber = hex_linear(preset.amber);
+    let shown: Vec<bool> = scene.meshes.iter().map(|m| in_frame(camera, &m.bbox, CULL_MARGIN_PX)).collect();
 
     for (mi, mesh) in scene.meshes.iter().enumerate() {
         let body = mesh.body;
         let role = plan.roles[body];
-        if matches!(role, Role::Hidden | Role::Dropped) {
+        if matches!(role, Role::Hidden | Role::Dropped) || !shown[mi] {
             continue;
         }
         let z = camera.to_screen(DVec3::from(mesh.bbox.center())).2;
         let (base, finish) = (mesh.color.unwrap_or(default_color), finish_for(table, mesh.color));
-        let edges = |materials: &mut Materials, edge_slot: &mut [u32], color: [f64; 3]| {
-            edge_slot[mi] = materials.slot(line(color, 1.0, EDGE_WIDTH, flag::NO_FOG));
-            Draw::Lines {
-                instances: mesh.segments.clone(),
-            }
+        let edges = |materials: &mut Materials, color: [f64; 3]| Draw::Lines {
+            mesh: mi,
+            slot: materials.slot(line(color, 1.0, EDGE_WIDTH, flag::NO_FOG)),
         };
         let cut = if section { flag::FRONT_ONLY } else { 0 };
         let custom = job.materials.iter().rev().find(|m|
@@ -432,7 +509,7 @@ pub fn build(
                 let slot = materials.slot(m);
                 let draw = Draw::Surface { mesh: mi, slot };
                 if transparent {
-                    let layer = if depth { Layer::BlendDepth } else { Layer::Blend };
+                    let layer = if depth { Pass::BlendDepth } else { Pass::Blend };
                     blend.push((spec.order, z, pass as u8, mi, draw, layer));
                 } else {
                     opaque.push((spec.order, 0, slot, z, mi, draw));
@@ -443,14 +520,15 @@ pub fn build(
                 let slot = materials.slot(surface(cap, 1.0, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::BACK_ONLY));
                 opaque.push((spec.order, 1, slot, z, mi, Draw::Cap { mesh: mi, slot }));
             }
-            if job.edges || job.framing() == Framing::Look {
-                let draw = edges(&mut materials, &mut edge_slot, color);
-                opaque.push((spec.order, 2, edge_slot[mi], z, mi, draw));
+            if job.edges || job.framing() == Framing::Look || preset.edges {
+                let color = if preset.edges && !job.edges { edge_shade(color) } else { color };
+                let draw = edges(&mut materials, color);
+                let Draw::Lines { slot, .. } = draw else { unreachable!() };
+                opaque.push((spec.order, 2, slot, z, mi, draw));
             }
             if lit[body] {
-                edge_slot[n + mi] = materials.slot(line(amber, SELECT_EDGE_OPACITY, SELECT_EDGE_WIDTH, 0));
-                let s = mesh.segments.clone();
-                overlay.push((0, z, mi, Draw::Lines { instances: total + s.start..total + s.end }));
+                let slot = materials.slot(line(amber, SELECT_EDGE_OPACITY, SELECT_EDGE_WIDTH, 0));
+                overlay.push((0, z, mi, Draw::Lines { mesh: mi, slot }));
                 let slot = materials.slot(surface(amber, SELECT_SHELL_OPACITY, DEFAULT_FINISH, 1.0, flag::UNLIT));
                 overlay.push((1, z, mi, Draw::Surface { mesh: mi, slot }));
             }
@@ -473,37 +551,41 @@ pub fn build(
                 }
                 // A look draws its solid set with the feature edges x-ray gives it.
                 let edged = job.edges
+                    || preset.edges
                     || (role == Role::Solid && job.framing() == Framing::Look)
                     || (role == Role::Highlight && any_glob(&job.xray, &scene.bodies[body].name));
                 if edged {
                     let color = match plan.tints[body] {
                         Some(t) if role == Role::Solid => hex_linear(t).map(|c| c * TINT_EDGE),
+                        _ if preset.edges && !job.edges && role == Role::Solid => edge_shade(base),
+                        _ if preset.edges && !job.edges => edge_shade(amber),
                         _ => base,
                     };
-                    let draw = edges(&mut materials, &mut edge_slot, color);
-                    opaque.push((0, 2, edge_slot[mi], z, mi, draw));
+                    let draw = edges(&mut materials, color);
+                    let Draw::Lines { slot, .. } = draw else { unreachable!() };
+                    opaque.push((0, 2, slot, z, mi, draw));
                 }
             }
             Role::Xray => {
                 let slot = materials.slot(surface(base, XRAY_OPACITY, finish, BACK_DARKEN, 0));
-                blend.push((0, z, 0, mi, Draw::Surface { mesh: mi, slot }, Layer::Blend));
-                let draw = edges(&mut materials, &mut edge_slot, base);
-                opaque.push((0, 2, edge_slot[mi], z, mi, draw));
+                blend.push((0, z, 0, mi, Draw::Surface { mesh: mi, slot }, Pass::Blend));
+                let draw = edges(&mut materials, base);
+                let Draw::Lines { slot, .. } = draw else { unreachable!() };
+                opaque.push((0, 2, slot, z, mi, draw));
             }
             Role::Shell => {
                 let slot = materials.slot(surface(base, SHELL_OPACITY, finish, BACK_DARKEN, 0));
-                blend.push((0, z, 0, mi, Draw::Surface { mesh: mi, slot }, Layer::Blend));
+                blend.push((0, z, 0, mi, Draw::Surface { mesh: mi, slot }, Pass::Blend));
             }
             Role::Ghost => {
-                edge_slot[mi] = materials.slot(line(hex_linear(GHOST_EDGE), GHOST_OPACITY, EDGE_WIDTH, flag::NO_FOG));
-                blend.push((0, z, 1, mi, Draw::Lines { instances: mesh.segments.clone() }, Layer::Blend));
+                let slot = materials.slot(line(hex_linear(GHOST_EDGE), GHOST_OPACITY, EDGE_WIDTH, flag::NO_FOG));
+                blend.push((0, z, 1, mi, Draw::Lines { mesh: mi, slot }, Pass::Blend));
             }
             Role::Hidden | Role::Dropped => unreachable!(),
         }
         if lit[body] {
-            edge_slot[n + mi] = materials.slot(line(amber, SELECT_EDGE_OPACITY, SELECT_EDGE_WIDTH, 0));
-            let s = mesh.segments.clone();
-            overlay.push((0, z, mi, Draw::Lines { instances: total + s.start..total + s.end }));
+            let slot = materials.slot(line(amber, SELECT_EDGE_OPACITY, SELECT_EDGE_WIDTH, 0));
+            overlay.push((0, z, mi, Draw::Lines { mesh: mi, slot }));
             let slot = materials.slot(surface(amber, SELECT_SHELL_OPACITY, DEFAULT_FINISH, 1.0, flag::UNLIT));
             overlay.push((1, z, mi, Draw::Surface { mesh: mi, slot }));
         }
@@ -516,31 +598,59 @@ pub fn build(
     let size = plan.whole.size();
     let shadow = (job.ground() && !plan.whole.is_empty() && size[0] > 0.0 && size[1] > 0.0)
         .then(|| shadow::falloff(size[1] / size[0]));
-    let mut draws: Vec<(Layer, Draw)> = Vec::new();
-    draws.extend(opaque.into_iter().map(|d| (Layer::Opaque, d.5)));
+    let mut draws: Vec<(Pass, Draw)> = Vec::new();
+    if preset.backdrop.is_some() && !job.transparent && job.bg.is_none() {
+        draws.push((Pass::Opaque, Draw::Backdrop));
+    }
+    draws.extend(opaque.into_iter().map(|d| (Pass::Opaque, d.5)));
     if shadow.is_some() {
-        draws.push((Layer::Blend, Draw::Shadow));
+        draws.push((Pass::Blend, Draw::Shadow));
     }
     draws.extend(blend.into_iter().map(|d| (d.5, d.4)));
-    draws.extend(overlay.into_iter().map(|d| (Layer::Overlay, d.3)));
+    // What a click would pick, and what was picked, over the model and under the selection.
+    if let Some(mi) = marks.hover_mesh.filter(|&m| m < scene.meshes.len() && shown[m]) {
+        let slot = materials.slot(line(amber, HOVER_EDGE_OPACITY, HOVER_EDGE_WIDTH, 0));
+        draws.push((Pass::Blend, Draw::Lines { mesh: mi, slot }));
+    }
+    for &(mesh, first, count, hover) in &marks.faces {
+        let opacity = if hover { HOVER_FACE_OPACITY } else { PICK_FACE_OPACITY };
+        let slot = materials.slot(surface(amber, opacity, DEFAULT_FINISH, 1.0, flag::UNLIT | flag::NO_FOG));
+        draws.push((Pass::Blend, Draw::Triangles { mesh, slot, first, count }));
+    }
+    for &(path, hover) in &marks.paths {
+        let width = if hover { HOVER_EDGE_WIDTH * 1.5 } else { PICK_EDGE_WIDTH };
+        let slot = materials.slot(line(amber, 1.0, width, flag::NO_FOG));
+        draws.push((Pass::Overlay, Draw::Path { path, slot }));
+    }
+    draws.extend(overlay.into_iter().map(|d| (Pass::Overlay, d.3)));
 
-    let view = view_uniform(camera, job, scene, plan, &clips);
+    let view = view_uniform(camera, job, plan, &clips, &preset);
+    let clear = match preset.backdrop {
+        Some(b) if job.bg.is_none() => hex_srgb(b[2]),
+        _ => parse_color(job.bg())?,
+    };
     Ok(Built {
         materials: materials.list,
         textures,
-        edge_slot,
         draws,
         view,
         shadow,
         clips,
+        clear,
     })
+}
+
+/// A stage edge: a shade darker than its surface, or lighter where the surface is near black.
+fn edge_shade(c: [f64; 3]) -> [f64; 3] {
+    let luminance = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    if luminance < 0.02 { lerp(c, [1.0; 3], 0.12) } else { c.map(|v| v * 0.35) }
 }
 
 fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-fn view_uniform(camera: &Camera, job: &Job, scene: &Scene, plan: &Plan, clips: &[[f64; 4]]) -> ViewUniform {
+fn view_uniform(camera: &Camera, job: &Job, plan: &Plan, clips: &[[f64; 4]], preset: &Preset) -> ViewUniform {
     let f = |v: DVec3, w: f32| [v.x as f32, v.y as f32, v.z as f32, w];
     let mut clip = [[0f32; 4]; MAX_CLIPS];
     for (i, c) in clips.iter().enumerate() {
@@ -551,7 +661,11 @@ fn view_uniform(camera: &Camera, job: &Job, scene: &Scene, plan: &Plan, clips: &
     } else {
         [0.0; 4]
     };
-    let fog_color = hex_srgb(FOG_COLOR);
+    let fog_color = hex_srgb(preset.fog);
+    let backdrop = preset.backdrop.unwrap_or([0; 3]).map(|c| {
+        let c = hex_srgb(c);
+        [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]
+    });
     let whole = &plan.whole;
     let size = whole.size();
     let center = whole.center();
@@ -572,15 +686,28 @@ fn view_uniform(camera: &Camera, job: &Job, scene: &Scene, plan: &Plan, clips: &
             0.0,
         ],
         shadow_half: [(size[0] * over / 2.0) as f32, (size[1] * over / 2.0) as f32, 0.0, 0.0],
+        backdrop,
         clip,
         // clip_planes puts the bands first; the shadow is cut by those and not by a section.
-        counts: [
-            clips.len() as u32,
-            scene.segment_count().max(1),
-            scene.meshes.len() as u32,
-            2 * job.clip.len() as u32,
-        ],
+        counts: [clips.len() as u32, 0, 0, 2 * job.clip.len() as u32],
     }
+}
+
+/// The view a pick pass draws through: `camera`'s, cropped to the one pixel at `(x, y)`.
+pub fn pixel_view(camera: &Camera, job: &Job, plan: &Plan, x: f64, y: f64) -> Result<ViewUniform> {
+    let clips = clip_planes(job)?;
+    let mut view = view_uniform(camera, job, plan, &clips, &Preset::of(job));
+    let (w, h) = (camera.width as f64, camera.height as f64);
+    // The pixel's centre to NDC, then that point to the centre of a one-pixel frame.
+    let (cx, cy) = (x / w * 2.0 - 1.0, 1.0 - y / h * 2.0);
+    let crop = glam::DMat4::from_cols(
+        glam::DVec4::new(w, 0.0, 0.0, 0.0),
+        glam::DVec4::new(0.0, h, 0.0, 0.0),
+        glam::DVec4::new(0.0, 0.0, 1.0, 0.0),
+        glam::DVec4::new(-cx * w, -cy * h, 0.0, 1.0),
+    );
+    view.view_proj = (crop * camera.view_proj()).as_mat4().to_cols_array_2d();
+    Ok(view)
 }
 
 #[cfg(test)]

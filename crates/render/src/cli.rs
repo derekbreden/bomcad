@@ -137,6 +137,9 @@ pub struct RenderArgs {
     /// Feature edges on the solid bodies too.
     #[arg(long)]
     pub edges: bool,
+    /// The app's stage look: a slate backdrop, feature edges on, the selection in #FFB224.
+    #[arg(long)]
+    pub stage: bool,
 
     /// `a:lo,hi`: keep geometry with world a in [lo, hi], cut faces open. Repeatable.
     #[arg(long, allow_hyphen_values = true)]
@@ -220,6 +223,7 @@ impl RenderArgs {
             tint: self.tint,
             no_tint: self.no_tint,
             edges: self.edges,
+            stage: self.stage,
             materials: Vec::new(),
             clip: each::<Clip>("clip", &self.clip)?,
             section: one::<Section>("section", &self.section)?,

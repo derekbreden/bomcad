@@ -19,11 +19,13 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 clap.workspace = true
 bomcad-scene.workspace = true
 bomcad-io.workspace = true
+bomcad-pick.workspace = true
 glam = "0.34.1"
 png = "0.18.1"
 pollster = "1.0.1"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tiny-skia = "0.12.0"
 
 # Metal on a Mac; Vulkan elsewhere, which a machine with no GPU answers with Mesa's lavapipe.

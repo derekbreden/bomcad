@@ -17,10 +17,12 @@ struct View {
   // The contact shadow's centre (z is its height) and half extents.
   shadow_center: vec4<f32>,
   shadow_half: vec4<f32>,
+  // The stage backdrop's centre, middle and edge colours, sRGB-encoded.
+  backdrop: array<vec4<f32>, 3>,
   // Keep where dot(xyz, p) + w >= 0.
   clip: array<vec4<f32>, 8>,
-  // x: clip planes in use, y: segments in the scene, z: meshes in the scene, w: the clip planes
-  // the ground shadow is cut by too (the bands, ahead of a section's plane)
+  // x: clip planes in use, w: the clip planes the ground shadow is cut by too (the bands, ahead
+  // of a section's plane)
   counts: vec4<u32>,
 }
 
@@ -48,24 +50,17 @@ struct VertexAux {
   uv: vec4<f32>,
 }
 
-struct Segment {
-  a: vec3<f32>,
-  mesh: u32,
-  b: vec3<f32>,
-  pad: u32,
-}
-
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> materials: array<Material>;
 @group(0) @binding(2) var env_main: texture_cube<f32>;
 @group(0) @binding(3) var env_extra: texture_cube_array<f32>;
 @group(0) @binding(4) var linear_clamp: sampler;
-@group(0) @binding(5) var<storage, read> segments: array<Segment>;
-@group(0) @binding(6) var<storage, read> edge_slot: array<u32>;
-@group(0) @binding(7) var shadow_map: texture_2d<f32>;
-@group(0) @binding(8) var<storage, read> vertex_aux: array<VertexAux>;
+@group(0) @binding(5) var shadow_map: texture_2d<f32>;
 @group(1) @binding(0) var surface_image: texture_2d<f32>;
 @group(1) @binding(1) var surface_sampler: sampler;
+// One solid's feature edges, six floats a segment (two ends), and its per-vertex colours and UVs.
+@group(2) @binding(0) var<storage, read> segments: array<f32>;
+@group(2) @binding(1) var<storage, read> vertex_aux: array<VertexAux>;
 
 const PI: f32 = 3.141592653589793;
 

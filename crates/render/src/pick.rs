@@ -15,7 +15,7 @@ pub struct Hit {
 }
 
 /// The distances at which the ray enters and leaves the box, if it meets it ahead of `from`.
-fn through(b: &Aabb, from: DVec3, dir: DVec3) -> Option<(f64, f64)> {
+pub fn through(b: &Aabb, from: DVec3, dir: DVec3) -> Option<(f64, f64)> {
     let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
     for a in 0..3 {
         if dir[a] == 0.0 {

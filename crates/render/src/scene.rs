@@ -304,17 +304,34 @@ const CREASE_COS: f32 = 0.866_025_4;
 /// mesh that states no faces falls back to a 30° crease. Corners are welded on a 1e-4 lattice,
 /// since each face carries its own copy of the vertices along its boundary.
 pub fn feature_edges(pos: &[[f32; 3]], idx: &[u32], faces: &[[u32; 2]]) -> Vec<[[f32; 3]; 2]> {
-    let mut weld: HashMap<[i64; 3], u32> = HashMap::with_capacity(pos.len());
-    let welded: Vec<u32> = pos
-        .iter()
-        .map(|p| {
-            let key = [0, 1, 2].map(|a| (p[a] as f64 * 1e4).round() as i64);
-            let next = weld.len() as u32;
-            *weld.entry(key).or_insert(next)
-        })
-        .collect();
+    let mut out = Vec::new();
+    feature_edges_into(pos, idx, faces, &mut EdgeWork::default(), &mut out);
+    out
+}
+
+/// The tables `feature_edges` builds, kept to be reused for the next solid.
+#[derive(Default)]
+pub struct EdgeWork {
+    weld: HashMap<[i64; 3], u32>,
+    welded: Vec<u32>,
+    face_of: Vec<u32>,
+    /// Each triangle edge: its welded key, its triangle, and which of the triangle's edges it is.
+    half: Vec<(u64, u32, u32)>,
+}
+
+/// `feature_edges` into `out`, building its tables in `work`.
+pub fn feature_edges_into(pos: &[[f32; 3]], idx: &[u32], faces: &[[u32; 2]], work: &mut EdgeWork, out: &mut Vec<[[f32; 3]; 2]>) {
+    let EdgeWork { weld, welded, face_of, half } = work;
+    weld.clear();
+    welded.clear();
+    welded.extend(pos.iter().map(|p| {
+        let key = [0, 1, 2].map(|a| (p[a] as f64 * 1e4).round() as i64);
+        let next = weld.len() as u32;
+        *weld.entry(key).or_insert(next)
+    }));
     let ntri = idx.len() / 3;
-    let mut face_of = vec![u32::MAX; ntri];
+    face_of.clear();
+    face_of.resize(ntri, u32::MAX);
     for (f, &[a, b]) in faces.iter().enumerate() {
         for t in a as usize..=(b as usize).min(ntri.saturating_sub(1)) {
             face_of[t] = f as u32;
@@ -329,7 +346,7 @@ pub fn feature_edges(pos: &[[f32; 3]], idx: &[u32], faces: &[[u32; 2]]) -> Vec<[
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if l > 0.0 { n.map(|x| x / l) } else { n }
     };
-    let mut half: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(idx.len());
+    half.clear();
     for t in 0..ntri {
         let v = [0, 1, 2].map(|k| idx[3 * t + k]);
         let w = v.map(|i| welded[i as usize]);
@@ -339,11 +356,11 @@ pub fn feature_edges(pos: &[[f32; 3]], idx: &[u32], faces: &[[u32; 2]]) -> Vec<[
         for k in 0..3 {
             let (a, b) = (w[k], w[(k + 1) % 3]);
             let key = ((a.min(b) as u64) << 32) | a.max(b) as u64;
-            half.push((key, t as u32, v[k], v[(k + 1) % 3]));
+            half.push((key, t as u32, k as u32));
         }
     }
     half.sort_unstable_by_key(|h| (h.0, h.1));
-    let mut out = Vec::new();
+    out.clear();
     let mut i = 0;
     while i < half.len() {
         let mut j = i + 1;
@@ -364,12 +381,12 @@ pub fn feature_edges(pos: &[[f32; 3]], idx: &[u32], faces: &[[u32; 2]]) -> Vec<[
             f0 == u32::MAX || group[1..].iter().any(|h| face_of[h.1 as usize] != f0)
         };
         if drawn {
-            let (_, _, a, b) = group[0];
-            out.push([pos[a as usize], pos[b as usize]]);
+            let (_, t, k) = group[0];
+            let (t, k) = (t as usize, k as usize);
+            out.push([pos[idx[3 * t + k] as usize], pos[idx[3 * t + (k + 1) % 3] as usize]]);
         }
         i = j;
     }
-    out
 }
 
 #[cfg(test)]

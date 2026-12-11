@@ -9,18 +9,22 @@ pub mod annotate;
 pub mod camera;
 pub mod cli;
 mod env;
-mod gpu;
+pub mod gpu;
 pub mod image;
 pub mod job;
+pub mod model;
 mod overlay;
 pub mod pick;
 pub mod plan;
+pub mod probe;
 pub mod scene;
 mod shadow;
+pub mod view;
+pub mod viewport;
 
 use crate::annotate::{Look, fixed, rounded};
 use crate::camera::Camera;
-use crate::gpu::{Frame, Gpu, SceneBuffers};
+use crate::gpu::{Frame, Gpu, SolidArrays, SolidBuffers};
 use crate::image::Image;
 use crate::job::{Job, Pair, Vec3, any_glob, glob, parse_color, parse_size};
 use crate::plan::{Plan, Role, collate};
@@ -45,8 +49,8 @@ const LOOK_MARGIN: f64 = 1.15;
 
 struct Loaded {
     scene: Drawn,
-    /// On the device once the scene is first drawn.
-    buffers: Option<SceneBuffers>,
+    /// Each solid on the device, once the scene is first drawn.
+    buffers: Option<Vec<SolidBuffers>>,
     bytes: u64,
     used: u64,
 }
@@ -420,14 +424,31 @@ impl Renderer {
         if self.scenes[i].buffers.is_none() {
             let gpu = self.gpu.as_ref().expect("made above");
             let loaded = &mut self.scenes[i];
-            let buffers = gpu.upload(&loaded.scene);
+            let scene = &loaded.scene;
+            let buffers: Vec<SolidBuffers> = scene
+                .meshes
+                .iter()
+                .map(|m| {
+                    let v = m.vertices.start as usize..m.vertices.end as usize;
+                    let segments: Vec<[[f32; 3]; 2]> =
+                        scene.segments[m.segments.start as usize..m.segments.end as usize].iter().map(|s| [s.a, s.b]).collect();
+                    gpu.upload(&SolidArrays {
+                        positions: &scene.positions[v.clone()],
+                        normals: &scene.normals[v.clone()],
+                        indices: &scene.indices[m.indices.start as usize..m.indices.end as usize],
+                        segments: &segments,
+                        aux: (!scene.attributes.is_empty()).then(|| &scene.attributes[v]),
+                    })
+                })
+                .collect();
+            let gpu_bytes: u64 = buffers.iter().map(|b| b.bytes).sum();
             // What only the GPU reads is let go on this side once it is there.
             loaded.scene.normals = Vec::new();
             loaded.scene.segments = Vec::new();
             loaded.scene.attributes = Vec::new();
             loaded.bytes = (loaded.scene.positions.len() * 12 + loaded.scene.indices.len() * 4) as u64
                 + loaded.scene.metadata_bytes
-                + buffers.bytes;
+                + gpu_bytes;
             loaded.buffers = Some(buffers);
             upload_ms = Some(ms(t_upload));
             self.evict(&digest);
@@ -466,27 +487,21 @@ impl Renderer {
         let build_ms = ms(t_build);
 
         let t_draw = Instant::now();
-        let clear = if job.transparent {
-            [0.0; 4]
-        } else {
-            let c = parse_color(job.bg())?;
-            [c[0], c[1], c[2], 1.0]
-        };
-        let rgba = gpu.draw(
-            scene,
-            buffers,
-            &Frame {
-                width: w,
-                height: h,
-                view: built.view,
-                clear,
-                materials: &built.materials,
-                textures: &textures,
-                edge_slot: &built.edge_slot,
-                draws: &built.draws,
-                shadow: built.shadow.as_deref(),
-            },
-        )?;
+        let clear = if job.transparent { [0.0; 4] } else { [built.clear[0], built.clear[1], built.clear[2], 1.0] };
+        let solids: Vec<Option<&SolidBuffers>> = buffers.iter().map(Some).collect();
+        let rgba = gpu.draw(&Frame {
+            width: w,
+            height: h,
+            view: built.view,
+            clear,
+            materials: &built.materials,
+            textures: &textures,
+            draws: &built.draws,
+            shadow: built.shadow.as_ref(),
+            solids: &solids,
+            paths: &[],
+            layers: &[],
+        })?;
         let draw_ms = ms(t_draw);
 
         let t_post = Instant::now();

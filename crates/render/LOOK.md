@@ -28,6 +28,7 @@ each stage took, and the scene's digest.
 | `--trim` | Crop to what differs from the background, then fit the long side inside 1600 px. | `... /tmp/s.png --trim` |
 | `--no-ground` | No contact shadow under the model. | `... /tmp/s.png --no-ground` |
 | `--no-fog` | No fade with distance. | `... /tmp/s.png --no-fog` |
+| `--stage` | The app's stage: a slate gradient (`#75838B` at the top centre, `#66737A`, `#4F5B62` at the edges) unless `--bg` is given, feature edges on every solid a shade off its colour, the selection in `#FFB224`, the fade toward the slate. | `... /tmp/s.png --stage --select tube-collar-water-word` |
 
 ## Camera
 
@@ -98,3 +99,30 @@ A solid that states no colour is drawn in the default material table's colour
 | `--near BODY` | The body in amber and every body whose box comes within `--within` mm, solid and ranked nearest first (box distance, not surface); a neighbour larger than the frame is drawn in x-ray. | `... /tmp/s.png --near tube-collar-water-word --within 5` |
 | `--within MM` | How far `--near` reaches. Default 25. | (as above) |
 | `--vs A,B` | Each body framed on itself at one shared span, the two frames joined side by side so a millimetre is the same length in both. | `... /tmp/s.png --vs tube-collar-water,tube-collar-water-word` |
+
+## The live stage
+
+The app's stage (`viewport.rs`, driven through `crates/ffi`) draws through the same plan, draws
+and GPU code as `bomcad render`: a stage's View (`crates/link/LINKS.md`) is a job, and its
+picture is `bomcad render --stage` of that job. A model's solids are uploaded once by worker
+threads and shared by every stage that shows the file (`model.rs`); a pick reads the one solid
+it lands on back from the file (`probe.rs`).
+
+### Adding a layer
+
+A stage is layers that share its camera, its depth buffer and its frame. The model is drawn
+by the stage itself; a print's toolpaths and a fit's clearance patches are layers added to it:
+
+1. Implement `gpu::Layer` for the layer: `draw(phase, pass, kit)` records its draws into the
+   stage's render pass for each `gpu::Phase` (`Opaque` after the model's opaque surfaces and
+   edges, `Transparent` after the contact shadow and the model's transparent surfaces,
+   `Overlay` last). `animating()` says whether it is moving (a print playing).
+2. Make its pipelines once, from `kit.gpu`: target `gpu::COLOR` with `gpu::SAMPLES` samples and
+   depth `gpu::DEPTH`, group 0 laid out as `kit.gpu.frame_layout()` (the view, the camera,
+   the clip planes, the materials, `shaders/common.wgsl`), any other group the layer's own.
+   Bind `kit.frame` as group 0 in `draw`; the stage binds its own groups again after.
+3. Hand it to the stage: `Viewport::set_layers(vec![Arc::new(layer)])`. The stage draws it in
+   every frame, on screen and in `png`, and keeps drawing while it is `animating()`.
+
+A layer writes depth in `Opaque`, so the model and the layer hide each other where they
+should; in `Transparent` and `Overlay` it blends over what is drawn.

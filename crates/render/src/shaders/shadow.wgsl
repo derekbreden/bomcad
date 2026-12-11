@@ -26,7 +26,9 @@ fn vs_shadow(@builtin(vertex_index) vi: u32) -> ShadowOut {
 
 @fragment
 fn fs_shadow(in: ShadowOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-  let a = textureSample(shadow_map, linear_clamp, in.uv).r;
+  // Faded to nothing at the quad's rim, where the wide pass's blur meets the texture's edge.
+  let rim = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
+  let a = textureSample(shadow_map, linear_clamp, in.uv).r * smoothstep(0.0, 0.08, rim);
   if (!front || clipped_by(in.world, view.counts.w)) {
     discard;
   }

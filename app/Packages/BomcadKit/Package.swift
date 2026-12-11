@@ -22,6 +22,7 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreFoundation"),
                 .linkedFramework("Foundation"),
             ]
         ),

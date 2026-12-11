@@ -3,24 +3,59 @@
 //! [`include/bomcad.h`](../include/bomcad.h) is the contract. No function here unwinds into its
 //! caller, and none trusts a pointer to be non-null.
 
+use bomcad_io::LoadOptions;
+use bomcad_render::model::Stage;
+use bomcad_render::viewport::{Emit, Mode, Show, Viewport};
 use bomcad_service::Service;
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-pub struct BCEngine {
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRetain(object: *const c_void) -> *const c_void;
+    fn CFRelease(object: *const c_void);
+}
+
+/// Events pass while the engine is alive; `bc_engine_free` closes the gate, waiting for any event
+/// already on its way, so no callback runs once it returns.
+struct Gate {
+    open: RwLock<bool>,
     service: Service,
 }
 
-pub struct BCView {
-    id: u64,
+impl Gate {
+    fn emit(&self, event: &Value) {
+        if let Ok(open) = self.open.read()
+            && *open
+        {
+            self.service.emit(event);
+        }
+    }
 }
 
-static NEXT_VIEW: AtomicU64 = AtomicU64::new(1);
+pub struct BCEngine {
+    service: Service,
+    stage: Arc<Stage>,
+    gate: Arc<Gate>,
+}
+
+pub struct BCView {
+    viewport: Arc<Viewport>,
+    service: Service,
+    /// The latest show; a project's View resolved after a later show began is dropped.
+    shows: Arc<AtomicU64>,
+    /// The `CAMetalLayer` this view retains, released when the view is freed.
+    layer: *mut c_void,
+}
 
 /// The text behind a C string, or `None` for null or invalid UTF-8.
 unsafe fn text<'a>(pointer: *const c_char) -> Option<&'a str> {
@@ -58,7 +93,10 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("bomcad-cache"));
         match Service::new(&cache_dir) {
-            Ok(service) => Box::into_raw(Box::new(BCEngine { service })),
+            Ok(service) => {
+                let gate = Arc::new(Gate { open: RwLock::new(true), service: service.clone() });
+                Box::into_raw(Box::new(BCEngine { service, stage: Stage::new(), gate }))
+            }
             Err(_) => std::ptr::null_mut(),
         }
     })
@@ -67,7 +105,11 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_engine_free(engine: *mut BCEngine) {
     if !engine.is_null() {
-        guarded((), || drop(unsafe { Box::from_raw(engine) }));
+        guarded((), || {
+            let engine = unsafe { Box::from_raw(engine) };
+            *engine.gate.open.write().unwrap_or_else(|e| e.into_inner()) = false;
+            drop(engine);
+        });
     }
 }
 
@@ -126,103 +168,243 @@ pub unsafe extern "C" fn bc_bytes_free(bytes: *mut u8, length: usize) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_new(engine: *mut BCEngine, _ca_metal_layer: *mut c_void) -> *mut BCView {
-    if engine.is_null() {
-        return std::ptr::null_mut();
-    }
-    Box::into_raw(Box::new(BCView { id: NEXT_VIEW.fetch_add(1, Ordering::Relaxed) }))
+pub unsafe extern "C" fn bc_view_new(engine: *mut BCEngine, ca_metal_layer: *mut c_void) -> *mut BCView {
+    guarded(std::ptr::null_mut(), || {
+        let Some(engine) = (unsafe { engine.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        #[cfg(target_os = "macos")]
+        if !ca_metal_layer.is_null() {
+            unsafe { CFRetain(ca_metal_layer) };
+        }
+        let gate = engine.gate.clone();
+        let emit: Emit = Arc::new(move |event| gate.emit(&event));
+        let layer = (!ca_metal_layer.is_null()).then_some(ca_metal_layer);
+        let viewport = Viewport::new(engine.stage.clone(), layer, emit);
+        Box::into_raw(Box::new(BCView {
+            viewport,
+            service: engine.service.clone(),
+            shows: Arc::new(AtomicU64::new(0)),
+            layer: ca_metal_layer,
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_view_id(view: *const BCView) -> u64 {
-    unsafe { view.as_ref() }.map_or(0, |view| view.id)
+    unsafe { view.as_ref() }.map_or(0, |view| view.viewport.id)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_view_free(view: *mut BCView) {
     if !view.is_null() {
-        guarded((), || drop(unsafe { Box::from_raw(view) }));
+        guarded((), || {
+            let view = unsafe { Box::from_raw(view) };
+            let layer = view.layer;
+            // The surface made from the layer goes with the viewport, before the layer is let go.
+            drop(view);
+            #[cfg(target_os = "macos")]
+            if !layer.is_null() {
+                unsafe { CFRelease(layer) };
+            }
+        });
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_resize(_view: *mut BCView, _width_px: u32, _height_px: u32, _scale: f64) {}
+pub unsafe extern "C" fn bc_view_resize(view: *mut BCView, width_px: u32, height_px: u32, scale: f64) {
+    guarded((), || {
+        if let Some(view) = unsafe { view.as_ref() } {
+            view.viewport.resize(width_px, height_px, scale);
+        }
+    })
+}
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_show(_view: *mut BCView, _show_json: *const c_char) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_orbit(_view: *mut BCView, _dx_px: f64, _dy_px: f64) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_pan(_view: *mut BCView, _dx_px: f64, _dy_px: f64) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_zoom(_view: *mut BCView, _factor: f64, _x_px: f64, _y_px: f64) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_hover(_view: *mut BCView, _x_px: f64, _y_px: f64, _mode: *const c_char) {}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_pick(_view: *mut BCView, _x_px: f64, _y_px: f64, _mode: *const c_char) -> *mut c_char {
-    reply(&json!({ "hit": false }))
+/// The load options a scene file states.
+fn options(units: Option<bomcad_scene::Units>, up: Option<bomcad_scene::Up>) -> LoadOptions {
+    LoadOptions { units, up }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_command(_view: *mut BCView, _command_json: *const c_char) -> *mut c_char {
-    failed("unsupported", "this view takes no commands yet")
+pub unsafe extern "C" fn bc_view_show(view: *mut BCView, show_json: *const c_char) {
+    guarded((), || {
+        let Some(view) = (unsafe { view.as_ref() }) else { return };
+        let ticket = view.shows.fetch_add(1, Ordering::Relaxed) + 1;
+        let request: Value = match unsafe { text(show_json) }.map(serde_json::from_str::<Value>) {
+            Some(Ok(v)) if v.is_object() => v,
+            _ => return view.viewport.show_failed("bad_request", "show takes a JSON object: {\"file\": ...} or {\"project\": ..., \"view\": {...}}"),
+        };
+        let keep_camera = request["keep_camera"].as_bool().unwrap_or(false);
+        if let Some(file) = request["file"].as_str() {
+            let units = request["units"].as_str().and_then(bomcad_scene::Units::parse);
+            let up = match request["up"].as_str() {
+                Some("y" | "Y") => Some(bomcad_scene::Up::Y),
+                Some("z" | "Z") => Some(bomcad_scene::Up::Z),
+                _ => None,
+            };
+            let view_object = request.get("view").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+            view.viewport.show(Show {
+                path: PathBuf::from(file),
+                options: options(units, up),
+                view: view_object,
+                solids: Vec::new(),
+                keep_camera,
+                label: file.to_owned(),
+            });
+            return;
+        }
+        let (Some(project), Some(object)) = (request["project"].as_str().map(str::to_owned), request.get("view").filter(|v| v.is_object()).cloned())
+        else {
+            return view.viewport.show_failed("bad_request", "show takes {\"file\": \"/abs/path\"} or {\"project\": \"p1\", \"view\": {...}}");
+        };
+        let (service, viewport, shows) = (view.service.clone(), view.viewport.clone(), view.shows.clone());
+        let spawned = std::thread::Builder::new().name("bomcad resolve".into()).spawn(move || {
+            let resolved = service.resolve_stage(&project, &object);
+            if shows.load(Ordering::Relaxed) != ticket {
+                return;
+            }
+            match resolved {
+                Ok(spec) => match spec.scene {
+                    Some(scene) => viewport.show(Show {
+                        label: scene.path.display().to_string(),
+                        path: scene.path,
+                        options: options(scene.units, scene.up),
+                        view: spec.view,
+                        solids: spec.solids,
+                        keep_camera,
+                    }),
+                    None => viewport.show_failed("no_model", &format!("{} has no model to show on a 3D stage", spec.title)),
+                },
+                Err(e) => viewport.show_failed("not_found", &format!("{e:#}")),
+            }
+        });
+        if spawned.is_err() {
+            view.viewport.show_failed("internal", "no thread to resolve the view on");
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_state(_view: *mut BCView) -> *mut c_char {
-    reply(&json!({}))
+pub unsafe extern "C" fn bc_view_orbit(view: *mut BCView, dx_px: f64, dy_px: f64) {
+    guarded((), || {
+        if let Some(view) = unsafe { view.as_ref() }
+            && dx_px.is_finite()
+            && dy_px.is_finite()
+        {
+            view.viewport.orbit(dx_px, dy_px);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_draw(_view: *mut BCView) -> bool {
-    false
+pub unsafe extern "C" fn bc_view_pan(view: *mut BCView, dx_px: f64, dy_px: f64) {
+    guarded((), || {
+        if let Some(view) = unsafe { view.as_ref() }
+            && dx_px.is_finite()
+            && dy_px.is_finite()
+        {
+            view.viewport.pan(dx_px, dy_px);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bc_view_png(_view: *mut BCView, _width_px: u32, _height_px: u32, out_length: *mut usize) -> *mut u8 {
-    if !out_length.is_null() {
-        unsafe { *out_length = 0 };
-    }
-    std::ptr::null_mut()
+pub unsafe extern "C" fn bc_view_zoom(view: *mut BCView, factor: f64, x_px: f64, y_px: f64) {
+    guarded((), || {
+        if let Some(view) = unsafe { view.as_ref() }
+            && x_px.is_finite()
+            && y_px.is_finite()
+        {
+            view.viewport.zoom(factor, x_px, y_px);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_view_hover(view: *mut BCView, x_px: f64, y_px: f64, mode: *const c_char) {
+    guarded((), || {
+        let Some(view) = (unsafe { view.as_ref() }) else { return };
+        if !(x_px >= 0.0 && y_px.is_finite()) {
+            return view.viewport.hover(-1.0, -1.0, Mode::Part);
+        }
+        if let Some(mode) = unsafe { text(mode) }.and_then(|m| Mode::parse(m).ok()) {
+            view.viewport.hover(x_px, y_px, mode);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_view_pick(view: *mut BCView, x_px: f64, y_px: f64, mode: *const c_char) -> *mut c_char {
+    guarded(reply(&json!({"hit": false, "error": {"code": "internal", "message": "the engine stopped while picking"}})), || {
+        let Some(view) = (unsafe { view.as_ref() }) else {
+            return reply(&json!({"hit": false, "error": {"code": "bad_request", "message": "no view"}}));
+        };
+        let mode = match unsafe { text(mode) }.map(Mode::parse) {
+            Some(Ok(mode)) => mode,
+            Some(Err(e)) => return reply(&json!({"hit": false, "error": {"code": "bad_request", "message": e.to_string()}})),
+            None => return reply(&json!({"hit": false, "error": {"code": "bad_request", "message": "a pick mode is part, face or edge"}})),
+        };
+        if !(x_px.is_finite() && y_px.is_finite()) {
+            return reply(&json!({"hit": false}));
+        }
+        match view.viewport.pick(x_px, y_px, mode) {
+            Ok(found) => reply(&found),
+            Err(e) => reply(&json!({"hit": false, "error": {"code": "pick_failed", "message": format!("{e:#}")}})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_view_command(view: *mut BCView, command_json: *const c_char) -> *mut c_char {
+    guarded(failed("internal", "the engine stopped while answering"), || {
+        let Some(view) = (unsafe { view.as_ref() }) else {
+            return failed("bad_request", "no view");
+        };
+        let Some(command) = unsafe { text(command_json) }.and_then(|t| serde_json::from_str::<Value>(t).ok()) else {
+            return failed("bad_request", "a command is a JSON object with \"do\"");
+        };
+        match view.viewport.command(&command) {
+            Ok(result) => reply(&json!({"ok": true, "result": result})),
+            Err(e) => failed("bad_request", &format!("{e:#}")),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_view_state(view: *mut BCView) -> *mut c_char {
+    guarded(reply(&json!({})), || match unsafe { view.as_ref() } {
+        Some(view) => reply(&view.viewport.view_state()),
+        None => reply(&json!({})),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_view_draw(view: *mut BCView) -> bool {
+    guarded(false, || {
+        let Some(view) = (unsafe { view.as_ref() }) else { return false };
+        view.viewport.draw().unwrap_or(false)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_view_png(view: *mut BCView, width_px: u32, height_px: u32, out_length: *mut usize) -> *mut u8 {
+    guarded(std::ptr::null_mut(), || {
+        if !out_length.is_null() {
+            unsafe { *out_length = 0 };
+        }
+        let Some(view) = (unsafe { view.as_ref() }) else { return std::ptr::null_mut() };
+        if out_length.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(png) = view.viewport.png(width_px, height_px) else { return std::ptr::null_mut() };
+        let mut bytes = png.into_boxed_slice();
+        let length = bytes.len();
+        let pointer = bytes.as_mut_ptr();
+        std::mem::forget(bytes);
+        unsafe { *out_length = length };
+        pointer
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_call_always_replies_and_null_never_crashes() {
-        unsafe {
-            let dir = std::env::temp_dir().join(format!("bomcad-ffi-{}", std::process::id()));
-            let options = CString::new(json!({ "cache_dir": dir }).to_string()).unwrap();
-            let engine = bc_engine_new(options.as_ptr());
-            assert!(!engine.is_null());
-
-            let request = CString::new(r#"{"op":"nope"}"#).unwrap();
-            let answer = bc_call(engine, request.as_ptr());
-            let value: Value = serde_json::from_str(CStr::from_ptr(answer).to_str().unwrap()).unwrap();
-            assert_eq!(value["ok"], false);
-            bc_free(answer);
-
-            let answer = bc_call(engine, std::ptr::null());
-            assert!(CStr::from_ptr(answer).to_str().unwrap().contains("bad_request"));
-            bc_free(answer);
-            let answer = bc_call(std::ptr::null_mut(), request.as_ptr());
-            assert!(CStr::from_ptr(answer).to_str().unwrap().contains("bad_request"));
-            bc_free(answer);
-
-            let view = bc_view_new(engine, std::ptr::null_mut());
-            assert!(bc_view_id(view) > 0);
-            bc_view_free(view);
-            bc_view_free(std::ptr::null_mut());
-            bc_free(std::ptr::null_mut());
-            bc_engine_free(engine);
-            bc_engine_free(std::ptr::null_mut());
-        }
-    }
-}
+mod tests;

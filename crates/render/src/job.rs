@@ -424,6 +424,8 @@ pub struct Job {
     pub no_tint: bool,
     /// Feature edges on the solid bodies too.
     pub edges: bool,
+    /// The app's stage look: a slate backdrop, feature edges on, the selection in `#FFB224`.
+    pub stage: bool,
     /// Presentation materials, last matching row wins. JSON only.
     pub materials: Vec<Surface>,
 
@@ -502,6 +504,7 @@ impl Default for Job {
             tint: false,
             no_tint: false,
             edges: false,
+            stage: false,
             materials: Vec::new(),
             clip: Vec::new(),
             section: None,

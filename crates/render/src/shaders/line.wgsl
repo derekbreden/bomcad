@@ -1,24 +1,17 @@
 // Feature edges: three.js r170's LineMaterial (examples/jsm/lines), lines a fixed number of
-// pixels wide with round caps, their soft edge turned into coverage (alphaToCoverage), unlit and
-// tone-mapped. A segment is one instance of LineSegmentsGeometry's quad.
+// pixels wide, unlit and tone-mapped. A segment is one quad of six vertices whose ends stand half
+// a width past the segment's, where LineMaterial rounds them: at the widths drawn the difference
+// is under a pixel, and a third of the vertices leaves the GPU room for millions of segments.
 
-// The quad: its body runs y 0..1 along the segment, and a cap stands past each end.
-const LINE_POS = array<vec2<f32>, 8>(
-  vec2<f32>(-1.0, 2.0), vec2<f32>(1.0, 2.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
-  vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0),
-);
-const LINE_UV = array<vec2<f32>, 8>(
-  vec2<f32>(-1.0, 2.0), vec2<f32>(1.0, 2.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
-  vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, -2.0), vec2<f32>(1.0, -2.0),
-);
-const LINE_INDEX = array<u32, 18>(0u, 2u, 1u, 2u, 3u, 1u, 2u, 4u, 3u, 4u, 5u, 3u, 4u, 6u, 5u, 6u, 7u, 5u);
+// The quad: its body runs y 0..1 along the segment, each end pushed out by half a width.
+const LINE_POS = array<vec2<f32>, 4>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 2.0), vec2<f32>(1.0, 2.0));
+const LINE_INDEX = array<u32, 6>(0u, 2u, 1u, 2u, 3u, 1u);
 
 struct LineOut {
   @builtin(position) clip: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) world: vec3<f32>,
-  @location(2) @interpolate(flat) slot: u32,
-  @location(3) depth: f32,
+  @location(0) world: vec3<f32>,
+  @location(1) @interpolate(flat) slot: u32,
+  @location(2) depth: f32,
 }
 
 // An end behind the camera is pulled back to between the camera and the near plane, where
@@ -31,24 +24,20 @@ fn trim_segment(start: vec4<f32>, end: vec4<f32>) -> vec4<f32> {
   return vec4<f32>(mix(start.xyz, end.xyz, alpha), end.w);
 }
 
-// Each mesh's segments are drawn as one instance range. An instance past the last segment of the
-// scene draws that segment again with its mesh's material from the next bank of `edge_slot`,
-// which is how one edge carries both its own colour and the selection's.
+// A solid's segments are drawn as one run of six vertices each; the instance is the material.
 @vertex
-fn vs_line(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u32) -> LineOut {
+fn vs_line(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> LineOut {
   var index = LINE_INDEX;
   var positions = LINE_POS;
-  var uvs = LINE_UV;
-  let corner = index[vi];
+  let s = vi / 6u;
+  let corner = index[vi - s * 6u];
   let position = positions[corner];
-  let total = view.counts.y;
-  let bank = instance / total;
-  let seg = segments[instance - bank * total];
-  let slot = edge_slot[bank * view.counts.z + seg.mesh];
+  let a = vec3<f32>(segments[6u * s], segments[6u * s + 1u], segments[6u * s + 2u]);
+  let b = vec3<f32>(segments[6u * s + 3u], segments[6u * s + 4u], segments[6u * s + 5u]);
   let m = materials[slot];
 
-  var start = view.view * vec4<f32>(seg.a, 1.0);
-  var end = view.view * vec4<f32>(seg.b, 1.0);
+  var start = view.view * vec4<f32>(a, 1.0);
+  var end = view.view * vec4<f32>(b, 1.0);
   if (view.eye.w > 0.5) {
     if (start.z < 0.0 && end.z >= 0.0) {
       end = trim_segment(start, end);
@@ -87,8 +76,7 @@ fn vs_line(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u3
 
   var o: LineOut;
   o.clip = clip;
-  o.uv = uvs[corner];
-  o.world = select(seg.b, seg.a, at_start);
+  o.world = select(b, a, at_start);
   o.slot = slot;
   o.depth = -select(end.z, start.z, at_start);
   return o;
@@ -96,24 +84,13 @@ fn vs_line(@builtin(vertex_index) vi: u32, @builtin(instance_index) instance: u3
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
-  // The cap's edge, softened over one pixel by its derivative, taken while every lane still runs.
-  let a = in.uv.x;
-  let b = select(in.uv.y + 1.0, in.uv.y - 1.0, in.uv.y > 0.0);
-  let len2 = a * a + b * b;
-  let dlen = fwidth(len2);
-
   let m = materials[in.slot];
-  let flags = m.flags.x;
   if (clipped(in.world)) {
     discard;
   }
-  var alpha = m.color.a;
-  if (abs(in.uv.y) > 1.0) {
-    alpha *= 1.0 - smoothstep(1.0 - dlen, 1.0 + dlen, len2);
-  }
   var color = srgb(tone_map(m.color.rgb));
-  if ((flags & NO_FOG) == 0u) {
+  if ((m.flags.x & NO_FOG) == 0u) {
     color = fogged(color, in.depth);
   }
-  return vec4<f32>(color, alpha);
+  return vec4<f32>(color, m.color.a);
 }

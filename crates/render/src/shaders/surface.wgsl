@@ -13,7 +13,16 @@ const HEMI_GROUND: vec3<f32> = vec3<f32>(0.03310477, 0.03310477, 0.05126946);
 
 struct VsIn {
   @location(0) position: vec3<f32>,
-  @location(1) normal: vec3<f32>,
+  // The unit normal folded onto the octahedron.
+  @location(1) normal: vec2<f32>,
+}
+
+fn unfold(e: vec2<f32>) -> vec3<f32> {
+  var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
+  return normalize(n);
 }
 
 struct VsOut {
@@ -31,7 +40,7 @@ fn vs_surface(v: VsIn, @builtin(instance_index) slot: u32, @builtin(vertex_index
   var o: VsOut;
   o.clip = view.view_proj * vec4<f32>(v.position, 1.0);
   o.world = v.position;
-  o.normal = v.normal;
+  o.normal = unfold(v.normal);
   o.slot = slot;
   o.depth = -(view.view * vec4<f32>(v.position, 1.0)).z;
   o.color = vec3<f32>(1.0);
