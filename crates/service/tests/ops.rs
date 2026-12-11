@@ -73,10 +73,13 @@ impl Engine {
                 }
                 Value::Array(items) => items.iter_mut().for_each(|v| clean(v, swaps)),
                 Value::Object(map) => {
+                    if map.get("label").and_then(Value::as_str) == Some("Measured at") {
+                        map.insert("value".into(), json!("2025-12-10 09:30 UTC"));
+                    }
                     for (key, v) in map.iter_mut() {
                         if ["elapsed_ms", "took_ms", "load_ms"].contains(&key.as_str()) && v.is_number() {
                             *v = json!(1.0);
-                        } else if key == "modified" && v.is_number() {
+                        } else if (key == "modified" || key == "at") && v.is_number() {
                             *v = json!(1765359000.0);
                         } else {
                             clean(v, swaps);
@@ -179,7 +182,8 @@ fn details_read_the_model_and_the_catalog() {
     assert_eq!(value(model, "File"), "cad/pump-mount.mesh");
     assert_eq!(value(model, "Size"), "100 × 60 × 50.5 mm");
     assert_eq!(value(model, "Solids"), "6");
-    assert_eq!(value(model, "Group Fasteners"), "screw-*");
+    assert_eq!(value(section(details, "Groups"), "Fasteners"), "screw-*", "a model's groups have a section of their own");
+    assert!(model["rows"].as_array().unwrap().iter().all(|r| !r["label"].as_str().unwrap().starts_with("Group")));
     let contains = &section(details, "Contains and used in")["rows"][0];
     let children: Vec<&str> = contains["links"].as_array().unwrap().iter().map(|l| l["title"].as_str().unwrap()).collect();
     assert_eq!(children, ["1 × Base plate", "1 × Bracket", "1 × Pump", "2 × Screw, M4 × 10, socket head", "1 × Cover"]);
@@ -214,7 +218,7 @@ fn a_thumbnail_is_drawn_once_and_announced() {
     assert_eq!(&png[1..4], b"PNG");
     let (width, height) = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
     assert_eq!((width, height, png[25]), (64, 48, 6), "64 × 48, RGBA");
-    let events = heard.lock().unwrap().clone();
+    let events: Vec<Value> = heard.lock().unwrap().iter().filter(|e| e["event"] == "thumb.ready").cloned().collect();
     assert_eq!(events, [json!({"event": "thumb.ready", "project": p, "name": "PM-0003", "path": path})]);
     let again = e.ask(json!({"op": "thumb", "project": p, "name": "PM-0003", "px": 64}));
     assert_eq!(again["path"], json!(path));
@@ -267,6 +271,22 @@ fn views_resolve_to_what_a_stage_draws() {
     assert_eq!(print["stage"]["print"], json!({"file": root.join("prints/bracket.gcode"), "plate": 1}));
     assert_eq!(print["stage"]["scene"]["file"], json!(root.join("cad/bracket.stl")));
     assert_eq!((print["view"]["layer"].as_u64(), print["view"]["color"].as_str()), (Some(3), Some("type")));
+    let check = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "rule:pump-clears-the-cover-by-1-mm"}}));
+    assert_eq!((check["title"].as_str(), check["stage"].clone()), (Some("pump clears the cover by 1 mm"), Value::Null), "a check's title is its statement");
+    let check = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "print:PM-0003"}}));
+    assert_eq!(check["title"], "The print of Bracket is of its model as it is now");
+    assert_eq!(e.fail(json!({"op": "view.resolve", "project": p, "view": {"view": "check", "name": "rule:nope"}}))["code"], "not_found");
+    let of_part = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "fit", "name": "PM-0004"}}));
+    assert_eq!(of_part["title"], "Pump bolted to the bracket", "the part's first declared fit is shown");
+    assert_eq!(of_part["stage"]["fit"]["a"], json!(["pump"]));
+    assert_eq!(of_part["view"]["name"], "PM-0004");
+    let fits: Vec<&str> = of_part["fits"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(fits, ["pump-on-bracket", "cover-over-pump"], "and the others are offered");
+    let alone = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "fit", "name": "PM-0002"}}));
+    assert_eq!((alone["title"].as_str(), alone["subtitle"].as_str()), (Some("Base plate"), Some("PM-0002 · Pump mount")));
+    assert_eq!((alone["stage"]["fit"].clone(), alone["stage"]["solids"].clone(), alone["fits"].clone()), (Value::Null, json!(["base"]), json!([])), "no declared fit: the app asks what to check against");
+    let nothing = e.fail(json!({"op": "view.resolve", "project": p, "view": {"view": "fit", "name": "nope"}}));
+    assert_eq!((nothing["message"].as_str(), nothing["hint"].as_str()), (Some("no fit or part named \"nope\""), Some("the fits are pump-on-bracket, cover-over-pump")));
     let guide = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "guide", "name": "docs/assembly.pdf"}}));
     assert_eq!((guide["title"].as_str(), guide["stage"].clone()), (Some("Assembling the pump mount"), Value::Null));
 
@@ -284,11 +304,35 @@ fn views_resolve_to_what_a_stage_draws() {
     assert_eq!(bad["code"], "bad_request");
 }
 
+/// Lists the checks until none is still being measured, for at most a minute.
+fn settled(e: &Engine, p: &str) -> Value {
+    let started = std::time::Instant::now();
+    loop {
+        let reply = e.reply(json!({"op": "checks.list", "project": p}));
+        if !reply["result"]["checks"].as_array().unwrap().iter().any(|c| c["state"] == "measuring") {
+            return reply;
+        }
+        assert!(started.elapsed().as_secs() < 60, "still measuring after a minute: {reply}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
-fn checks_list_cheaply_and_run_when_asked() {
+fn checks_are_measured_in_the_background_and_listed_at_once() {
     let e = engine();
+    let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = heard.clone();
+    e.service.subscribe(move |event| sink.lock().unwrap().push(serde_json::from_str(event).unwrap()));
     let (root, p) = e.sample();
-    let reply = e.reply(json!({"op": "checks.list", "project": p}));
+    let first = e.ask(json!({"op": "checks.list", "project": p}));
+    for check in first["checks"].as_array().unwrap() {
+        let state = check["state"].as_str().unwrap();
+        assert!(state == "pass" || state == "measuring", "{check}");
+        if state == "measuring" {
+            assert_eq!(check["reason"], "Being measured in the background; this updates on its own.");
+        }
+    }
+    let reply = settled(&e, &p);
     e.fixture("checks.list", &reply, &root);
     let states: Vec<(String, String)> = reply["result"]["checks"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_owned(), c["state"].as_str().unwrap().to_owned())).collect();
     let expect = |pairs: &[(&str, &str)]| pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
@@ -296,22 +340,33 @@ fn checks_list_cheaply_and_run_when_asked() {
         states,
         expect(&[
             ("catalog", "pass"),
-            ("rule:pump-clears-the-cover-by-1-mm", "unmeasured"),
-            ("rule:no-part-cuts-into-another", "unmeasured"),
-            ("rule:pump-slides-out-20-mm-along-x", "unmeasured"),
-            ("fit:pump-on-bracket", "unmeasured"),
-            ("fit:cover-over-pump", "unmeasured"),
+            ("rule:pump-clears-the-cover-by-1-mm", "pass"),
+            ("rule:no-part-cuts-into-another", "pass"),
+            ("rule:pump-slides-out-20-mm-along-x", "pass"),
+            ("fit:pump-on-bracket", "pass"),
+            ("fit:cover-over-pump", "pass"),
             ("print:PM-0003", "pass"),
-            ("solids:PM-0001", "unmeasured"),
+            ("solids:PM-0001", "pass"),
         ])
     );
+    let events: Vec<Value> = heard.lock().unwrap().iter().filter(|e| e["event"] == "checks.changed").cloned().collect();
+    assert_eq!(
+        events[0],
+        json!({"event": "checks.changed", "project": p, "measuring": 6, "ids": ["rule:pump-clears-the-cover-by-1-mm", "rule:no-part-cuts-into-another", "rule:pump-slides-out-20-mm-along-x", "fit:pump-on-bracket", "fit:cover-over-pump", "solids:PM-0001"]}),
+        "the first event names every check to be measured"
+    );
+    assert_eq!(events.len(), 7, "then one event a check");
+    assert_eq!(events[6]["measuring"], 0);
     let listed = &reply["result"]["checks"];
-    let shows = |id: &str| listed.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["evidence_view"].clone();
-    assert_eq!(shows("rule:pump-clears-the-cover-by-1-mm"), json!({"view": "3d", "name": "cad/pump-mount.mesh", "highlight": ["pump", "cover"]}));
-    assert_eq!(shows("rule:no-part-cuts-into-another"), json!({"view": "3d", "name": "cad/pump-mount.mesh"}));
-    assert_eq!(shows("fit:pump-on-bracket"), json!({"view": "fit", "name": "pump-on-bracket"}));
-    assert_eq!(shows("print:PM-0003"), json!({"view": "print", "name": "PM-0003"}));
-    assert_eq!(shows("catalog"), Value::Null, "the catalog has nothing to draw");
+    let one = |id: &str| listed.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!(one("rule:pump-clears-the-cover-by-1-mm")["evidence_view"], json!({"view": "3d", "name": "cad/pump-mount.mesh", "highlight": ["pump", "cover"]}));
+    assert_eq!(one("rule:no-part-cuts-into-another")["evidence_view"]["highlight"], json!(["base", "bracket"]), "the worst pair is lit");
+    assert_eq!(one("fit:pump-on-bracket")["evidence_view"], json!({"view": "fit", "name": "pump-on-bracket"}));
+    assert!((one("fit:pump-on-bracket")["evidence"]["least_mm"].as_f64().unwrap() - 0.2).abs() < 1e-4);
+    assert_eq!(one("print:PM-0003")["evidence_view"], json!({"view": "print", "name": "PM-0003"}));
+    assert_eq!(one("catalog")["evidence_view"], Value::Null, "the catalog has nothing to draw");
+    assert!(one("solids:PM-0001")["at"].as_f64().unwrap() > 1.7e9, "a measured check says when");
+
     let reply = e.reply(json!({"op": "check.run", "project": p}));
     e.fixture("check.run", &reply, &root);
     let run = &reply["result"]["checks"];
@@ -319,19 +374,41 @@ fn checks_list_cheaply_and_run_when_asked() {
     assert_eq!(state("fit:pump-on-bracket")["state"], "pass");
     assert!(state("fit:pump-on-bracket")["measured"].as_str().unwrap().starts_with("Fits. Least clearance 0.200 mm (meant 0.05 to 0.30)."));
     assert!(state("fit:cover-over-pump")["measured"].as_str().unwrap().starts_with("Fits. Least clearance 1.500 mm (meant 0.50 and up)."));
-    assert_eq!(state("rule:pump-clears-the-cover-by-1-mm")["state"], "pass");
     assert!(state("rule:pump-clears-the-cover-by-1-mm")["measured"].as_str().unwrap().starts_with("1.500 mm"));
-    assert_eq!(state("rule:no-part-cuts-into-another")["state"], "pass");
-    assert_eq!(state("rule:pump-slides-out-20-mm-along-x")["state"], "pass");
     assert_eq!(state("solids:PM-0001")["measured"], "0 of 6 solids not in the bom");
-    assert_eq!(state("rule:no-part-cuts-into-another")["evidence_view"]["highlight"], json!(["base", "bracket"]), "the worst pair is lit");
     assert_eq!(state("solids:PM-0001")["evidence_view"], json!({"view": "3d", "name": "PM-0001"}));
+    assert_eq!(state("solids:PM-0001")["at"], one("solids:PM-0001")["at"], "inputs unchanged since the background measured it: kept, not measured again");
     assert_eq!(reply["result"]["counts"], json!({"pass": 8}));
-    let listed = e.ask(json!({"op": "checks.list", "project": p}));
-    assert_eq!(listed["counts"], json!({"pass": 8}), "a run is remembered");
-    let one = e.ask(json!({"op": "check.run", "project": p, "id": "catalog"}));
-    assert_eq!(one["checks"].as_array().unwrap().len(), 1);
+    let one_run = e.ask(json!({"op": "check.run", "project": p, "id": "catalog"}));
+    assert_eq!(one_run["checks"].as_array().unwrap().len(), 1);
     assert_eq!(e.fail(json!({"op": "check.run", "project": p, "id": "rule:nope"}))["code"], "not_found");
+
+    let rules = root.join("bomcad.rules.toml");
+    let text = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(&rules, text.replace("pump clears the cover by 1 mm", "pump clears the cover by one mm")).unwrap();
+    let changed = e.ask(json!({"op": "project.refresh", "project": p, "paths": [rules]}));
+    assert_eq!(changed["changed"], json!([{"kind": "rules", "names": ["bomcad.rules.toml"]}]));
+    let again = settled(&e, &p);
+    let after = |id: &str| again["result"]["checks"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!(after("rule:pump-clears-the-cover-by-one-mm")["state"], "pass", "the renamed rule is measured");
+    assert!(after("rule:pump-clears-the-cover-by-one-mm")["at"].as_f64() > one("rule:pump-clears-the-cover-by-1-mm")["at"].as_f64());
+    assert_eq!(after("rule:no-part-cuts-into-another")["at"], one("rule:no-part-cuts-into-another")["at"], "an unchanged rule is not measured again");
+    std::fs::write(&rules, text).unwrap();
+}
+
+#[test]
+fn a_check_with_nothing_to_measure_says_why_in_words() {
+    let e = engine();
+    let dir = std::env::temp_dir().join(format!("bomcad-unmeasured-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bomcad.rules.toml"), "[[rule]]\nname = \"a clears b\"\ngap = [\"a\", \"b\"]\nmin = 1.0\n").unwrap();
+    let root = dir.canonicalize().unwrap();
+    let p = e.ask(json!({"op": "project.open", "root": root}))["project"].as_str().unwrap().to_owned();
+    let listed = settled(&e, &p);
+    let rule = &listed["result"]["checks"][0];
+    assert_eq!((rule["state"].as_str(), rule["reason"].as_str()), (Some("unmeasured"), Some("There is no scene to measure: name scene in the rules file or in bomcad.toml.")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -373,6 +450,10 @@ fn changes_guides_and_refresh() {
     assert!(Path::new(change["pairs"][0]["after"].as_str().unwrap()).is_file());
     let dir = root.join("changes/2026-12-10-0930-thicker-foot");
     assert_eq!(change["pictures"], json!([dir.join("1-after.png"), dir.join("1-before.png")]));
+    assert_eq!(
+        change["pairs"],
+        json!([{"label": "1", "number": 1, "caption": "The bracket foot, 3 mm before and 4 mm after", "before": dir.join("1-before.png"), "after": dir.join("1-after.png")}])
+    );
     let reply = e.reply(json!({"op": "change.get", "project": p, "id": "2026-12-10-0930-thicker-foot"}));
     e.fixture("change.get", &reply, &root);
     assert!(reply["result"]["body"].as_str().unwrap().starts_with("The 3 mm foot flexed"));
@@ -464,6 +545,7 @@ fn the_bracket_opens_by_discovery_alone() {
     assert_eq!((stl["title"].as_str(), stl["subtitle"].as_str()), (Some("motor"), Some("stl/motor · bracket")));
     let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "bracket", "px": 96}));
     assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
+
     let checks = e.ask(json!({"op": "check.run", "project": p}));
     let failing: Vec<&str> = checks["checks"].as_array().unwrap().iter().filter(|c| c["state"] == "fail").map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(
@@ -508,4 +590,168 @@ fn the_sample_carries_every_file_of_its_folder() {
     assert_eq!(unpacked, on_disk);
     let total: u64 = on_disk.iter().map(|f| std::fs::metadata(folder.join(f)).unwrap().len()).sum();
     assert!(total < 1_000_000, "the sample is {total} bytes");
+}
+
+#[test]
+fn details_answer_for_every_view() {
+    let e = engine();
+    let (root, p) = e.sample();
+    settled(&e, &p);
+    let reply = e.reply(json!({"op": "view.details", "project": p, "view": {"view": "fit", "name": "pump-on-bracket"}}));
+    e.fixture("view.details", &reply, &root);
+    let fit = &reply["result"];
+    assert_eq!(fit["title"], "Pump bolted to the bracket");
+    let shown = section(fit, "Fit");
+    assert_eq!((value(shown, "Kind"), value(shown, "Meant"), value(shown, "Pull")), ("fixed", "0.05 mm to 0.3 mm", "1, 0, 0"));
+    let sides = &section(fit, "Sides")["rows"];
+    assert_eq!((sides[0]["label"].as_str(), sides[0]["links"][0]["title"].as_str()), (Some("Moves"), Some("Pump")));
+    assert_eq!(sides[1]["links"][0]["view"], json!({"view": "3d", "name": "PM-0003"}));
+    let measured = section(fit, "Measured");
+    assert_eq!((value(measured, "State"), value(measured, "Least clearance")), ("Passes", "0.2 mm"));
+    assert!(value(measured, "Measured at").ends_with(" UTC"));
+
+    let check = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "check", "name": "rule:pump-clears-the-cover-by-1-mm"}}));
+    let rows = section(&check, "Check");
+    assert_eq!((value(rows, "Statement"), value(rows, "State"), value(rows, "Meant")), ("pump clears the cover by 1 mm", "Passes", "at least 1 mm"));
+    assert!(value(rows, "Measured").starts_with("1.500 mm"));
+    let evidence = rows["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Evidence").unwrap();
+    assert_eq!(evidence["links"][0]["view"]["view"], "3d");
+    let all = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "check"}}));
+    assert_eq!(value(section(&all, "Checks"), "Passes"), "8");
+
+    let print = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "print", "name": "PM-0003"}}));
+    let summary = section(&print, "Print");
+    assert_eq!((value(summary, "Layers"), value(summary, "Time"), value(summary, "Material")), ("133", "12 min 35 s", "PETG"));
+    assert_eq!(print["item"]["name"], "PM-0003");
+    assert_eq!(print["sections"].as_array().unwrap().iter().filter(|s| s["title"] == "Print").count(), 1, "the summary stands for the part's print section");
+
+    let part = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "3d", "name": "PM-0001", "pick": ["solid: pump", "click: x=10.000 y=20.000 z=30.000"]}}));
+    let selection = &section(&part, "Selection")["rows"];
+    assert_eq!(selection, &json!([{"label": "Pick", "copy": "solid: pump\nclick: x=10.000 y=20.000 z=30.000"}]), "a selection is one row holding the whole pick");
+    assert_eq!(part["item"]["name"], "PM-0001");
+    assert_eq!(value(section(&part, "Groups"), "Fasteners"), "screw-*");
+
+    let alone = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "fit", "name": "PM-0002"}}));
+    assert_eq!(value(section(&alone, "Fit"), "Against"), "Nothing yet: choose what to check this part against.");
+    assert_eq!(alone["item"]["name"], "PM-0002");
+    let change = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "change", "name": "2026-12-10-0930-thicker-foot"}}));
+    assert_eq!(value(section(&change, "Change"), "Pictures"), "1 pairs");
+    let details = e.ask(json!({"op": "part.details", "project": p, "name": "PM-0003"}));
+    assert_eq!(details["item"]["name"], "PM-0003", "part.details still answers");
+}
+
+#[test]
+fn the_fit_choices_of_a_part_offer_its_fits_first() {
+    let e = engine();
+    let (_, p) = e.sample();
+    settled(&e, &p);
+    let choices = e.ask(json!({"op": "fit.choices", "project": p, "name": "PM-0004"}));
+    assert_eq!(choices["side"], json!(["pump"]));
+    assert_eq!(
+        choices["fits"],
+        json!([{"id": "pump-on-bracket", "name": "Pump bolted to the bracket", "state": "pass"}, {"id": "cover-over-pump", "name": "Cover clears the pump", "state": "pass"}])
+    );
+    let near: Vec<(&str, f64)> = choices["neighbours"].as_array().unwrap().iter().map(|n| (n["name"].as_str().unwrap(), n["mm"].as_f64().unwrap())).collect();
+    assert_eq!(near.iter().map(|n| n.0).collect::<Vec<_>>()[..2], ["bracket", "cover"], "{near:?}");
+    assert!((near[0].1 - 0.2).abs() < 1e-4 && (near[1].1 - 1.5).abs() < 1e-4, "{near:?}");
+    assert_eq!(choices["solids"], json!(["base", "bracket", "cover", "screw-1", "screw-2"]));
+}
+
+/// A flat scene file of boxes, each `[name, [x0, y0, z0], [x1, y1, z1]]`.
+fn boxes(path: &Path, boxes: &[(&str, [f32; 3], [f32; 3])]) {
+    let solids = boxes
+        .iter()
+        .map(|(name, lo, hi)| {
+            let corner = |k: usize| [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }];
+            let positions: Vec<[f32; 3]> = (0..8).map(corner).collect();
+            let indices = vec![0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5];
+            bomcad_scene::Solid { name: name.to_string(), normals: vec![[0.0, 0.0, 1.0]; 8], positions, indices, faces: vec![[0, 11]], ..Default::default() }
+        })
+        .collect();
+    let scene = bomcad_scene::Scene { digest: String::new(), format: bomcad_scene::Format::Payload, units: bomcad_scene::Units::Millimetre, up: bomcad_scene::Up::Z, solids, meta: json!({}) };
+    std::fs::write(path, bomcad_io::write_payload(&scene).unwrap()).unwrap();
+}
+
+/// Whether every pixel on a PNG's outer edge is fully clear.
+fn clear_border(png: &Path) -> bool {
+    let image = bomcad_render::image::Image::decode(&std::fs::read(png).unwrap()).unwrap();
+    let (w, h) = (image.width as usize, image.height as usize);
+    let alpha = |x: usize, y: usize| image.rgba[(y * w + x) * 4 + 3];
+    (0..w).all(|x| alpha(x, 0) == 0 && alpha(x, h - 1) == 0) && (0..h).all(|y| alpha(0, y) == 0 && alpha(w - 1, y) == 0)
+}
+
+#[test]
+fn a_thumbnail_frames_every_point_it_draws() {
+    let e = engine();
+    let dir = e.cache.join("framing");
+    std::fs::create_dir_all(dir.join("cad")).unwrap();
+    boxes(&dir.join("cad/plate.mesh"), &[("plate", [0.0, 0.0, 0.0], [200.0, 200.0, 2.0])]);
+    boxes(&dir.join("cad/tall.mesh"), &[("tall", [0.0, 0.0, 0.0], [10.0, 10.0, 300.0])]);
+    boxes(&dir.join("cad/assembly.mesh"), &[("frame", [0.0, 0.0, 0.0], [400.0, 400.0, 20.0]), ("post", [380.0, 0.0, 20.0], [400.0, 20.0, 260.0])]);
+    std::fs::write(
+        dir.join("parts.json"),
+        r#"{"schema": 1, "parts": [
+            {"id": "plate", "name": "Plate", "kind": "made", "models": [{"file": "cad/plate.mesh"}]},
+            {"id": "tall", "name": "Tall", "kind": "made", "models": [{"file": "cad/tall.mesh"}]},
+            {"id": "post", "name": "Post", "kind": "made", "models": [{"file": "cad/assembly.mesh", "solids": ["post"]}]}
+        ]}"#,
+    )
+    .unwrap();
+    let p = e.ask(json!({"op": "project.open", "root": dir}))["project"].as_str().unwrap().to_owned();
+    for name in ["plate", "tall", "post"] {
+        for px in [64, 256] {
+            let thumb = e.ask(json!({"op": "thumb", "project": p, "name": name, "px": px}));
+            let png = PathBuf::from(thumb["path"].as_str().unwrap());
+            assert!(clear_border(&png), "{name} at {px} px touches the edge: {}", png.display());
+            let image = bomcad_render::image::Image::decode(&std::fs::read(&png).unwrap()).unwrap();
+            let drawn = image.rgba.chunks(4).filter(|p| p[3] > 0).count();
+            assert!(drawn > (px * px * 3 / 4 / 100) as usize, "{name} at {px} px draws something: {drawn} pixels");
+        }
+    }
+}
+
+#[test]
+fn a_fit_reads_only_the_solids_it_needs() {
+    let e = engine();
+    let dir = e.cache.join("only-what-a-fit-needs");
+    std::fs::create_dir_all(dir.join("cad")).unwrap();
+    std::fs::copy(repo().join("examples/pump-mount/cad/pump-mount.mesh"), dir.join("cad/pump-mount.mesh")).unwrap();
+    std::fs::write(dir.join("bomcad.toml"), "scene = \"cad/pump-mount.mesh\"\n\n[[fit]]\nid = \"pump-on-bracket\"\na = \"pump\"\nb = \"bracket\"\nkind = \"fixed\"\npull = [1, 0, 0]\ntravel = 5\n").unwrap();
+    let p = e.ask(json!({"op": "project.open", "root": dir}))["project"].as_str().unwrap().to_owned();
+    let held = |e: &Engine| -> Vec<u64> { e.service.scene_status()["cache"]["scenes"].as_array().unwrap().iter().map(|s| s["solids"].as_u64().unwrap()).collect() };
+    let pair = e.ask(json!({"op": "fit.measure", "project": p, "a": "cover", "b": "pump"}));
+    assert!((pair["least"]["mm"].as_f64().unwrap() - 1.5).abs() < 1e-4, "{pair}");
+    assert!(held(&e).iter().all(|n| *n < 6), "of six solids, only some were read: {:?}", held(&e));
+    let declared = settled_fit(&e, &p);
+    assert!((declared["least"]["mm"].as_f64().unwrap() - 0.2).abs() < 1e-4, "{declared}");
+    assert!(declared["travel"]["free_mm"].as_f64().unwrap() >= 5.0, "{declared}");
+    assert!(held(&e).iter().all(|n| *n < 6), "swept along the pull, still only some: {:?}", held(&e));
+}
+
+fn settled_fit(e: &Engine, p: &str) -> Value {
+    settled(e, p);
+    e.ask(json!({"op": "fit.measure", "project": p, "fit": "pump-on-bracket"}))
+}
+
+#[test]
+fn a_gltf_s_stated_unit_reaches_links_thumbnails_and_measures() {
+    let e = engine();
+    let dir = e.cache.join("gltf-units");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(repo().join("examples/bracket/bracket.glb"), dir.join("bracket.glb")).unwrap();
+    let open = e.ask(json!({"op": "project.open", "root": dir}));
+    assert_eq!(open["problems"][0]["file"], "bracket.glb", "{open}");
+    assert_eq!(open["problems"][0]["key"], "units");
+    std::fs::write(dir.join("bomcad.toml"), "[files]\nunits = \"mm\"\n").unwrap();
+    let p = open["project"].as_str().unwrap();
+    e.ask(json!({"op": "project.refresh", "project": p}));
+    let p = e.ask(json!({"op": "project.open", "root": dir}))["project"].as_str().unwrap().to_owned();
+    let open = e.ask(json!({"op": "project.open", "root": dir}));
+    assert_eq!(open["problems"], json!([]), "{open}");
+    let glb = e.ask(json!({"op": "view.resolve", "project": p, "view": {"view": "3d", "name": "bracket"}}));
+    assert_eq!(glb["stage"]["scene"]["units"], "mm", "the stage reads millimetres");
+    let info = e.ask(json!({"op": "info", "project": p, "name": "bracket"}));
+    assert!((info["bounds_mm"][1][0].as_f64().unwrap() - 120.0).abs() < 1e-3, "120 mm long, not 120 m: {info}");
+    let thumb = e.ask(json!({"op": "thumb", "project": p, "name": "bracket", "px": 64}));
+    assert!(Path::new(thumb["path"].as_str().unwrap()).is_file());
 }

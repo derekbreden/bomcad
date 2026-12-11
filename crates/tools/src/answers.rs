@@ -350,7 +350,7 @@ pub(crate) fn print(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolRe
 pub(crate) fn checks(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let opened = tools.open(text(arguments, "project").unwrap_or_default())?;
     let id = text(arguments, "id");
-    let measure = arguments.get("measure").and_then(Value::as_bool).unwrap_or(true);
+    let measure = arguments.get("measure").and_then(Value::as_bool).unwrap_or(false);
     if let Some(id) = id {
         known_check(tools, &opened, id)?;
     }
@@ -359,6 +359,7 @@ pub(crate) fn checks(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolR
         (true, None) => json!({ "op": "check.run", "project": opened.handle }),
         (false, _) => json!({ "op": "checks.list", "project": opened.handle }),
     };
+    let measuring = |reply: &Value| reply["checks"].as_array().into_iter().flatten().any(|c| c["state"] == "measuring");
     let reply = tools.ask(request)?;
     let place = Place::Project(opened);
     let mut checks = Vec::new();
@@ -390,7 +391,11 @@ pub(crate) fn checks(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolR
         counts.insert(state, json!(n + 1));
     }
     let link = place.link(&json!({ "view": "check" }))?;
-    Ok(object(json!({ "counts": counts, "checks": checks }), &place, Some(link)))
+    let mut out = json!({ "counts": counts, "checks": checks });
+    if measuring(&reply) {
+        out["note"] = json!("some checks are still being measured in the background; call again later, or with measure: true to wait for them");
+    }
+    Ok(object(out, &place, Some(link)))
 }
 
 /// `PROJECT.md`, `LINKS.md`, `GRAMMAR.md`, and the rules sections of `COMMANDS.md`.

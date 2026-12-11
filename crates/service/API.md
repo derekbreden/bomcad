@@ -12,7 +12,7 @@ MCP tools and the Mac app all ask through this, so each sees the same answers.
 - Lengths are mm, volumes mm³, angles degrees, times seconds, paths absolute unless a field
   says "from the root".
 - An error's `code` is one of `bad_request`, `not_found`, `ambiguous`, `unreadable`,
-  `unsupported`, `could_not_measure`, `internal`. `message` says what happened; `hint` says
+  `unsupported`, `could_not_measure`, `internal`, and for `agents.start` alone `port_in_use`. `message` says what happened; `hint` says
   what to do next when there is something to do. A failed reply has `elapsed_ms` too.
 - A request with a key the op does not name is `bad_request`; a value of the wrong type is
   `bad_request`. Nothing is coerced.
@@ -33,7 +33,7 @@ MCP tools and the Mac app all ask through this, so each sees the same answers.
 | --- | --- | --- |
 | `project.open` | `root`, `config` (optional: a manifest to read in place of the folder's `bomcad.toml`) | `{ "project": "p1", "id", "name", "root", "places": ["parts", "checks", ...], "problems": [{ "file", "line", "key", "message" }], "counts": { "parts", "kinds": { "made": 3, ... }, "with_model", "with_print", "fits", "rules", "changes", "guides", "files" }, "catalog", "manifest", "took_ms" }`. Opening an open root returns the same handle. |
 | `project.close` | `project` | `{}` |
-| `project.refresh` | `project`, `paths` (optional: the files that changed, absolute or from the root) | `{ "changed": [{ "kind": "model" \| "catalog" \| "print" \| "guide" \| "change" \| "rules", "names": [...] }] }`: part ids for `model` and `catalog`, files from the root for `print`, `guide` and `rules`, change ids for `change`. The folder is read again; measured checks are forgotten. |
+| `project.refresh` | `project`, `paths` (optional: the files that changed, absolute or from the root) | `{ "changed": [{ "kind": "model" \| "catalog" \| "print" \| "guide" \| "change" \| "rules", "names": [...] }] }`: part ids for `model` and `catalog`, files from the root for `print`, `guide` and `rules`, change ids for `change`. The folder is read again; when a model, the catalog, a print, the rules or `bomcad.toml` changed, the checks are measured again in the background (below), and those whose inputs did not change keep their results. |
 | `project.sample` | | `{ "root" }`: [`examples/pump-mount`](../../examples/pump-mount), unpacked into the cache. |
 
 `places` lists only the places the project has anything for, in the order the app shows them:
@@ -46,23 +46,43 @@ problem has none.
 | --- | --- | --- |
 | `parts.list` | `project`, `query` (optional) | `{ "sections": [{ "title", "items": [Item] }] }` |
 | `part.details` | `project`, `name` | `{ "item": Item, "sections": [{ "title", "rows": [Row] }] }` |
+| `view.details` | `project`, `view` | `{ "title", "subtitle", "item"?: Item, "sections": [{ "title", "rows": [Row] }] }`: the details pane for any view (below). |
 | `thumb` | `project`, `name`, `px` (the long side, 16 to 2048) | `{ "path" }`: a PNG in the cache, drawn if it was not there. |
 
 `parts.list` gives the roots first under **Products**, then, with a catalog, **Assemblies**,
-**Made**, **Bought**, **Tools**, **Kind not read** and **Other files**; without one, a section
+**Made**, **Bought**, **Tools**, **Other kinds** and **Other files**; without one, a section
 per folder, titled with the folder's path (the top folder with the project's name). A section
 with no items is left out. `query` keeps the parts whose id, name, description, alias, maker
 number or model file holds it, ignoring case.
 
 `part.details` sections, each only when it has rows: **Identity** (Id, Name, Description, Kind,
 Aliases, Maker number, Folder), **Model** (File, Triangles from, Size, Solids, Triangles,
-Also drawn by, a row per group; Could not read when the file could not be), **Contains
-and used in** (Contains: the bom's children, or Solids: each solid of a model of several, shown
-alone; Used in), **Print**, **Fits**, **Documents** (Guides as links, other files as values),
-**More**. A links row may also carry a `value` ("and 40 more").
+Also drawn by; Could not read when the file could not be), **Groups** (a row per group of the
+model's solids: its name, then its solid globs), **Contains and used in** (Contains: the bom's
+children, or Solids: each solid of a model of several, shown alone; Used in), **Print**,
+**Fits**, **Documents** (Guides as links, other files as values), **More**. A links row may
+also carry a `value` ("and 40 more"). Reading the model never holds up another request.
+
+`view.details` answers for every view `view.resolve` takes, sections each only when they have
+rows:
+
+| View | `item` | Sections |
+| --- | --- | --- |
+| `3d` | the part's | **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
+| `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced, Stale: the slice's summary), then the part's sections but its own Print |
+| `fit` | the part's, for `fit/<part>` | **Fit** (Kind, Meant, Pull, Travel meant, Scene; for a part with no declared fit only Against), **Sides** (Moves and Against: links to the parts, else the solid globs), **Measured** (State, Least clearance, Interference, Travel free, Summary, Why not, Measured at, and a link to the check; for two solids with no declared fit, "Measured on the stage") |
+| `check/<id>` | | **Check** (Statement, Kind, State, Measured, Meant, Measured at, Why not, Found: the evidence as lines, Evidence: a link that draws it) |
+| `check` | | **Checks**: how many pass, fail, are measuring and are not measured |
+| `change/<id>` | | **Change** (Title, Date, Commit, Pictures, Parts) |
+| `guide/<file>` | | **Guide** (Title, File, Summary, Pages, Parts) |
+
+A state is in words (Passes, Fails, Being measured, Not measured); Measured at is a date and
+time in UTC (`2026-12-11 14:03 UTC`).
 
 `thumb` draws the part's solids of its first model, `px` × ¾`px`, on a transparent background
-with feature edges, from the direction 1, -1.25, 0.8, one at a time on a low-priority thread.
+with feature edges, from the direction 1, -1.25, 0.8, orthographic and framed so every point of
+those solids falls inside the picture with 4% to spare at its tighter edges (as Finder's
+thumbnails are framed), one at a time on a low-priority thread.
 Thumbnails are kept by the model file's digest, the solids, the size and the look. When one is
 drawn the engine raises `{ "event": "thumb.ready", "project", "name", "path" }`; an Item's
 `thumb` is set once one has been drawn for the file as it is now.
@@ -72,7 +92,7 @@ Item = {
   "name": "BVM-0002",            // what a link's NAME is
   "title": "Manifold block",
   "subtitle": "BVM-0002",         // absent when it would repeat the title
-  "kind": "made",                // assembly | made | bought | tool | file | unknown
+  "kind": "made",                // assembly | made | bought | tool | file | other
   "views": ["3d", "print", "fit"],
   "marks": { "print": true, "failing": false },
   "thumb": "/abs/cache/ab12.png"  // absent until drawn; "thumb.ready" follows
@@ -92,10 +112,21 @@ numbers are numbers.
 | --- | --- | --- |
 | `link.parse` | `link` | `{ "view": View }` |
 | `link.format` | `view`, `carrier` (`web` or `direct`; default `web`) | `{ "link" }` |
-| `view.resolve` | `project`, `view` | What a stage needs to draw it: `{ "title", "subtitle", "stage": { "scene": { "file", "units", "up" }, "solids": [...], "print": { "file", "plate" }, "fit": { "a": [...], "b": [...], "pull", "meant": [lo, hi] } }, "view" }` |
+| `view.resolve` | `project`, `view` | What a stage needs to draw it: `{ "title", "subtitle", "stage": { "scene": { "file", "units", "up" }, "solids": [...], "print": { "file", "plate" }, "fit": { "a": [...], "b": [...], "pull", "meant": [lo, hi] } }, "view", "fits"? }` |
 
 `view.resolve` refuses a view `link.format` would refuse. `stage` is `null` for a view with
 nothing to draw (`check`, `change`, `guide`, `parts`); `cost` and `build` are `unsupported`.
+`title` is what a tab shows: a part's name, a fit's name, a check's statement (the title
+`checks.list` gives it; a check that does not exist is `not_found`), a change's or a guide's
+title.
+
+`fit/NAME` is a declared fit's id, `A+B`, or a part. For a part, the view shows the part's first
+declared fit (the fits whose `a` or `b` names it, in `bomcad.toml` order), and the reply's
+`fits` lists all of them, `[{ "id", "name", "state" }]` with each check's last state, so the
+app can offer the others; `view.name` stays the part's id. A part with no declared fit
+resolves with `fits: []`, `stage.fit` `null` and `stage.solids` the part's solids in the scene,
+titled with the part's name: the app shows the part and asks what to check it against
+(`fit.choices`). `fits` is present only for a part.
 `scene.file` is the file read (an `X.step.mesh` for `X.step`); `units` and `up` are `null` when
 the project states none. `solids` are the globs of the thing viewed, empty for all of the file.
 `print` is `null` for a part that has no sliced file. `fit.meant[1]` is `null` when the fit
@@ -116,26 +147,51 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 
 | op | Request | Result |
 | --- | --- | --- |
-| `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "unmeasured", "measured", "meant", "reason", "evidence", "view": View, "evidence_view": View }], "counts": { "pass": 6, ... } }` |
-| `check.run` | `project`, `id` (optional) | The same, measured now: every check, or the one named. |
+| `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "measuring" \| "unmeasured", "measured", "meant", "reason", "evidence", "at", "view": View, "evidence_view": View }], "counts": { "pass": 6, ... } }`, at once. |
+| `check.run` | `project`, `id` (optional) | The same, measured now and waited for: every check, or the one named. |
 | `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate` and `stale` (`true` when the model changed after the slice; `null` when either file's time is unknown). |
 | `print.targets` | | `unsupported`: the app finds what on the Mac can print or slice. |
-| `fit.measure` | `project`, `fit` or `a` and `b` (part ids or solid globs) | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "reasons", "view": View, "report" }`: `report` is the [fit crate's](../fit) whole report. |
-| `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name" }] }`. `side` is what the name's part (`A`, or the fit's `a`) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first, from `around`; `fits` the declared fits that name the same part. |
-| `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "number", "before", "after" }], "pictures", "view" }], "on_disk": [{ "file", "name", "modified" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project. `pictures` is every picture in the change's folder whose name ends in `-before` or `-after`, sorted by name. |
+| `fit.measure` | `project`, `fit` (a fit's id, or a part with a declared fit) or `a` and `b` (part ids or solid globs) | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "reasons", "view": View, "report" }`: `report` is the [fit crate's](../fit) whole report. |
+| `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name", "state" }] }`. `fits` comes first in what the app offers: the declared fits that name the same part, each with the state its check last had (`pass`, `fail`, `measuring` or `unmeasured`). `side` is what the name's part (`A`, the fit's `a`, or the part named) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first. Of a flat scene file only the side and the solids whose boxes come within 25 mm of it are read. |
+| `changes.list` | `project` | `{ "changes": [{ "id", "title", "date", "commit", "parts", "pairs": [{ "label", "number", "caption", "before", "after" }], "pictures", "view" }], "on_disk": [{ "file", "name", "modified" }] }`: recorded changes newest first, and the model files whose size or time changed since the engine last opened the project. A pair is `<label>-before` and `<label>-after` ([`PROJECT.md`](../project/PROJECT.md)), in the order `views.json` lists them, with its `caption` (else `null`); `number` is the label's leading number, else `null`; `before` or `after` is `null` when that picture is missing. `pictures` is every picture in the change's folder whose name ends in `-before` or `-after`, sorted by name. |
 | `change.get` | `project`, `id` | One change as above, with `body` (the prose), `views` (`views.json`), `more` and `dir`. |
 | `guides.list` | `project` | `{ "guides": [{ "name", "title", "summary", "pages", "section", "parts": [...], "path", "modified", "more", "view" }] }`: `pages` is `null` when the PDF's page objects are packed out of sight; the app draws covers. `section` is the shelf a guide is shown on: its folder from the root, two folders deep at most, or the project's name for a guide at the root. |
 | `cost.summary`, `build.plan` | `project`, ... | `unsupported` by this build. |
 
-`checks.list` measures what reads only names and times (`catalog`, `print:`) and gives every
-other check as it was last measured, or `unmeasured` with `reason` "not measured yet: run
-check.run". `check.run` measures and remembers. `measured` and `meant` are text for a person;
+`checks.list` answers at once. It measures what reads only names and times (`catalog`,
+`print:`); every other check (rules, fits, solids) is measured in the background after
+`project.open`, and after a `project.refresh` that changed a model, the catalog, a print, the
+rules or the manifest: one check at a time, on one low-priority thread, never holding up another request. A
+refresh lets go of a measurement of the older files. Each result is kept by a digest of the check
+and of every file it reads (in the cache's `checks` folder too), so a check whose inputs are
+unchanged keeps its result instead of being measured again. A check waiting its turn or being
+measured is `measuring`, with `reason` "Being measured in the background; this updates on its
+own."; `at` is when a check was measured, in seconds from 1970. As the measurer goes it raises
+`{ "event": "checks.changed", "project", "ids": [...], "measuring": n }`: first with every check
+it will measure, then once per check measured, `measuring` counting those left (0 when done).
+`check.run` measures in the caller's thread and waits, keeping a result whose inputs are
+unchanged. `measured` and `meant` are text for a person;
 `evidence` is what the measure found (the problems, the rule's result, the solids left over).
 `view` is the check itself (a fit's is its `fit` view); `evidence_view` is the view that draws
 the evidence on a stage: a rule's scene in `3d` with the solids its result names lit (before a
 run, the solids the rule names), a print check's `print`, a fit's `fit`, and a solids check's
 model in `3d` with the solids left over lit. The catalog check has none.
 A check that could not be measured is `unmeasured` with its `reason`, and is never a pass.
+
+## The agent connection (the Mac app only)
+
+The app turns on its loopback MCP server for agents through `bc_call`, with these requests
+([`agents.rs`](../ffi/src/agents.rs) answers them before the service sees them):
+
+| op | Request | Result |
+| --- | --- | --- |
+| `agents.start` | `port` (0 lets the system choose), `token`, `next_free` (optional: when `port` is taken, try the next 20) | `{ "on": true, "port", "requests", "since" }`: `port` is the one bound. A port another app holds is the error `port_in_use`. |
+| `agents.stop` | | `{ "on": false }` |
+| `agents.status` | | `{ "on", "port", "requests", "since" }`: `requests` counts tool calls since the server started; `since` is seconds from 1970. |
+| `agents.setup` | `port`, `token`, `command` (all optional: the running server's, and `bomcad`) | `{ "lines": [{ "app", "name", "paste": "command" \| "file", "file", "text", "note" }] }`, one per agent app. |
+
+Each tool call raises `{ "event": "agent.request", "tool", "at", "ms", "ok" }`, never its
+arguments. The server answers about a folder only inside a project the app has open.
 
 ## Adding an op
 

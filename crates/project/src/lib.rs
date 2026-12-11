@@ -42,8 +42,8 @@ pub enum Kind {
     Tool,
     /// A file found by discovery, or one no catalog part names.
     File,
-    /// A catalog part whose kind could not be read.
-    Unknown,
+    /// A catalog part whose kind is missing or is none of the four.
+    Other,
 }
 
 impl Kind {
@@ -65,7 +65,7 @@ impl Kind {
             Kind::Bought => "bought",
             Kind::Tool => "tool",
             Kind::File => "file",
-            Kind::Unknown => "unknown",
+            Kind::Other => "other",
         }
     }
 
@@ -77,7 +77,7 @@ impl Kind {
             Kind::Bought => "Bought",
             Kind::Tool => "Tools",
             Kind::File => "Other files",
-            Kind::Unknown => "Kind not read",
+            Kind::Other => "Other kinds",
         }
     }
 }
@@ -125,6 +125,8 @@ impl PrintSource {
 /// A sliced file and its plate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrintRef {
+    /// From the root. An entry that names a file without a folder is the sliced file of that
+    /// name discovery found, the newest when several are; the name alone when none is.
     pub file: String,
     pub plate: u32,
     pub title: Option<String>,
@@ -354,6 +356,7 @@ impl Project {
             project.problems.extend(found);
         }
         project.read_guides();
+        project.check_gltf_units();
         project.took = started.elapsed();
         Ok(project)
     }
@@ -506,7 +509,47 @@ impl Project {
         }
     }
 
+    /// The sliced file a name without a folder stands for: the file at `base` when it is there,
+    /// else the newest sliced file of that name discovery found.
+    fn sliced_named(&self, base: &str, name: &str) -> Option<String> {
+        if let Some(path) = join(base, name).filter(|p| self.index.sliced.contains_key(p) || self.root.join(p).is_file()) {
+            return Some(path);
+        }
+        self.index
+            .sliced
+            .iter()
+            .filter(|(path, _)| path.rsplit('/').next() == Some(name))
+            .max_by(|(a, x), (b, y)| x.modified.total_cmp(&y.modified).then_with(|| b.cmp(a)))
+            .map(|(path, _)| path.clone())
+    }
+
+    /// Finds each catalog print named without a folder among the sliced files.
+    fn find_bare_prints(&mut self) {
+        let base = self.config.parts_base.clone().unwrap_or_else(|| ".".into());
+        let file = self.catalog_file.clone().unwrap_or_default();
+        let mut problems = Vec::new();
+        for index in 0..self.parts.len() {
+            for at in 0..self.parts[index].prints.len() {
+                let name = self.parts[index].prints[at].file.clone();
+                if name.contains('/') {
+                    continue;
+                }
+                match self.sliced_named(&base, &name) {
+                    Some(path) => self.parts[index].prints[at].file = path,
+                    None => problems.push(Problem {
+                        file: file.clone(),
+                        line: self.parts[index].line,
+                        key: Some("prints".into()),
+                        message: format!("part {}: no sliced file named {name:?} was found; give its path from {}", self.parts[index].id, if base == "." { "the root".to_owned() } else { base.clone() }),
+                    }),
+                }
+            }
+        }
+        self.problems.extend(problems);
+    }
+
     fn read_prints(&mut self) {
+        self.find_bare_prints();
         match self.config.prints_file.clone() {
             None => return,
             Some(Some(file)) => self.read_prints_file(&file),
@@ -588,7 +631,16 @@ impl Project {
                 continue;
             };
             let file = match (entry.get("file"), entry.get("slice")) {
-                (Some(f), None) | (None, Some(f)) => f.as_str().and_then(|f| join("", f)),
+                (Some(f), None) | (None, Some(f)) => match f.as_str() {
+                    Some(name) if !name.is_empty() && !name.contains('/') => match self.sliced_named("", name) {
+                        Some(found) => Some(found),
+                        None => {
+                            self.problems.push(problem(entry.line, id, format!("the print of {id}: no sliced file named {name:?} was found; give its path from the root")));
+                            continue;
+                        }
+                    },
+                    other => other.and_then(|f| join("", f)),
+                },
                 (Some(_), Some(_)) => {
                     self.problems.push(problem(entry.line, id, format!("the print of {id} gives file and slice together; give one")));
                     continue;
@@ -716,6 +768,32 @@ impl Project {
         }
     }
 
+    /// A glTF whose units the project does not state and whose contents, read as glTF's
+    /// metres, are longer than [`GLTF_METRES`] is a problem: it was most likely written in
+    /// millimetres. Only the file's JSON is read.
+    fn check_gltf_units(&mut self) {
+        let mut seen = BTreeSet::new();
+        let mut problems = Vec::new();
+        for model in self.parts.iter().flat_map(|p| &p.models) {
+            if model.units.is_some() || !seen.insert(model.read.clone()) {
+                continue;
+            }
+            let Ok(Some(extent)) = bomcad_io::unstated_gltf_extent(&self.root.join(&model.read)) else { continue };
+            if extent > GLTF_METRES {
+                problems.push(Problem {
+                    file: model.read.clone(),
+                    line: None,
+                    key: Some("units".into()),
+                    message: format!(
+                        "this glTF states no unit, so it reads in metres: {} m long. If it was written in millimetres, say so in bomcad.toml: units = \"mm\" under [files], or on its [scenes] entry",
+                        short_number(extent)
+                    ),
+                });
+            }
+        }
+        self.problems.extend(problems);
+    }
+
     /// The path, from the root, of a `[scenes]` name or a model path.
     pub fn scene_path(&self, name: &str) -> Option<String> {
         if let Some(scene) = self.config.scenes.iter().find(|s| s.name == name) {
@@ -790,6 +868,15 @@ impl Project {
     pub fn path(&self, relative: &str) -> PathBuf {
         self.root.join(relative)
     }
+}
+
+/// The longest a glTF that states no unit may be, in metres, before it is reported as most
+/// likely written in other units.
+pub const GLTF_METRES: f64 = 10.0;
+
+/// A length for a message: whole numbers without decimals, others to three places.
+fn short_number(v: f64) -> String {
+    if (v - v.round()).abs() < 5e-4 { format!("{:.0}", v.round()) } else { format!("{v:.3}").trim_end_matches('0').trim_end_matches('.').to_owned() }
 }
 
 /// A path as problems name it: from the root when inside it, else as given.

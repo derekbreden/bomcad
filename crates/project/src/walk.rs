@@ -8,8 +8,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-/// Folders discovery never enters.
-pub const SKIPPED: [&str; 6] = ["target", "node_modules", "build", "dist", ".venv", "DerivedData"];
+/// Folders discovery never enters: what build tools and package managers write.
+pub const SKIPPED: [&str; 8] = ["target", "node_modules", "build", "dist", ".venv", "venv", "__pycache__", "DerivedData"];
 
 /// A file's size and modification time, enough to see that it changed without reading it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,20 +112,20 @@ fn globs(patterns: &[String]) -> Option<GlobSet> {
     builder.build().ok()
 }
 
-/// Walks `root`, leaving out what git ignores, hidden entries and the skipped folders, and
-/// keeping the files `files` includes. Only the files bomcad reads are stat'ed.
+/// Walks `root`, leaving out hidden entries and the skipped folders, and keeping the files
+/// `files` includes. What git ignores is walked too: exported models and sliced files are
+/// usually kept out of git. Only the files bomcad reads are stat'ed.
 pub fn walk(root: &Path, files: &Files) -> Index {
     let include = globs(&files.include);
     let exclude = globs(&files.exclude);
     let index = Mutex::new(Index::default());
     let walker = ignore::WalkBuilder::new(root)
         .hidden(true)
-        .git_ignore(true)
-        .git_exclude(true)
+        .git_ignore(false)
+        .git_exclude(false)
         .git_global(false)
         .ignore(false)
-        .require_git(false)
-        .parents(true)
+        .parents(false)
         .filter_entry(|e| !(e.file_type().is_some_and(|t| t.is_dir()) && SKIPPED.iter().any(|s| e.file_name() == *s)))
         .threads(std::thread::available_parallelism().map_or(2, |n| n.get().min(8)))
         .build_parallel();

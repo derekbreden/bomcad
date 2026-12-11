@@ -244,14 +244,16 @@ pub(crate) fn tools() -> Vec<Tool> {
         Tool::new(
             "checks",
             "The project's checks: each rule of bomcad.rules.toml, each [[fit]], the catalog holding together, each \
-             print against its model, and the solids an assembly's bom accounts for. Each is pass, fail or unmeasured \
-             (never counted as a pass), with what was measured and what was meant, the evidence when it did not pass, \
-             and its link. Measures now unless `measure` is false. Example: {\"project\": \"/path/to/pump-mount\"}.",
+             print against its model, and the solids an assembly's bom accounts for. Each is pass, fail, measuring or \
+             unmeasured (never counted as a pass), with what was measured and what was meant, the evidence when it did \
+             not pass, and its link. bomcad measures every check in the background after a project opens and whenever \
+             its files change; this answers at once with those states. `measure: true` measures now and waits, for the \
+             checks still measuring. Example: {\"project\": \"/path/to/pump-mount\"}.",
             object(
                 vec![
                     ("project", project()),
                     ("id", text("Only this check. Example: \"fit:pump-on-bracket\" or \"rule:pump-clears-the-cover-by-1-mm\".")),
-                    ("measure", json!({ "type": "boolean", "description": "Measure the geometry now (default true). False gives each check as last measured, quickly." })),
+                    ("measure", json!({ "type": "boolean", "description": "Measure now and wait (default false: the states measured in the background, at once, some perhaps still measuring)." })),
                 ],
                 &["project"],
             ),

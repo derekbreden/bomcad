@@ -116,6 +116,7 @@ here: `view` already names the view.
 | `section` | `x,y,z:nx,ny,nz` | Cut by the plane through the point, removing the side the normal points to. |
 | `clip` | `a:lo,hi` | Keep geometry with coordinate `a` (x, y or z) between `lo` and `hi`. |
 | `edges` | `1` or `0` | Feature edges on or off. Default `1`. |
+| `rulers` | `1` or `0` | Rulers along the model's box, in mm. Default `0`. |
 | `pick` | pick text | Geometry to light and frame, in the [pick grammar](../pick/GRAMMAR.md); one line per `pick`. Repeatable. |
 
 Globs are comma-separated `*` and `?` patterns over whole solid names, as everywhere else.
@@ -162,7 +163,7 @@ the view it reads, so `plate=1` reads as no `plate`.
 The engine and the app carry a link as a JSON object ([`API.md`](../service/API.md)): `view`,
 `name`, and each option under its key. Globs and `pick` are arrays of text; `cam`, `up` and
 `target` arrays of three numbers; `section` is `{"at": [x, y, z], "normal": [x, y, z]}`; `clip`
-is `{"axis": "z", "lo": 0, "hi": 40}`; `edges` and `map` are `true` or `false`; counts, lengths
+is `{"axis": "z", "lo": 0, "hi": 40}`; `edges`, `rulers` and `map` are `true` or `false`; counts, lengths
 and times are numbers; everything else is text.
 
 ```json

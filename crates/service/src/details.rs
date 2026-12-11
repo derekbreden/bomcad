@@ -1,0 +1,301 @@
+//! `view.details`: the details pane's sections for any view. A part's are `part.details`'; a
+//! fit's are its two sides, kind, range meant, what was measured, pull and travel; a check's are
+//! its statement, what was measured against what was meant, and when; a print's are the slice's
+//! summary, then its part's.
+use crate::parts::{links, row, sections, sections_json};
+use crate::{Failure, Reply, Request, Service, bad, checks, measures, views};
+use bomcad_project::{Found, Project};
+use serde_json::{Map, Value, json};
+
+type Sections = Vec<(String, Vec<Value>)>;
+
+/// A length in mm as a person reads it: up to three decimals, no trailing zeros.
+fn mm(v: f64) -> String {
+    format!("{} mm", bomcad_link::fixed(v, 3))
+}
+
+/// Seconds as a person reads a print's time: `2 h 05 min`, `12 min 30 s`, `45 s`.
+pub(crate) fn duration(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s:02} s"),
+        (h, m, _) => format!("{h} h {m:02} min"),
+    }
+}
+
+/// Seconds since 1970 as a date and time in UTC: `2026-12-11 14:03 UTC`.
+pub(crate) fn when(seconds: f64) -> String {
+    let secs = seconds.max(0.0) as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{day:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
+}
+
+/// A check's state in a person's words.
+fn state_words(state: &str) -> &'static str {
+    match state {
+        "pass" => "Passes",
+        "fail" => "Fails",
+        "measuring" => "Being measured",
+        _ => "Not measured",
+    }
+}
+
+/// A fit side as a row: links to the parts it names, else its solid globs.
+fn side_row(project: &Project, label: &str, side: &[String]) -> Value {
+    match side {
+        [one] if project.part(one).is_some() => {
+            let part = project.part(one).expect("checked");
+            links(label, vec![(part.name.clone(), json!({ "view": "3d", "name": part.id }))])
+        }
+        _ => row(label, side.join(", ")),
+    }
+}
+
+fn check_rows(check: &Value) -> Vec<Value> {
+    let text = |key: &str| check[key].as_str().map(str::to_owned);
+    let mut rows = vec![row("Statement", text("title").unwrap_or_default()), row("Kind", text("kind").unwrap_or_default())];
+    rows.push(row("State", state_words(check["state"].as_str().unwrap_or_default())));
+    if let Some(measured) = text("measured") {
+        rows.push(row("Measured", measured));
+    }
+    rows.push(row("Meant", text("meant").unwrap_or_default()));
+    if let Some(at) = check["at"].as_f64() {
+        rows.push(row("Measured at", when(at)));
+    }
+    if let Some(reason) = text("reason") {
+        rows.push(row("Why not", reason));
+    }
+    if let Some(found) = check["evidence"].as_array().filter(|e| !e.is_empty() && e.iter().all(Value::is_string)) {
+        let lines: Vec<&str> = found.iter().filter_map(Value::as_str).take(20).collect();
+        let more = if found.len() > 20 { format!("\nand {} more", found.len() - 20) } else { String::new() };
+        rows.push(row("Found", format!("{}{more}", lines.join("\n"))));
+    }
+    if let Some(view) = check.get("evidence_view").filter(|v| v.is_object()) {
+        rows.push(links("Evidence", vec![("Show".into(), view.clone())]));
+    }
+    rows
+}
+
+fn all_checks(service: &Service, handle: &str) -> Result<Vec<Value>, Failure> {
+    let mut fields = Map::new();
+    fields.insert("project".into(), json!(handle));
+    let listed = checks::list(service, &Request { op: "checks.list", fields: &fields }, false)?;
+    Ok(listed["checks"].as_array().cloned().unwrap_or_default())
+}
+
+fn fit_sections(service: &Service, handle: &str, project: &Project, name: &str, spec: &crate::StageSpec) -> Result<Sections, Failure> {
+    let Some(sides) = &spec.fit else {
+        return Ok(vec![("Fit".into(), vec![row("Against", "Nothing yet: choose what to check this part against.")])]);
+    };
+    let mut fit = Vec::new();
+    if let Some(kind) = &sides.kind {
+        fit.push(row("Kind", kind.clone()));
+    }
+    if let Some([lo, hi]) = sides.meant {
+        fit.push(row("Meant", if hi.is_finite() { format!("{} to {}", mm(lo), mm(hi)) } else { format!("{} or more", mm(lo)) }));
+    } else {
+        fit.push(row("Meant", format!("{} or more (clear)", mm(0.5))));
+    }
+    fit.push(row("Pull", sides.pull.map_or("found from the geometry".to_owned(), |p| p.iter().map(|v| bomcad_link::fixed(*v, 4)).collect::<Vec<_>>().join(", "))));
+    if let Some(t) = sides.travel {
+        fit.push(row("Travel meant", mm(t)));
+    }
+    if let Some(scene) = &spec.scene {
+        fit.push(row("Scene", scene.path.strip_prefix(&project.root).unwrap_or(&scene.path).display().to_string()));
+    }
+    let declared = views::declared_fit(project, name).filter(|f| !name.contains('+') || f.id == name);
+    let (a, b) = match declared {
+        Some(f) => (f.a.clone(), f.b.clone()),
+        None => (sides.a.clone(), sides.b.clone()),
+    };
+    let sides_rows = vec![side_row(project, "Moves", &a), side_row(project, "Against", &b)];
+    let mut measured = Vec::new();
+    match declared {
+        Some(f) => {
+            let id = format!("fit:{}", f.id);
+            let state = checks::state_of(service, handle, &id);
+            let last = checks::last_of(service, handle, &id).filter(|_| state != Some(json!("measuring")));
+            match last {
+                Some(check) => {
+                    measured.push(row("State", state_words(check["state"].as_str().unwrap_or_default())));
+                    let e = &check["evidence"];
+                    if let Some(least) = e["least_mm"].as_f64() {
+                        measured.push(row("Least clearance", mm(least)));
+                    }
+                    if let Some(v) = e["interference_mm3"].as_f64().filter(|v| *v > 0.0) {
+                        measured.push(row("Interference", format!("{} mm³", bomcad_link::fixed(v, 3))));
+                    }
+                    if let Some(free) = e["travel_free_mm"].as_f64() {
+                        measured.push(row("Travel free", mm(free)));
+                    }
+                    if let Some(summary) = check["measured"].as_str() {
+                        measured.push(row("Summary", summary));
+                    }
+                    if let Some(reason) = check["reason"].as_str() {
+                        measured.push(row("Why not", reason));
+                    }
+                    if let Some(at) = check["at"].as_f64() {
+                        measured.push(row("Measured at", when(at)));
+                    }
+                }
+                None => measured.push(row("State", if state == Some(json!("measuring")) { "Being measured" } else { "Not measured yet" })),
+            }
+            measured.push(links("Check", vec![(f.name.clone().unwrap_or_else(|| f.id.clone()), json!({ "view": "check", "name": id }))]));
+        }
+        None => measured.push(row("State", "Measured on the stage")),
+    }
+    Ok(vec![("Fit".into(), fit), ("Sides".into(), sides_rows), ("Measured".into(), measured)])
+}
+
+fn print_rows(summary: &Value) -> Vec<Value> {
+    let mut rows = Vec::new();
+    if let Some(file) = summary["file"].as_str() {
+        rows.push(row("File", file));
+    }
+    rows.push(row("Plate", format!("{} of {}", summary["plate"], summary["plates"])));
+    if let Some(layers) = summary["layers"].as_u64() {
+        rows.push(row("Layers", layers.to_string()));
+    }
+    if let Some(seconds) = summary["seconds"].as_f64() {
+        rows.push(row("Time", duration(seconds)));
+    }
+    if let Some(grams) = summary["grams"].as_f64() {
+        rows.push(row("Filament", format!("{} g", bomcad_link::fixed(grams, 1))));
+    }
+    let materials: Vec<&str> = summary["filament"].as_array().into_iter().flatten().filter_map(|f| f["material"].as_str()).collect();
+    if !materials.is_empty() {
+        rows.push(row("Material", materials.join(", ")));
+    }
+    if let Some(nozzle) = summary["nozzle"].as_f64() {
+        rows.push(row("Nozzle", mm(nozzle)));
+    }
+    for (label, key) in [("Printer", "printer"), ("Slicer", "slicer"), ("Sliced", "sliced_at")] {
+        if let Some(text) = summary[key].as_str() {
+            rows.push(row(label, text));
+        }
+    }
+    if summary["stale"] == true {
+        rows.push(row("Stale", "the model changed after this was sliced"));
+    }
+    rows
+}
+
+pub(crate) fn op(service: &Service, request: &Request) -> Reply {
+    request.allow(&["project", "view"])?;
+    let handle = request.text("project")?;
+    let project = service.project(handle)?;
+    let view = request.get("view").ok_or_else(|| bad("view.details needs view"))?;
+    let spec = views::stage(&project, view)?;
+    let kind = view["view"].as_str().unwrap_or_default();
+    let name = view["name"].as_str();
+    let mut item = Value::Null;
+    let mut found: Sections = Vec::new();
+    match (kind, name) {
+        ("3d", Some(name)) => {
+            let picks: Vec<&str> = view["pick"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !picks.is_empty() {
+                found.push(("Selection".into(), vec![json!({ "label": "Pick", "copy": picks.join("\n") })]));
+            }
+            let (i, rows) = sections(service, handle, &project, name)?;
+            item = i;
+            found.extend(rows);
+        }
+        ("print", Some(name)) => {
+            let plate = view["plate"].as_u64().map(|p| p as u32);
+            match measures::summary(&project, name, plate) {
+                Ok(summary) => found.push(("Print".into(), print_rows(&summary))),
+                Err(e) => found.push(("Print".into(), vec![row("Could not read", e.to_string())])),
+            }
+            if let Ok(Found::Part(_)) = views::part(&project, name) {
+                let (i, rows) = sections(service, handle, &project, name)?;
+                item = i;
+                found.extend(rows.into_iter().filter(|(title, _)| title != "Print"));
+            }
+        }
+        ("fit", Some(name)) => {
+            found = fit_sections(service, handle, &project, name, &spec)?;
+            if let (Found::Part(part), None) = (project.find(name), project.fits.iter().find(|f| f.id == name)) {
+                item = sections(service, handle, &project, &part.id)?.0;
+            }
+        }
+        ("check", Some(id)) => {
+            let all = all_checks(service, handle)?;
+            let check = all.iter().find(|c| c["id"] == id).ok_or_else(|| crate::not_found(format!("no check named {id:?}")))?;
+            found.push(("Check".into(), check_rows(check)));
+        }
+        ("check", None) => {
+            let all = all_checks(service, handle)?;
+            let rows = ["fail", "measuring", "unmeasured", "pass"]
+                .iter()
+                .map(|state| (state, all.iter().filter(|c| c["state"] == *state).count()))
+                .filter(|(_, n)| *n > 0)
+                .map(|(state, n)| row(state_words(state), n.to_string()))
+                .collect();
+            found.push(("Checks".into(), rows));
+        }
+        ("change", Some(id)) => {
+            if let Some(change) = project.changes.iter().find(|c| c.id == id) {
+                let mut rows = vec![row("Title", change.title.clone())];
+                if let Some(date) = &change.date {
+                    rows.push(row("Date", date.clone()));
+                }
+                if let Some(commit) = &change.commit {
+                    rows.push(row("Commit", commit.clone()));
+                }
+                rows.push(row("Pictures", format!("{} pairs", change.pairs.len())));
+                let parts: Vec<(String, Value)> = change.parts.iter().map(|p| (project.part(p).map_or(p.clone(), |p| p.name.clone()), json!({ "view": "3d", "name": p }))).collect();
+                if !parts.is_empty() {
+                    rows.push(links("Parts", parts));
+                }
+                found.push(("Change".into(), rows));
+            }
+        }
+        ("guide", Some(file)) => {
+            if let Some(guide) = project.guides.iter().find(|g| g.file == file) {
+                let mut rows = vec![row("Title", guide.title.clone()), row("File", guide.file.clone())];
+                if let Some(summary) = &guide.summary {
+                    rows.push(row("Summary", summary.clone()));
+                }
+                if let Some(pages) = crate::projects::pages(&project.path(&guide.file)) {
+                    rows.push(row("Pages", pages.to_string()));
+                }
+                let parts: Vec<(String, Value)> = guide.parts.iter().map(|p| (project.part(p).map_or(p.clone(), |p| p.name.clone()), json!({ "view": "3d", "name": p }))).collect();
+                if !parts.is_empty() {
+                    rows.push(links("Parts", parts));
+                }
+                found.push(("Guide".into(), rows));
+            }
+        }
+        _ => (),
+    }
+    let mut out = json!({ "title": spec.title, "subtitle": spec.subtitle, "sections": sections_json(found) });
+    if !item.is_null() {
+        out["item"] = item;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_as_a_person_writes_them() {
+        assert_eq!(duration(45.4), "45 s");
+        assert_eq!(duration(755.3), "12 min 35 s");
+        assert_eq!(duration(7_530.0), "2 h 05 min");
+        assert_eq!(when(0.0), "1970-01-01 00:00 UTC");
+        assert_eq!(when(1_765_359_000.0), "2025-12-10 09:30 UTC");
+        assert_eq!(when(951_782_400.0), "2000-02-29 00:00 UTC");
+    }
+}

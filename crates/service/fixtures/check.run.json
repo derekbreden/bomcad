@@ -17,6 +17,7 @@
         }
       },
       {
+        "at": 1765359000.0,
         "evidence": {
           "kind": "gap",
           "name": "pump clears the cover by 1 mm",
@@ -78,6 +79,7 @@
         }
       },
       {
+        "at": 1765359000.0,
         "evidence": {
           "kind": "overlap",
           "name": "no part cuts into another",
@@ -133,6 +135,7 @@
         }
       },
       {
+        "at": 1765359000.0,
         "evidence": {
           "kind": "move",
           "moved": {
@@ -185,6 +188,17 @@
         }
       },
       {
+        "at": 1765359000.0,
+        "evidence": {
+          "interference_mm3": 0.0,
+          "least_mm": 0.20000076293944602,
+          "pull": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "travel_free_mm": 100.0
+        },
         "evidence_view": {
           "name": "pump-on-bracket",
           "view": "fit"
@@ -202,6 +216,17 @@
         }
       },
       {
+        "at": 1765359000.0,
+        "evidence": {
+          "interference_mm3": 0.0,
+          "least_mm": 1.499999999999993,
+          "pull": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "travel_free_mm": 100.0
+        },
         "evidence_view": {
           "name": "cover-over-pump",
           "view": "fit"
@@ -235,6 +260,7 @@
         }
       },
       {
+        "at": 1765359000.0,
         "evidence": [],
         "evidence_view": {
           "name": "PM-0001",

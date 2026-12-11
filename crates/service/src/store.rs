@@ -35,16 +35,26 @@ struct Resident {
 /// The solids of a file a question needs, chosen from the file's names: `None` for all.
 pub type Need = Box<dyn Fn(&[String]) -> Result<Option<Vec<usize>>>>;
 
-/// A file's names, read from its header alone.
-struct Names {
+/// A file's names, read from its header alone, and the boxes of its solids once asked for.
+#[derive(Clone)]
+pub struct Names {
     stamp: [i64; 7],
-    digest: String,
-    names: Arc<Vec<String>>,
+    pub digest: String,
+    pub names: Arc<Vec<String>>,
+    pub boxes: Option<Arc<Vec<[[f64; 3]; 2]>>>,
+}
+
+/// How a file is read, as part of every key: its units and up axis.
+pub fn reading(options: &bomcad_io::LoadOptions) -> String {
+    format!("{}|{}", options.units.map_or("-", |u| u.name()), options.up.map_or("-", up_name))
 }
 
 /// Decoded scenes held in memory, addressed by digest, reading options and (for a question
 /// that names its solids) the solids read, and found again by path through each file's
 /// signature. The least recently used goes first past the budget.
+///
+/// The store only files and finds scenes; reading a file happens outside it
+/// ([`crate::scenes::Scenes::load`]), so a long read never holds up another request.
 pub struct Store {
     paths: BTreeMap<(PathBuf, String), ([i64; 7], String)>,
     outlines: BTreeMap<(PathBuf, String), Names>,
@@ -100,14 +110,32 @@ impl Store {
         }
     }
 
-    fn hold(&mut self, key: &str) -> Option<Arc<Prepared>> {
+    /// The scene filed under `key`, marked as just used.
+    pub fn hold(&mut self, key: &str) -> Option<Arc<Prepared>> {
+        self.tick += 1;
         let held = self.resident.get_mut(key)?;
         held.used = self.tick;
         Some(held.prepared.clone())
     }
 
-    fn keep(&mut self, key: String, prepared: Arc<Prepared>) -> (Arc<Prepared>, String, bool) {
+    /// The scene last read from `path` this way, when the file is unchanged since.
+    pub fn found(&mut self, path: &Path, reading: &str, stamp: [i64; 7]) -> Option<(Arc<Prepared>, String)> {
+        let (seen, key) = self.paths.get(&(path.to_path_buf(), reading.to_owned())).cloned()?;
+        if seen != stamp {
+            return None;
+        }
+        self.hold(&key).map(|p| (p, key))
+    }
+
+    /// Notes that `path`, read this way while its signature was `stamp`, is filed under `key`.
+    pub fn note(&mut self, path: &Path, reading: &str, stamp: [i64; 7], key: &str) {
+        self.paths.insert((path.to_path_buf(), reading.to_owned()), (stamp, key.to_owned()));
+    }
+
+    /// Files a scene just read under `key`, letting older ones go past the budget.
+    pub fn keep(&mut self, key: String, prepared: Arc<Prepared>) -> (Arc<Prepared>, String, bool) {
         self.loads += 1;
+        self.tick += 1;
         self.resident.insert(
             key.clone(),
             Resident {
@@ -119,100 +147,27 @@ impl Store {
         (prepared, key, false)
     }
 
-    /// The prepared scene at `path`, read once and kept while the file is unchanged. With a
-    /// `need`, a flat scene file is read only for the solids the question names, unless the
-    /// whole scene is already held.
-    pub fn load(
-        &mut self,
-        path: &Path,
-        options: &bomcad_io::LoadOptions,
-        need: Option<Need>,
-    ) -> Result<(Arc<Prepared>, String, bool)> {
-        self.tick += 1;
-        let reading = format!(
-            "{}|{}",
-            options.units.map_or("-", |u| u.name()),
-            options.up.map_or("-", up_name)
-        );
-        let slot = (path.to_path_buf(), reading.clone());
-        let before = signature(path)?;
-        if let Some((stamp, key)) = self.paths.get(&slot).cloned() {
-            if stamp == before {
-                if let Some(prepared) = self.hold(&key) {
-                    return Ok((prepared, key, true));
-                }
-            }
-        }
-        let selective =
-            need.is_some() && bomcad_io::format_of(path) == Some(bomcad_scene::Format::Payload);
-        if let (true, Some(need)) = (selective, need) {
-            if self.outlines.get(&slot).is_none_or(|o| o.stamp != before) {
-                let outline = bomcad_io::outline(path, options)?;
-                ensure!(
-                    before == signature(path)?,
-                    "{} changed while it was read; ask again",
-                    path.display()
-                );
-                self.outlines.insert(
-                    slot.clone(),
-                    Names {
-                        stamp: before,
-                        digest: outline.digest,
-                        names: Arc::new(outline.names),
-                    },
-                );
-            }
-            let outline = &self.outlines[&slot];
-            let (digest, names) = (outline.digest.clone(), outline.names.clone());
-            let whole = format!("{digest}|{reading}");
-            if let Some(prepared) = self.hold(&whole) {
-                self.paths.insert(slot, (before, whole.clone()));
-                return Ok((prepared, whole, true));
-            }
-            if let Some(mut keep) = need(&names)? {
-                keep.sort_unstable();
-                keep.dedup();
-                if keep.len() < names.len() {
-                    let key = format!(
-                        "{whole}|{}",
-                        keep.iter()
-                            .map(|i| format!("#{i}"))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    );
-                    if let Some(prepared) = self.hold(&key) {
-                        return Ok((prepared, key, true));
-                    }
-                    let scene = bomcad_io::load_selected(path, options, &keep)?;
-                    ensure!(
-                        before == signature(path)?,
-                        "{} changed while it was read; ask again",
-                        path.display()
-                    );
-                    ensure!(
-                        scene.digest == digest,
-                        "{} changed while it was read; ask again",
-                        path.display()
-                    );
-                    let prepared =
-                        Arc::new(Prepared::partial(Arc::new(scene), &keep, names.to_vec())?);
-                    return Ok(self.keep(key, prepared));
-                }
-            }
-        }
-        let scene: Scene = bomcad_io::load(path, options)?;
-        ensure!(
-            before == signature(path)?,
-            "{} changed while it was read; ask again",
-            path.display()
-        );
-        let key = format!("{}|{reading}", scene.digest);
-        self.paths.insert(slot, (before, key.clone()));
-        if let Some(prepared) = self.hold(&key) {
-            return Ok((prepared, key, true));
-        }
-        Ok(self.keep(key, Arc::new(Prepared::new(Arc::new(scene)))))
+    /// The names read from `path`'s header while its signature was `stamp`.
+    pub fn outline(&self, path: &Path, reading: &str, stamp: [i64; 7]) -> Option<Names> {
+        self.outlines.get(&(path.to_path_buf(), reading.to_owned())).filter(|o| o.stamp == stamp).cloned()
     }
+
+    pub fn file_outline(&mut self, path: &Path, reading: &str, names: Names) {
+        self.outlines.insert((path.to_path_buf(), reading.to_owned()), names);
+    }
+}
+
+/// Reads the names of a flat scene file from its header: the outline the store files.
+pub fn read_outline(path: &Path, options: &bomcad_io::LoadOptions) -> Result<Names> {
+    let before = signature(path)?;
+    let outline = bomcad_io::outline(path, options)?;
+    ensure!(before == signature(path)?, "{} changed while it was read; ask again", path.display());
+    Ok(Names { stamp: before, digest: outline.digest, names: Arc::new(outline.names), boxes: None })
+}
+
+/// Everything that identifies a file's bytes on disk, for [`Store::found`].
+pub fn stamp_of(path: &Path) -> Result<[i64; 7]> {
+    signature(path)
 }
 
 /// The solids a question names, when it names them; `None` when it needs the whole scene.

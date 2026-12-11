@@ -136,7 +136,8 @@ impl Reader<'_> {
             self.problem(node.line, "prints", "a print needs a file".into());
             return None;
         };
-        let file = self.path(file, &key, "a print's file").ok()?;
+        let written = self.text(file, &key, "a print's file").ok()?;
+        let file = if written.contains('/') { self.path(file, &key, "a print's file").ok()? } else { written };
         let plate = self.plate(node)?;
         let title = node.get("title").and_then(|t| self.text(t, "title", "a print's title").ok());
         Some(PrintRef { file, plate, title, from: PrintSource::Catalog, more: Self::more(node, &["file", "slice", "plate", "title"]) })
@@ -231,13 +232,13 @@ impl Reader<'_> {
         let kind = match node.get("kind") {
             None => {
                 self.problem(node.line, "kind", format!("part {id} needs a kind: assembly, made, bought or tool"));
-                Kind::Unknown
+                Kind::Other
             }
             Some(k) => match k.as_str().map(Kind::read) {
                 Some(Some(kind)) => kind,
                 _ => {
                     self.problem(k.line, "kind", format!("part {id}: kind {} is not assembly, made, bought or tool", k.to_value()));
-                    Kind::Unknown
+                    Kind::Other
                 }
             },
         };
@@ -527,7 +528,7 @@ mod tests {
         assert_eq!(lines, [(Some(5), "kind"), (Some(6), "id"), (Some(7), "id"), (Some(8), "name"), (Some(10), "quantity"), (Some(11), "quantity"), (Some(13), "id")]);
         let ids: Vec<&str> = catalog.as_ref().unwrap().parts.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "d"]);
-        assert_eq!(catalog.unwrap().parts[1].kind, Kind::Unknown);
+        assert_eq!(catalog.unwrap().parts[1].kind, Kind::Other);
         let (catalog, problems) = read("{\n  \"schema\": 2,\n  \"parts\": []\n}", "parts.json", ".");
         assert!(catalog.is_none());
         assert_eq!(problems[0].line, Some(2));

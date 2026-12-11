@@ -4,6 +4,7 @@
   {"name": "the direct carrier with slashes", "link": "bomcad://open#3d/bracket", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
   {"name": "space around a pasted link", "link": "  bomcad:parts\n", "view": {"view": "parts"}, "canonical": "https://bomcad.com/open#parts"},
   {"name": "defaults written out", "link": "bomcad:print/BVM-0005?plate=1&color=type&edges=1", "view": {"view": "print", "name": "BVM-0005"}, "canonical": "https://bomcad.com/open#print/BVM-0005"},
+  {"name": "rulers off written out", "link": "bomcad:3d/bracket?rulers=0", "view": {"view": "3d", "name": "bracket"}, "canonical": "https://bomcad.com/open#3d/bracket"},
   {"name": "a fit's defaults written out", "link": "bomcad:fit/spool-in-bore?pose=seated&map=1", "view": {"view": "fit", "name": "spool-in-bore"}, "canonical": "https://bomcad.com/open#fit/spool-in-bore"},
   {"name": "page and quantity 1", "link": "bomcad:guide/docs/a.pdf?page=1", "view": {"view": "guide", "name": "docs/a.pdf"}, "canonical": "https://bomcad.com/open#guide/docs/a.pdf"},
   {"name": "quantity 1", "link": "bomcad:build/BVM-0001?quantity=1", "view": {"view": "build", "name": "BVM-0001"}, "canonical": "https://bomcad.com/open#build/BVM-0001"},

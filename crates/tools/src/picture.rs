@@ -9,7 +9,7 @@ use bomcad_mcp::ToolResult;
 use bomcad_render::model::Stage;
 use bomcad_render::viewport::{Emit, Show, Viewport};
 use bomcad_service::{Companion, PrintFile, SceneFile, Service, StageSpec};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
@@ -24,29 +24,52 @@ const SCALE: f64 = 2.0;
 /// The longest a view may take to load before its picture is given up.
 const LOADING: Duration = Duration::from_secs(60);
 
-/// Puts `spec` on `viewport` as the app's stage does: a print or a fit through its companion,
-/// anything else as its model. Returns the companion, which must be kept while it is shown.
-pub fn present(viewport: &Arc<Viewport>, service: &Service, spec: StageSpec, keep_camera: bool) -> Result<Option<Arc<dyn Companion>>, String> {
+/// Puts `spec` on `viewport` as the app's stage does: a print, or a fit of two sides, through its
+/// companion; anything else (a fit of one part with nothing yet to check it against included) as
+/// its model. `existing` is the companion the stage holds: when it already shows what `spec`
+/// names, it takes `spec`'s options and is kept. Answers the companion to hold while the view is
+/// shown, or why the view cannot be shown (an error code and what happened), with the stage's
+/// layers cleared. The Mac app's stage and the agent's pictures both show views through this.
+pub fn present(
+    viewport: &Arc<Viewport>,
+    service: &Service,
+    existing: Option<Arc<dyn Companion>>,
+    spec: StageSpec,
+    keep_camera: bool,
+) -> Result<Option<Arc<dyn Companion>>, (&'static str, String)> {
+    if let Some(existing) = existing
+        && existing.retarget(&spec)
+    {
+        // A companion still reading what it shows says `view.loaded` itself once it has.
+        let reading = matches!(existing.command(&json!({"do": "progress"})), Some(Ok(p)) if p["ready"] == json!(false));
+        if !reading && !viewport.loading() {
+            viewport.tell(json!({"event": "view.loaded", "retargeted": true}));
+        }
+        return Ok(Some(existing));
+    }
     let opened = match spec.view["view"].as_str() {
         Some("print") => Some(bomcad_stage_print::open(viewport, service, &spec, keep_camera)),
-        Some("fit") => Some(bomcad_stage_fit::open(viewport, service, &spec, keep_camera)),
+        Some("fit") if spec.fit.is_some() => Some(bomcad_stage_fit::open(viewport, service, &spec, keep_camera)),
         _ => None,
     };
-    match (opened, spec.scene) {
-        (Some(opened), _) => opened.map(Some).map_err(|e| format!("{e:#}")),
-        (None, Some(scene)) => {
-            viewport.show(Show {
-                label: scene.path.display().to_string(),
-                path: scene.path,
-                options: LoadOptions { units: scene.units, up: scene.up },
-                view: spec.view,
-                solids: spec.solids,
-                keep_camera,
-            });
-            Ok(None)
-        }
-        (None, None) => Err(format!("{} has no model to draw", spec.title)),
+    if let Some(opened) = opened {
+        return opened.map(Some).map_err(|e| {
+            viewport.set_layers(Vec::new());
+            ("unsupported", format!("{e:#}"))
+        });
     }
+    viewport.set_layers(Vec::new());
+    let Some(scene) = spec.scene else { return Err(("no_model", format!("{} has no model to show on a 3D stage", spec.title))) };
+    viewport.show(Show {
+        // Picks name the file from the project's root, so they read the same on any Mac.
+        label: spec.view["in"].as_str().and_then(|root| scene.path.strip_prefix(root).ok()).unwrap_or(&scene.path).display().to_string(),
+        path: scene.path,
+        options: LoadOptions { units: scene.units, up: scene.up },
+        view: spec.view,
+        solids: spec.solids,
+        keep_camera,
+    });
+    Ok(None)
 }
 
 /// `spec` drawn as the app shows it on a stage of `width × height` pixels, once it has loaded.
@@ -58,7 +81,7 @@ pub fn draw(stage: &Arc<Stage>, service: &Service, spec: StageSpec, width: u32, 
     });
     let viewport = Viewport::new(stage.clone(), None, emit);
     viewport.resize(width, height, SCALE);
-    let _companion = present(&viewport, service, spec, false)?;
+    let _companion = present(&viewport, service, None, spec, false).map_err(|(_, why)| why)?;
     let deadline = Instant::now() + LOADING;
     loop {
         let event = events

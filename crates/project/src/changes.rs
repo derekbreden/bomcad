@@ -3,10 +3,15 @@ use crate::Problem;
 use serde_json::{Map, Value};
 use std::path::Path;
 
-/// One before-and-after pair, by its leading number.
+/// One before-and-after pair: `<label>-before.<ext>` and `<label>-after.<ext>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
-    pub number: u32,
+    /// What the two pictures' names share before `-before` and `-after`.
+    pub label: String,
+    /// The label's leading number (`2` for `2` or `2-side`), when it has one.
+    pub number: Option<u32>,
+    /// The view's caption in `views.json`, when it gives one.
+    pub caption: Option<String>,
     /// Paths from the project root.
     pub before: Option<String>,
     pub after: Option<String>,
@@ -104,8 +109,32 @@ pub fn read_entry(text: &str, id: &str, dir: &str, file: &str) -> Result<Change,
     Ok(Change { id: id.into(), dir: dir.into(), title, date, commit, parts, more: fields, body, pairs: Vec::new(), views: None })
 }
 
-/// The pictures in a change's folder, paired by leading number.
-fn pairs(dir: &Path, relative: &str) -> Vec<Pair> {
+/// The leading number of a label: its digits before the first `-`, or all of it.
+fn leading_number(label: &str) -> Option<u32> {
+    label.split('-').next().filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
+}
+
+/// The views `views.json` lists, in its order: the file is a list, or an object whose `views` is.
+fn listed_views(views: Option<&Value>) -> &[Value] {
+    match views {
+        Some(Value::Array(items)) => items,
+        Some(Value::Object(object)) => object.get("views").and_then(Value::as_array).map_or(&[], Vec::as_slice),
+        _ => &[],
+    }
+}
+
+/// Whether a view of `views.json` is the pair: by its `name` (the label), its `pair` (the
+/// number), or its `before` or `after` file name.
+fn names_pair(view: &Value, pair: &Pair) -> bool {
+    let file = |side: &Option<String>| side.as_deref().map(|p| p.rsplit('/').next().unwrap_or(p).to_owned());
+    view.get("name").and_then(Value::as_str) == Some(pair.label.as_str())
+        || (pair.number.is_some() && view.get("pair").and_then(Value::as_u64) == pair.number.map(u64::from))
+        || [("before", &pair.before), ("after", &pair.after)].iter().any(|(key, side)| file(side).is_some_and(|f| view.get(*key).and_then(Value::as_str) == Some(f.as_str())))
+}
+
+/// The pictures in a change's folder, paired by the label their names share: first in the
+/// order `views` lists them, with its captions, then by leading number and label.
+fn pairs(dir: &Path, relative: &str, views: Option<&Value>) -> Vec<Pair> {
     let mut pairs: Vec<Pair> = Vec::new();
     let mut names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
     names.sort();
@@ -114,23 +143,37 @@ fn pairs(dir: &Path, relative: &str) -> Vec<Pair> {
         if !PICTURES.contains(&ext.to_ascii_lowercase().as_str()) {
             continue;
         }
-        let Some((number, side)) = stem.split_once('-') else { continue };
-        let Ok(number) = number.parse::<u32>() else { continue };
-        let path = format!("{relative}/{name}");
-        let at = match pairs.iter().position(|p| p.number == number) {
+        let (label, after) = match (stem.strip_suffix("-before"), stem.strip_suffix("-after")) {
+            (Some(label), _) => (label, false),
+            (_, Some(label)) => (label, true),
+            _ => continue,
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let at = match pairs.iter().position(|p| p.label == label) {
             Some(at) => at,
             None => {
-                pairs.push(Pair { number, before: None, after: None });
+                pairs.push(Pair { label: label.to_owned(), number: leading_number(label), caption: None, before: None, after: None });
                 pairs.len() - 1
             }
         };
-        match side {
-            "before" => pairs[at].before = Some(path),
-            "after" => pairs[at].after = Some(path),
-            _ => (),
+        let path = Some(format!("{relative}/{name}"));
+        if after {
+            pairs[at].after = path;
+        } else {
+            pairs[at].before = path;
         }
     }
-    pairs.sort_by_key(|p| p.number);
+    let listed = listed_views(views);
+    let place = |pair: &Pair| listed.iter().position(|v| names_pair(v, pair));
+    for pair in &mut pairs {
+        pair.caption = place(pair).and_then(|i| listed[i].get("caption")).and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned);
+    }
+    pairs.sort_by(|a, b| {
+        let key = |p: &Pair| (place(p).unwrap_or(usize::MAX), p.number.unwrap_or(u32::MAX), p.label.clone());
+        key(a).cmp(&key(b))
+    });
     pairs
 }
 
@@ -157,7 +200,6 @@ pub fn read_all(root: &Path, dir: &str) -> (Vec<Change>, Vec<Problem>) {
         };
         match read_entry(&text, &id, &relative, &file) {
             Ok(mut change) => {
-                change.pairs = pairs(&folder, &relative);
                 let views = folder.join("views.json");
                 if views.is_file() {
                     match std::fs::read_to_string(&views).map_err(|e| e.to_string()).and_then(|t| crate::json::parse(&t).map_err(|e| format!("line {}: {}", e.line, e.message))) {
@@ -165,6 +207,7 @@ pub fn read_all(root: &Path, dir: &str) -> (Vec<Change>, Vec<Problem>) {
                         Err(e) => problems.push(Problem { file: format!("{relative}/views.json"), line: None, key: None, message: format!("not JSON: {e}") }),
                     }
                 }
+                change.pairs = pairs(&folder, &relative, change.views.as_ref());
                 changes.push(change);
             }
             Err(problem) => problems.push(problem),
@@ -200,5 +243,38 @@ mod tests {
         assert_eq!(e.line, Some(3));
         let e = read_entry("---\ntitle: a\n", "a", "changes/a", "f").unwrap_err();
         assert_eq!(e.message, "the front matter is not closed by a --- line");
+    }
+
+    #[test]
+    fn pictures_pair_by_label_in_the_order_views_json_gives() {
+        let dir = std::env::temp_dir().join(format!("bomcad-pairs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["seam-after.webp", "seam-before.webp", "flank-before.webp", "flank-after.webp", "2-before.png", "2-after.png", "1-after.jpg", "lone-before.png", "notes.png", "-after.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let views: Value = serde_json::json!({"views": [
+            {"name": "seam", "caption": "The seam pier", "before": "seam-before.webp", "after": "seam-after.webp"},
+            {"name": "flank", "caption": ""},
+            {"pair": 2, "caption": "By number"}
+        ]});
+        let found = pairs(&dir, "changes/c", Some(&views));
+        let shown: Vec<(&str, Option<u32>, Option<&str>, Option<&str>, Option<&str>)> =
+            found.iter().map(|p| (p.label.as_str(), p.number, p.caption.as_deref(), p.before.as_deref(), p.after.as_deref())).collect();
+        assert_eq!(
+            shown,
+            [
+                ("seam", None, Some("The seam pier"), Some("changes/c/seam-before.webp"), Some("changes/c/seam-after.webp")),
+                ("flank", None, None, Some("changes/c/flank-before.webp"), Some("changes/c/flank-after.webp")),
+                ("2", Some(2), Some("By number"), Some("changes/c/2-before.png"), Some("changes/c/2-after.png")),
+                ("1", Some(1), None, None, Some("changes/c/1-after.jpg")),
+                ("lone", None, None, Some("changes/c/lone-before.png"), None),
+            ]
+        );
+        let numbered: Vec<String> = pairs(&dir, "changes/c", Some(&serde_json::json!([{"pair": 1}]))).into_iter().map(|p| p.label).collect();
+        assert_eq!(numbered, ["1", "2", "flank", "lone", "seam"], "a views list of one, then number, then label");
+        assert_eq!(leading_number("12-side"), Some(12));
+        assert_eq!(leading_number("side-12"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

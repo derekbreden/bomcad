@@ -260,6 +260,19 @@ fn a_picture_is_a_png_of_the_view_with_its_link() {
 
     let file = kit.call("picture", json!({"scene": repo().join("examples/bracket/bracket.mesh"), "view": "3d", "width": 128, "height": 96}));
     assert_eq!(file["content"][0]["type"], "image", "{file}");
+    for (view, name) in [("print", "PM-0003"), ("fit", "pump-on-bracket")] {
+        let drawn = kit.call("picture", json!({"project": root, "view": view, "name": name, "width": 320, "height": 240}));
+        assert_eq!(drawn["isError"], false, "{view}: {drawn}");
+        let png = base64(drawn["content"][0]["data"].as_str().unwrap());
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (320, 240), "{view}");
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut pixels).unwrap();
+        let colours: std::collections::HashSet<&[u8]> = pixels[..frame.buffer_size()].chunks(frame.color_type.samples()).collect();
+        assert!(colours.len() > 50, "{view}: the picture shows something, in {} colours", colours.len());
+        let caption = drawn["content"][1]["text"].as_str().unwrap();
+        assert!(caption.contains(&format!("https://bomcad.com/open#{view}/{name}")), "{caption}");
+    }
     let check = kit.refused("picture", json!({"project": root, "view": "check"}));
     assert!(check.contains("no picture") && check.contains("https://bomcad.com/open#check?"), "{check}");
 }
@@ -317,8 +330,12 @@ fn fit_print_and_checks_answer_with_links() {
     assert!(link_of(&print).contains("#print/PM-0003?"));
     assert!(kit.refused("print", json!({"project": root, "name": "PM-0002"})).contains("no sliced file"));
 
-    let checks = kit.ok("checks", json!({"project": root}));
+    let listed = kit.ok("checks", json!({"project": root}));
+    assert!(listed["checks"].as_array().unwrap().iter().all(|c| c["state"] == "pass" || c["state"] == "measuring"), "the background's states, at once: {listed}");
+    let checks = kit.ok("checks", json!({"project": root, "measure": true}));
     let list = checks["checks"].as_array().unwrap();
+    assert!(list.iter().all(|c| c["state"] == "pass"), "measured now: {checks}");
+    assert!(checks.get("note").is_none());
     assert!(list.iter().all(|c| c["link"].as_str().is_some_and(|l| l.contains("#check/") || l.contains("#fit/"))), "{checks}");
     assert!(list.iter().any(|c| c["id"] == "fit:pump-on-bracket"), "{checks}");
     assert!(link_of(&checks).contains("#check?"));
@@ -326,7 +343,7 @@ fn fit_print_and_checks_answer_with_links() {
     assert_eq!(one["checks"].as_array().unwrap().len(), 1);
     assert_eq!(one["checks"][0]["state"], "pass");
 
-    let failing = kit.ok("checks", json!({"project": bracket()}));
+    let failing = kit.ok("checks", json!({"project": bracket(), "measure": true}));
     let failed: Vec<&Value> = failing["checks"].as_array().unwrap().iter().filter(|c| c["state"] == "fail").collect();
     assert!(!failed.is_empty() && failed.iter().all(|c| !c["evidence"].is_null()), "{failing}");
 }

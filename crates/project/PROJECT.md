@@ -15,10 +15,12 @@ section governs. Everything else is read, and every problem is reported.
 
 ## With no `bomcad.toml`
 
-bomcad walks the folder, leaving out what git ignores (every `.gitignore` from the folder down
-and above it, and `.git/info/exclude`, whether or not the folder is a checkout), hidden entries,
-and `target`, `node_modules`, `build`, `dist`, `.venv` and `DerivedData` folders. Discovery reads
-names, sizes and times only; it never opens a model.
+bomcad walks the folder, leaving out hidden entries and the folders tools write (`target`,
+`node_modules`, `build`, `dist`, `.venv`, `venv`, `__pycache__` and `DerivedData`). What git
+ignores is walked too: exported models and sliced files are usually kept out of git, and they
+are what bomcad shows. `[files] include` and `exclude` narrow the walk. Discovery reads names,
+sizes and times only; the one model it opens is a glTF whose units the project does not state,
+and only its JSON (see `[files] units`). A folder of 100,000 files is read in well under a second.
 
 | Found | Becomes |
 | --- | --- |
@@ -79,8 +81,19 @@ b = "manifold-block"
 An `id` is letters, digits, `-`, `_` and `.`; a folder's name becomes its default id with
 anything else turned to `-`. `[files] include` and `exclude` are globs over paths from the root
 (`*` stays within one folder, `**` crosses folders). A `[scenes]` entry's `units` and `up` apply
-wherever that file is read; `[files] units` and `up` apply to every other file. A file named by
-`[parts] file`, `[prints] file` or `[rules] file` that does not exist is a problem.
+wherever that file is read (parts, links, thumbnails, the stage, measuring); `[files] units` and
+`up` apply to every other file. A file named by `[parts] file`, `[prints] file` or `[rules] file`
+that does not exist is a problem.
+
+glTF's standard unit is the metre, and many CAD tools write millimetres into a glTF without
+saying so. bomcad does not guess: a glTF whose units the project does not state and whose
+contents, read as metres, are more than 10 m long is a problem naming the file. Say what it
+holds with `units = "mm"` under `[files]`, or on the file's `[scenes]` entry:
+
+```toml
+[scenes]
+bracket = { path = "cad/bracket.glb", units = "mm" }
+```
 
 When a catalog is read (`[parts] file`, else `parts.json` at the root), the catalog is the list
 of parts; a model or sliced file no part names is still listed, under **Other files**, with its
@@ -124,13 +137,13 @@ path as its id.
 | `parts[].id` | text | Required, unique, permanent. Letters, digits, `-`, `_`, `.`; no `/`. |
 | `parts[].name` | text | Required. What a parts list prints. |
 | `parts[].description` | text | A longer line. |
-| `parts[].kind` | `assembly` `made` `bought` `tool` | Required. `assembly`: put together from its `bom`. `made`: made from stock here or to order. `bought`: bought as is. `tool`: used to make or test, not part of the product. |
+| `parts[].kind` | `assembly` `made` `bought` `tool` | Required. `assembly`: put together from its `bom`. `made`: made from stock here or to order. `bought`: bought as is. `tool`: used to make or test, not part of the product. Any other kind is kept as `other`, and reported. |
 | `parts[].aliases` | texts | Other names a search or a link may use. |
 | `parts[].models[]` | | The files that draw it. The first is the one shown. |
 | `models[].file` | path | A model file. |
 | `models[].solids` | globs | Which solids of that file are this part. Default: all. |
 | `models[].groups[]` | `{ "name", "solids" }` | Named sets of solids, offered as one switch in the 3D view. |
-| `parts[].prints[]` | `{ "file", "plate" }` | Its sliced files; `plate` counts from 1 and defaults to 1. Wins over `[prints]` and discovery. |
+| `parts[].prints[]` | `{ "file", "plate" }` | Its sliced files; `plate` counts from 1 and defaults to 1. Wins over `[prints]` and discovery. A `file` with no folder in it is the sliced file of that name discovery found (the newest when several are); none found is a problem. |
 | `parts[].documents[]` | `{ "title", "file" }` | Guides and drawings about it. |
 | `parts[].bom[]` | | What one of it is made of. |
 | `bom[].part` | id | Required; must exist. |
@@ -143,8 +156,8 @@ path as its id.
 Keys bomcad does not name are kept and shown under **More** in the part's details, so a
 project can carry its own facts; so are the keys of an object-form `bom` besides `items`, and
 those of a model, document, print or bom entry. A part with no `id`, an `id` used twice, or no
-name (nor description) is left out and reported; a part whose `kind` cannot be read is kept, of
-kind `unknown`, and reported. A `bom` entry naming no part, a part that contains itself, and a
+name (nor description) is left out and reported; a part whose `kind` is missing or is none of
+the four is kept, of kind `other`, and reported. A `bom` entry naming no part, a part that contains itself, and a
 root that is not a part are each reported with their line. A path that leaves the project is
 reported and left out.
 
@@ -175,7 +188,9 @@ An object keyed by part id:
 ```
 
 `slice` is accepted for `file`. Paths are from the project root, as everywhere outside the
-catalog. Other keys of an entry are kept. An entry whose key is not a part is reported. A part
+catalog. A file named without a folder (`"bracket.gcode.3mf"`) is the sliced file of that name
+discovery found anywhere in the project, the newest when several are; when none is found, the
+entry is a problem. Other keys of an entry are kept. An entry whose key is not a part is reported. A part
 with no entry here and none in the catalog falls back to discovery.
 
 ## Fits
@@ -218,26 +233,38 @@ A check is anything that can pass or fail:
 | --- | --- | --- |
 | Each `[[rule]]` | `rule:` and its name, lower-case words joined by `-` | `bomcad.rules.toml` (see [`COMMANDS.md`](../cli/COMMANDS.md), `check`) |
 | Each `[[fit]]` | `fit:` and its id | above |
-| The catalog holds together | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists |
+| The catalog holds together | `catalog` | every `bom[].part` exists, no part contains itself, every file a part names exists (a model whose `X.mesh` is beside it counts) |
 | Each print is of the model as it is now | `print:` and the part's id | a sliced file is newer than the model it was sliced from (or its `.mesh`) |
 | Solids the catalog does not account for | `solids:` and the part's id | an assembly's model against its `bom` and its model's `groups`, when the `bom` names `solids` |
 
 The rules measure the rules file's `scene` (a `[scenes]` name, or a path from the rules file's
 folder), else the project's.
 
-A check that could not be measured is reported as that, and is never counted as a pass.
+The catalog and print checks read only names and times, and are measured whenever they are
+listed. The others load a model: they are measured in the background after the project opens
+and after its files change, one at a time at low priority. Each result is kept by a digest of
+everything it depends on (the check as written, and every file it reads), so a check whose
+inputs have not changed is not measured again, even after the app restarts. Until a check has
+been measured it is `measuring`. A check that could not be measured is reported as that, with
+the reason in words, and is never counted as a pass.
 
 ## Changes
 
 ```
 changes/2026-12-09-1530-handholds/
-  entry.md          front matter, then prose
-  views.json        optional: the cameras, so the pictures can be drawn again
-  1-before.webp     pairs, by leading number
-  1-after.webp
+  entry.md               front matter, then prose
+  views.json             optional: the order of the pairs, their captions and cameras
+  seam-before.webp       a pair: <label>-before and <label>-after
+  seam-after.webp
+  2-before.png           a label may be a number
+  2-after.png
 ```
 
-Pictures are `.webp`, `.png`, `.jpg` or `.jpeg`. `entry.md` begins with front matter, one
+Pictures are `.webp`, `.png`, `.jpg` or `.jpeg`. Two pictures whose names share the label before
+`-before` and `-after` are a pair. `views.json` is a list of views, or an object whose `views`
+is one; a view names its pair by `name` (the label), `pair` (a numbered label's number) or its
+`before` and `after` files, and may give a `caption`. The pairs come in the order `views.json`
+lists them, then by the label's leading number, then by label; its other keys are kept. `entry.md` begins with front matter, one
 `key: value` a line, `[a, b]` for a list; keys besides these are kept:
 
 ```

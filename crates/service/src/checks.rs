@@ -1,12 +1,21 @@
 //! `checks.list` and `check.run`: rules, fits, the catalog, prints and the solids a bom accounts for.
 //!
-//! Checks that read only names and times are measured on every list; the ones that load a model
-//! are measured by `check.run` and remembered until the project changes. A check that has not
-//! been or could not be measured is `unmeasured`, never `pass`.
-use crate::{Reply, Request, Service, not_found, rules};
-use bomcad_project::{Project, catalog, glob};
+//! Checks that read only names and times (the catalog, prints) are measured on every list. The
+//! ones that load a model are measured in the background after a project opens and after its
+//! files change, one at a time at low priority ([`Measurer`]); each result is kept by a digest of
+//! everything it depends on, so a check whose inputs are unchanged is never measured again.
+//! `check.run` measures in the caller's thread and waits. A check that has not been or could not
+//! be measured is `measuring` or `unmeasured`, never `pass`.
+use crate::{Reply, Request, Service, not_found, rules, views};
+use bomcad_project::{Project, catalog, glob, rules::Rule};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// A rule's name as a check id: lower-case letters and digits joined by `-`.
 pub fn slug(name: &str) -> String {
@@ -39,7 +48,10 @@ fn unmeasured(id: &str, kind: &str, title: &str, meant: &str, reason: &str) -> V
     out
 }
 
-const NOT_RUN: &str = "not measured yet: run check.run";
+/// Why a check that loads a model has no result yet, while it waits its turn or is measured.
+pub(crate) const MEASURING: &str = "Being measured in the background; this updates on its own.";
+/// Why a check has no result when nothing is measuring it.
+const NOT_YET: &str = "Not measured yet.";
 
 /// A 3d view of `name` with `solids` lit: a check's `evidence_view` on a model.
 fn model_view(name: &str, solids: Vec<String>) -> Value {
@@ -51,7 +63,7 @@ fn model_view(name: &str, solids: Vec<String>) -> Value {
 }
 
 /// The solids a rule's result names; before a result, the solids the rule names other than by `*` or an index.
-fn rule_solids(rule: &bomcad_project::rules::Rule, row: Option<&Value>) -> Vec<String> {
+fn rule_solids(rule: &Rule, row: Option<&Value>) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     if let Some(row) = row {
         for name in [&row["worst"]["a"]["name"], &row["worst"]["b"]["name"], &row["moved"]["name"]] {
@@ -75,14 +87,16 @@ fn exists(project: &Project, file: &str) -> bool {
     project.index.models.contains_key(file) || project.index.sliced.contains_key(file) || project.index.pdfs.contains_key(file) || project.path(file).exists()
 }
 
-/// The catalog holds together: every bom part exists, no part contains itself, every file named exists.
+/// The catalog holds together: every bom part exists, no part contains itself, every file named
+/// exists (a model whose `.mesh` beside it is there counts as there).
 fn catalog_check(project: &Project) -> Option<Value> {
     let file = project.catalog_file.as_ref()?;
     let parts: Vec<_> = project.parts.iter().filter(|p| !p.other && p.folder.is_none()).cloned().collect();
     let read = catalog::Catalog { roots: None, parts };
     let mut evidence: Vec<String> = catalog::integrity(&read, file).into_iter().map(|p| p.message).collect();
     for part in &read.parts {
-        let named = part.models.iter().map(|m| &m.file).chain(part.documents.iter().map(|d| &d.file)).chain(part.prints.iter().map(|p| &p.file));
+        let models = part.models.iter().filter(|m| !exists(project, &m.read)).map(|m| &m.file);
+        let named = models.chain(part.documents.iter().map(|d| &d.file)).chain(part.prints.iter().map(|p| &p.file));
         for path in named {
             if !exists(project, path) {
                 evidence.push(format!("part {} names {path}, which does not exist", part.id));
@@ -91,9 +105,19 @@ fn catalog_check(project: &Project) -> Option<Value> {
     }
     let state = if evidence.is_empty() { "pass" } else { "fail" };
     let measured = if evidence.is_empty() { "no problems".to_owned() } else { format!("{} problems", evidence.len()) };
-    let mut out = check("catalog", "catalog", "The catalog holds together", state, Some(measured), "every bom part exists, no part contains itself, every file named exists");
+    let mut out = check("catalog", "catalog", CATALOG_TITLE, state, Some(measured), "every bom part exists, no part contains itself, every file named exists");
     out["evidence"] = json!(evidence);
     Some(out)
+}
+
+const CATALOG_TITLE: &str = "The catalog holds together";
+
+fn print_title(name: &str) -> String {
+    format!("The print of {name} is of its model as it is now")
+}
+
+fn solids_title(name: &str) -> String {
+    format!("The bom of {name} accounts for every solid of its model")
 }
 
 fn print_checks(project: &Project) -> Vec<Value> {
@@ -101,7 +125,7 @@ fn print_checks(project: &Project) -> Vec<Value> {
     for part in &project.parts {
         let (Some(print), Some(model)) = (part.prints.first(), part.models.first()) else { continue };
         let id = format!("print:{}", part.id);
-        let title = format!("The print of {} is of its model as it is now", part.name);
+        let title = print_title(&part.name);
         let meant = "the sliced file is newer than the model";
         let sliced = bomcad_project::Stamp::of(&project.path(&print.file));
         let drawn = [&model.file, &model.read].iter().filter_map(|f| bomcad_project::Stamp::of(&project.path(f))).map(|s| s.modified).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
@@ -117,159 +141,364 @@ fn print_checks(project: &Project) -> Vec<Value> {
     out
 }
 
-/// The scene the rules measure: the rules file's `scene`, else the project's.
-fn rules_scene(project: &Project) -> Option<PathBuf> {
+/// The scene the rules measure, from the root: the rules file's `scene`, else the project's.
+fn rules_scene(project: &Project) -> Option<String> {
     let rules = project.rules.as_ref()?;
     match &rules.scene {
-        Some(named) => {
-            if let Some(path) = project.scene_path(named) {
-                return Some(project.path(&path));
-            }
-            let base = bomcad_project::walk::folder(&rules.file);
-            bomcad_project::join(base, named).map(|p| project.path(&p))
-        }
-        None => project.default_scene().map(|p| project.path(&p)),
+        Some(named) => project.scene_path(named).or_else(|| bomcad_project::join(bomcad_project::walk::folder(&rules.file), named)),
+        None => project.default_scene(),
     }
 }
 
-fn rule_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) -> bool>) -> (Vec<Value>, Vec<Value>) {
-    let Some(file) = project.rules.as_ref() else { return (Vec::new(), Vec::new()) };
-    let ids: Vec<String> = file.rules.iter().map(|r| format!("rule:{}", slug(&r.name))).collect();
-    let meant = |rule: &bomcad_project::rules::Rule| match rule.kind() {
+fn rule_meant(rule: &Rule) -> String {
+    match rule.kind() {
         "gap" => [("at least", rule.min), ("at most", rule.max)].iter().filter_map(|(w, v)| v.map(|v| format!("{w} {v} mm"))).collect::<Vec<_>>().join(", "),
         "overlap" => format!("at most {} mm³ shared", rule.max.unwrap_or(0.0)),
         _ => format!("at most {} mm³ cut into, all along the move", rule.max.unwrap_or(0.0)),
-    };
-    let scene_name = rules_scene(project).and_then(|s| s.strip_prefix(&project.root).ok().map(|p| p.to_string_lossy().into_owned()));
-    let shown = |mut out: Value, rule: &bomcad_project::rules::Rule, row: Option<&Value>| {
-        if let Some(name) = &scene_name {
-            out["evidence_view"] = model_view(name, rule_solids(rule, row));
-        }
-        out
-    };
-    let listed: Vec<Value> = file.rules.iter().zip(&ids).map(|(r, id)| shown(unmeasured(id, "rule", &r.name, &meant(r), NOT_RUN), r, None)).collect();
-    let Some(run) = run else { return (listed, Vec::new()) };
-    let chosen: Vec<(usize, &bomcad_project::rules::Rule)> = file.rules.iter().enumerate().filter(|(i, _)| run(&ids[*i])).collect();
-    if chosen.is_empty() {
-        return (listed, Vec::new());
     }
-    let Some(scene) = rules_scene(project) else {
-        let reason = "no scene to measure: write scene in the rules file or in bomcad.toml";
-        return (listed, chosen.iter().map(|(i, r)| unmeasured(&ids[*i], "rule", &r.name, &meant(r), reason)).collect());
-    };
-    let model = project.model_file(&scene.strip_prefix(&project.root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    let options = bomcad_io::LoadOptions { units: model.units, up: model.up };
-    let rules: Vec<bomcad_project::rules::Rule> = chosen.iter().map(|(_, r)| (*r).clone()).collect();
-    let measured = service.inner.scenes.lock().map_err(|_| "the scene store stopped after a failure".to_owned()).and_then(|mut s| {
-        let (prepared, _, _) = s.store.load(&scene, &options, None).map_err(|e| format!("{e:#}"))?;
-        Ok(rules::evaluate(&prepared, &rules))
-    });
-    let results = match measured {
-        Err(e) => chosen.iter().map(|(i, r)| shown(unmeasured(&ids[*i], "rule", &r.name, &meant(r), &e), r, None)).collect(),
-        Ok(result) => chosen
-            .iter()
-            .zip(result["rules"].as_array().cloned().unwrap_or_default())
-            .map(|((i, r), row)| {
-                let detail = rules::detail(&row);
-                let mut out = match row["status"].as_str() {
-                    Some("pass") => check(&ids[*i], "rule", &r.name, "pass", Some(detail), &meant(r)),
-                    Some("fail") => check(&ids[*i], "rule", &r.name, "fail", Some(detail), &meant(r)),
-                    _ => unmeasured(&ids[*i], "rule", &r.name, &meant(r), &detail),
-                };
-                out = shown(out, r, Some(&row));
-                out["evidence"] = row;
-                out
-            })
-            .collect(),
-    };
-    (listed, results)
 }
 
-fn fit_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) -> bool>) -> (Vec<Value>, Vec<Value>) {
-    let mut listed = Vec::new();
-    let mut results = Vec::new();
-    for f in &project.fits {
-        let [lo, hi] = f.meant();
-        let meant = if hi.is_finite() { format!("{lo} to {hi} mm clearance ({})", f.kind.name()) } else { format!("{lo} mm clearance or more ({})", f.kind.name()) };
-        let meant = match f.travel {
-            Some(t) => format!("{meant}, free for {t} mm"),
-            None => meant,
-        };
-        let id = format!("fit:{}", f.id);
-        let title = f.name.as_deref().unwrap_or(&f.id);
-        let mut out = unmeasured(&id, "fit", title, &meant, NOT_RUN);
-        out["view"] = json!({ "view": "fit", "name": f.id });
-        out["evidence_view"] = out["view"].clone();
-        listed.push(out.clone());
-        if !run.is_some_and(|run| run(&id)) {
-            continue;
-        }
-        out = match crate::measures::measure(service, project, &f.id) {
-            Err(e) => unmeasured(&id, "fit", title, &meant, &e.message),
-            Ok(m) => {
-                let r = &m.report;
-                let state = match r.state.name() {
-                    "fits" => "pass",
-                    "unmeasured" => "unmeasured",
-                    _ => "fail",
-                };
-                let mut out = check(&id, "fit", title, state, Some(r.summary()), &meant);
-                out["verdict"] = json!(r.state.name());
-                if state == "unmeasured" {
-                    out["reason"] = json!(r.reasons.join(" "));
-                }
-                out
+fn fit_meant(fit: &bomcad_project::Fit) -> String {
+    let [lo, hi] = fit.meant();
+    let meant = if hi.is_finite() { format!("{lo} to {hi} mm clearance ({})", fit.kind.name()) } else { format!("{lo} mm clearance or more ({})", fit.kind.name()) };
+    match fit.travel {
+        Some(t) => format!("{meant}, free for {t} mm"),
+        None => meant,
+    }
+}
+
+/// A check that loads a model to be measured.
+#[derive(Clone)]
+pub(crate) struct Heavy {
+    pub id: String,
+    /// The check as it is listed before it is measured.
+    pub listed: Value,
+    what: What,
+}
+
+#[derive(Clone)]
+enum What {
+    Rule(usize),
+    Fit(String),
+    Solids(String),
+}
+
+/// Every check of a project that loads a model, in the order they are listed: rules, fits, then
+/// the solids each bom accounts for.
+pub(crate) fn heavy(project: &Project) -> Vec<Heavy> {
+    let mut out = Vec::new();
+    if let Some(file) = project.rules.as_ref() {
+        let scene = rules_scene(project);
+        for (i, rule) in file.rules.iter().enumerate() {
+            let id = format!("rule:{}", slug(&rule.name));
+            let mut listed = unmeasured(&id, "rule", &rule.name, &rule_meant(rule), NOT_YET);
+            if let Some(scene) = &scene {
+                listed["evidence_view"] = model_view(scene, rule_solids(rule, None));
             }
-        };
-        out["view"] = json!({ "view": "fit", "name": f.id });
-        out["evidence_view"] = out["view"].clone();
-        results.push(out);
+            out.push(Heavy { id, listed, what: What::Rule(i) });
+        }
     }
-    (listed, results)
-}
-
-/// Solids an assembly's model holds that its bom does not account for.
-fn solids_checks(service: &Service, project: &Project, run: Option<&dyn Fn(&str) -> bool>) -> (Vec<Value>, Vec<Value>) {
-    let mut listed = Vec::new();
-    let mut results = Vec::new();
+    for fit in &project.fits {
+        let id = format!("fit:{}", fit.id);
+        let mut listed = unmeasured(&id, "fit", fit.name.as_deref().unwrap_or(&fit.id), &fit_meant(fit), NOT_YET);
+        listed["view"] = json!({ "view": "fit", "name": fit.id });
+        listed["evidence_view"] = listed["view"].clone();
+        out.push(Heavy { id, listed, what: What::Fit(fit.id.clone()) });
+    }
     for part in &project.parts {
-        let Some(model) = part.models.first() else { continue };
-        if !part.bom.iter().any(|i| !i.solids.is_empty()) {
+        if part.models.is_empty() || !part.bom.iter().any(|i| !i.solids.is_empty()) {
             continue;
         }
         let id = format!("solids:{}", part.id);
-        let title = format!("The bom of {} accounts for every solid of its model", part.name);
-        let meant = "every solid is named by a bom entry's solids";
-        let mut out = unmeasured(&id, "solids", &title, meant, NOT_RUN);
-        out["evidence_view"] = model_view(&part.id, Vec::new());
-        listed.push(out);
-        if !run.is_some_and(|run| run(&id)) {
-            continue;
+        let mut listed = unmeasured(&id, "solids", &solids_title(&part.name), "every solid is named by a bom entry's solids", NOT_YET);
+        listed["evidence_view"] = model_view(&part.id, Vec::new());
+        out.push(Heavy { id, listed, what: What::Solids(part.id.clone()) });
+    }
+    out
+}
+
+/// The statement of a check, as its list gives it as its title; `None` for no such check.
+pub(crate) fn title_of(project: &Project, id: &str) -> Option<String> {
+    if id == "catalog" {
+        return project.catalog_file.as_ref().map(|_| CATALOG_TITLE.to_owned());
+    }
+    if let Some(part) = id.strip_prefix("print:").and_then(|p| project.part(p)) {
+        return (!part.prints.is_empty() && !part.models.is_empty()).then(|| print_title(&part.name));
+    }
+    heavy(project).into_iter().find(|h| h.id == id).and_then(|h| h.listed["title"].as_str().map(str::to_owned))
+}
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Everything a check's result depends on, as one digest: the definition of the check and the
+/// digest of every file it reads. An error says why it cannot be measured.
+fn key(service: &Service, project: &Project, heavy: &Heavy) -> Result<String, String> {
+    let digest = |file: &str| service.inner.digests.of(&project.path(file)).map_err(|e| format!("{e:#}"));
+    let reading = |model: &bomcad_project::Model| format!("{:?}|{:?}", model.units, model.up);
+    let text = match &heavy.what {
+        What::Rule(i) => {
+            let rules = project.rules.as_ref().ok_or("The rules file is gone.")?;
+            let scene = rules_scene(project).ok_or("There is no scene to measure: name scene in the rules file or in bomcad.toml.")?;
+            let model = project.model_file(&scene);
+            format!("rule|{}|{}|{}|{}", serde_json::to_string(&rules.rules[*i]).unwrap_or_default(), model.read, digest(&model.read)?, reading(&model))
         }
-        let options = bomcad_io::LoadOptions { units: model.units, up: model.up };
-        let names = service
-            .inner
-            .scenes
-            .lock()
-            .map_err(|_| "the scene store stopped after a failure".to_owned())
-            .and_then(|mut s| s.store.load(&project.path(&model.read), &options, None).map_err(|e| format!("{e:#}")))
-            .map(|(p, _, _)| p.scene().solids.iter().map(|s| s.name.clone()).filter(|n| model.solids.is_empty() || model.solids.iter().any(|g| glob(g, n))).collect::<Vec<_>>());
-        let mut out = match names {
-            Err(e) => unmeasured(&id, "solids", &title, meant, &e),
-            Ok(names) => {
-                let globs: Vec<&String> = part.bom.iter().flat_map(|i| &i.solids).chain(model.groups.iter().flat_map(|g| &g.solids)).collect();
-                let left: Vec<&String> = names.iter().filter(|n| !globs.iter().any(|g| glob(g, n))).collect();
-                let state = if left.is_empty() { "pass" } else { "fail" };
-                let mut out = check(&id, "solids", &title, state, Some(format!("{} of {} solids not in the bom", left.len(), names.len())), meant);
-                out["evidence"] = json!(left.iter().take(50).collect::<Vec<_>>());
-                out
+        What::Fit(id) => {
+            let spec = views::stage(project, &json!({ "view": "fit", "name": id })).map_err(|e| e.message)?;
+            let (Some(scene), Some(sides)) = (spec.scene, spec.fit) else { return Err(format!("fit {id} has no model to measure in")) };
+            let file = scene.path.strip_prefix(&project.root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("fit|{id}|{file}|{}|{:?}|{:?}|{sides:?}", digest(&file)?, scene.units, scene.up)
+        }
+        What::Solids(id) => {
+            let part = project.part(id).ok_or("The part is gone.")?;
+            let model = part.models.first().ok_or("The part has no model.")?;
+            let bom: Vec<&Vec<String>> = part.bom.iter().map(|i| &i.solids).collect();
+            let groups: Vec<&Vec<String>> = model.groups.iter().map(|g| &g.solids).collect();
+            format!("solids|{id}|{}|{}|{}|{:?}|{bom:?}|{groups:?}|{}", model.read, digest(&model.read)?, reading(model), model.solids, part.name)
+        }
+    };
+    Ok(format!("{:x}", Sha256::digest(text.as_bytes())))
+}
+
+/// Measures one check now.
+fn measure(service: &Service, project: &Project, heavy: &Heavy) -> Value {
+    let listed = &heavy.listed;
+    let (id, title, meant) = (heavy.id.as_str(), listed["title"].as_str().unwrap_or_default(), listed["meant"].as_str().unwrap_or_default());
+    let mut out = match &heavy.what {
+        What::Rule(i) => {
+            let Some(rule) = project.rules.as_ref().and_then(|r| r.rules.get(*i)) else { return unmeasured(id, "rule", title, meant, "the rule is gone") };
+            let Some(scene) = rules_scene(project) else {
+                return unmeasured(id, "rule", title, meant, "There is no scene to measure: name scene in the rules file or in bomcad.toml.");
+            };
+            let model = project.model_file(&scene);
+            let options = bomcad_io::LoadOptions { units: model.units, up: model.up };
+            match service.inner.scenes.load(&project.path(&model.read), &options, None) {
+                Err(e) => unmeasured(id, "rule", title, meant, &format!("{e:#}")),
+                Ok((prepared, _, _)) => {
+                    let result = rules::evaluate(&prepared, std::slice::from_ref(rule));
+                    let row = result["rules"][0].clone();
+                    let detail = rules::detail(&row);
+                    let mut out = match row["status"].as_str() {
+                        Some("pass") => check(id, "rule", title, "pass", Some(detail), meant),
+                        Some("fail") => check(id, "rule", title, "fail", Some(detail), meant),
+                        _ => unmeasured(id, "rule", title, meant, &detail),
+                    };
+                    out["evidence_view"] = model_view(&scene, rule_solids(rule, Some(&row)));
+                    out["evidence"] = row;
+                    out
+                }
+            }
+        }
+        What::Fit(fit) => {
+            let mut out = match crate::measures::measure(service, project, fit) {
+                Err(e) => unmeasured(id, "fit", title, meant, &e.message),
+                Ok(m) => {
+                    let r = &m.report;
+                    let state = match r.state.name() {
+                        "fits" => "pass",
+                        "unmeasured" => "unmeasured",
+                        _ => "fail",
+                    };
+                    let mut out = check(id, "fit", title, state, Some(r.summary()), meant);
+                    out["verdict"] = json!(r.state.name());
+                    out["evidence"] = json!({
+                        "least_mm": r.least.as_ref().map(|l| l.mm),
+                        "interference_mm3": r.interference_mm3,
+                        "travel_free_mm": r.travel.as_ref().map(|t| t.free_mm),
+                        "pull": r.pull.direction,
+                    });
+                    if state == "unmeasured" {
+                        out["reason"] = json!(r.reasons.join(" "));
+                    }
+                    out
+                }
+            };
+            out["view"] = json!({ "view": "fit", "name": fit });
+            out["evidence_view"] = out["view"].clone();
+            out
+        }
+        What::Solids(part_id) => {
+            let Some((part, model)) = project.part(part_id).and_then(|p| Some((p, p.models.first()?))) else {
+                return unmeasured(id, "solids", title, meant, "the part or its model is gone");
+            };
+            let options = bomcad_io::LoadOptions { units: model.units, up: model.up };
+            let names = service
+                .inner
+                .scenes
+                .load(&project.path(&model.read), &options, None)
+                .map_err(|e| format!("{e:#}"))
+                .map(|(p, _, _)| p.scene().solids.iter().map(|s| s.name.clone()).filter(|n| model.solids.is_empty() || model.solids.iter().any(|g| glob(g, n))).collect::<Vec<_>>());
+            let mut out = match names {
+                Err(e) => unmeasured(id, "solids", title, meant, &e),
+                Ok(names) => {
+                    let globs: Vec<&String> = part.bom.iter().flat_map(|i| &i.solids).chain(model.groups.iter().flat_map(|g| &g.solids)).collect();
+                    let left: Vec<&String> = names.iter().filter(|n| !globs.iter().any(|g| glob(g, n))).collect();
+                    let state = if left.is_empty() { "pass" } else { "fail" };
+                    let mut out = check(id, "solids", title, state, Some(format!("{} of {} solids not in the bom", left.len(), names.len())), meant);
+                    out["evidence"] = json!(left.iter().take(50).collect::<Vec<_>>());
+                    out
+                }
+            };
+            let lit = out["evidence"].as_array().map(|left| left.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            out["evidence_view"] = model_view(part_id, lit);
+            out
+        }
+    };
+    out["at"] = json!(now());
+    out
+}
+
+/// Results kept by the digest of what they depend on: in memory, and in the cache's `checks`
+/// folder across runs.
+pub(crate) struct Results {
+    dir: PathBuf,
+    held: Mutex<BTreeMap<String, Value>>,
+}
+
+impl Results {
+    pub fn new(cache_dir: &std::path::Path) -> Results {
+        Results { dir: cache_dir.join("checks"), held: Mutex::new(BTreeMap::new()) }
+    }
+
+    fn get(&self, key: &str) -> Option<Value> {
+        if let Some(found) = self.held.lock().ok()?.get(key) {
+            return Some(found.clone());
+        }
+        let kept: Value = serde_json::from_slice(&std::fs::read(self.dir.join(format!("{}.json", &key[..32]))).ok()?).ok()?;
+        (kept["key"] == key).then(|| kept["result"].clone())
+    }
+
+    fn put(&self, key: &str, result: &Value) {
+        if let Ok(mut held) = self.held.lock() {
+            held.insert(key.to_owned(), result.clone());
+        }
+        let _ = std::fs::create_dir_all(&self.dir);
+        let _ = std::fs::write(self.dir.join(format!("{}.json", &key[..32])), json!({ "key": key, "result": result }).to_string());
+    }
+}
+
+/// A check's result for the files as they are: the one kept for the same inputs, else measured now.
+fn result(service: &Service, project: &Project, heavy: &Heavy) -> Value {
+    match key(service, project, heavy) {
+        Err(reason) => {
+            let l = &heavy.listed;
+            let mut out = unmeasured(&heavy.id, l["kind"].as_str().unwrap_or_default(), l["title"].as_str().unwrap_or_default(), l["meant"].as_str().unwrap_or_default(), &reason);
+            for k in ["view", "evidence_view"] {
+                if let Some(v) = l.get(k) {
+                    out[k] = v.clone();
+                }
+            }
+            out
+        }
+        Ok(key) => match service.inner.results.get(&key) {
+            Some(kept) => kept,
+            None => {
+                let measured = measure(service, project, heavy);
+                if measured["state"] != "unmeasured" {
+                    service.inner.results.put(&key, &measured);
+                }
+                measured
+            }
+        },
+    }
+}
+
+/// The background measurer: one thread at low priority, measuring one check at a time for the
+/// projects queued, in the order they were queued.
+pub(crate) struct Measurer {
+    queue: Mutex<VecDeque<String>>,
+    wake: Condvar,
+    running: Mutex<bool>,
+}
+
+impl Measurer {
+    pub fn new() -> Arc<Measurer> {
+        Arc::new(Measurer { queue: Mutex::new(VecDeque::new()), wake: Condvar::new(), running: Mutex::new(false) })
+    }
+}
+
+impl Service {
+    /// Marks every check of an open project that loads a model as to be measured, and queues the
+    /// project for the background measurer. A measurement under way for an older reading of the
+    /// project is let go.
+    pub(crate) fn measure_checks(&self, handle: &str) {
+        let Ok(ids) = self.with_open(handle, |o| {
+            o.generation += 1;
+            let ids: Vec<String> = heavy(&o.project).into_iter().map(|h| h.id).collect();
+            o.measuring = ids.iter().cloned().collect();
+            ids
+        }) else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.emit(&json!({ "event": "checks.changed", "project": handle, "ids": ids, "measuring": ids.len() }));
+        let measurer = self.inner.measurer.clone();
+        {
+            let mut queue = measurer.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !queue.iter().any(|h| h == handle) {
+                queue.push_back(handle.to_owned());
+            }
+        }
+        let mut running = measurer.running.lock().unwrap_or_else(|e| e.into_inner());
+        if !*running {
+            let weak = Arc::downgrade(&self.inner);
+            let started = std::thread::Builder::new().name("bomcad-checks".into()).spawn(move || {
+                crate::lower_priority();
+                measure_in_background(weak);
+            });
+            *running = started.is_ok();
+        }
+        measurer.wake.notify_one();
+    }
+}
+
+/// The measurer's loop: waits for a queued project, measures its checks one by one while the
+/// project stays as it was read, and stops when the engine is let go.
+fn measure_in_background(engine: Weak<crate::Inner>) {
+    loop {
+        let Some(inner) = engine.upgrade() else { return };
+        let measurer = inner.measurer.clone();
+        drop(inner);
+        let handle = {
+            let mut queue = measurer.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(handle) = queue.pop_front() {
+                    break Some(handle);
+                }
+                let (next, _) = measurer.wake.wait_timeout(queue, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner());
+                queue = next;
+                if engine.strong_count() == 0 {
+                    break None;
+                }
             }
         };
-        let lit = out["evidence"].as_array().map(|left| left.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        out["evidence_view"] = model_view(&part.id, lit);
-        results.push(out);
+        let Some(handle) = handle else { return };
+        let Some(inner) = engine.upgrade() else { return };
+        let service = Service { inner };
+        let Ok((project, generation)) = service.with_open(&handle, |o| (o.project.clone(), o.generation)) else { continue };
+        for heavy in heavy(&project) {
+            let wanted = service.with_open(&handle, |o| o.generation == generation && o.measuring.contains(&heavy.id));
+            match wanted {
+                Ok(true) => (),
+                Ok(false) if service.with_open(&handle, |o| o.generation == generation).unwrap_or(false) => continue,
+                _ => break,
+            }
+            let found = result(&service, &project, &heavy);
+            let left = service.with_open(&handle, |o| {
+                if o.generation != generation || !o.measuring.remove(&heavy.id) {
+                    return None;
+                }
+                o.checks.insert(heavy.id.clone(), found);
+                Some(o.measuring.len())
+            });
+            if let Ok(Some(left)) = left {
+                service.emit(&json!({ "event": "checks.changed", "project": handle, "ids": [heavy.id], "measuring": left }));
+            }
+        }
     }
-    (listed, results)
 }
 
 pub(crate) fn list(service: &Service, request: &Request, run: bool) -> Reply {
@@ -278,37 +507,56 @@ pub(crate) fn list(service: &Service, request: &Request, run: bool) -> Reply {
     let project = service.project(handle)?;
     let only = request.text_or("id")?;
     let wanted = |id: &str| only.is_none_or(|o| o == id);
-    let runner: Option<&dyn Fn(&str) -> bool> = if run { Some(&wanted) } else { None };
-    let (rules_listed, rules_run) = rule_checks(service, &project, runner);
-    let (solids_listed, solids_run) = solids_checks(service, &project, runner);
-    let (fits_listed, fits_run) = fit_checks(service, &project, runner);
-    let mut all: Vec<Value> = catalog_check(&project).into_iter().collect();
-    all.extend(rules_listed);
-    all.extend(fits_listed);
-    all.extend(print_checks(&project));
-    all.extend(solids_listed);
+    let heavies = heavy(&project);
+    let cheap: Vec<Value> = catalog_check(&project).into_iter().chain(print_checks(&project)).collect();
     if let Some(id) = only {
-        if !all.iter().any(|c| c["id"] == id) {
+        if !heavies.iter().any(|h| h.id == id) && !cheap.iter().any(|c| c["id"] == id) {
             return Err(not_found(format!("no check named {id:?}")));
         }
     }
-    let remembered = service.with_open(handle, |o| {
-        for fresh in rules_run.iter().chain(&solids_run).chain(&fits_run) {
-            o.checks.insert(fresh["id"].as_str().unwrap_or_default().to_owned(), fresh.clone());
+    if run {
+        let chosen: Vec<&Heavy> = heavies.iter().filter(|h| wanted(&h.id)).collect();
+        service.with_open(handle, |o| o.measuring.retain(|id| !chosen.iter().any(|h| h.id == *id)))?;
+        for heavy in chosen {
+            let found = result(service, &project, heavy);
+            service.with_open(handle, |o| o.checks.insert(heavy.id.clone(), found))?;
         }
-        for now in all.iter().filter(|c| c["state"] != "unmeasured") {
+    }
+    let (known, measuring) = service.with_open(handle, |o| {
+        for now in cheap.iter().filter(|c| c["state"] != "unmeasured") {
             o.checks.insert(now["id"].as_str().unwrap_or_default().to_owned(), now.clone());
         }
-        o.checks.clone()
+        (o.checks.clone(), o.measuring.clone())
     })?;
-    let merged: Vec<Value> = all
-        .into_iter()
-        .map(|c| remembered.get(c["id"].as_str().unwrap_or_default()).cloned().unwrap_or(c))
-        .filter(|c| !run || wanted(c["id"].as_str().unwrap_or_default()))
-        .collect();
-    let counts: BTreeMap<&str, usize> = merged.iter().fold(BTreeMap::new(), |mut m, c| {
+    let shown = |h: &Heavy| -> Value {
+        if measuring.contains(&h.id) {
+            let mut out = h.listed.clone();
+            out["state"] = json!("measuring");
+            out["reason"] = json!(MEASURING);
+            return out;
+        }
+        known.get(&h.id).cloned().unwrap_or_else(|| h.listed.clone())
+    };
+    let of = |kind: &'static str| heavies.iter().filter(move |h| h.listed["kind"] == kind);
+    let mut all: Vec<Value> = cheap.iter().filter(|c| c["kind"] == "catalog").cloned().collect();
+    all.extend(of("rule").map(shown));
+    all.extend(of("fit").map(shown));
+    all.extend(cheap.iter().filter(|c| c["kind"] == "print").cloned());
+    all.extend(of("solids").map(shown));
+    let all: Vec<Value> = all.into_iter().filter(|c| !run || wanted(c["id"].as_str().unwrap_or_default())).collect();
+    let counts: BTreeMap<&str, usize> = all.iter().fold(BTreeMap::new(), |mut m, c| {
         *m.entry(c["state"].as_str().unwrap_or("unmeasured")).or_default() += 1;
         m
     });
-    Ok(json!({ "checks": merged, "counts": counts }))
+    Ok(json!({ "checks": all, "counts": counts }))
+}
+
+/// The state shown for one check, as `checks.list` gives it, without measuring anything.
+pub(crate) fn state_of(service: &Service, handle: &str, id: &str) -> Option<Value> {
+    service.with_open(handle, |o| if o.measuring.contains(id) { Some(json!("measuring")) } else { o.checks.get(id).map(|c| c["state"].clone()) }).ok().flatten()
+}
+
+/// The last result kept for one check, as `checks.list` gives it, without measuring anything.
+pub(crate) fn last_of(service: &Service, handle: &str, id: &str) -> Option<Value> {
+    service.with_open(handle, |o| o.checks.get(id).cloned()).ok().flatten()
 }

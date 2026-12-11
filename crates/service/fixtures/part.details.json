@@ -54,13 +54,18 @@
           {
             "label": "Triangles",
             "value": "620"
-          },
-          {
-            "label": "Group Fasteners",
-            "value": "screw-*"
           }
         ],
         "title": "Model"
+      },
+      {
+        "rows": [
+          {
+            "label": "Fasteners",
+            "value": "screw-*"
+          }
+        ],
+        "title": "Groups"
       },
       {
         "rows": [

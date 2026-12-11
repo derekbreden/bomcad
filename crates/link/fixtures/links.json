@@ -45,6 +45,8 @@
    "link": "https://bomcad.com/open#3d/bracket?clip=z:0,40", "direct": "bomcad:3d/bracket?clip=z:0,40"},
   {"name": "feature edges off", "view": {"view": "3d", "name": "bracket", "edges": false},
    "link": "https://bomcad.com/open#3d/bracket?edges=0", "direct": "bomcad:3d/bracket?edges=0"},
+  {"name": "rulers along the model, after the edges", "view": {"view": "3d", "name": "bracket", "edges": false, "rulers": true, "pick": ["solid: motor"]},
+   "link": "https://bomcad.com/open#3d/bracket?edges=0&rulers=1&pick=solid:%20motor", "direct": "bomcad:3d/bracket?edges=0&rulers=1&pick=solid:%20motor"},
   {"name": "one pick", "view": {"view": "3d", "name": "bracket", "pick": ["solid: motor"]},
    "link": "https://bomcad.com/open#3d/bracket?pick=solid:%20motor", "direct": "bomcad:3d/bracket?pick=solid:%20motor"},
   {"name": "two picks, in order", "view": {"view": "3d", "name": "bracket", "pick": ["solid: motor", "click: x=1.000 y=-2.500 z=3.750"]},

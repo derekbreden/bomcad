@@ -12,6 +12,8 @@
       {
         "after": "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-after.png",
         "before": "/path/to/project/changes/2026-12-10-0930-thicker-foot/1-before.png",
+        "caption": "The bracket foot, 3 mm before and 4 mm after",
+        "label": "1",
         "number": 1
       }
     ],
@@ -34,6 +36,7 @@
           -1.25,
           0.8
         ],
+        "caption": "The bracket foot, 3 mm before and 4 mm after",
         "look": true,
         "pair": 1,
         "size": "800x600"

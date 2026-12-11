@@ -73,7 +73,7 @@ fn discovery_finds_parts_prints_guides_changes_and_rules() {
     discovery_folder(&dir.0);
     let project = open(&dir.0);
     assert_eq!(project.problems, vec![]);
-    assert_eq!(ids(&project), ["motor", "cad/bracket", "cad/keep.tmp", "cad/plate", "prints/lonely.gcode"]);
+    assert_eq!(ids(&project), ["motor", "cad/bracket", "cad/junk.tmp", "cad/keep.tmp", "cad/plate", "ignored/hidden", "prints/lonely.gcode"], "what git ignores is found too");
     let bracket = project.part("cad/bracket").unwrap();
     assert_eq!((bracket.name.as_str(), bracket.kind, bracket.folder.as_deref()), ("bracket", Kind::File, Some("cad")));
     let models: Vec<(&str, &str)> = bracket.models.iter().map(|m| (m.file.as_str(), m.read.as_str())).collect();
@@ -89,7 +89,7 @@ fn discovery_finds_parts_prints_guides_changes_and_rules() {
     assert_eq!(project.changes[0].pairs[0].after.as_deref(), Some("changes/2026-01-01-0900-first/1-after.png"));
     assert_eq!(project.rules.as_ref().unwrap().rules[0].name, "motor clears");
     assert_eq!(project.places(), ["parts", "checks", "changes", "guides"]);
-    assert_eq!(project.index.files, 15, "every file not ignored, hidden or skipped");
+    assert_eq!(project.index.files, 17, "every file not hidden or skipped");
     let folder = dir.0.canonicalize().unwrap();
     assert_eq!(project.name, folder.file_name().unwrap().to_str().unwrap());
     assert!(project.roots.is_empty());
@@ -227,4 +227,74 @@ fn a_refresh_says_what_changed() {
     let kinds: Vec<(&str, Vec<&str>)> = found.iter().map(|c| (c.kind, c.names.iter().map(String::as_str).collect())).collect();
     assert_eq!(kinds, [("model", vec!["cad/keep.tmp", "cad/new", "cad/plate", "motor"]), ("rules", vec!["bomcad.rules.toml"])]);
     assert!(changed(&after, &open(root), &[]).is_empty());
+}
+
+#[test]
+fn files_include_and_exclude_narrow_discovery() {
+    let dir = dir();
+    let root = &dir.0;
+    discovery_folder(root);
+    put(root, "bomcad.toml", "[files]\ninclude = [\"cad/**\", \"ignored/**\"]\nexclude = [\"**/*.tmp.stl\"]\n");
+    let project = open(root);
+    assert_eq!(project.problems, vec![]);
+    assert_eq!(ids(&project), ["cad/bracket", "cad/plate", "ignored/hidden"]);
+}
+
+#[test]
+fn a_print_named_without_a_folder_is_the_newest_sliced_file_of_that_name() {
+    let dir = dir();
+    let root = &dir.0;
+    put(root, "bomcad.toml", "[parts]\nfile = \"hw/parts.json\"\nbase = \"hw\"\n\n[prints]\nfile = \"prints.json\"\n");
+    put(
+        root,
+        "hw/parts.json",
+        "{\"schema\": 1, \"parts\": [\n{\"id\": \"a\", \"name\": \"A\", \"kind\": \"made\", \"prints\": [{\"file\": \"a.gcode.3mf\"}]},\n{\"id\": \"b\", \"name\": \"B\", \"kind\": \"widget\"},\n{\"id\": \"c\", \"name\": \"C\", \"kind\": \"made\", \"prints\": [{\"file\": \"gone.gcode\"}]},\n{\"id\": \"d\", \"name\": \"D\", \"kind\": \"made\"}\n]}",
+    );
+    put(root, "prints.json", "{\n  \"b\": {\"slice\": \"b.gcode.3mf\"},\n  \"d\": {\"file\": \"missing.gcode\"}\n}\n");
+    put(root, "hw/prints/old/a.gcode.3mf", "x");
+    std::thread::sleep(Duration::from_millis(20));
+    put(root, "hw/prints/new/a.gcode.3mf", "x");
+    put(root, "elsewhere/b.gcode.3mf", "x");
+    let project = open(root);
+    assert_eq!(project.part("a").unwrap().prints[0].file, "hw/prints/new/a.gcode.3mf", "the newest of two");
+    let b = project.part("b").unwrap();
+    assert_eq!((b.kind, b.kind.name(), b.prints[0].file.as_str()), (Kind::Other, "other", "elsewhere/b.gcode.3mf"));
+    assert_eq!(project.part("c").unwrap().prints[0].file, "gone.gcode");
+    assert!(project.part("d").unwrap().prints.is_empty());
+    let found: Vec<(&str, Option<u32>, &str)> = project.problems.iter().map(|p| (p.file.as_str(), p.line, p.message.as_str())).collect();
+    assert_eq!(
+        found,
+        [
+            ("hw/parts.json", Some(3), "part b: kind \"widget\" is not assembly, made, bought or tool"),
+            ("hw/parts.json", Some(4), "part c: no sliced file named \"gone.gcode\" was found; give its path from hw"),
+            ("prints.json", Some(3), "the print of d: no sliced file named \"missing.gcode\" was found; give its path from the root"),
+        ]
+    );
+}
+
+#[test]
+fn a_gltf_too_long_to_be_metres_asks_for_its_unit() {
+    let dir = dir();
+    let root = &dir.0;
+    let glb = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bracket/bracket.glb");
+    fs::create_dir_all(root.join("cad")).unwrap();
+    fs::copy(&glb, root.join("cad/bracket.glb")).unwrap();
+    let project = open(root);
+    let found: Vec<(&str, Option<&str>, &str)> = project.problems.iter().map(|p| (p.file.as_str(), p.key.as_deref(), p.message.as_str())).collect();
+    assert_eq!(
+        found,
+        [(
+            "cad/bracket.glb",
+            Some("units"),
+            "this glTF states no unit, so it reads in metres: 120 m long. If it was written in millimetres, say so in bomcad.toml: units = \"mm\" under [files], or on its [scenes] entry"
+        )]
+    );
+    put(root, "bomcad.toml", "[files]\nunits = \"mm\"\n");
+    let project = open(root);
+    assert_eq!(project.problems, vec![]);
+    assert_eq!(project.part("cad/bracket").unwrap().models[0].units, Some(bomcad_scene::Units::Millimetre));
+    put(root, "bomcad.toml", "[scenes]\nbracket = { path = \"cad/bracket.glb\", units = \"mm\" }\n");
+    let project = open(root);
+    assert_eq!(project.problems, vec![]);
+    assert_eq!(project.model_file("cad/bracket.glb").units, Some(bomcad_scene::Units::Millimetre));
 }

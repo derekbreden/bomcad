@@ -30,7 +30,7 @@ fn the_cases_cover_every_view_and_option() {
     let keys: Vec<String> = cases.iter().flat_map(|c| c["view"].as_object().unwrap().keys().cloned().collect::<Vec<_>>()).collect();
     for option in [
         "in", "project", "camera", "cam", "up", "target", "distance", "span", "only", "hide", "xray", "ghost", "highlight",
-        "select", "section", "clip", "edges", "pick", "plate", "layer", "time", "color", "pose", "map", "page", "quantity",
+        "select", "section", "clip", "edges", "rulers", "pick", "plate", "layer", "time", "color", "pose", "map", "page", "quantity",
     ] {
         assert!(keys.iter().any(|k| k == option), "no case uses {option}");
     }

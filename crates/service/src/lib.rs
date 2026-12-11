@@ -4,6 +4,8 @@
 //! [`Service::resolve_stage`] tells a stage what to draw for a view.
 
 mod checks;
+mod details;
+mod digests;
 mod measures;
 mod parts;
 mod projects;
@@ -21,7 +23,7 @@ use bomcad_project::Project;
 use bomcad_scene::{Units, Up};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicU64},
     time::Instant,
@@ -197,17 +199,24 @@ pub(crate) struct Open {
     pub options: bomcad_project::Options,
     /// The last result of each check, by id.
     pub checks: BTreeMap<String, Value>,
+    /// The checks the background measurer has yet to measure for this reading of the project.
+    pub measuring: BTreeSet<String>,
+    /// Counts the readings of the project; a measurement of an older one is let go.
+    pub generation: u64,
     /// Model files that changed on disk since the engine last saw them.
     pub on_disk: Vec<Value>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     cache_dir: PathBuf,
     listeners: Mutex<Vec<Listener>>,
     projects: Mutex<Vec<Open>>,
     next: AtomicU64,
-    scenes: Arc<Mutex<scenes::Scenes>>,
+    scenes: Arc<scenes::Scenes>,
+    digests: Arc<digests::Digests>,
     thumbs: thumbs::Thumbs,
+    results: checks::Results,
+    measurer: Arc<checks::Measurer>,
 }
 
 /// The engine behind every request. Cheap to clone; every clone is the same engine.
@@ -219,6 +228,15 @@ pub struct Service {
 /// Memory the scene store may hold in decoded scenes, in MiB, unless told otherwise.
 pub const CACHE_MB: u64 = 768;
 
+/// Lowers the calling thread's priority below everything a person is waiting on.
+pub(crate) fn lower_priority() {
+    #[cfg(target_os = "macos")]
+    // Sets this thread's own scheduling class; it takes no pointers.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
 impl Service {
     /// `cache_dir` holds thumbnails, converted models and model history.
     pub fn new(cache_dir: &Path) -> Result<Service> {
@@ -229,14 +247,19 @@ impl Service {
     pub fn with_budget(cache_dir: &Path, cache_mb: u64) -> Result<Service> {
         std::fs::create_dir_all(cache_dir)?;
         let cache_dir = cache_dir.canonicalize()?;
+        bomcad_io::trim_step_cache(&cache_dir.join("step"), bomcad_io::STEP_CACHE_BYTES);
+        let digests = Arc::new(digests::Digests::new(cache_dir.join("digests.json")));
         Ok(Service {
             inner: Arc::new(Inner {
-                thumbs: thumbs::Thumbs::new(&cache_dir),
+                thumbs: thumbs::Thumbs::new(&cache_dir, digests.clone()),
+                results: checks::Results::new(&cache_dir),
+                digests,
                 cache_dir,
                 listeners: Mutex::new(Vec::new()),
                 projects: Mutex::new(Vec::new()),
                 next: AtomicU64::new(1),
-                scenes: Arc::new(Mutex::new(scenes::Scenes::new(cache_mb)?)),
+                scenes: Arc::new(scenes::Scenes::new(cache_mb)?),
+                measurer: checks::Measurer::new(),
             }),
         })
     }
@@ -278,6 +301,7 @@ impl Service {
             "project.sample" => projects::sample(self, &request),
             "parts.list" => parts::list(self, &request),
             "part.details" => parts::details(self, &request),
+            "view.details" => details::op(self, &request),
             "thumb" => parts::thumb(self, &request),
             "link.parse" => views::parse(&request),
             "link.format" => views::format(&request),
@@ -304,13 +328,13 @@ impl Service {
     /// Answers a scene question with the command line's old reply: the result, or an error
     /// as one line of text. `scene` is an absolute path.
     pub fn scene_question(&self, request: &Value) -> Result<Value> {
-        self.inner.scenes.lock().map_err(|_| anyhow::anyhow!("the scene store stopped after a failure"))?.answer(request)
+        self.inner.scenes.answer(request)
     }
 
     /// What the scene store and the renderer hold.
     pub fn scene_status(&self) -> Value {
-        match self.inner.scenes.lock() {
-            Ok(scenes) => json!({ "cache": scenes.store.status(), "render": scenes.render_status() }),
+        match self.inner.scenes.store() {
+            Ok(store) => json!({ "cache": store.status(), "render": self.inner.scenes.render_status() }),
             Err(_) => json!({ "error": "the scene store stopped after a failure" }),
         }
     }

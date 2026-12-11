@@ -3,7 +3,7 @@
 use crate::{Failure, FitSides, Reply, Request, SceneFile, Service, bad, views};
 use bomcad_fit::{FitReport, Kind, Meant, Options};
 use bomcad_project::{Project, glob};
-use bomcad_query::{Prepared, Query};
+use bomcad_query::Prepared;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -22,15 +22,36 @@ pub(crate) fn measure(service: &Service, project: &Project, name: &str) -> Resul
     let view = json!({ "view": "fit", "name": name });
     let spec = views::stage(project, &view)?;
     let (Some(scene), Some(sides)) = (spec.scene.as_ref(), spec.fit.as_ref()) else {
-        return Err(Failure::new("could_not_measure", format!("fit {name} has no model to measure in")));
+        return Err(Failure::new("could_not_measure", format!("{name} names one part and no fit of it is declared")).hint(format!("name what to measure it against: {name}+OTHER, or declare a [[fit]] in bomcad.toml")));
     };
-    let meant = match project.fits.iter().find(|f| f.id == name) {
+    let meant = match views::declared_fit(project, name) {
         Some(fit) => Meant { kind: kind(fit.kind), gap: fit.gap, pull: fit.pull, travel: fit.travel },
         None => Meant::default(),
     };
-    let inputs = service.fit_inputs(scene, sides)?;
-    let report = bomcad_fit::measure(&inputs.prepared, &inputs.a, &inputs.b, &inputs.around, &meant, &Options::default()).map_err(|e| bad(format!("{e:#}")))?;
+    let measured = |inputs: FitInputs| bomcad_fit::measure(&inputs.prepared, &inputs.a, &inputs.b, &inputs.around, &meant, &Options::default()).map_err(|e| bad(format!("{e:#}")));
+    let mut along = sides.pull;
+    if along.is_none() {
+        // The pull is found from the two sides alone; with none found nothing travels, so the
+        // solids around are not needed.
+        let report = measured(service.inputs(scene, sides, Around::None)?)?;
+        match report.pull.direction {
+            Some(found) => along = Some(found),
+            None => return Ok(Measured { report, view: spec.view }),
+        }
+    }
+    let report = measured(service.inputs(scene, sides, along.map_or(Around::Near, Around::Along))?)?;
     Ok(Measured { report, view: spec.view })
+}
+
+/// Which other solids a fit's travel is tested against.
+#[derive(Clone, Copy)]
+enum Around {
+    /// None: the pull is not known yet.
+    None,
+    /// Those `a`'s box meets when swept along this direction for the travel looked at.
+    Along([f64; 3]),
+    /// Those within the travel looked at of `a`'s box, in any direction.
+    Near,
 }
 
 /// A fit's sides found in its prepared scene: what [`bomcad_fit::measure`] takes.
@@ -53,16 +74,26 @@ pub fn meant_of(sides: &FitSides) -> Meant {
 }
 
 impl Service {
-    /// The prepared scene `scene` (from the scene store, read once while the file is unchanged)
-    /// and `sides`' solids in it.
+    /// `sides`' solids in the scene `scene`, and the solids near enough to `a` to matter to its
+    /// travel (those whose boxes `a`'s box meets when swept along the pull, or comes within the
+    /// travel looked at of when the pull is not given): what [`bomcad_fit::measure`] takes. A
+    /// flat scene file is read only for those solids, chosen by the boxes of every solid; any
+    /// other file is read whole. Either is read once while the file is unchanged.
     pub fn fit_inputs(&self, scene: &SceneFile, sides: &FitSides) -> Result<FitInputs, Failure> {
+        self.inputs(scene, sides, sides.pull.map_or(Around::Near, Around::Along))
+    }
+
+    fn inputs(&self, scene: &SceneFile, sides: &FitSides, chosen: Around) -> Result<FitInputs, Failure> {
         let options = bomcad_io::LoadOptions { units: scene.units, up: scene.up };
-        let prepared = {
-            let mut scenes = self.inner.scenes.lock().map_err(|_| Failure::new("internal", "the scene store stopped after a failure"))?;
-            scenes.store.load(&scene.path, &options, None).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?.0
+        let unreadable = |e: anyhow::Error| Failure::new("unreadable", format!("{e:#}"));
+        let flat = bomcad_io::format_of(&scene.path) == Some(bomcad_scene::Format::Payload);
+        let names: Arc<Vec<String>> = if flat {
+            self.inner.scenes.outline(&scene.path, &options).map_err(unreadable)?.names
+        } else {
+            let (prepared, _, _) = self.inner.scenes.load(&scene.path, &options, None).map_err(unreadable)?;
+            Arc::new(prepared.names().to_vec())
         };
-        let names: Vec<&str> = prepared.scene().solids.iter().map(|s| s.name.as_str()).collect();
-        let pick = |globs: &[String]| -> Vec<usize> { (0..names.len()).filter(|&i| globs.iter().any(|g| glob(g, names[i]))).collect() };
+        let pick = |globs: &[String]| -> Vec<usize> { (0..names.len()).filter(|&i| globs.iter().any(|g| glob(g, &names[i]))).collect() };
         let a = pick(&sides.a);
         let b: Vec<usize> = pick(&sides.b).into_iter().filter(|i| !a.contains(i)).collect();
         for (side, found) in [(&sides.a, &a), (&sides.b, &b)] {
@@ -70,9 +101,46 @@ impl Service {
                 return Err(Failure::new("not_found", format!("no solid of {} matches {}", scene.path.display(), side.join(", "))));
             }
         }
-        let around: Vec<usize> = (0..names.len()).filter(|i| !a.contains(i) && !b.contains(i)).collect();
+        let others = (0..names.len()).filter(|i| !a.contains(i) && !b.contains(i));
+        let around: Vec<usize> = match (flat, chosen) {
+            (_, Around::None) => Vec::new(),
+            (false, _) => others.collect(),
+            (true, chosen) => {
+                let boxes = self.inner.scenes.boxes(&scene.path, &options).map_err(unreadable)?;
+                let reach = TRAVEL_LOOKED_AT_MM.max(sides.travel.unwrap_or(0.0));
+                let along = match chosen {
+                    Around::Along(p) => {
+                        let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                        (length > 0.0).then(|| p.map(|v| v / length))
+                    }
+                    _ => None,
+                };
+                let near = |j: usize, i: usize| match along {
+                    Some(d) => {
+                        let [lo, hi] = boxes[j];
+                        let swept = [std::array::from_fn(|k| lo[k].min(lo[k] + d[k] * reach)), std::array::from_fn(|k| hi[k].max(hi[k] + d[k] * reach))];
+                        box_gap(swept, boxes[i]) == 0.0
+                    }
+                    None => box_gap(boxes[j], boxes[i]) <= reach,
+                };
+                others.filter(|&i| a.iter().any(|&j| near(j, i))).collect()
+            }
+        };
+        let keep: Vec<usize> = a.iter().chain(&b).chain(&around).copied().collect();
+        let need: crate::store::Need = Box::new(move |_| Ok(Some(keep.clone())));
+        let (prepared, _, _) = self.inner.scenes.load(&scene.path, &options, Some(need)).map_err(unreadable)?;
         Ok(FitInputs { prepared, a, b, around })
     }
+}
+
+/// How far the fit crate follows `a` along its pull when no longer travel is meant, mm
+/// (`bomcad_fit::Options::travel_limit_mm`'s default): a solid whose box is farther from `a`'s
+/// than this cannot be met.
+const TRAVEL_LOOKED_AT_MM: f64 = 100.0;
+
+/// The distance between two boxes, 0 when they touch or overlap.
+fn box_gap(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
+    (0..3).map(|k| (b[0][k] - a[1][k]).max(a[0][k] - b[1][k]).max(0.0).powi(2)).sum::<f64>().sqrt()
 }
 
 /// How near a solid must come to be listed among a part's neighbours, mm.
@@ -81,48 +149,72 @@ const NEIGHBOURS_WITHIN_MM: f64 = 25.0;
 /// `fit.choices`: what a fit view can move to. For a fit's id, `A+B`, or one part or solid glob:
 /// the solids it stands for (`side`), the scene's other solids (`solids`, in name order), those
 /// within 25 mm of it nearest first (`neighbours`, with `mm`), and the declared fits that name
-/// the same part (`fits`). `neighbours: false` skips measuring the neighbours.
+/// the same part, each with the state its check last had (`fits`). `neighbours: false` skips
+/// measuring the neighbours. Only the side and the solids whose boxes come within 25 mm of it
+/// are read.
 pub(crate) fn choices(service: &Service, request: &Request) -> Reply {
     request.allow(&["project", "name", "neighbours"])?;
     let with_neighbours = request.get("neighbours").and_then(Value::as_bool).unwrap_or(true);
-    let project = service.project(request.text("project")?)?;
+    let handle = request.text("project")?;
+    let project = service.project(handle)?;
     let name = request.text("name")?;
     let (first, named_scene): (Vec<String>, Option<String>) = match (project.fits.iter().find(|f| f.id == name), name.split_once('+')) {
         (Some(fit), _) => (fit.a.clone(), fit.scene.clone()),
         (None, Some((a, _))) => (vec![a.to_owned()], None),
-        (None, None) => (vec![name.to_owned()], None),
+        (None, None) => match project.find(name) {
+            bomcad_project::Found::Part(part) => (vec![part.id.clone()], None),
+            _ => (vec![name.to_owned()], None),
+        },
     };
     let model = views::fit_scene(&project, named_scene.as_deref(), &first)?;
     let side = views::side(&project, &first, &model.file)?;
     let scene = SceneFile { path: project.path(&model.read), units: model.units, up: model.up };
     let options = bomcad_io::LoadOptions { units: scene.units, up: scene.up };
-    let prepared = {
-        let mut scenes = service.inner.scenes.lock().map_err(|_| Failure::new("internal", "the scene store stopped after a failure"))?;
-        scenes.store.load(&scene.path, &options, None).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?.0
+    let unreadable = |e: anyhow::Error| Failure::new("unreadable", format!("{e:#}"));
+    let flat = bomcad_io::format_of(&scene.path) == Some(bomcad_scene::Format::Payload);
+    let whole = if flat { None } else { Some(service.inner.scenes.load(&scene.path, &options, None).map_err(unreadable)?.0) };
+    let names: Arc<Vec<String>> = match &whole {
+        Some(prepared) => Arc::new(prepared.names().to_vec()),
+        None => service.inner.scenes.outline(&scene.path, &options).map_err(unreadable)?.names,
     };
-    let names: Vec<&str> = prepared.scene().solids.iter().map(|s| s.name.as_str()).collect();
-    let mine: Vec<usize> = (0..names.len()).filter(|&i| side.iter().any(|g| glob(g, names[i]))).collect();
+    let mine: Vec<usize> = (0..names.len()).filter(|&i| side.iter().any(|g| glob(g, &names[i]))).collect();
     if mine.is_empty() {
         return Err(Failure::new("not_found", format!("no solid of {} matches {}", scene.path.display(), side.join(", "))));
     }
     let mut near: Vec<(f64, String)> = Vec::new();
-    for &i in mine.iter().filter(|_| with_neighbours) {
-        let question = Query::Around { part: format!("#{i}"), within: NEIGHBOURS_WITHIN_MM };
-        let answer = bomcad_query::answer(&prepared, &question).map_err(|e| Failure::new("could_not_measure", format!("{e:#}")))?;
-        let data = answer.get("data").unwrap_or(&answer);
-        for row in data["neighbors"].as_array().into_iter().flatten() {
-            if let (Some(n), Some(mm)) = (row["name"].as_str(), row["distance_mm"].as_f64())
-                && !mine.iter().any(|&m| names[m] == n)
-            {
-                match near.iter_mut().find(|(_, k)| k == n) {
+    if with_neighbours {
+        let (prepared, candidates) = match whole {
+            Some(prepared) => {
+                let candidates: Vec<usize> = (0..names.len()).filter(|i| !mine.contains(i)).collect();
+                (prepared, candidates)
+            }
+            None => {
+                let boxes = service.inner.scenes.boxes(&scene.path, &options).map_err(unreadable)?;
+                let candidates: Vec<usize> = (0..names.len()).filter(|i| !mine.contains(i) && mine.iter().any(|&m| box_gap(boxes[m], boxes[*i]) <= NEIGHBOURS_WITHIN_MM)).collect();
+                let keep: Vec<usize> = mine.iter().chain(&candidates).copied().collect();
+                let need: crate::store::Need = Box::new(move |_| Ok(Some(keep.clone())));
+                (service.inner.scenes.load(&scene.path, &options, Some(need)).map_err(unreadable)?.0, candidates)
+            }
+        };
+        let measured = |e: anyhow::Error| Failure::new("could_not_measure", format!("{e:#}"));
+        for &m in &mine {
+            let (Some(own), Ok(mesh)) = (prepared.bounds(m), prepared.mesh(m)) else { continue };
+            for &i in &candidates {
+                let Some(other) = prepared.bounds(i) else { continue };
+                if box_gap(own, other) > NEIGHBOURS_WITHIN_MM || names[i] == names[m] {
+                    continue;
+                }
+                let gap = bomcad_query::geometry::gap(&mesh, &*prepared.mesh(i).map_err(measured)?, [0.0; 3]).map_err(measured)?;
+                let Some(mm) = gap.clearance_mm.filter(|mm| *mm <= NEIGHBOURS_WITHIN_MM) else { continue };
+                match near.iter_mut().find(|(_, k)| *k == names[i]) {
                     Some(seen) => seen.0 = seen.0.min(mm),
-                    None => near.push((mm, n.to_owned())),
+                    None => near.push((mm, names[i].clone())),
                 }
             }
         }
     }
     near.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
-    let mut solids: Vec<&str> = (0..names.len()).filter(|i| !mine.contains(i)).map(|i| names[i]).collect();
+    let mut solids: Vec<&str> = (0..names.len()).filter(|i| !mine.contains(i)).map(|i| names[i].as_str()).collect();
     solids.sort_unstable();
     solids.dedup();
     let parts: Vec<&str> = first.iter().map(String::as_str).filter(|s| project.part(s).is_some()).collect();
@@ -130,7 +222,7 @@ pub(crate) fn choices(service: &Service, request: &Request) -> Reply {
         .fits
         .iter()
         .filter(|f| f.id == name || f.a.iter().chain(&f.b).any(|s| parts.contains(&s.as_str()) || side.contains(s)))
-        .map(|f| json!({ "id": f.id, "name": f.name.clone().unwrap_or_else(|| f.id.clone()) }))
+        .map(|f| views::fit_choice(service, handle, f))
         .collect();
     Ok(json!({
         "scene": scene.path,
@@ -170,14 +262,19 @@ pub(crate) fn op(service: &Service, request: &Request) -> Reply {
 pub(crate) fn print_summary(service: &Service, request: &Request) -> Reply {
     request.allow(&["project", "name", "plate"])?;
     let project = service.project(request.text("project")?)?;
-    let name = request.text("name")?;
-    let spec = views::stage(&project, &json!({ "view": "print", "name": name }))?;
-    let print = spec.print.ok_or_else(|| Failure::new("not_found", format!("{name} has no sliced file")).hint("slice its model, or name the sliced file in the catalog's prints"))?;
     let plate = match request.whole("plate")? {
         Some(0) => return Err(bad("plate counts from 1")),
-        Some(p) => p as u32,
-        None => print.plate,
+        Some(p) => Some(p as u32),
+        None => None,
     };
+    summary(&project, request.text("name")?, plate)
+}
+
+/// The summary of one plate (the print's own when `plate` is `None`) of the sliced file a name shows.
+pub(crate) fn summary(project: &Project, name: &str, plate: Option<u32>) -> Reply {
+    let spec = views::stage(project, &json!({ "view": "print", "name": name }))?;
+    let print = spec.print.ok_or_else(|| Failure::new("not_found", format!("{name} has no sliced file")).hint("slice its model, or name the sliced file in the catalog's prints"))?;
+    let plate = plate.unwrap_or(print.plate);
     let file = bomcad_print::PrintFile::open(&print.path).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
     let toolpath = file.read(plate).map_err(|e| Failure::new("unreadable", format!("{e:#}")))?;
     let sliced = bomcad_project::Stamp::of(&print.path).map(|s| s.modified);

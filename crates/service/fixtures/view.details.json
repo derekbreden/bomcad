@@ -1,0 +1,97 @@
+{
+  "elapsed_ms": 1.0,
+  "ok": true,
+  "result": {
+    "sections": [
+      {
+        "rows": [
+          {
+            "label": "Kind",
+            "value": "fixed"
+          },
+          {
+            "label": "Meant",
+            "value": "0.05 mm to 0.3 mm"
+          },
+          {
+            "label": "Pull",
+            "value": "1, 0, 0"
+          },
+          {
+            "label": "Scene",
+            "value": "cad/pump-mount.mesh"
+          }
+        ],
+        "title": "Fit"
+      },
+      {
+        "rows": [
+          {
+            "label": "Moves",
+            "links": [
+              {
+                "title": "Pump",
+                "view": {
+                  "name": "PM-0004",
+                  "view": "3d"
+                }
+              }
+            ]
+          },
+          {
+            "label": "Against",
+            "links": [
+              {
+                "title": "Bracket",
+                "view": {
+                  "name": "PM-0003",
+                  "view": "3d"
+                }
+              }
+            ]
+          }
+        ],
+        "title": "Sides"
+      },
+      {
+        "rows": [
+          {
+            "label": "State",
+            "value": "Passes"
+          },
+          {
+            "label": "Least clearance",
+            "value": "0.2 mm"
+          },
+          {
+            "label": "Travel free",
+            "value": "100 mm"
+          },
+          {
+            "label": "Summary",
+            "value": "Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of a; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for 100.00 mm."
+          },
+          {
+            "label": "Measured at",
+            "value": "2025-12-10 09:30 UTC"
+          },
+          {
+            "label": "Check",
+            "links": [
+              {
+                "title": "Pump bolted to the bracket",
+                "view": {
+                  "name": "fit:pump-on-bracket",
+                  "view": "check"
+                }
+              }
+            ]
+          }
+        ],
+        "title": "Measured"
+      }
+    ],
+    "subtitle": "fit · Pump mount",
+    "title": "Pump bolted to the bracket"
+  }
+}

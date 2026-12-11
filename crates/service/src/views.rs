@@ -127,6 +127,33 @@ pub(crate) fn fit_scene(project: &Project, named: Option<&str>, first: &[String]
     Err(not_found("no model to measure the fit in").hint("name one with scene in the [[fit]], or scene in bomcad.toml"))
 }
 
+/// The declared fit a `fit` view's name shows: the fit of that id, else the first declared fit
+/// that names a part the name finds.
+pub(crate) fn declared_fit<'a>(project: &'a Project, name: &str) -> Option<&'a bomcad_project::Fit> {
+    if let Some(fit) = project.fits.iter().find(|f| f.id == name) {
+        return Some(fit);
+    }
+    match project.find(name) {
+        Found::Part(part) => fits_naming(project, &part.id).into_iter().next(),
+        _ => None,
+    }
+}
+
+/// The declared fits whose sides name the part `id`.
+pub(crate) fn fits_naming<'a>(project: &'a Project, id: &str) -> Vec<&'a bomcad_project::Fit> {
+    project.fits.iter().filter(|f| f.a.iter().chain(&f.b).any(|s| s == id)).collect()
+}
+
+fn with_fit_defaults(mut view: Value) -> Value {
+    if view.get("pose").is_none() {
+        view["pose"] = json!("seated");
+    }
+    if view.get("map").is_none() {
+        view["map"] = json!(true);
+    }
+    view
+}
+
 fn subtitle(project: &Project, id: &str, title: &str) -> String {
     if id == title { project.name.clone() } else { format!("{id} · {}", project.name) }
 }
@@ -185,7 +212,8 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             }
         }
         ("fit", Some(name)) => {
-            let (title, a, b, scene, pull, meant, kind, travel) = match (project.fits.iter().find(|f| f.id == name), name.split_once('+')) {
+            let declared = declared_fit(project, name);
+            let (title, a, b, scene, pull, meant, kind, travel) = match (declared, name.split_once('+')) {
                 (Some(fit), _) => {
                     let scene = fit_scene(project, fit.scene.as_deref(), &fit.a)?;
                     let title = fit.name.clone().unwrap_or_else(|| fit.id.clone());
@@ -196,11 +224,23 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
                     let scene = fit_scene(project, None, &a)?;
                     (format!("{} + {}", a[0], b[0]), a, b, scene, None, None, None, None)
                 }
-                (None, None) => {
-                    let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
-                    let failure = not_found(format!("no fit named {name:?}"));
-                    return Err(if known.is_empty() { failure.hint("compare two solids with fit/A+B") } else { failure.hint(format!("the fits are {}", known.join(", "))) });
-                }
+                (None, None) => match project.find(name) {
+                    Found::Part(part) => {
+                        let first = vec![part.id.clone()];
+                        let scene = fit_scene(project, None, &first)?;
+                        spec.title = part.name.clone();
+                        spec.subtitle = subtitle(project, &part.id, &part.name);
+                        spec.solids = side(project, &first, &scene.file)?;
+                        spec.scene = Some(scene_file(project, &scene));
+                        spec.view = with_fit_defaults(resolved);
+                        return Ok(spec);
+                    }
+                    _ => {
+                        let known: Vec<&str> = project.fits.iter().map(|f| f.id.as_str()).collect();
+                        let failure = not_found(format!("no fit or part named {name:?}"));
+                        return Err(if known.is_empty() { failure.hint("compare two solids with fit/A+B") } else { failure.hint(format!("the fits are {}", known.join(", "))) });
+                    }
+                },
             };
             let a = side(project, &a, &scene.file)?;
             let b = side(project, &b, &scene.file)?;
@@ -209,14 +249,10 @@ pub(crate) fn stage(project: &Project, view: &Value) -> Result<StageSpec, Failur
             spec.scene = Some(scene_file(project, &scene));
             spec.solids = a.iter().chain(&b).cloned().collect();
             spec.fit = Some(FitSides { a, b, pull, meant, kind, travel });
-            if resolved.get("pose").is_none() {
-                resolved["pose"] = json!("seated");
-            }
-            if resolved.get("map").is_none() {
-                resolved["map"] = json!(true);
-            }
+            resolved = with_fit_defaults(resolved);
         }
-        ("check", _) => spec.title = name.map_or("Checks".into(), str::to_owned),
+        ("check", None) => spec.title = "Checks".into(),
+        ("check", Some(id)) => spec.title = crate::checks::title_of(project, id).ok_or_else(|| not_found(format!("no check named {id:?}")).hint("checks.list lists every check"))?,
         ("change", None) => spec.title = "Changes".into(),
         ("change", Some(id)) => {
             let change = project.changes.iter().find(|c| c.id == id).ok_or_else(|| not_found(format!("no change named {id:?}")))?;
@@ -260,7 +296,20 @@ pub(crate) fn stage_json(spec: &StageSpec) -> Value {
 
 pub(crate) fn resolve(service: &Service, request: &Request) -> Reply {
     request.allow(&["project", "view"])?;
-    let project = service.project(request.text("project")?)?;
+    let handle = request.text("project")?;
+    let project = service.project(handle)?;
     let view = request.get("view").ok_or_else(|| bad("view.resolve needs view"))?;
-    Ok(stage_json(&stage(&project, view)?))
+    let mut out = stage_json(&stage(&project, view)?);
+    if let (Some("fit"), Some(name)) = (view["view"].as_str(), view["name"].as_str()) {
+        if let (None, false, Found::Part(part)) = (project.fits.iter().find(|f| f.id == name), name.contains('+'), project.find(name)) {
+            out["fits"] = json!(fits_naming(&project, &part.id).iter().map(|f| fit_choice(service, handle, f)).collect::<Vec<_>>());
+        }
+    }
+    Ok(out)
+}
+
+/// A declared fit as a choice: its id, name, and the state its check last had.
+pub(crate) fn fit_choice(service: &Service, handle: &str, fit: &bomcad_project::Fit) -> Value {
+    let state = crate::checks::state_of(service, handle, &format!("fit:{}", fit.id)).unwrap_or(json!("unmeasured"));
+    json!({ "id": fit.id, "name": fit.name.clone().unwrap_or_else(|| fit.id.clone()), "state": state })
 }

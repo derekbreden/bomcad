@@ -16,11 +16,11 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `parts` | The parts in the sidebar's sections, kept to those that hold `query`, each with its link. |
 | `part` | One part's details (identity, model, contains and used in, print, fits, documents), with a link per view. |
 | `link` | The link to any view: `3d`, `print`, `fit`, `check`, `change`, `guide` or `parts`, with the camera and how each solid is drawn. |
-| `picture` | A PNG of a `3d`, `print` or `fit` view, drawn as the app draws it, with its link in the caption. |
+| `picture` | A PNG of a `3d`, `print` or `fit` view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours), with its link in the caption. |
 | `measure` | `info`, `where`, `around`, `features`, `gap`, `overlap`, `move`, `section` and `ray` on a model ([`COMMANDS.md`](../cli/COMMANDS.md)). |
 | `fit` | How two parts meet: least clearance against the range meant, interference, travel, a verdict. |
 | `print` | A sliced file's summary: layers, time, filament, and whether the slice is older than the model. |
-| `checks` | Every check measured now (rules, fits, the catalog, prints, solids a bom accounts for), with evidence. |
+| `checks` | Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; `measure: true` measures now and waits. |
 | `pick` | What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it. |
 | `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `rules`, `links`, `picks`. |
 

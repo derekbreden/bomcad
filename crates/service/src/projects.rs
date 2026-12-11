@@ -96,9 +96,10 @@ pub(crate) fn open(service: &Service, request: &Request) -> Reply {
     let project = Project::open(&root, &options).map_err(|e| Failure::new("unreadable", e))?;
     let on_disk = on_disk(service, &project);
     let handle = format!("p{}", service.inner.next.fetch_add(1, Ordering::Relaxed));
-    let open = Open { handle, project: Arc::new(project), options, checks: BTreeMap::new(), on_disk };
+    let open = Open { handle: handle.clone(), project: Arc::new(project), options, checks: BTreeMap::new(), measuring: Default::default(), generation: 0, on_disk };
     let reply = summary(&open);
     service.inner.projects.lock().unwrap_or_else(|e| e.into_inner()).push(open);
+    service.measure_checks(&handle);
     Ok(reply)
 }
 
@@ -129,18 +130,17 @@ pub(crate) fn refresh(service: &Service, request: &Request) -> Reply {
     }
     let after = Project::open(&before.root, &options).map_err(|e| Failure::new("unreadable", e))?;
     let found = changed(&before, &after, &paths);
+    let manifest = before.config != after.config;
     let disk = on_disk(service, &after);
     service.with_open(handle, |o| {
         o.project = Arc::new(after);
         o.on_disk.extend(disk);
-        for change in &found {
-            if change.kind != "guide" && change.kind != "change" {
-                o.checks.clear();
-            }
-        }
     })?;
     if !found.is_empty() {
         service.emit(&json!({ "event": "project.changed", "project": handle, "changed": found }));
+    }
+    if manifest || found.iter().any(|c| c.kind != "guide" && c.kind != "change") {
+        service.measure_checks(handle);
     }
     Ok(json!({ "changed": found }))
 }
@@ -176,7 +176,7 @@ fn change_json(project: &Project, change: &bomcad_project::Change, whole: bool) 
         "date": change.date,
         "commit": change.commit,
         "parts": change.parts,
-        "pairs": change.pairs.iter().map(|p| json!({ "number": p.number, "before": path(&p.before), "after": path(&p.after) })).collect::<Vec<_>>(),
+        "pairs": change.pairs.iter().map(|p| json!({ "label": p.label, "number": p.number, "caption": p.caption, "before": path(&p.before), "after": path(&p.after) })).collect::<Vec<_>>(),
         "pictures": pictures(&project.path(&change.dir)),
         "view": { "view": "change", "name": change.id },
     });

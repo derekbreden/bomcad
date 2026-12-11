@@ -106,6 +106,7 @@ const OPTIONS: &[Opt] = &[
     Opt { key: "section", kind: Kind::Section, views: MODEL },
     Opt { key: "clip", kind: Kind::Clip, views: MODEL },
     Opt { key: "edges", kind: Kind::Switch(true), views: MODEL },
+    Opt { key: "rulers", kind: Kind::Switch(false), views: MODEL },
     Opt { key: "pick", kind: Kind::Picks, views: MODEL },
     Opt { key: "plate", kind: Kind::Count(Some(1)), views: &["print"] },
     Opt { key: "layer", kind: Kind::Count(None), views: &["print"] },

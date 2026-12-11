@@ -4,3 +4,5 @@ scene = "bracket"
 [scenes]
 bracket = "bracket.mesh"
 step = "bracket.step"
+# The glTF holds millimetres and does not say so; glTF's standard unit is the metre.
+glb = { path = "bracket.glb", units = "mm" }
