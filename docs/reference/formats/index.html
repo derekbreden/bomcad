@@ -97,8 +97,11 @@ of the file is refused.
 disjoint. May be empty (<code>count</code> 0).</li>
 <li><code>col</code> (optional): f32 linear RGB per vertex; same count as <code>pos</code>.</li>
 <li><code>uv</code> (optional): f32 u, v per vertex; <code>count</code> is 2 × vertices.</li></ul></li>
-<li><code>color</code> (optional): linear RGB in 0–1 (a fourth component is ignored).</li>
-<li><code>face_sources</code> (optional): one list per face range, each a list of records (objects or
+<li><code>color</code> (optional): linear RGB in 0–1 (a fourth component is ignored).</li></ul>
+<p>Every reader gives a solid whose per-vertex colours are all one colour that colour as its own,
+multiplied into any colour it states, and keeps no per-vertex colours for it: a picture,
+<code>convert</code> and the web viewer then show the solid's colour, with edges and finish to match.</p>
+<ul><li><code>face_sources</code> (optional): one list per face range, each a list of records (objects or
 <code>null</code>) saying what made the face. Its length must equal the number of face ranges.</li>
 <li><code>features</code> (optional): named construction features, passed through as written.</li></ul>
 <p>The writer lays each solid's arrays out in the order <code>pos</code>, <code>nrm</code>, <code>idx</code>, <code>fac</code>, <code>col</code>, <code>uv</code>,
@@ -189,8 +192,10 @@ container (Bambu Studio and OrcaSlicer projects use it).</li>
 <li>Unit: the root model's <code>unit</code> (<code>micron</code>, <code>millimeter</code>, <code>centimeter</code>, <code>inch</code>, <code>foot</code>,
 <code>meter</code>), recorded in <code>meta.unit</code>. A micron file is scaled to millimetres and reported as
 millimetres. Model <code>&lt;metadata&gt;</code> goes into <code>meta.metadata</code>.</li>
-<li>Colour: the object's <code>pid</code>/<code>pindex</code> into <code>&lt;basematerials&gt;</code> <code>displaycolor</code> (sRGB, converted to
-linear). Per-triangle properties are not read.</li>
+<li>Colour: the object's <code>pid</code>/<code>pindex</code> into <code>&lt;basematerials&gt;</code> <code>displaycolor</code> or the materials
+extension's <code>&lt;m:colorgroup&gt;</code> <code>&lt;m:color color&gt;</code> (sRGB, converted to linear). A triangle's own
+<code>pid</code> and <code>p1</code>/<code>p2</code>/<code>p3</code> colour its corners, over the object's colour; where triangles meeting
+at a vertex differ, the vertex is split and the solid keeps per-vertex colours.</li>
 <li>Normals are computed, area-weighted.</li>
 <li>Refused: required extensions other than production and materials (for example beam lattice
 or slices), mesh contents other than vertices and triangles, references to missing objects
@@ -201,8 +206,11 @@ or <code>v/vt/vn</code> corners and positive or negative (relative) indices. Pol
 fan-triangulated.</li>
 <li>Each <code>o</code> or <code>g</code> name starts or reopens a solid of that name; faces before any <code>o</code>/<code>g</code> belong
 to a solid named by the file stem. Groups with no faces hold no geometry and make no solid.</li>
-<li><code>vn</code>, <code>vt</code>, <code>vp</code>, <code>s</code>, <code>mtllib</code>, <code>usemtl</code> are accepted and not used: normals are computed,
-area-weighted; material colours are not read. Vertex colours become per-vertex colours.</li>
+<li>Colour: a vertex's trailing RGB, else the <code>Kd</code> of the material its face uses (<code>usemtl</code>, from
+the <code>.mtl</code> files <code>mtllib</code> names, beside the OBJ; a library that cannot be read colours
+nothing). Both are sRGB, converted to linear. A group's vertices without either take white
+when others in the group have a colour.</li>
+<li><code>vn</code>, <code>vt</code>, <code>vp</code>, <code>s</code> are accepted and not used: normals are computed, area-weighted.</li>
 <li>Refused: <code>l</code> and <code>p</code> (lines and points), free-form statements (<code>cstype</code>, <code>curv</code>, <code>surf</code>, …),
 any other unknown statement, indices out of range.</li></ul>
 <h2 id="step-step-stp"><a class="anchor" href="#step-step-stp">STEP (<code>.step</code>, <code>.stp</code>)</a></h2>

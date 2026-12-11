@@ -257,6 +257,8 @@ times alone say nothing after a clone or an unzip:
    model fails, a newer one passes.
 
 When none of these decides, the check is `unmeasured` and says why; it never fails on a guess.
+A failing print check ends with the next step: the model file to slice again, and the sliced
+file to save over.
 `bomcad print` and the `print` tool give the same verdict as `stale` and `slice`.
 
 The catalog check reads only names, and is measured whenever it is listed. The others load a

@@ -235,13 +235,18 @@ times alone say nothing after a clone or an unzip:</p>
 <ol><li>The model a sliced <code>.3mf</code> carries (Bambu Studio and its kin write each object's mesh beside the
 G-code): one of its objects, or of a body's solids together, has the volume and surface area of
 the part's model (its <code>solids</code>, when the catalog names them) within 0.5 %, measures a slicer's
-turning and arranging leave alone. A match passes; no match fails, naming what the slice
-carries against what the model is now.</li>
-<li>With no model to compare (a plain <code>.gcode</code>), the toolpaths' height against the model's sizes:
-a height no side of the model has fails; a match proves little, so the times decide.</li>
+turning and arranging leave alone. A model of several objects matches when each of them is on
+the plate. A match passes; no match fails, naming what the slice carries against what the model
+is now; some of a model's objects matching and others not says nothing, since the others may
+have been left off the plate.</li>
+<li>With no model to compare (a plain <code>.gcode</code>, or a <code>.3mf</code> whose meshes were stripped), the
+toolpaths' height: lower than the model's thinnest side fails. A taller plate proves nothing,
+since other objects may stand on it, so the times decide.</li>
 <li>The two files' times, only when they lie more than 10 minutes apart: a slice older than the
 model fails, a newer one passes.</li></ol>
 <p>When none of these decides, the check is <code>unmeasured</code> and says why; it never fails on a guess.
+A failing print check ends with the next step: the model file to slice again, and the sliced
+file to save over.
 <code>bomcad print</code> and the <code>print</code> tool give the same verdict as <code>stale</code> and <code>slice</code>.</p>
 <p>The catalog check reads only names, and is measured whenever it is listed. The others load a
 model or a sliced file: they are measured in the background after the project opens

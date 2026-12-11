@@ -597,7 +597,7 @@ bomcad --json -s examples/bracket/bracket.mesh convert /tmp/bracket.glb
 
 ## request
 
-Sends one request as the socket protocol reads it: `op` plus the question's fields, and prints the reply as JSON, since a request is already the protocol. For a scene question `scene` may be an alias or a path; without it the default scene is used. Any other op, and a scene question that names `project` and `name`, goes to the engine as written and prints its reply unchanged; a project stays open in the daemon between calls. An op the engine does not answer is an error that lists every op.
+Sends one request as the socket protocol reads it: `op` plus the question's fields, and prints the reply as JSON, since a request is already the protocol. For a scene question `scene` may be an alias or a path; without it the default scene is used. Any other op, and a scene question that names `project` and `name`, goes to the engine as written and prints its reply unchanged; a project stays open in the daemon between calls. `bomcad reference requests` lists every op with its fields and its reply; an op the engine does not answer is an error that lists every op.
 
 ```sh
 bomcad --json request '{"op": "gap", "a": "#2", "b": "#4", "scene": "examples/bracket/bracket.mesh"}'
@@ -651,8 +651,8 @@ bomcad check crates/cli/examples/bracket.rules.toml
 
 ```text
 PASS     the carriage clears the plate   1.000 mm (min 1.0)
-FAIL     no part cuts into another       base_plate ∩ limit_switch 40.000 mm³ (max 0.001), 1 of 5 pairs
-PASS     the cover lifts straight off    no pair touches 0.000 mm³ (max 0.0), 0 of 0 pairs
+FAIL     no part cuts into another       base_plate ∩ limit_switch 40.000 mm³ (max 0.001), 1 of the 5 pairs whose boxes touch cut in, of 15 pairs named
+PASS     the cover lifts straight off    cover at 8 positions along 0 0 40 mm against 9 solids: none came within reach, so nothing is cut into (max 0.0 mm³)
 2 passed, 1 failed, 0 unknown · scene examples/bracket/bracket.mesh 66d5a7e74fdd · exit 1
 ```
 
@@ -797,12 +797,14 @@ Exit status 1.
 
 ## project
 
-Opens a project folder (default: the folder of the nearest `bomcad.toml`, else the working
-directory) and prints what it holds: its places, its parts by kind, and every problem with its
-file and line. `--config FILE` reads the manifest from another file. `--json` prints the
-`project.open` reply. `bomcad project` is the same command, named as the agent tool is. The
-answer is about the folder as it is now: the engine checks before every answer whether any file
-or folder it read changed, and reads again what did.
+Reads a project folder (default: the folder of the nearest `bomcad.toml`, else the working
+directory) and prints what it holds: its places, its parts by kind, where its checks stand as
+the engine already knows them (how many pass, fail and are unmeasured, the failing ids, and how
+many are not measured yet; `bomcad checks` measures them), and every problem in its files with
+the file and line. It opens no app and changes nothing. `--config FILE` reads the manifest from
+another file. `--json` prints the `project.open` reply. The answer is about the folder as it is
+now: the engine checks before every answer whether any file or folder it read changed, and
+reads again what did.
 
 ```sh
 bomcad project examples/pump-mount
@@ -812,9 +814,10 @@ bomcad project examples/pump-mount
 Pump mount (pump-mount) · /path/to/bomcad/examples/pump-mount
 places: parts, checks, changes, guides
 parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1
-fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in 9.9 ms
+fits 2 · rules 3 · changes 1 · guides 1 · files 14 · read in 2.3 ms
 catalog: parts.json
-problems: none
+checks: 1 pass, 0 fail, 0 unmeasured, 7 not measured yet; bomcad checks measures them now
+problems in its files: none
 ```
 
 A problem reads `  FILE:LINE KEY: message`, as `  parts.json:4 bom: part a lists "b" in its bom, and no part has that id`.
@@ -846,7 +849,12 @@ Tools
 every view and option. Options are the link's keys, written without percent-encoding. Inside a
 project the name is looked up first (a name that finds nothing is an error with the nearest
 names), and the link gets `in` and the project's `id`. A key no link knows is kept, as links keep
-it, with a warning on stderr naming the nearest key. `--direct` writes the `bomcad:` carrier.
+it, with a warning on stderr naming the nearest key. Inside a project the link is also checked
+against what the app can show, with a warning on stderr and the link still written: a layer,
+plate or time past the print's, and a solid named in `only`, `hide`, `xray`, `ghost`,
+`highlight` or `select` that the model does not have (with the nearest name). A camera name or
+value a link cannot hold is an error that lists the choices. `--direct` writes the `bomcad:`
+carrier.
 
 ```sh
 bomcad --root examples/pump-mount link 3d PM-0003 highlight=bracket cam=1,-1,0.6
@@ -872,8 +880,8 @@ bomcad --root examples/bracket checks
 ```text
 PASS        rule:motor-clears-the-cover-by-1-5-mm                motor clears the cover by 1.5 mm · 2.000 mm (min 1.5)
 PASS        rule:carriage-rides-1-mm-above-the-plate             carriage rides 1 mm above the plate · 1.000 mm (min 1.0)
-FAIL        rule:no-part-cuts-into-another                       no part cuts into another · base_plate ∩ limit_switch 40.000 mm³ (max 0.001), 1 of 13 pairs
-FAIL        rule:carriage-can-travel-12-5-mm-toward-the-bracket  carriage can travel 12.5 mm toward the bracket · carriage ∩ bracket 195.000 mm³ (max 0.0), 1 of 2 pairs
+FAIL        rule:no-part-cuts-into-another                       no part cuts into another · base_plate ∩ limit_switch 40.000 mm³ (max 0.001), 1 of the 13 pairs whose boxes touch cut in, of 45 pairs named
+FAIL        rule:carriage-can-travel-12-5-mm-toward-the-bracket  carriage can travel 12.5 mm toward the bracket · carriage ∩ bracket 195.000 mm³ (max 0.0): carriage at 25 positions along -12.5 0 0 mm against 9 solids, 2 came within reach, 1 cut in
 UNMEASURED  rule:the-encoder-clears-the-motor                    the encoder clears the motor · no solid matches "encoder"; use bomcad where to list names
 2 passed, 2 failed, 1 unmeasured
 ```
@@ -902,7 +910,7 @@ https://bomcad.com/open#3d/cad/pump-mount.mesh?in=/path/to/bomcad/examples/pump-
 
 ## Agent tools as commands
 
-`bomcad part`, `picture`, `measure`, `compare`, `fit`, `print` and `reference` each ask the agent
+`bomcad part`, `bom`, `picture`, `measure`, `compare`, `fit`, `print` and `reference` each ask the agent
 tool of that name through the same checks and code as MCP does, so the two answer alike. The
 tool's main arguments are written as words, in order; every other argument as `KEY=VALUE`, its
 value as the tool's schema types it (numbers, `x,y,z`, globs separated by commas, `1` or `0`,
@@ -913,12 +921,38 @@ the folder of the nearest `bomcad.toml`, else the working folder; `-s` gives `me
 | Command | Words | Example |
 | --- | --- | --- |
 | `part` | name | `bomcad part PM-0003` |
+| `bom` | assembly | `bomcad bom` (the products), `bomcad bom PM-0001 quantity=10`, `tree=1` keeps the nesting |
 | `picture` | view, name | `bomcad picture 3d PM-0001 camera=front xray=cover --out front.png` |
 | `measure` | question, then its solids | `bomcad measure gap pump cover`, `bomcad measure move pump by=30,0,0` |
 | `compare` | name | `bomcad compare PM-0001`; `picture=1 --out diff.png` draws it |
 | `fit` | fit | `bomcad fit pump-on-bracket`, `bomcad fit a=pump b=cover` |
 | `print` | name | `bomcad print PM-0003 plate=1` |
-| `reference` | topic | `bomcad reference links`; no topic prints where to start |
+| `reference` | topic | `bomcad reference links`, `bomcad reference requests`; no topic prints where to start |
+
+```sh
+bomcad --root examples/pump-mount bom quantity=2
+```
+
+```text
+bill of materials for 2 × PM-0001 Pump mount
+To make:
+     2  PM-0002  Base plate
+     2  PM-0003  Bracket
+     2  PM-0006  Cover
+To buy:
+     2  PM-0004  Pump · DP-12-30
+     4  PM-0005  Screw, M4 × 10, socket head · ISO 4762 M4x10
+Tools:
+     -  PM-0007  Drill jig
+link: https://bomcad.com/open#parts?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
+```
+
+A part used in more than one sub-assembly is one line with its total and, after it, the
+quantity in each (`12 in A, 6 in B`). A tool no bom names is listed with `-`.
+
+A `print` picture's answer says what the colours mean: each kind of path's colour, or for
+`color=height` and `color=speed` the ramp's ends with their values. A stale slice's answer ends
+with `next:`, the model file to slice again.
 
 ```sh
 bomcad --root examples/pump-mount print PM-0003
@@ -938,8 +972,8 @@ bomcad --root examples/pump-mount fit pump-on-bracket
 ```
 
 ```text
-Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of a; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for 100.00 mm.
-least clearance: 0.2 mm, at 50.2 26.812 23.284 on a, 50 26.812 23.284 on b
+Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for at least 100.00 mm, as far as it was tested.
+least clearance: 0.2 mm, at 50.2 26.812 23.284 on pump, 50 26.812 23.284 on bracket
 link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&project=pump-mount
 ```
 
@@ -948,8 +982,11 @@ link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pu
 Pick text: `compose` writes typed picks as text, `link` writes the link that lights the picks (a `3d` view of the text's `file:`, else the default scene, with each line as a `pick`: the link `bomcad link 3d FILE pick=…` writes), `read` is the `pick` tool: the solid and face each pick lies on, how far, and what the mesh measures there (a plane's normal, flatness, area and box; an edge's length; a circle's diameter), against the text's `file:` else the default scene (`--printed FILE.stl` reads against a printed STL too, as the pick crate's own reading). `demo` prints one pick of every kind. `--json` prints the reading whole.
 
 ```sh
-bomcad --root examples/pump-mount pick read pick.txt
+bomcad --root examples/pump-mount pick read "$(pbpaste)"
 ```
+
+The argument is the pick text as pasted, in quotes (it has several lines, or a line of the
+grammar), else a file holding it; with none, the text comes from standard input.
 
 ```text
 model: cad/pump-mount.mesh

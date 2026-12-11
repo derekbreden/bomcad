@@ -88,7 +88,7 @@ export function decodeFlat(bytes) {
     const fac = array("fac", Uint32Array, false);
     return checkSolid({
       name,
-      color: readColor(m.color, name),
+      ...vertexColors(readColor(m.color, name), array("col", Float32Array, false), 3, name),
       positions, normals, indices,
       faces: fac || new Uint32Array(0),
       faceSources: m.face_sources ?? null,
@@ -108,6 +108,19 @@ function readColor(color, name) {
   return [color[0], color[1], color[2]];
 }
 
+// A solid's colour and its vertices' colours (linear RGB, `width` numbers a vertex): colours all
+// alike become the solid's own, multiplied into the colour it states, as the engine reads them.
+function vertexColors(color, flat, width, name) {
+  if (!flat) return { color, colors: null };
+  if (flat.length % width) fail(`solid '${name}': vertex colours are not ${width} numbers a vertex`);
+  const colors = new Float32Array(flat.length / width * 3);
+  for (let v = 0; v < colors.length / 3; v++) for (let k = 0; k < 3; k++) colors[v * 3 + k] = flat[v * width + k];
+  const alike = colors.every((c, i) => c === colors[i % 3]);
+  if (!alike || colors.length === 0) return { color, colors };
+  const own = color || [1, 1, 1];
+  return { color: [0, 1, 2].map((k) => own[k] * colors[k]), colors: null };
+}
+
 // Every solid passes the same checks whichever container it came from.
 export function checkSolid(solid) {
   const { name, positions, normals, indices, faces } = solid;
@@ -115,6 +128,9 @@ export function checkSolid(solid) {
   const vertices = positions.length / 3;
   if (normals && normals.length !== positions.length) {
     fail(`solid '${name}': ${normals.length / 3} normals for ${vertices} positions`);
+  }
+  if (solid.colors && solid.colors.length !== positions.length) {
+    fail(`solid '${name}': ${solid.colors.length / 3} vertex colours for ${vertices} positions`);
   }
   if (indices.length % 3) fail(`solid '${name}': index count ${indices.length} is not a multiple of 3`);
   for (let i = 0; i < indices.length; i++) {
@@ -305,8 +321,12 @@ function primitiveSolid(prim, name, world, accessor, gltf) {
     const factor = material.pbrMetallicRoughness?.baseColorFactor;
     if (factor) color = readColor(factor, name);
   }
+  // Float vertex colours are read; normalized integer ones leave the solid its material's colour.
+  const colorAccessor = gltf.accessors?.[prim.attributes.COLOR_0];
+  const flatColors = colorAccessor && colorAccessor.componentType === 5126 && !colorAccessor.normalized
+    ? accessor(prim.attributes.COLOR_0, `GLB solid '${name}' colours`).array : null;
   return checkSolid({
-    name, color, positions, normals, indices, faces,
+    name, ...vertexColors(color, flatColors, colorAccessor?.type === "VEC4" ? 4 : 3, name), positions, normals, indices, faces,
     faceSources: extras?.face_sources ?? null,
     features: extras?.features ?? [],
   });

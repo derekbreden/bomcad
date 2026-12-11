@@ -36,7 +36,7 @@ open app/build/DerivedData/Build/Products/Release/Bomcad.app
 
 ```sh
 cargo install --path crates/cli
-bomcad open examples/pump-mount
+bomcad project examples/pump-mount
 bomcad --root examples/pump-mount checks
 bomcad -s examples/pump-mount/cad/pump-mount.mesh gap pump cover
 ```
