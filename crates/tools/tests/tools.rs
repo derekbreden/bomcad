@@ -1,0 +1,428 @@
+//! Every tool through a real MCP server against the example projects, each answer checked for
+//! what it means.
+use bomcad_mcp::{Server, serve_lines};
+use bomcad_render::model::Stage;
+use bomcad_service::Service;
+use bomcad_tools::{AnyFolder, Folders, Tools};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().canonicalize().unwrap()
+}
+
+fn pump_mount() -> String {
+    repo().join("examples/pump-mount").display().to_string()
+}
+
+fn bracket() -> String {
+    repo().join("examples/bracket").display().to_string()
+}
+
+fn scratch(what: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bomcad-tools-{what}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+struct Kit {
+    server: Server,
+    cache: PathBuf,
+}
+
+impl Drop for Kit {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.cache);
+    }
+}
+
+fn kit_with(folders: Arc<dyn Folders>) -> Kit {
+    let cache = scratch("cache");
+    let tools = Tools::new(Service::new(&cache).unwrap(), Stage::new(), folders);
+    Kit { server: Server::new("bomcad", "test", tools).unwrap(), cache }
+}
+
+fn kit() -> Kit {
+    kit_with(Arc::new(AnyFolder))
+}
+
+impl Kit {
+    /// One request after the handshake, and its response.
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let lines = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
+        ];
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let (mut output, mut log) = (Vec::new(), Vec::new());
+        serve_lines(&self.server, input.as_bytes(), &mut output, &mut log).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        replies.into_iter().find(|r| r["id"] == 2).unwrap()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let reply = self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
+        assert!(reply.get("error").is_none(), "{name} {arguments} → {reply}");
+        reply["result"].clone()
+    }
+
+    /// A call that must answer: its structured content.
+    fn ok(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call(name, arguments.clone());
+        assert_eq!(result["isError"], false, "{name} {arguments} → {result}");
+        result["structuredContent"].clone()
+    }
+
+    /// A call that must be refused: its text.
+    fn refused(&self, name: &str, arguments: Value) -> String {
+        let result = self.call(name, arguments.clone());
+        assert_eq!(result["isError"], true, "{name} {arguments} → {result}");
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+}
+
+fn link_of(value: &Value) -> &str {
+    let link = value["link"].as_str().unwrap_or_else(|| panic!("no link in {value}"));
+    assert!(link.starts_with("https://bomcad.com/open#"), "{link}");
+    link
+}
+
+/// No absolute path inside the project in a reply, but in its links and `root`.
+fn assert_relative(value: &Value, root: &str) {
+    match value {
+        Value::String(s) => assert!(s.starts_with("https://") || !s.contains(root), "absolute path in reply: {s}"),
+        Value::Array(items) => items.iter().for_each(|v| assert_relative(v, root)),
+        Value::Object(map) => map.iter().filter(|(k, _)| *k != "root").for_each(|(_, v)| assert_relative(v, root)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_tool_is_described_read_only_and_closed() {
+    let kit = kit();
+    let listed = kit.rpc("tools/list", json!({}))["result"]["tools"].clone();
+    let names: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["project", "parts", "part", "link", "picture", "measure", "fit", "print", "checks", "pick", "reference"]);
+    let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
+    for tool in listed.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(documented.contains(&format!("`{name}`")), "TOOLS.md leaves out {name}");
+        assert!(tool["title"].is_string(), "{name}");
+        assert!(tool["description"].as_str().unwrap().contains("Example"), "{name} has no example");
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}));
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        for (key, property) in schema["properties"].as_object().unwrap() {
+            assert!(property["description"].as_str().is_some_and(|d| !d.is_empty()), "{name}.{key} is not described");
+        }
+    }
+    let handshake = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}"#;
+    let mut output = Vec::new();
+    serve_lines(&kit.server, format!("{handshake}\n").as_bytes(), &mut output, Vec::new()).unwrap();
+    let instructions: Value = serde_json::from_slice(&output).unwrap();
+    let text = instructions["result"]["instructions"].as_str().unwrap();
+    for needed in ["link", "never opens", "pick", "millimetres", "bomcad.toml", "parts.json", "reference"] {
+        assert!(text.contains(needed), "the instructions leave out {needed}");
+    }
+}
+
+#[test]
+fn wrong_and_unknown_arguments_are_refused_by_name() {
+    let kit = kit();
+    let project = pump_mount();
+    assert!(kit.refused("parts", json!({"project": project, "colour": "red"})).contains("colour"));
+    assert!(kit.refused("measure", json!({"project": project, "question": "volume"})).contains("question"));
+    assert!(kit.refused("part", json!({"project": 7, "name": "PM-0003"})).contains("project"));
+    assert!(kit.refused("part", json!({"project": project})).contains("name"));
+    assert!(kit.refused("measure", json!({"project": project, "question": "around"})).contains("around needs solid"));
+    assert!(kit.refused("measure", json!({"project": project, "question": "gap", "a": "pump", "b": "cover", "within": 3})).contains("gap does not use within"));
+    assert!(kit.refused("measure", json!({"project": project, "question": "info", "units": "mm"})).contains("units and up go with scene"));
+    assert!(kit.refused("project", json!({"project": "examples/pump-mount"})).contains("absolute"));
+    assert!(kit.refused("project", json!({"project": "/nowhere/at/all"})).contains("is not a folder"));
+    assert!(kit.refused("fit", json!({"project": project, "fit": "pump-on-bracket", "a": "pump"})).contains("not both"));
+    let unknown = kit.rpc("tools/call", json!({"name": "bomcad_gap", "arguments": {}}));
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+}
+
+#[test]
+fn project_says_what_the_folder_holds() {
+    let kit = kit();
+    let root = pump_mount();
+    let project = kit.ok("project", json!({"project": root}));
+    assert_eq!(project["name"], "Pump mount");
+    assert_eq!(project["id"], "pump-mount");
+    assert_eq!(project["root"], root);
+    assert_eq!(project["counts"]["parts"], 7);
+    assert_eq!(project["counts"]["fits"], 2);
+    assert_eq!(project["scene"], "cad/pump-mount.mesh");
+    assert_eq!(project["problems"], json!([]));
+    assert!(project["places"].as_array().unwrap().contains(&json!("checks")));
+    assert!(link_of(&project).starts_with("https://bomcad.com/open#parts?in="));
+    assert_relative(&project, &root);
+
+    let bracket = kit.ok("project", json!({"project": bracket()}));
+    assert_eq!(bracket["scene"], "bracket.mesh");
+}
+
+#[test]
+fn parts_are_found_and_described_with_links() {
+    let kit = kit();
+    let root = pump_mount();
+    let found = kit.ok("parts", json!({"project": root, "query": "screw"}));
+    let parts: Vec<&Value> = found["sections"].as_array().unwrap().iter().flat_map(|s| s["parts"].as_array().unwrap()).collect();
+    assert!(parts.iter().any(|p| p["name"] == "PM-0005" && p["kind"] == "bought"), "{found}");
+    let none = kit.ok("parts", json!({"project": root, "query": "flux capacitor"}));
+    assert!(none["note"].as_str().unwrap().contains("no part holds"));
+
+    let all = kit.ok("parts", json!({"project": root}));
+    let bracket = all["sections"].as_array().unwrap().iter().flat_map(|s| s["parts"].as_array().unwrap()).find(|p| p["name"] == "PM-0003").unwrap();
+    assert!(link_of(bracket).contains("#3d/PM-0003?"), "{bracket}");
+    assert_eq!(bracket["print"], true);
+
+    let part = kit.ok("part", json!({"project": root, "name": "PM-0003"}));
+    assert_eq!(part["title"], "Bracket");
+    assert!(part["links"]["print"].as_str().unwrap().contains("#print/PM-0003"));
+    let rows: Vec<&Value> = part["sections"].as_array().unwrap().iter().flat_map(|s| s["rows"].as_array().unwrap()).collect();
+    assert!(rows.iter().any(|r| r["label"] == "File" && r["value"] == "cad/bracket.stl"), "{part}");
+    assert_relative(&part, &root);
+
+    let missing = kit.refused("part", json!({"project": root, "name": "PM-0033"}));
+    assert!(missing.contains("PM-0033") && missing.contains("PM-0003"), "{missing}");
+}
+
+#[test]
+fn link_names_any_view_and_refuses_what_is_not_there() {
+    let kit = kit();
+    let root = pump_mount();
+    let linked = kit.ok("link", json!({"project": root, "view": "3d", "name": "PM-0001", "camera": "iso", "highlight": ["bracket"], "section": {"at": [0, 0, 20], "normal": [0, 0, 1]}}));
+    let link = link_of(&linked);
+    assert!(link.starts_with("https://bomcad.com/open#3d/PM-0001?in="), "{link}");
+    assert!(link.contains("&project=pump-mount") && link.contains("camera=iso") && link.contains("highlight=bracket") && link.contains("section=0,0,20:0,0,1"), "{link}");
+    assert_eq!(linked["title"], "Pump mount");
+
+    let fit = kit.ok("link", json!({"project": root, "view": "fit", "name": "pump-on-bracket", "pose": "apart"}));
+    assert!(link_of(&fit).contains("#fit/pump-on-bracket?") && link_of(&fit).contains("pose=apart"));
+    let check = kit.ok("link", json!({"project": root, "view": "check", "name": "catalog"}));
+    assert!(link_of(&check).contains("#check/catalog?"));
+    assert!(kit.refused("link", json!({"project": root, "view": "check", "name": "nope"})).contains("The checks are catalog"));
+    assert!(kit.refused("link", json!({"project": root, "view": "3d", "name": "brakcet"})).contains("bracket"));
+    assert!(kit.refused("link", json!({"project": root, "view": "fit", "name": "pump-on-cover"})).contains("pump-on-bracket"));
+
+    let scene = repo().join("examples/bracket/bracket.mesh");
+    let file = kit.ok("link", json!({"scene": scene, "view": "3d", "highlight": ["motor"]}));
+    assert!(link_of(&file).starts_with(&format!("https://bomcad.com/open#3d/bracket.mesh?in={}", bracket())), "{file}");
+    assert!(kit.refused("link", json!({"scene": scene, "view": "fit", "name": "a+b"})).contains("needs a project"));
+}
+
+fn base64(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let digits: Vec<u8> = text.bytes().filter(|c| *c != b'=').map(value).collect();
+    digits
+        .chunks(4)
+        .flat_map(|c| {
+            let n = c.iter().enumerate().fold(0u32, |n, (i, d)| n | (*d as u32) << (18 - 6 * i));
+            let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+            bytes.into_iter().take(c.len() - 1)
+        })
+        .collect()
+}
+
+#[test]
+fn a_picture_is_a_png_of_the_view_with_its_link() {
+    let kit = kit();
+    let root = pump_mount();
+    let result = kit.call("picture", json!({"project": root, "view": "3d", "name": "PM-0001", "camera": "iso", "width": 320, "height": 240}));
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["content"][0]["type"], "image");
+    assert_eq!(result["content"][0]["mimeType"], "image/png");
+    let bytes = base64(result["content"][0]["data"].as_str().unwrap());
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let reader = decoder.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (320, 240));
+    let caption = result["content"][1]["text"].as_str().unwrap();
+    assert!(caption.contains("https://bomcad.com/open#3d/PM-0001?") && caption.contains("camera=iso"), "{caption}");
+
+    let file = kit.call("picture", json!({"scene": repo().join("examples/bracket/bracket.mesh"), "view": "3d", "width": 128, "height": 96}));
+    assert_eq!(file["content"][0]["type"], "image", "{file}");
+    let check = kit.refused("picture", json!({"project": root, "view": "check"}));
+    assert!(check.contains("no picture") && check.contains("https://bomcad.com/open#check?"), "{check}");
+}
+
+#[test]
+fn measure_answers_every_question_with_a_link() {
+    let kit = kit();
+    let root = pump_mount();
+    let gap = kit.ok("measure", json!({"project": root, "question": "gap", "a": "pump", "b": "cover"}));
+    let clearance = gap["data"]["gap"]["clearance_mm"].as_f64().unwrap();
+    assert!((clearance - 1.5).abs() < 1e-3, "{gap}");
+    assert_eq!(gap["scene"], "cad/pump-mount.mesh");
+    assert!(link_of(&gap).contains("#fit/pump+cover?"), "{gap}");
+    assert_relative(&gap, &root);
+
+    let info = kit.ok("measure", json!({"project": root, "question": "info"}));
+    assert_eq!(info["solids"], 6, "{info}");
+    let base = kit.ok("measure", json!({"project": root, "model": "PM-0002", "question": "where", "pattern": "base"}));
+    assert_eq!(base["data"]["parts"][0]["name"], "base");
+    assert!(link_of(&base).contains("#3d/PM-0002?") && link_of(&base).contains("highlight=base"));
+    let around = kit.ok("measure", json!({"project": root, "question": "around", "solid": "pump", "within": 2}));
+    assert!(around["data"]["neighbors"].as_array().unwrap().iter().any(|n| n["name"] == "cover"), "{around}");
+    let moved = kit.ok("measure", json!({"project": root, "question": "move", "solid": "pump", "by": [0, 0, 10]}));
+    assert!(moved["data"].is_object(), "{moved}");
+    let section = kit.ok("measure", json!({"project": root, "question": "section", "solid": "base", "normal": [0, 0, 1], "offset": 2.5}));
+    assert!(link_of(&section).contains("section=0,0,2.5:0,0,1"), "{section}");
+    let ray = kit.ok("measure", json!({"project": root, "question": "ray", "origin": [50, 30, 100], "direction": [0, 0, -1]}));
+    assert!(ray["data"].to_string().contains("distance"), "{ray}");
+    assert!(kit.refused("measure", json!({"project": root, "question": "gap", "a": "pump", "b": "nothing-here"})).contains("nothing-here"));
+
+    let scene = repo().join("examples/bracket/bracket.mesh");
+    let solids = kit.ok("measure", json!({"scene": scene, "question": "where"}));
+    assert_eq!(solids["data"]["parts"].as_array().unwrap().len(), 10);
+    let overlap = kit.ok("measure", json!({"scene": scene, "question": "overlap", "a": "base_plate", "b": "limit_switch"}));
+    assert!(overlap["data"].to_string().contains("40"), "{overlap}");
+    assert!(link_of(&overlap).contains("#3d/bracket.mesh?") && link_of(&overlap).contains("highlight=base_plate,limit_switch"), "{overlap}");
+}
+
+#[test]
+fn fit_print_and_checks_answer_with_links() {
+    let kit = kit();
+    let root = pump_mount();
+    let fit = kit.ok("fit", json!({"project": root, "fit": "pump-on-bracket"}));
+    assert_eq!(fit["state"], "fits");
+    assert!((fit["least"]["mm"].as_f64().unwrap() - 0.2).abs() < 1e-3, "{fit}");
+    assert!(fit.get("report").is_none());
+    assert!(link_of(&fit).contains("#fit/pump-on-bracket?"));
+    let sides = kit.ok("fit", json!({"project": root, "a": "pump", "b": "cover"}));
+    assert!(link_of(&sides).contains("#fit/pump+cover?"), "{sides}");
+    assert!(kit.refused("fit", json!({"project": root, "fit": "pump-in-bore"})).contains("pump-on-bracket"));
+
+    let print = kit.ok("print", json!({"project": root, "name": "PM-0003"}));
+    assert_eq!(print["layers"], 133);
+    assert_eq!(print["file"], "prints/bracket.gcode");
+    assert!(link_of(&print).contains("#print/PM-0003?"));
+    assert!(kit.refused("print", json!({"project": root, "name": "PM-0002"})).contains("no sliced file"));
+
+    let checks = kit.ok("checks", json!({"project": root}));
+    let list = checks["checks"].as_array().unwrap();
+    assert!(list.iter().all(|c| c["link"].as_str().is_some_and(|l| l.contains("#check/") || l.contains("#fit/"))), "{checks}");
+    assert!(list.iter().any(|c| c["id"] == "fit:pump-on-bracket"), "{checks}");
+    assert!(link_of(&checks).contains("#check?"));
+    let one = kit.ok("checks", json!({"project": root, "id": "catalog"}));
+    assert_eq!(one["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(one["checks"][0]["state"], "pass");
+
+    let failing = kit.ok("checks", json!({"project": bracket()}));
+    let failed: Vec<&Value> = failing["checks"].as_array().unwrap().iter().filter(|c| c["state"] == "fail").collect();
+    assert!(!failed.is_empty() && failed.iter().all(|c| !c["evidence"].is_null()), "{failing}");
+}
+
+#[test]
+fn pick_reads_every_fixture_and_refuses_by_line() {
+    let kit = kit();
+    let scene = repo().join("examples/bracket/bracket.mesh");
+    let cases: Vec<Value> = serde_json::from_str(bomcad_pick::FIXTURE).unwrap();
+    for case in &cases {
+        let text = case["text"].as_str().unwrap();
+        let result = kit.call("pick", json!({"scene": scene, "text": text}));
+        if result["isError"] == true {
+            let why = result["content"][0]["text"].as_str().unwrap();
+            assert!(why.contains("solid:"), "{}: {why}", case["name"]);
+            continue;
+        }
+        let read = &result["structuredContent"];
+        let lines = text.lines().filter(|l| !["file:", "solid:", "view:", "sources:"].iter().any(|p| l.starts_with(p))).count();
+        assert_eq!(read["picks"].as_array().unwrap().len(), lines, "{}: {read}", case["name"]);
+        assert!(link_of(read).contains("pick="), "{read}");
+    }
+    let refused: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(repo().join("crates/pick/fixtures/refused.json")).unwrap()).unwrap();
+    for case in &refused {
+        let why = kit.refused("pick", json!({"scene": scene, "text": case["text"]}));
+        assert!(why.contains(&format!("line {}", case["line"])), "{}: {why}", case["name"]);
+    }
+
+    let root = pump_mount();
+    let read = kit.ok("pick", json!({"project": root, "text": "file: cad/pump-mount.mesh\nface: x=20.000 y=20.000 z=5.000"}));
+    assert_eq!(read["model"], "cad/pump-mount.mesh");
+    assert_eq!(read["picks"][0]["drawn"]["probes"][0]["on"]["solid"], "base", "{read}");
+    assert!(link_of(&read).contains("#3d/cad/pump-mount.mesh?") && link_of(&read).contains("pick=face"), "{read}");
+    assert_relative(&read, &root);
+    let elsewhere = kit.refused("pick", json!({"project": root, "text": "file: models/bracket.step\nclick: x=1.000 y=2.000 z=3.000"}));
+    assert!(elsewhere.contains("models/bracket.step") && elsewhere.contains("model"), "{elsewhere}");
+}
+
+#[test]
+fn reference_holds_each_format() {
+    let kit = kit();
+    let text = |topic: &str| kit.call("reference", json!({"topic": topic}))["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(text("project").contains("## `bomcad.toml`"));
+    assert!(text("rules").starts_with("## check"));
+    assert!(text("links").contains("# Links, version 1"));
+    assert!(text("picks").contains("# Pick grammar"));
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_worktree_is_answered_from_its_own_files_as_they_change() {
+    let kit = kit();
+    let worktree = scratch("worktree");
+    copy(&repo().join("examples/pump-mount"), &worktree);
+    let root = worktree.display().to_string();
+    let before = kit.ok("part", json!({"project": root, "name": "PM-0003"}));
+    assert_eq!(before["title"], "Bracket");
+    let catalog = std::fs::read_to_string(worktree.join("parts.json")).unwrap().replace("\"name\": \"Bracket\"", "\"name\": \"Bracket, thicker\"");
+    std::fs::write(worktree.join("parts.json"), catalog).unwrap();
+    let after = kit.ok("part", json!({"project": root, "name": "PM-0003"}));
+    assert_eq!(after["title"], "Bracket, thicker");
+    assert!(after["links"]["3d"].as_str().unwrap().contains(&format!("in={root}")), "{after}");
+    let _ = std::fs::remove_dir_all(&worktree);
+}
+
+/// The app's rule: only the folders the person opened.
+struct Opened(PathBuf);
+
+impl Folders for Opened {
+    fn check(&self, path: &Path) -> Result<(), String> {
+        if path.starts_with(&self.0) { Ok(()) } else { Err(format!("Ask the person to open {} in bomcad once, then call again.", path.display())) }
+    }
+
+    fn watched(&self, root: &Path) -> bool {
+        root == self.0
+    }
+}
+
+#[test]
+fn a_folder_the_person_has_not_opened_is_refused_with_what_to_ask() {
+    let kit = kit_with(Arc::new(Opened(repo().join("examples/bracket"))));
+    assert_eq!(kit.ok("project", json!({"project": bracket()}))["scene"], "bracket.mesh");
+    let refused = kit.refused("project", json!({"project": pump_mount()}));
+    assert!(refused.contains("bomcad cannot read") && refused.contains("open") && refused.contains("pump-mount"), "{refused}");
+    let scene = kit.refused("measure", json!({"scene": repo().join("examples/pump-mount/cad/pump-mount.mesh"), "question": "info"}));
+    assert!(scene.contains("bomcad cannot read"), "{scene}");
+}

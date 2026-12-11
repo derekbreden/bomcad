@@ -25,4 +25,6 @@ bomcad-render.workspace = true
 bomcad-project.workspace = true
 bomcad-link.workspace = true
 bomcad-service.workspace = true
+bomcad-mcp.workspace = true
+bomcad-tools.workspace = true
 libc = "0.2"

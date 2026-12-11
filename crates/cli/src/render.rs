@@ -1,12 +1,11 @@
-//! Pictures through the service: `bomcad render`, the `bomcad_render` tool and the
-//! pictures of failed rules. The daemon keeps one renderer warm, so its device, pipelines and
-//! last scenes outlive a single call.
+//! Pictures through the service: `bomcad render` and the pictures of failed rules. The daemon
+//! keeps one renderer warm, so its device, pipelines and last scenes outlive a single call.
 use crate::{Invocation, ask, daemon::Client, project::SceneSpec, with_scene};
 use anyhow::{Context, Result, bail};
 use bomcad_render::{cli::RenderArgs, job::Job};
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::Instant,
 };
 
@@ -155,68 +154,4 @@ pub fn pictures(client: &Client, spec: &SceneSpec, result: &Value, dir: &Path) -
         });
     }
     json!(drawn)
-}
-
-pub fn mcp_tool() -> (&'static str, &'static str, Value, Vec<&'static str>) {
-    let names =
-        |what: &str| json!({"type": "array", "items": {"type": "string"}, "description": what});
-    (
-        "render",
-        "Draw the scene to a PNG on the GPU and return its path with a report of what was drawn. Names take * globs. \
-         Without `out` the picture goes to a temporary file.",
-        json!({
-            "out": {"type": "string", "description": "Where the PNG goes"},
-            "view": {"type": "string", "description": "right, left, front, back, top, bottom or iso (+Z up, -Y front)"},
-            "look": {"type": "boolean", "description": "Framed on the solid set, a hue per body, legend, labels, grid and scale bar"},
-            "only": names("Bodies drawn solid; the rest are ghosted"),
-            "xray": names("Bodies drawn faint with their edges; * is everything"),
-            "highlight": names("Bodies drawn in amber"),
-            "near": {"type": "string", "description": "A body and every body whose box comes within `within` mm of it"},
-            "within": {"type": "number", "description": "Reach of `near` in mm (default 25)"},
-            "size": {"type": "string", "description": "WxH in pixels"},
-            "job": {"type": "object", "description": "Any other render keys, spelled as bomcad render's flags"}
-        }),
-        vec![],
-    )
-}
-
-pub fn mcp_call(
-    client: &Client,
-    spec: &SceneSpec,
-    arguments: &serde_json::Map<String, Value>,
-) -> Result<Value> {
-    let mut job = arguments.get("job").cloned().unwrap_or(json!({}));
-    let object = job.as_object_mut().context("job must be an object")?;
-    for (key, value) in arguments {
-        if key != "job" {
-            object.insert(key.clone(), value.clone());
-        }
-    }
-    let out = match object.get("out").and_then(Value::as_str) {
-        Some(out) => PathBuf::from(out),
-        None => {
-            let dir = crate::daemon::runtime_dir().join("renders");
-            std::fs::create_dir_all(&dir)?;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            dir.join(format!("render-{stamp}.png"))
-        }
-    };
-    anyhow::ensure!(out.is_absolute(), "out must be an absolute path");
-    object.insert("out".into(), json!(out));
-    let job: Job = serde_json::from_value(job).context("render job")?;
-    let report = draw(client, spec, &job, false)?;
-    let text = report["text"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(
-        json!({"content": [{"type": "text", "text": format!("{}\n{text}", out.display())}],
-        "structuredContent": {"png": out, "report": report}, "isError": false}),
-    )
 }

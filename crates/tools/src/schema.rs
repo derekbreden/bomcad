@@ -1,0 +1,295 @@
+//! Every tool as an agent sees it: name, title, description and input schema.
+
+use bomcad_mcp::{Annotations, Tool};
+use serde_json::{Map, Value, json};
+
+fn text(description: &str) -> Value {
+    json!({ "type": "string", "minLength": 1, "description": description })
+}
+
+fn number(description: &str) -> Value {
+    json!({ "type": "number", "description": description })
+}
+
+fn positive(description: &str) -> Value {
+    json!({ "type": "number", "exclusiveMinimum": 0, "description": description })
+}
+
+fn count(description: &str) -> Value {
+    json!({ "type": "integer", "minimum": 1, "description": description })
+}
+
+fn point(description: &str) -> Value {
+    json!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": description })
+}
+
+fn globs(description: &str) -> Value {
+    json!({ "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "description": description })
+}
+
+fn project() -> Value {
+    text("The project folder, as an absolute path: the folder holding bomcad.toml, or any folder of model files. A git worktree is a project of its own. Example: \"/path/to/pump-mount\".")
+}
+
+fn scene() -> Value {
+    text("Instead of project: one model file, as an absolute path (.mesh .step .stp .glb .gltf .stl .3mf .obj). Its links are made in the nearest folder above it that holds bomcad.toml, else its own folder.")
+}
+
+fn units() -> Value {
+    json!({ "enum": ["mm", "cm", "m", "in", "ft"], "description": "With scene: the unit of length for a file that states none (STL, OBJ; glTF's standard is metres). Default mm." })
+}
+
+fn up() -> Value {
+    json!({ "enum": ["y", "z"], "description": "With scene: the axis that points up, for a file that states none (glTF's standard is y). Default z." })
+}
+
+fn model() -> Value {
+    text("The model to read: a part id, alias or model file from the project root. Default: the project's scene (scene in bomcad.toml, else the first root part's model). Example: \"PM-0003\" or \"cad/bracket.stl\".")
+}
+
+fn object(properties: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    let properties: Map<String, Value> = properties.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    json!({ "type": "object", "properties": properties, "required": required })
+}
+
+fn described(description: &str, mut schema: Value) -> Value {
+    schema["description"] = json!(description);
+    schema
+}
+
+/// The arguments that name a view: what `link` and `picture` take.
+fn view_properties() -> Vec<(&'static str, Value)> {
+    vec![
+        ("project", project()),
+        ("scene", scene()),
+        ("view", json!({ "enum": ["3d", "print", "fit", "check", "change", "guide", "parts"], "description": "What the view shows. 3d: a model, live. print: a sliced file's toolpaths, layer by layer. fit: two parts where they meet, with clearance colours. check: one check and its evidence, or every check. change: a recorded change before and after, or the list. guide: a PDF guide, or the shelf. parts: the catalog." })),
+        ("name", text("What the view shows. 3d and print: a part id, alias, or file from the root (print also takes a sliced file). fit: a [[fit]] id, or two solids as \"A+B\". check: a check id. change: a change id. guide: a PDF from the root. Not used by parts. With scene it defaults to that file.")),
+        ("camera", json!({ "enum": ["front", "back", "left", "right", "top", "bottom", "iso"], "description": "A named camera (+Z up, -Y front)." })),
+        ("cam", point("The direction from the target to the camera, [x, y, z]. Example: [1, -1, 0.6].")),
+        ("up", point("The camera's up direction, [x, y, z]. Default [0, 0, 1].")),
+        ("target", point("The point looked at, [x, y, z] in mm.")),
+        ("distance", positive("The camera's distance from the target, mm.")),
+        ("span", positive("Orthographic half-height in mm; makes the camera orthographic.")),
+        ("only", globs("Solids drawn solid; the rest faint. Globs (* and ?) over whole solid names. Example: [\"pump\", \"screw-*\"].")),
+        ("hide", globs("Solids not drawn. Globs.")),
+        ("xray", globs("Solids drawn as faint faces and edges. Globs; [\"*\"] is everything.")),
+        ("ghost", globs("Solids drawn as faint edges alone. Globs.")),
+        ("highlight", globs("Solids drawn in the selection colour. Globs.")),
+        ("select", globs("Solids in the selection colour through everything. Globs.")),
+        ("section", described("Cut by the plane through `at`, removing the side `normal` points to. Example: {\"at\": [0, 0, 20], \"normal\": [0, 0, 1]}.", object(
+            vec![
+                ("at", point("A point on the cutting plane, [x, y, z] in mm.")),
+                ("normal", point("The plane's normal; the side it points to is removed.")),
+            ],
+            &["at", "normal"],
+        ))),
+        ("clip", described("Keep only geometry whose coordinate on `axis` lies between `lo` and `hi`. Example: {\"axis\": \"z\", \"lo\": 0, \"hi\": 40}.", object(
+            vec![
+                ("axis", json!({ "enum": ["x", "y", "z"], "description": "The axis." })),
+                ("lo", number("Keep geometry above this coordinate, mm.")),
+                ("hi", number("Keep geometry below this coordinate, mm; above lo.")),
+            ],
+            &["axis", "lo", "hi"],
+        ))),
+        ("edges", json!({ "type": "boolean", "description": "Feature edges on (default) or off." })),
+        ("pick", json!({ "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "description": "Geometry to light and frame: pick lines, one per item, as the pick tool reads them. Example: [\"face: x=50.000 y=30.000 z=5.000\"]." })),
+        ("plate", count("print: which plate of a sliced file, from 1.")),
+        ("layer", count("print: the layer shown, from 1.")),
+        ("time", json!({ "type": "number", "minimum": 0, "description": "print: the moment shown, in seconds from the start; wins over layer." })),
+        ("color", json!({ "enum": ["type", "height", "speed", "filament"], "description": "print: what the toolpath colours mean. Default type." })),
+        ("pose", json!({ "enum": ["seated", "apart"], "description": "fit: the parts as assembled (default), or drawn apart along the fit's pull." })),
+        ("map", json!({ "type": "boolean", "description": "fit: clearance colours on the meeting surfaces, on (default) or off." })),
+        ("page", count("guide: the page shown, from 1.")),
+    ]
+}
+
+/// Every tool, in the order an agent should meet them.
+pub(crate) fn tools() -> Vec<Tool> {
+    let reads = Annotations::reads();
+    let mut picture = view_properties();
+    picture.push(("width", json!({ "type": "integer", "minimum": 64, "maximum": 2048, "description": "The picture's width in pixels. Default 1200." })));
+    picture.push(("height", json!({ "type": "integer", "minimum": 64, "maximum": 2048, "description": "The picture's height in pixels. Default 900." })));
+    picture.push(("units", units()));
+    vec![
+        Tool::new(
+            "project",
+            "What a project folder holds: its name and id, the places the app shows (parts, checks, changes, guides), \
+             how many parts of each kind, fits, rules, changes, guides and files, its default scene, and every problem \
+             in bomcad.toml, parts.json and the other files with the file and line. Call it first for a folder. \
+             Returns the link to the project's parts. Example: {\"project\": \"/path/to/pump-mount\"}.",
+            object(vec![("project", project())], &["project"]),
+        )
+        .title("Open a project")
+        .annotations(reads),
+        Tool::new(
+            "parts",
+            "Find parts: the project's parts in the sections of the app's sidebar (the roots first, then by kind with a \
+             catalog, or by folder without one). `query` keeps the parts whose id, name, description, alias, maker \
+             number or model file holds it, ignoring case. Each part has its `name` (what other tools and links take), \
+             title, kind, the views it has, and the link to it. Example: {\"project\": \"/path/to/pump-mount\", \"query\": \"screw\"}.",
+            object(vec![("project", project()), ("query", text("Keep the parts that hold this text, ignoring case. Example: \"bracket\"."))], &["project"]),
+        )
+        .title("Find parts")
+        .annotations(reads),
+        Tool::new(
+            "part",
+            "Describe one part: its identity, its model (file, size in mm, solids, triangles), what it contains and is \
+             used in, its print, fits and documents, and any keys the catalog adds. Returns the link to each view it \
+             has. Example: {\"project\": \"/path/to/pump-mount\", \"name\": \"PM-0003\"}.",
+            object(
+                vec![("project", project()), ("name", text("A part id, an alias, or a file from the project root. Example: \"PM-0003\" or \"bracket\"."))],
+                &["project", "name"],
+            ),
+        )
+        .title("Describe a part")
+        .annotations(reads),
+        Tool::new(
+            "link",
+            "Make the link to a view, to hand to the person: they open it in the bomcad app when they choose, as often \
+             as they like, and it shows the files as they are then. A link never opens anything by itself, and this \
+             tool changes nothing on screen. 3d, print and fit need a name; check, change and guide take one or none; \
+             parts takes none. The other arguments set the camera and how each solid is drawn, as in the app. \
+             Example: {\"project\": \"/path/to/pump-mount\", \"view\": \"3d\", \"name\": \"PM-0001\", \"camera\": \"iso\", \"highlight\": [\"bracket\"]}.",
+            object(view_properties(), &["view"]),
+        )
+        .title("Link to a view")
+        .annotations(reads),
+        Tool::new(
+            "picture",
+            "See a 3d, print or fit view yourself: the PNG the app draws for it, from the same camera and with the same \
+             look, with the view's link in the caption. Takes link's arguments, and width and height in pixels. Hand \
+             the person the link, not a description of the picture. Example: {\"project\": \"/path/to/pump-mount\", \
+             \"view\": \"3d\", \"name\": \"PM-0001\", \"camera\": \"top\", \"xray\": [\"cover\"]}.",
+            object(picture, &["view"]),
+        )
+        .title("Picture of a view")
+        .annotations(reads),
+        Tool::new(
+            "measure",
+            "Measure a model, in mm and mm³ in the world frame (+Z up). `question`: \
+             info (the file: format, digest, units, solids, triangles, bounds); \
+             where (solids matching `pattern`: bounds, size, colour, faces; no pattern lists every solid); \
+             around (solids whose clearance to `solid` is at most `within` mm, default 25, nearest first); \
+             features (named construction features matching `pattern`); \
+             gap (shortest surface distance and solid clearance between `a` and `b`, with the closest points); \
+             overlap (the volume `a` and `b` share, in mm³); \
+             move (try moving `solid` by `by` without changing anything: what it would cut into, optionally only `against`); \
+             section (cut `solid` with the plane normal·p = offset: the segments); \
+             ray (the first surface hit from `origin` along `direction`, optionally only on `solid`, within `max_distance`). \
+             A solid is named by its name ignoring case (an exact name beats a partial one), by #index (#3 is the fourth), \
+             or as body::feature. The model is `model`, else the project's default scene; pass `scene` for one file. \
+             Returns the link to a view of what was measured. Example: {\"project\": \"/path/to/pump-mount\", \"question\": \"gap\", \"a\": \"pump\", \"b\": \"cover\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("scene", scene()),
+                    ("model", model()),
+                    ("units", units()),
+                    ("up", up()),
+                    ("question", json!({ "enum": ["info", "where", "around", "features", "gap", "overlap", "move", "section", "ray"], "description": "What to measure; the tool's description says what each takes." })),
+                    ("pattern", json!({ "type": "string", "description": "where and features: part of a name, an exact name, #index, or body::feature. Empty or left out lists all." })),
+                    ("solid", text("around, move and section: the solid measured. ray: test only this solid. Example: \"pump\" or \"#2\".")),
+                    ("a", text("gap and overlap: the first solid. Example: \"pump\".")),
+                    ("b", text("gap and overlap: the second solid. Example: \"cover\".")),
+                    ("within", json!({ "type": "number", "minimum": 0, "description": "around: the farthest clearance listed, mm. Default 25." })),
+                    ("by", point("move: the translation [x, y, z] in mm. Example: [20, 0, 0].")),
+                    ("against", text("move: test only against this solid.")),
+                    ("min_volume", json!({ "type": "number", "minimum": 0, "description": "move: the smallest intersection reported, mm³. Default 0.000001." })),
+                    ("normal", point("section: the plane's normal [x, y, z]. Example: [0, 0, 1].")),
+                    ("offset", number("section: the plane's offset along the normal, mm (normal·p = offset). Example: 20.")),
+                    ("origin", point("ray: where the ray starts, [x, y, z] in mm.")),
+                    ("direction", point("ray: the ray's direction [x, y, z]; need not be unit length.")),
+                    ("max_distance", positive("ray: the farthest hit, mm.")),
+                ],
+                &["question"],
+            ),
+        )
+        .title("Measure a model")
+        .annotations(reads),
+        Tool::new(
+            "fit",
+            "How two parts meet, measured from the geometry now: the least clearance and where it is, against the \
+             range meant, the volume they share when they cut into each other, how far `a` can travel along the pull, \
+             and one verdict: fits, tight, loose, cuts or unmeasured. Name a [[fit]] of bomcad.toml with `fit`, or any \
+             two sides with `a` and `b` (compared as a clear fit, in the project's default scene). Returns the link to \
+             the fit view. Example: {\"project\": \"/path/to/pump-mount\", \"fit\": \"pump-on-bracket\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("fit", text("A [[fit]] id from bomcad.toml. Example: \"pump-on-bracket\".")),
+                    ("a", text("Instead of fit: the first side, a part id or solid globs separated by commas. Example: \"PM-0004\" or \"pump\".")),
+                    ("b", text("Instead of fit: the second side. Example: \"bracket\".")),
+                ],
+                &["project"],
+            ),
+        )
+        .title("How two parts meet")
+        .annotations(reads),
+        Tool::new(
+            "print",
+            "A sliced print's summary, read from the file: plates, layers, time in seconds, filament (grams, metres, \
+             material), time by feature, nozzle, printer, slicer, and `stale` (true when the model changed after the \
+             slice). Returns the link to the print view. Example: {\"project\": \"/path/to/pump-mount\", \"name\": \"PM-0003\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("name", text("A part that has a print, or a sliced file from the root (.gcode, .gcode.3mf). Example: \"PM-0003\".")),
+                    ("plate", count("Which plate of the file, from 1. Default: the part's.")),
+                ],
+                &["project", "name"],
+            ),
+        )
+        .title("Summarise a print")
+        .annotations(reads),
+        Tool::new(
+            "checks",
+            "The project's checks: each rule of bomcad.rules.toml, each [[fit]], the catalog holding together, each \
+             print against its model, and the solids an assembly's bom accounts for. Each is pass, fail or unmeasured \
+             (never counted as a pass), with what was measured and what was meant, the evidence when it did not pass, \
+             and its link. Measures now unless `measure` is false. Example: {\"project\": \"/path/to/pump-mount\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("id", text("Only this check. Example: \"fit:pump-on-bracket\" or \"rule:pump-clears-the-cover-by-1-mm\".")),
+                    ("measure", json!({ "type": "boolean", "description": "Measure the geometry now (default true). False gives each check as last measured, quickly." })),
+                ],
+                &["project"],
+            ),
+        )
+        .title("Run the checks")
+        .annotations(reads),
+        Tool::new(
+            "pick",
+            "Read a pick the person pasted: the text the app copies when they click geometry, such as \
+             `file: cad/pump-mount.mesh`, `solid: pump`, `face: plane · n x=0.000 y=0.000 z=1.000 · thru x=… y=… z=…`, \
+             `edge: … → … · len 17.000 · straight · dir …`, `click: x=… y=… z=…`, `view: az=-70 el=25`. For each pick: \
+             the solid and CAD face it lies on and how far, what the mesh measures there (a plane's normal and \
+             flatness, an edge's length, a circle's diameter, a cylinder's radius), and what made the face when the \
+             file records it. The model is `model`, else `scene`, else the text's file: line, else the default scene. \
+             Returns the link that lights the picks. Example: {\"project\": \"/path/to/pump-mount\", \"text\": \"face: x=50.000 y=30.000 z=5.000\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("scene", scene()),
+                    ("model", model()),
+                    ("units", units()),
+                    ("up", up()),
+                    ("text", text("The pick text as pasted, every line.")),
+                    ("radius", positive("How far from a surface a point may lie and still be on it, mm. Default 1.")),
+                ],
+                &["text"],
+            ),
+        )
+        .title("Read a pick")
+        .annotations(reads),
+        Tool::new(
+            "reference",
+            "The full text of a format, to read or write a project's files: project (bomcad.toml, parts.json, \
+             prints.json, fits, checks, changes, guides), rules (bomcad.rules.toml), links (every view and option) or \
+             picks (the pick grammar). Example: {\"topic\": \"project\"}.",
+            object(vec![("topic", json!({ "enum": ["project", "rules", "links", "picks"], "description": "Which format." }))], &["topic"]),
+        )
+        .title("Format reference")
+        .annotations(reads),
+    ]
+}

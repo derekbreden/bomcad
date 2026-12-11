@@ -147,7 +147,7 @@ enum Action {
     Render(Box<bomcad_render::cli::RenderArgs>),
     /// Pick text: compose, link, read against the scene, or a demo of every kind.
     Pick(bomcad_pick::cli::PickArgs),
-    /// Serve the tools over MCP (newline-delimited JSON-RPC on stdin and stdout).
+    /// Serve the agent tools over MCP (newline-delimited JSON-RPC on stdin and stdout), in this process.
     Mcp,
     /// The resident daemon's state, if one is running.
     Status,
@@ -397,7 +397,7 @@ fn run() -> Result<i32> {
             return Ok(0);
         }
         Action::Mcp => {
-            mcp::serve(&client, &context)?;
+            mcp::serve(args.cache_mb)?;
             return Ok(0);
         }
         Action::Endpoint => {

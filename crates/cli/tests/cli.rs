@@ -359,18 +359,19 @@ fn an_idle_daemon_exits_and_no_daemon_starts_none() {
 fn mcp_speaks_json_rpc_on_stdio() {
     let scene = bracket();
     let mut child = Command::new(env!("CARGO_BIN_EXE_bomcad"))
-        .args(["--no-daemon", "mcp"])
+        .args(["mcp"])
         .current_dir(repo())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bomcad_gap",
-        "arguments": {"a": "motor", "b": "carriage", "scene": scene}}});
+    let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "measure",
+        "arguments": {"question": "gap", "a": "motor", "b": "carriage", "scene": scene}}});
     let input = format!(
         "{}\n{}\n{}\n{}\n",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         call
@@ -395,25 +396,13 @@ fn mcp_speaks_json_rpc_on_stdio() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    for tool in [
-        "bomcad_render",
-        "bomcad_where",
-        "bomcad_around",
-        "bomcad_features",
-        "bomcad_gap",
-        "bomcad_overlap",
-        "bomcad_move",
-        "bomcad_section",
-        "bomcad_ray",
-    ] {
-        assert!(
-            names.iter().any(|n| n == tool),
-            "{tool} missing from {names:?}"
-        );
-    }
+    assert_eq!(
+        names,
+        ["project", "parts", "part", "link", "picture", "measure", "fit", "print", "checks", "pick", "reference"]
+    );
     let reply = &lines[2]["result"];
     assert_eq!(reply["isError"], false, "{reply}");
-    let clearance = reply["structuredContent"]["result"]["data"]["gap"]["clearance_mm"]
+    let clearance = reply["structuredContent"]["data"]["gap"]["clearance_mm"]
         .as_f64()
         .unwrap();
     assert!((clearance - 11.15).abs() < 1e-3, "{clearance}");

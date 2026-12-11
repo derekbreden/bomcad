@@ -907,15 +907,20 @@ view: az=-70 el=25
 
 ## mcp
 
-Serves the tools over MCP: newline-delimited JSON-RPC on stdin and stdout, nothing else on stdout. Tools: `bomcad_where`, `bomcad_around`, `bomcad_features`, `bomcad_gap`, `bomcad_overlap`, `bomcad_move`, `bomcad_section`, `bomcad_ray`, each taking optional `scene` (alias or path) and `root` (directory to find `bomcad.toml` from). Questions go to the shared daemon, or stay in the process with `--no-daemon`.
+Serves the agent tools over MCP in this process: newline-delimited JSON-RPC on stdin and stdout,
+nothing else on stdout. Tools: `project`, `parts`, `part`, `link`, `picture`, `measure`, `fit`,
+`print`, `checks`, `pick` and `reference`, each about a project folder (`project`, an absolute
+path) or, for `measure`, `link`, `picture` and `pick`, one model file (`scene`). Every reply that
+shows something carries its link; [`TOOLS.md`](../tools/TOOLS.md) describes each tool.
 
 ```sh
-printf '%s\n' '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}' '{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bomcad_gap", "arguments": {"a": "motor", "b": "carriage", "scene": "examples/bracket/bracket.mesh"}}}' | bomcad mcp
+printf '%s\n' '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "sh", "version": "1"}}}' "{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/call\", \"params\": {\"name\": \"measure\", \"arguments\": {\"question\": \"gap\", \"a\": \"motor\", \"b\": \"carriage\", \"scene\": \"$PWD/examples/bracket/bracket.mesh\"}}}" | bomcad mcp
 ```
 
+The second reply's `structuredContent` is the measure with its link:
+
 ```json
-{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Geometry instruments over CAD exports: names and world bounds, gaps, overlaps, trial moves, sections and rays, in mm and mm³, world frame +Z up. Each reply names the digest of the file it measured. Without `scene` a call measures the default scene of the bomcad.toml found from the directory this server started in; `root` searches from another directory.","protocolVersion":"2024-11-05","serverInfo":{"name":"bomcad","version":"0.1.0"}}}
-{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"elapsed_ms\":0.11883300000000001,\"ok\":true,\"result\":{\"data\":{\"a\":{\"id\":\"#2\",\"name\":\"motor\"},\"b\":{\"id\":\"#4\",\"name\":\"carriage\"},\"gap\":{\"clearance_mm\":11.14999961853027,\"intersection_volume_mm3\":0.0,\"point_a\":[72.0,40.0,31.14999961853027],\"point_b\":[72.0,39.99999999999999,20.0],\"surface_distance_mm\":11.14999961853027,\"surface_only\":false,\"unknown\":[],\"volume_error\":null}},\"digest\":\"66d5a7e74fdda12893b99e3af6096cdedc9d2d0f7b4b7625cde99981856bef77\",\"format\":\"payload\",\"frame\":\"world millimetres, +Z up\",\"load_ms\":0.009917,\"resident\":true,\"scene\":\"examples/bracket/bracket.mesh\",\"units\":\"mm\"}}","type":"text"}],"isError":false,"structuredContent":{"elapsed_ms":0.11883300000000001,"ok":true,"result":{"data":{"a":{"id":"#2","name":"motor"},"b":{"id":"#4","name":"carriage"},"gap":{"clearance_mm":11.14999961853027,"intersection_volume_mm3":0.0,"point_a":[72.0,40.0,31.14999961853027],"point_b":[72.0,39.99999999999999,20.0],"surface_distance_mm":11.14999961853027,"surface_only":false,"unknown":[],"volume_error":null}},"digest":"66d5a7e74fdda12893b99e3af6096cdedc9d2d0f7b4b7625cde99981856bef77","format":"payload","frame":"world millimetres, +Z up","load_ms":0.009917,"resident":true,"scene":"examples/bracket/bracket.mesh","units":"mm"}}}}
+{"data": {"a": {"id": "#2", "name": "motor"}, "b": {"id": "#4", "name": "carriage"}, "gap": {"clearance_mm": 11.15, "...": "..."}}, "link": "https://bomcad.com/open#3d/bracket.mesh?in=/path/to/bomcad/examples/bracket&highlight=motor,carriage", "scene": "bracket.mesh", "...": "..."}
 ```
 
 ## status
