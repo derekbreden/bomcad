@@ -21,13 +21,18 @@ pub use gcode::Dialect;
 pub use planner::{Limits, trapezoid};
 pub use store::{ArcMove, Feature, Layer, Move, UNITS_PER_MM, dequantise, flags};
 pub use summary::{
-    Bed, Bounds, DEFAULT_DENSITY, DEFAULT_DIAMETER, FeatureTotal, Filament, Source, Summary, TimeSource,
+    Bed, Bounds, DEFAULT_DENSITY, DEFAULT_DIAMETER, FeatureTotal, Filament, Source, Summary, TimeDisagreement,
+    TimeSource,
 };
 pub use time::Mark;
 
 /// How far a container's stated total may differ from the G-code header's before the marks are
-/// reported stale: written for G-code that was changed after slicing.
+/// stale: written for G-code that was changed after slicing.
 const STALE: f64 = 0.01;
+
+/// How far the planner's total may be from a stated total for playback to be scaled onto it
+/// when the marks are stale.
+const CORRECTION: f64 = 0.10;
 
 /// A plate's toolpath, ready to play back.
 #[derive(Debug)]
@@ -42,9 +47,11 @@ pub struct Toolpath {
     pub origin: [f64; 3],
     /// Where the first move starts, mm.
     pub start: [f64; 3],
-    /// The points playback is pinned to: the slicer's progress marks (and its stated total, as
-    /// the last), with the planner's time at each.
+    /// The slicer's progress marks (and its total, as the last), with the planner's time at each.
     pub marks: Vec<Mark>,
+    /// The points playback is pinned to, from the start of the print: the marks, or when the
+    /// marks are stale, the stated total alone (one factor), or nothing (the planner's times).
+    pub pins: Vec<Mark>,
     /// The machine limits the planner used (the file's, else `Limits::NEUTRAL`).
     pub limits: Limits,
     pub summary: Summary,
@@ -82,16 +89,36 @@ impl Toolpath {
         let marks_total = pass.header.total_seconds.or(plate.seconds).or(first_remaining);
         let mut anchors = time::resolve(&pass.marks, marks_total);
         if let Some(total) = marks_total
-            && anchors.last().is_none_or(|&(_, last)| last < total)
             && !moves.is_empty()
         {
+            anchors.retain(|&(_, seconds)| seconds < total);
             anchors.push((moves.len() as u32, total));
         }
         let stale_marks = match (plate.seconds, pass.header.total_seconds) {
             (Some(plate), Some(header)) => (plate - header).abs() > 60.0f64.max(plate * STALE),
             _ => false,
         };
-        let marks = time::calibrate(&mut moves, &anchors);
+        let marks = time::marks(&moves, &anchors);
+        let (mut time_scale, mut time_disagreement) = (None, None);
+        let pins = match plate.seconds {
+            Some(stated) if stale_marks => {
+                if planner > 0.0 && (stated - planner).abs() <= stated * CORRECTION {
+                    let factor = stated / planner;
+                    for m in &mut moves {
+                        m.time = (m.time as f64 * factor) as f32;
+                    }
+                    if let Some(last) = moves.last_mut() {
+                        last.time = stated as f32;
+                    }
+                    time_scale = Some(factor);
+                    vec![Mark { first: moves.len() as u32, planner, slicer: stated }]
+                } else {
+                    time_disagreement = Some(TimeDisagreement { stated_seconds: stated, toolpath_seconds: planner });
+                    Vec::new()
+                }
+            }
+            _ => time::calibrate(&mut moves, &anchors),
+        };
         let playback = moves.last().map_or(0.0, |m| m.time as f64);
         let (seconds, source) = match (plate.seconds, pass.header.total_seconds) {
             (Some(s), _) => (s, TimeSource::Plate),
@@ -99,7 +126,8 @@ impl Toolpath {
             (None, None) if !marks.is_empty() => (playback, TimeSource::Marks),
             (None, None) => (planner, TimeSource::Planner),
         };
-        let times = summary::Times { seconds, source, planner, marks: marks.len(), stale_marks };
+        let times =
+            summary::Times { seconds, source, planner, marks: marks.len(), stale_marks, time_scale, time_disagreement };
         let summary = summary::build(&pass, &moves, &layers, plate, plates, times);
         Ok(Toolpath {
             arcs: std::mem::take(&mut pass.timeline.arcs),
@@ -108,6 +136,7 @@ impl Toolpath {
             origin,
             start: pass.start,
             marks,
+            pins,
             limits: pass.limits,
             summary,
         })
@@ -146,9 +175,10 @@ impl Toolpath {
     /// When move `index` starts by the planner alone, before calibration.
     pub fn planner_seconds_before(&self, index: usize) -> f64 {
         let seconds = self.seconds_before(index);
-        let after = self.marks.partition_point(|m| (m.first as usize) <= index);
-        let Some(from) = after.checked_sub(1).map(|i| self.marks[i]) else { return seconds };
-        match self.marks.get(after) {
+        let origin = Mark { first: 0, planner: 0.0, slicer: 0.0 };
+        let after = self.pins.partition_point(|m| (m.first as usize) <= index);
+        let from = after.checked_sub(1).map_or(origin, |i| self.pins[i]);
+        match self.pins.get(after) {
             Some(to) if to.slicer > from.slicer => {
                 from.planner + (seconds - from.slicer) * (to.planner - from.planner) / (to.slicer - from.slicer)
             }

@@ -106,3 +106,11 @@ fn prefix_lookups_by_time_and_by_layer() {
     assert_eq!(t.layer_seconds(2), Some(ends[1]));
     assert!((t.summary.first_layer_seconds - ends[1]).abs() < 1e-6);
 }
+
+#[test]
+fn the_end_gcode_after_the_last_mark_ends_at_the_total() {
+    let t = read(&format!("{LIMITS}{MARKED}M73 P100 R0\nG1 X50\nG1 Y50\n"));
+    assert_eq!(t.marks.last().map(|m| (m.first, m.slicer)), Some((6, 180.0)));
+    assert!((t.summary.playback_seconds - 180.0).abs() < 1e-3);
+    assert!((t.moves[3].time as f64 - 180.0).abs() > 1.0, "the last marked stretch takes in the end G-code");
+}

@@ -32,6 +32,7 @@ fn main() -> Result<()> {
         clock(s.planner_seconds),
         s.marks
     );
+    println!("stale marks {}; scale {:?}; disagreement {:?}", s.stale_marks, s.time_scale, s.time_disagreement);
     println!("grams {:.2}; first layer {:.0} s", s.grams, s.first_layer_seconds);
     for f in &s.filament {
         println!("  T{} {:?} {:?} {:.2} g {:.2} m ({:?})", f.tool, f.material, f.color, f.grams, f.metres, f.source);

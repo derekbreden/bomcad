@@ -124,9 +124,11 @@ and 3000 mm/s² for extruding, travel and retraction moves.
 whole numbers rounded down: `P` becomes `p` when `p`% of the total has elapsed, `R` becomes `r`
 when `r + 1` minutes remain, and a mark that changes both happens at the later of the two. The
 total they count down from is the G-code header's (else the container's, else the first `R` plus
-half a minute). The end of the print is the last mark. Between two marks the planner's times are
-mapped onto the slicer's, so playback agrees with the slicer at every mark and keeps the planner's
-proportions between them:
+half a minute). The total pins the end of the print: marks at or past it are dropped, so the
+last stretch runs from the last mark before it to the last move, end G-code included, and a
+scrubber at 100 % is at the last move. Between two marks the planner's times are mapped onto the
+slicer's, so playback agrees with the slicer at every mark and keeps the planner's proportions
+between them:
 
 - when the slicer gives a stretch more time than the planner and the stretch holds waits
   (dwells, heating, homing, tool changes), the moves keep the planner's durations and the waits
@@ -135,14 +137,21 @@ proportions between them:
 - a stretch the planner gives no time shares the slicer's time equally among its moves.
 
 A mark with no move since the previous mark gets a stationary record so the time between has a
-place. Moves after the last mark keep the planner's durations, so playback can end a few seconds
-after the total when the slicer's 100 % mark comes before the end G-code.
+place.
 
-`Summary::stale_marks` is set when the container's total and the G-code header's differ by more
-than a minute and 1 %: the G-code was changed after the slicer wrote its marks. Playback still
-follows the marks and so ends at the header's total; `seconds` is still the container's.
-`Summary::planner_seconds` is the planner's own total, and `Toolpath::marks` holds every mark
-with the planner's time at it.
+**Stale marks.** When the container's total and the G-code header's (which the marks count down
+from) differ by more than a minute and 1 %, the G-code was changed after the slicer wrote its
+marks (`Summary::stale_marks`), and the marks describe moves that no longer exist. They do not
+drive playback; every move keeps the planner's time, and then:
+
+- if the planner's total is within 10 % of the container's, the whole timeline is scaled by that
+  one factor so playback ends exactly at the total shown (`Summary::time_scale`);
+- otherwise the planner's times stand, playback is as long as the planner's total, `seconds` is
+  still the container's, and `Summary::time_disagreement` gives both numbers so the app can say
+  the stated time and the toolpath disagree.
+
+`Summary::planner_seconds` is the planner's own total. `Toolpath::marks` lists every mark with the
+planner's time at it, stale or not; `Toolpath::pins` lists what playback is pinned to.
 
 ## The move store
 
@@ -203,7 +212,8 @@ top, mm), `height: f32` (its thickness, mm). Layer `n`'s moves run to the next l
 `seconds`, `filament` with `material`, `grams`, `metres`, `color`, `printer`, `nozzle`,
 `sliced_at`, `features` with `type`, `seconds`, `grams`), plus `dialect`, `slicer`,
 `stated_layers`, `seconds_source`, `playback_seconds`, `planner_seconds`, `marks`,
-`stale_marks`, `first_layer_seconds`, `grams`, `bed`, `build_volume` (the box spanned by the
+`stale_marks`, `time_scale`, `time_disagreement` (`stated_seconds`, `toolpath_seconds`),
+`first_layer_seconds`, `grams`, `bed`, `build_volume` (the box spanned by the
 extruding moves of the layers, without custom G-code; arcs count by their ends) and `moves`.
 
 Filament per tool is the slicer's (`slice_info.config`, else the G-code's per-tool figures) when

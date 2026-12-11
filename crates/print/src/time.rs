@@ -58,6 +58,18 @@ pub(crate) fn resolve(stated: &[Stated], total: Option<f64>) -> Vec<(u32, f64)> 
     anchors
 }
 
+/// The anchors as marks, with the planner's time at each; read before calibration.
+pub(crate) fn marks(moves: &[Move], anchors: &[(u32, f64)]) -> Vec<Mark> {
+    anchors
+        .iter()
+        .filter(|&&(i, _)| i as usize <= moves.len())
+        .map(|&(first, slicer)| {
+            let planner = (first as usize).checked_sub(1).map_or(0.0, |i| moves[i].time as f64);
+            Mark { first, planner, slicer }
+        })
+        .collect()
+}
+
 /// Rewrites each move's planner time to calibrated time, mark to mark, and returns the marks
 /// with both clocks. Moves after the last mark keep the planner's durations.
 ///
@@ -66,14 +78,7 @@ pub(crate) fn resolve(stated: &[Stated], total: Option<f64>) -> Vec<(u32, f64)> 
 /// waits take the rest; otherwise every move is scaled by the same factor. A stretch the planner
 /// gives no time shares the slicer's time equally among its moves.
 pub(crate) fn calibrate(moves: &mut [Move], anchors: &[(u32, f64)]) -> Vec<Mark> {
-    let marks: Vec<Mark> = anchors
-        .iter()
-        .filter(|&&(i, _)| i as usize <= moves.len())
-        .map(|&(first, slicer)| {
-            let planner = (first as usize).checked_sub(1).map_or(0.0, |i| moves[i].time as f64);
-            Mark { first, planner, slicer }
-        })
-        .collect();
+    let marks = marks(moves, anchors);
     let mut from = (0usize, 0.0f64, 0.0f64);
     for mark in &marks {
         let (index, planner_end, slicer) = (mark.first as usize, mark.planner, mark.slicer);

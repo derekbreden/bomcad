@@ -52,6 +52,15 @@ pub struct FeatureTotal {
     pub grams: f64,
 }
 
+/// A stated total the toolpath does not bear out.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TimeDisagreement {
+    /// What the slicer's container states.
+    pub stated_seconds: f64,
+    /// What the planner makes of the moves.
+    pub toolpath_seconds: f64,
+}
+
 /// The printable area, mm.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Bed {
@@ -86,9 +95,15 @@ pub struct Summary {
     /// The slicer's progress marks in the file.
     pub marks: usize,
     /// The container's total for the plate disagrees with the G-code header's, which the marks
-    /// follow: the G-code was changed after the slicer wrote its marks. Playback still follows the
-    /// marks, so it ends at the header's total rather than `seconds`.
+    /// follow: the G-code was changed after the slicer wrote its marks, and they do not drive
+    /// playback.
     pub stale_marks: bool,
+    /// With stale marks, the one factor the planner's timeline was scaled by to end at `seconds`
+    /// (the planner was within 10 % of it).
+    pub time_scale: Option<f64>,
+    /// With stale marks, the stated total and the toolpath's own disagree by more than 10 %:
+    /// playback runs on the planner's times, and `seconds` is still the stated total.
+    pub time_disagreement: Option<TimeDisagreement>,
     pub first_layer_seconds: f64,
     pub filament: Vec<Filament>,
     /// Total filament, grams: the slicer's when stated.
@@ -116,6 +131,8 @@ pub(crate) struct Times {
     pub planner: f64,
     pub marks: usize,
     pub stale_marks: bool,
+    pub time_scale: Option<f64>,
+    pub time_disagreement: Option<TimeDisagreement>,
 }
 
 /// The box spanned by the extruding moves of the layers, leaving out the slicer's custom G-code
@@ -214,6 +231,8 @@ pub(crate) fn build(
         planner_seconds: times.planner,
         marks: times.marks,
         stale_marks: times.stale_marks,
+        time_scale: times.time_scale,
+        time_disagreement: times.time_disagreement,
         first_layer_seconds,
         filament,
         grams,
