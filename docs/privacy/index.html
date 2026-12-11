@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy · bomcad</title>
+<meta name="description" content="bomcad collects nothing and sends nothing: no account, no analytics. What the app, the agent connection, links and this site do with your data.">
+<link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../brand/favicon-180.png">
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../"><img src="../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../reference/">Reference</a><a href="../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="prose">
+<h1>Privacy</h1>
+<p class="lead">bomcad collects nothing and sends nothing. There is no account and no analytics.</p>
+
+<h2>The Mac app</h2>
+<ul>
+<li><strong>It reads the folders you open.</strong> The app runs in the macOS sandbox and can read only the folders you choose to open in it. It remembers those folders so it can open them again.</li>
+<li><strong>It does not reach the internet.</strong> The app is not allowed to open outgoing network connections: its sandbox grants it no network client access. It writes nothing into your project folders; a picture you save goes where you choose.</li>
+<li><strong>It keeps a cache on your Mac.</strong> Pictures of parts, models converted from STEP, the results of checks, and the size and time of each model file it has seen are kept in the app's own container, in <code>~/Library/Containers/com.bomcad.mac.app/Data/Library/Caches</code>. Your open tabs and the agent connection's token are kept beside it, in that container's <code>Application Support</code>. Deleting the app's container removes all of it.</li>
+</ul>
+
+<h2>The agent connection</h2>
+<ul>
+<li>It is off until you turn on <strong>Let agents connect</strong> in Settings › Agents.</li>
+<li>When it is on, it listens only on this Mac, at 127.0.0.1. It answers only requests that carry its token, and refuses requests that come from a web page.</li>
+<li>Agents can read only the folders you have opened in the app. No tool changes a file.</li>
+<li>Making a new token in Settings disconnects every agent app until you paste its new line.</li>
+</ul>
+
+<h2>The command</h2>
+<p>The <code>bomcad</code> command reads the files you point it at. <code>bomcad mcp</code> talks to the agent app that started it over standard input and output. A helper process the command starts for itself listens on a Unix socket on this Mac. None of it sends anything over the network.</p>
+
+<h2>Links</h2>
+<p>A bomcad link carries what it names after the <code>#</code>, for example <code>bomcad.com/open#3d/bracket</code>. Browsers do not send the part after <code>#</code> to the website. The page at <code>bomcad.com/open</code> reads it in your browser, shows what it names, and hands it to the app on your Mac; it sends it nowhere else. A link can hold the path of the project folder on your Mac, so look at a link before you share it.</p>
+
+<h2>This website</h2>
+<p>bomcad.com is a set of static pages hosted by GitHub Pages. It has no cookies, no scripts except the one on the link page, no analytics and no trackers. GitHub keeps its own logs of requests to the site, such as your IP address; see <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub's privacy statement</a>.</p>
+
+<h2>Questions</h2>
+<p>Ask on the project's <a href="https://github.com/derekbreden/bomcad/issues">GitHub issues</a>.</p>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../privacy/">Privacy</a> · <a href="../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

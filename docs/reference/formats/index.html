@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File formats · bomcad reference</title>
+<meta name="description" content="STEP, 3MF, glTF, STL, OBJ and bomcad&#x27;s own scene file: what is read and what is refused.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#reading-only-some-solids">Reading only some solids</a></li><li><a href="#reading-one-solid-at-a-time">Reading one solid at a time</a></li><li><a href="#flat-scene-file-mesh-stepmesh">Flat scene file (<code>.mesh</code>, <code>.step.mesh</code>)</a></li><li><a href="#gltf-20-glb-gltf">glTF 2.0 (<code>.glb</code>, <code>.gltf</code>)</a></li><li><a href="#stl-stl">STL (<code>.stl</code>)</a></li><li><a href="#3mf-3mf">3MF (<code>.3mf</code>)</a></li><li><a href="#obj-obj">OBJ (<code>.obj</code>)</a></li><li><a href="#step-step-stp">STEP (<code>.step</code>, <code>.stp</code>)</a></li></ol></nav>
+<article>
+<h1 id="file-formats">File formats</h1>
+<p><code>bomcad-io</code> reads each format below into one scene: named solids as triangle meshes in
+millimetres, +Z up, right-handed. Every reader checks what it produced (indices in range,
+finite coordinates, at least one triangle per solid, face ranges ascending and disjoint, one
+source group per face) and refuses the file otherwise, naming the file and the construct. A
+reader never skips part of a file silently.</p>
+<p><code>--units</code> and <code>--up</code> (<code>LoadOptions</code>) apply only where the file does not state its own unit or up
+axis. The table says which.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">format</th><th scope="col">extensions</th><th scope="col">unit</th><th scope="col">up</th><th scope="col">options apply to</th></tr></thead>
+<tbody>
+<tr><td>flat scene file</td><td><code>.mesh</code>, <code>.step.mesh</code></td><td>mm (stated by the format)</td><td>+Z (stated)</td><td>nothing</td></tr>
+<tr><td>glTF 2.0</td><td><code>.glb</code>, <code>.gltf</code></td><td>metres (the glTF standard)</td><td>+Y (the standard)</td><td>unit and up, unless the file carries <code>asset.extras.bomcad</code></td></tr>
+<tr><td>STL</td><td><code>.stl</code></td><td>mm</td><td>+Z</td><td>unit and up</td></tr>
+<tr><td>3MF</td><td><code>.3mf</code></td><td>the model's <code>unit</code> attribute (default mm)</td><td>+Z</td><td>unit when the attribute is absent; up</td></tr>
+<tr><td>OBJ</td><td><code>.obj</code></td><td>mm</td><td>+Z</td><td>unit and up</td></tr>
+<tr><td>STEP</td><td><code>.step</code>, <code>.stp</code></td><td>mm (the helper converts)</td><td>+Z</td><td>up</td></tr>
+</tbody>
+</table></div>
+<p><code>Scene.digest</code> is the SHA-256 of the file's own bytes (for <code>.gltf</code>, of the JSON file only; for
+STEP, of the STEP file).</p>
+<h2 id="reading-only-some-solids"><a class="anchor" href="#reading-only-some-solids">Reading only some solids</a></h2>
+<p><code>outline(path)</code> returns the solid names, digest, units and header facts; <code>load_selected(path,
+keep)</code> returns only the solids at the given indices of those names, in that order;
+<code>bounds_selected(path, keep)</code> returns their world bounds.</p>
+<ul><li>Flat scene file, versions 2 and 3: <code>outline</code> parses the header only; <code>load_selected</code> and
+<code>bounds_selected</code> read only the kept rows' arrays.</li>
+<li>Shared scene (version 4): <code>outline</code> reads the header and opens no asset; <code>load_selected</code> and
+<code>bounds_selected</code> open only the assets of the instances holding a kept entry.</li>
+<li>Every other format: the file is loaded whole, then the solids are selected.</li></ul>
+<h2 id="reading-one-solid-at-a-time"><a class="anchor" href="#reading-one-solid-at-a-time">Reading one solid at a time</a></h2>
+<p><code>stream(path)</code> opens a file: it digests the file and, for a scene file, reads its header. Then
+<code>Stream::outline</code> gives the names, stated colours and header facts; <code>Stream::groups</code> gives runs
+of solid indices best read together (a shared scene's instance, else each solid alone; runs may
+be read on different threads); <code>Stream::read_many(indices, solid, each)</code> decodes each solid into
+one <code>Solid</code> the caller reuses, places it, checks it as every reader does, and hands it on; and
+<code>Stream::read(i)</code> reads one solid. Every whole-file read of a scene file (<code>load</code>, <code>decode</code>,
+<code>load_selected</code>, <code>bounds_selected</code>) is built on this reader.</p>
+<ul><li>Flat scene file: each array is read from the file straight into the solid's storage.</li>
+<li>Shared scene: each instance's asset is mapped into memory (read whole where mapping is not
+available), checked against its digest once per stream, and its entries decoded from it.</li>
+<li>Every other format: the file is read whole on first need; each solid is then handed out once
+and let go, and reading it again reads the file again.</li></ul>
+<h2 id="flat-scene-file-mesh-stepmesh"><a class="anchor" href="#flat-scene-file-mesh-stepmesh">Flat scene file (<code>.mesh</code>, <code>.step.mesh</code>)</a></h2>
+<pre><code>offset 0   u32 little-endian    H, the header length in bytes; 4 + H is a multiple of 4
+offset 4   H bytes              the JSON header, UTF-8, padded with spaces to length H
+offset 4+H                      the data: little-endian f32 and u32 arrays</code></pre>
+<p>Header:</p>
+<pre><code class="language-json">{
+  "v": 3,
+  "src": "…", "cut": {…}, "…": "…",
+  "meshes": [
+    {
+      "name": "pump/2",
+      "color": [0.8, 0.2, 0.1],
+      "pos": [offset, count], "nrm": [offset, count], "idx": [offset, count], "fac": [offset, count],
+      "col": [offset, count], "uv": [offset, count],
+      "face_sources": [[{"src": "…", "op": "…", "via": {…}}], …],
+      "features": [{"id": "…", "label": "…", "source": "…", "triangles": [[first, last], …]}, …]
+    }
+  ]
+}</code></pre>
+<ul><li><code>v</code>: 2 or 3 for this flat layout (read identically), 4 for a shared scene (below). Anything
+else is refused. The writer writes 3.</li>
+<li>Every other top-level key (<code>src</code>, <code>cut</code>, generator facts) is passed through as <code>Scene.meta</code>
+and written back.</li>
+<li>Each array is <code>[offset, count]</code>: <code>offset</code> is a byte offset from the start of the data
+(a multiple of 4), <code>count</code> is the number of 4-byte elements. An array that ends past the end
+of the file is refused.
+<ul><li><code>pos</code>: f32 x, y, z per vertex, millimetres. <code>count</code> is 3 × vertices.</li>
+<li><code>nrm</code>: f32 per-vertex unit normals; same count as <code>pos</code>. Required.</li>
+<li><code>idx</code>: u32, three per triangle, counter-clockwise seen from outside. A multiple of 3.</li>
+<li><code>fac</code>: u32 pairs <code>[first, last]</code>, inclusive triangle ranges, one per CAD face, ascending and
+disjoint. May be empty (<code>count</code> 0).</li>
+<li><code>col</code> (optional): f32 linear RGB per vertex; same count as <code>pos</code>.</li>
+<li><code>uv</code> (optional): f32 u, v per vertex; <code>count</code> is 2 × vertices.</li></ul></li>
+<li><code>color</code> (optional): linear RGB in 0–1 (a fourth component is ignored).</li>
+<li><code>face_sources</code> (optional): one list per face range, each a list of records (objects or
+<code>null</code>) saying what made the face. Its length must equal the number of face ranges.</li>
+<li><code>features</code> (optional): named construction features, passed through as written.</li></ul>
+<p>The writer lays each solid's arrays out in the order <code>pos</code>, <code>nrm</code>, <code>idx</code>, <code>fac</code>, <code>col</code>, <code>uv</code>,
+solid after solid, and writes the same bytes for the same scene.</p>
+<h3 id="shared-scene-version-4"><a class="anchor" href="#shared-scene-version-4">Shared scene (version 4)</a></h3>
+<p>A version 4 header names instances instead of arrays, and carries no data of its own:</p>
+<pre><code class="language-json">{"v": 4, "src": "…", "meshes": [
+  {"name": "compressor", "asset": "&lt;sha-256 hex&gt;",
+   "transform": [[r00, r01, r02, tx], [r10, r11, r12, ty], [r20, r21, r22, tz]],
+   "entries": [{"name": "compressor/1", "color": [r, g, b]}, {"name": "compressor/2", "color": null}]}
+]}</code></pre>
+<ul><li><code>asset</code> is the SHA-256 of a version 2 or 3 flat scene file, stored as <code>&lt;hash&gt;.mesh</code>. Its
+rows are matched to <code>entries</code> in order (the counts must agree); each entry gives the solid's
+name and colour.</li>
+<li><code>transform</code> (optional) is a row-major 3×4 placement applied to positions; normals take the
+inverse transpose; a mirroring placement reverses triangle winding.</li>
+<li>Assets are looked for in each directory of <code>BOMCAD_ASSETS</code> (colon-separated), then in
+<code>.cache/meshes/scene-assets</code> in the scene file's directory and each directory above it. A
+missing asset is an error naming its hash. An asset whose bytes do not hash to its name is
+refused. Nothing is fetched over the network.</li></ul>
+<h2 id="gltf-20-glb-gltf"><a class="anchor" href="#gltf-20-glb-gltf">glTF 2.0 (<code>.glb</code>, <code>.gltf</code>)</a></h2>
+<p>Read:</p>
+<ul><li>The default scene (<code>scene</code>, else the first), else every node that is no node's child.
+Node transforms (<code>matrix</code> or translation/rotation/scale) are applied down the hierarchy.</li>
+<li>One solid per node that has a mesh. All TRIANGLES primitives of that mesh become one solid:
+<ul><li>a single primitive is kept exactly as written;</li>
+<li>several primitives each become one CAD face range, in primitive order, and positions that
+are exactly equal after the node transform are welded so a closed part is a closed solid;
+normals are then recomputed, area-weighted.</li></ul></li>
+<li>Name: the node's name, else the mesh's name, else <code>node-&lt;index&gt;</code>. A name that more than one
+solid would get becomes <code>name/1</code>, <code>name/2</code>, … in reading order.</li>
+<li>Indexed (u8, u16 or u32 indices) and non-indexed triangles; f32 positions; optional f32
+normals (area-weighted normals are computed when absent); <code>COLOR_0</code> and <code>TEXCOORD_0</code> as f32
+or normalized u8/u16; interleaved buffer views (<code>byteStride</code>).</li>
+<li>Buffers from the GLB binary chunk, base64 <code>data:</code> URIs, or files beside a <code>.gltf</code>.</li>
+<li>Colour: the material's <code>baseColorFactor</code> (linear). When a merged mesh's primitives differ in
+colour, per-vertex colours are kept as well.</li>
+<li>Required extensions that only affect materials or lights (<code>KHR_materials_*</code>,
+<code>KHR_texture_transform</code>, <code>KHR_lights_punctual</code>) are accepted.</li>
+<li>Units: the standard's metres, unless <code>asset.extras.bomcad</code> states millimetres or the caller
+says otherwise (<code>--units</code>, a project's <code>[files] units</code> or <code>[scenes]</code> entry). Many CAD tools
+write millimetres into a glTF without saying so; <code>unstated_gltf_extent(path)</code> reads the longest
+side of what such a file holds from its JSON alone (each position accessor's <code>min</code> and <code>max</code>,
+placed by its nodes), and a project reports a glTF longer than 10 m read as metres as a problem
+that asks for its unit (<a href="../projects/"><code>PROJECT.md</code></a>). Nothing is guessed.</li></ul>
+<p>Refused, naming the feature and the mesh or node: primitive modes other than 4 (points,
+lines, strips, fans), Draco (<code>KHR_draco_mesh_compression</code>), meshopt (<code>EXT_meshopt_compression</code>
+and other bufferView extensions), quantized or normalized positions and normals
+(<code>KHR_mesh_quantization</code>), sparse accessors, morph targets, skins, node extensions such as
+<code>EXT_mesh_gpu_instancing</code>, any other required extension, <code>extras.bomcad</code> on one of several
+primitives, and buffer URIs that are not local files.</p>
+<h3 id="what-write_glb-writes"><a class="anchor" href="#what-write_glb-writes">What <code>write_glb</code> writes</a></h3>
+<ul><li>One node and one mesh per solid, both named by the solid; one primitive per mesh with
+<code>POSITION</code>, <code>NORMAL</code>, optional <code>COLOR_0</code> and <code>TEXCOORD_0</code>, and u32 indices.</li>
+<li>Mesh data stays in millimetres, +Z up. One root node, <code>bomcad</code>, carries scale 0.001 and the
+rotation −90° about X (quaternion <code>[-0.7071068, 0, 0, 0.7071068]</code>), so a viewer that follows
+the standard shows the model upright at true size.</li>
+<li>Colour: a material per coloured solid, <code>baseColorFactor</code> <code>[r, g, b, 1]</code> (linear),
+metallic 0, roughness 0.6.</li>
+<li>Each primitive's <code>extras.bomcad</code>:
+<pre><code class="language-json">{"faces": [[first, last], …], "face_sources": [[record, …], …] | null, "features": [ … ]}</code></pre>
+<p>These are the solid's face ranges, face sources and features exactly as in the scene. The
+reader also accepts the same block on the mesh (<code>meshes[i].extras.bomcad</code>), where it wins
+over per-primitive faces.</p></li>
+<li><code>asset.extras.bomcad</code>:
+<pre><code class="language-json">{"version": 1, "units": "mm", "up": "+Z", "digest": "&lt;digest of the scene written&gt;", "meta": { … }}</code></pre>
+<p><code>meta</code> is the scene's header facts. When this block is present the reader ignores <code>--units</code>
+and <code>--up</code>, since the file states its frame, and reads back the same names, triangles,
+normals, faces, sources and features that were written.</p></li>
+<li>The same scene gives the same bytes.</li></ul>
+<h2 id="stl-stl"><a class="anchor" href="#stl-stl">STL (<code>.stl</code>)</a></h2>
+<ul><li>Binary when the file is exactly 84 + 50 × (triangle count) bytes, else ASCII when it begins
+with <code>solid</code>. The facet normals and the attribute bytes are not used.</li>
+<li>One solid, named by the file stem (<code>motor.stl</code> → <code>motor</code>). Corners with exactly equal
+coordinates are welded (<code>-0</code> equals <code>0</code>) so a closed shell is closed; normals are computed,
+area-weighted.</li>
+<li>Refused: a binary file whose size disagrees with its triangle count, an ASCII facet without
+three vertices, unknown ASCII keywords, an empty file.</li></ul>
+<h2 id="3mf-3mf"><a class="anchor" href="#3mf-3mf">3MF (<code>.3mf</code>)</a></h2>
+<ul><li>The zip container; the model part named by <code>_rels/.rels</code> (else <code>3D/3dmodel.model</code>). A
+container with no model part is refused.</li>
+<li>Objects with <code>&lt;mesh&gt;</code> (vertices and triangles) or <code>&lt;components&gt;</code>; build items and components
+with their <code>transform</code>s (3MF's 12-number row-vector form); the production extension's
+<code>p:path</code> on components and build items, which points into other model parts of the same
+container (Bambu Studio and OrcaSlicer projects use it).</li>
+<li>One solid per mesh reached from each build item. Name: the build item's object's <code>name</code>, else
+<code>object-&lt;id&gt;</code>; repeated names become <code>name/1</code>, <code>name/2</code>, ….</li>
+<li>Unit: the root model's <code>unit</code> (<code>micron</code>, <code>millimeter</code>, <code>centimeter</code>, <code>inch</code>, <code>foot</code>,
+<code>meter</code>), recorded in <code>meta.unit</code>. A micron file is scaled to millimetres and reported as
+millimetres. Model <code>&lt;metadata&gt;</code> goes into <code>meta.metadata</code>.</li>
+<li>Colour: the object's <code>pid</code>/<code>pindex</code> into <code>&lt;basematerials&gt;</code> <code>displaycolor</code> (sRGB, converted to
+linear). Per-triangle properties are not read.</li>
+<li>Normals are computed, area-weighted.</li>
+<li>Refused: required extensions other than production and materials (for example beam lattice
+or slices), mesh contents other than vertices and triangles, references to missing objects
+or parts, component cycles.</li></ul>
+<h2 id="obj-obj"><a class="anchor" href="#obj-obj">OBJ (<code>.obj</code>)</a></h2>
+<ul><li><code>v</code> (optionally with a weight of 1 or a trailing RGB colour), <code>f</code> with <code>v</code>, <code>v/vt</code>, <code>v//vn</code>
+or <code>v/vt/vn</code> corners and positive or negative (relative) indices. Polygons are
+fan-triangulated.</li>
+<li>Each <code>o</code> or <code>g</code> name starts or reopens a solid of that name; faces before any <code>o</code>/<code>g</code> belong
+to a solid named by the file stem. Groups with no faces hold no geometry and make no solid.</li>
+<li><code>vn</code>, <code>vt</code>, <code>vp</code>, <code>s</code>, <code>mtllib</code>, <code>usemtl</code> are accepted and not used: normals are computed,
+area-weighted; material colours are not read. Vertex colours become per-vertex colours.</li>
+<li>Refused: <code>l</code> and <code>p</code> (lines and points), free-form statements (<code>cstype</code>, <code>curv</code>, <code>surf</code>, …),
+any other unknown statement, indices out of range.</li></ul>
+<h2 id="step-step-stp"><a class="anchor" href="#step-step-stp">STEP (<code>.step</code>, <code>.stp</code>)</a></h2>
+<p>STEP holds exact surfaces, so it is converted to a flat scene file first, by a converter the
+host registers with <code>set_step_converter</code> (the <code>StepConverter</code> trait: <code>version</code> and
+<code>convert(step, out)</code>). Both converters run the same JavaScript, <a href="https://github.com/derekbreden/bomcad/blob/main/step/convert.cjs"><code>step/convert.cjs</code></a>,
+over OpenCascade compiled to WebAssembly; <a href="https://github.com/derekbreden/bomcad/blob/main/step/README.md"><code>step/README.md</code></a> says what it
+keeps (product names, assembly placement, colours, millimetres, one face range per B-rep face).</p>
+<ul><li><strong>Unless a host registers one</strong>, as on the command line, the converter is <code>NodeConverter</code>: it
+runs <code>node &lt;helper&gt; &lt;file&gt; --out &lt;scene&gt;</code>, where the helper is <code>step/import.mjs</code>, found from
+<code>BOMCAD_STEP_HELPER</code>, else beside or above the bomcad executable's directory, else in or above
+the current directory. When Node or the helper is missing, or the helper fails, the error says
+what is missing and how to supply it (the helper's last lines of stderr are included). Nothing
+is cached: each read converts.</li>
+<li><strong>The Mac app</strong> registers its own through <code>bc_engine_set_step_converter</code> (<code>bomcad.h</code>): the
+same script under JavaScriptCore, with the engine's cache directory.</li></ul>
+<p>With a cache directory, each conversion is kept as <code>&lt;cache&gt;/step/&lt;key&gt;.mesh</code>, the key a digest
+of the STEP file's SHA-256 and the converter's version: a file converts once, again when its
+bytes or the converter change, and a refusal is not kept. Conversions run one at a time across
+the process, whoever asks (a stage, a thumbnail, a details pane); with a cache, a second
+request for a file being converted waits for it and reads the kept result. The cache is kept
+under <code>STEP_CACHE_BYTES</code> (2 GiB): after each conversion, and when the engine starts, the least
+recently used conversions are deleted until the rest fit (<code>trim_step_cache</code>); reading a kept
+conversion marks it used. The converter's scene is checked as any
+flat scene file is. Names, faces and face sources are whatever the converter writes;
+<code>Scene.format</code> is <code>step</code> and the digest is the STEP file's.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/io/FORMATS.md"><code>crates/io/FORMATS.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

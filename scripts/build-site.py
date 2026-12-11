@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Writes the reference pages of bomcad.com (docs/reference/) from the repository's Markdown.
+
+    python3 scripts/build-site.py
+
+Standard library only. The converter reads what the references use: ATX headings, paragraphs,
+fenced code, tables, nested lists, rules, inline code, links, bold and italics.
+"""
+
+import html
+import posixpath
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DOCS = ROOT / "docs"
+REPO = "https://github.com/derekbreden/bomcad"
+
+# slug, source, title in the index, one line on what it holds
+PAGES = [
+    ("links", "crates/link/LINKS.md", "Links", "Every view a link opens, its options, and how a link is written and read."),
+    ("picks", "crates/pick/GRAMMAR.md", "Picks", "The text the app copies when you point at geometry, and how it is read back."),
+    ("projects", "crates/project/PROJECT.md", "Projects", "What bomcad reads in a folder: bomcad.toml, the parts catalog, prints, fits, checks, changes and guides."),
+    ("agent-tools", "crates/tools/TOOLS.md", "Agent tools", "The MCP tools an agent is offered, by the command and by the app."),
+    ("commands", "crates/cli/COMMANDS.md", "Commands", "Every bomcad command, with real output."),
+    ("formats", "crates/io/FORMATS.md", "File formats", "STEP, 3MF, glTF, STL, OBJ and bomcad's own scene file: what is read and what is refused."),
+    ("fit", "crates/fit/FIT.md", "Fit", "How two parts that meet are measured: clearance, interference, the pull, travel and the verdict."),
+    ("print", "crates/print/PRINT.md", "Print", "How sliced files are read and timed, slicer by slicer."),
+]
+BY_SOURCE = {source: slug for slug, source, _, _ in PAGES}
+
+WORDMARK = (
+    '<svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" '
+    'aria-hidden="true">' + "{paths}" + "</svg>"
+)
+
+
+def wordmark():
+    source = (ROOT / "app/Brand/wordmark.svg").read_text()
+    group = source[source.index("<g fill") : source.rindex("</g>") + 4]
+    return WORDMARK.format(paths=group.replace('fill="#1F2629"', 'fill="currentColor"').replace("\n", ""))
+
+
+def header(prefix, current):
+    def item(href, label, key):
+        here = ' aria-current="page"' if key == current else ""
+        return f'<a href="{prefix}{href}"{here}>{label}</a>'
+
+    return (
+        '<header class="site">\n<div class="bar">\n'
+        f'<a class="brand" href="{prefix}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">bomcad home</span></a>\n'
+        '<nav aria-label="Site">'
+        + item("reference/", "Reference", "reference")
+        + item("support/", "Support", "support")
+        + f'<a href="{REPO}">GitHub</a>'
+        + "</nav>\n</div>\n</header>"
+    )
+
+
+def footer(prefix):
+    return (
+        '<footer class="site">\n<div class="bar">\n'
+        f'<p>bomcad is free software under the MIT licence. <a href="{REPO}">Source on GitHub</a> · '
+        f'<a href="{prefix}privacy/">Privacy</a> · <a href="{prefix}support/">Support</a> · '
+        f'<a href="{REPO}/blob/main/THIRD-PARTY.md">Third-party notices</a></p>\n'
+        "</div>\n</footer>"
+    )
+
+
+def page(title, description, prefix, current, body):
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<meta name="description" content="{html.escape(description)}">
+<link rel="icon" href="{prefix}brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="{prefix}brand/favicon-180.png">
+<link rel="stylesheet" href="{prefix}site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+{header(prefix, current)}
+{body}
+{footer(prefix)}
+</body>
+</html>
+"""
+
+
+# --- Markdown -------------------------------------------------------------------------------
+
+CODE_SPAN = re.compile(r"(`+)(.+?)\1", re.S)
+LINK = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])+)\]\(([^)\s]+)\)")
+BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
+ITALIC = re.compile(r"(?<![\w*])\*(?![\s*])(.+?)(?<![\s*])\*(?![\w*])", re.S)
+ITEM = re.compile(r"^( *)([-*]|\d+\.) +(.*)$")
+FENCE = re.compile(r"^( *)(```+|~~~+) *([\w-]*)")
+HEADING = re.compile(r"^(#{1,6}) +(.*?)(?: +#+)? *$")
+TABLE_RULE = re.compile(r"^\|? *:?-+:? *(\| *:?-+:? *)*\|? *$")
+
+
+def slug(text):
+    """GitHub's heading anchors: lower case, punctuation dropped, spaces to hyphens."""
+    text = text.lower()
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
+
+
+class Markdown:
+    def __init__(self, resolve):
+        self.resolve = resolve
+        self.used = {}
+        self.toc = []
+        self.title = None
+
+    # inline
+
+    def inline(self, text):
+        """Links first (their labels may hold code), then code spans, then emphasis."""
+        codes = [match.span() for match in CODE_SPAN.finditer(text)]
+        parts, last = [], 0
+        for match in LINK.finditer(text):
+            if any(start < match.start() < end for start, end in codes):
+                continue
+            parts.append(self.code(text[last : match.start()]))
+            href = html.escape(self.resolve(match.group(2)))
+            parts.append(f'<a href="{href}">{self.inline(match.group(1))}</a>')
+            last = match.end()
+        parts.append(self.code(text[last:]))
+        return "".join(parts)
+
+    def code(self, text):
+        parts, last = [], 0
+        for match in CODE_SPAN.finditer(text):
+            parts.append(self.emphasis(text[last : match.start()]))
+            code = match.group(2)
+            if code.startswith(" ") and code.endswith(" ") and code.strip():
+                code = code[1:-1]
+            parts.append("<code>" + html.escape(code, quote=False) + "</code>")
+            last = match.end()
+        parts.append(self.emphasis(text[last:]))
+        return "".join(parts)
+
+    @staticmethod
+    def emphasis(text):
+        text = html.escape(text, quote=False)
+        text = BOLD.sub(r"<strong>\1</strong>", text)
+        return ITALIC.sub(r"<em>\1</em>", text)
+
+    # blocks
+
+    def starts_block(self, lines, i):
+        line = lines[i]
+        return bool(
+            FENCE.match(line)
+            or HEADING.match(line)
+            or ITEM.match(line)
+            or (line.strip().startswith("|") and i + 1 < len(lines) and TABLE_RULE.match(lines[i + 1].strip()))
+        )
+
+    def blocks(self, lines):
+        out, i = [], 0
+        while i < len(lines):
+            line = lines[i]
+            if not line.strip():
+                i += 1
+                continue
+            fence = FENCE.match(line)
+            if fence:
+                indent, marker, language = len(fence.group(1)), fence.group(2), fence.group(3)
+                body = []
+                i += 1
+                while i < len(lines) and not lines[i].strip().startswith(marker):
+                    body.append(lines[i][indent:] if lines[i][:indent].strip() == "" else lines[i].lstrip())
+                    i += 1
+                i += 1
+                cls = f' class="language-{language}"' if language else ""
+                out.append(f"<pre><code{cls}>" + html.escape("\n".join(body), quote=False) + "</code></pre>")
+                continue
+            heading = HEADING.match(line)
+            if heading:
+                out.append(self.heading(len(heading.group(1)), heading.group(2)))
+                i += 1
+                continue
+            if re.match(r"^ {0,3}([-*_])( *\1){2,} *$", line):
+                out.append("<hr>")
+                i += 1
+                continue
+            if line.strip().startswith("|") and i + 1 < len(lines) and TABLE_RULE.match(lines[i + 1].strip()):
+                i = self.table(lines, i, out)
+                continue
+            if ITEM.match(line):
+                i = self.list(lines, i, out)
+                continue
+            paragraph = []
+            while i < len(lines) and lines[i].strip() and not (paragraph and self.starts_block(lines, i)):
+                paragraph.append(lines[i].strip())
+                i += 1
+            out.append("<p>" + self.inline("\n".join(paragraph)) + "</p>")
+        return "\n".join(out)
+
+    def heading(self, level, text):
+        inner = self.inline(text)
+        plain = html.unescape(re.sub(r"<[^>]+>", "", inner))
+        base = slug(plain)
+        count = self.used.get(base, 0)
+        self.used[base] = count + 1
+        ident = base if count == 0 else f"{base}-{count}"
+        if level == 1 and self.title is None:
+            self.title = plain
+            return f'<h1 id="{ident}">{inner}</h1>'
+        if level == 2:
+            self.toc.append((ident, inner))
+        return f'<h{level} id="{ident}"><a class="anchor" href="#{ident}">{inner}</a></h{level}>'
+
+    @staticmethod
+    def cells(row):
+        row = row.strip()
+        row = row[1:] if row.startswith("|") else row
+        row = row[:-1] if row.endswith("|") else row
+        cells, current, code = [], "", False
+        for ch in row:
+            if ch == "`":
+                code = not code
+            if ch == "|" and not code:
+                cells.append(current.strip())
+                current = ""
+            else:
+                current += ch
+        cells.append(current.strip())
+        return cells
+
+    def table(self, lines, i, out):
+        head = self.cells(lines[i])
+        aligns = []
+        for cell in self.cells(lines[i + 1]):
+            aligns.append("right" if cell.endswith(":") and not cell.startswith(":") else "center" if cell.startswith(":") and cell.endswith(":") else None)
+        i += 2
+
+        def row(tag, cells):
+            out_cells = []
+            for n, cell in enumerate(cells):
+                align = aligns[n] if n < len(aligns) else None
+                style = f' style="text-align:{align}"' if align else ""
+                scope = ' scope="col"' if tag == "th" else ""
+                out_cells.append(f"<{tag}{scope}{style}>{self.inline(cell)}</{tag}>")
+            return "<tr>" + "".join(out_cells) + "</tr>"
+
+        body = []
+        while i < len(lines) and lines[i].strip().startswith("|"):
+            body.append(row("td", self.cells(lines[i])))
+            i += 1
+        out.append('<div class="table"><table>\n<thead>' + row("th", head) + "</thead>\n<tbody>\n" + "\n".join(body) + "\n</tbody>\n</table></div>")
+        return i
+
+    def list(self, lines, i, out):
+        first = ITEM.match(lines[i])
+        indent = len(first.group(1))
+        ordered = first.group(2)[0].isdigit()
+        items = []
+        loose = False
+        while i < len(lines):
+            match = ITEM.match(lines[i])
+            if not match or len(match.group(1)) != indent or match.group(2)[0].isdigit() != ordered:
+                break
+            content = indent + len(match.group(2)) + 1
+            body = [match.group(3)]
+            i += 1
+            in_fence = None
+            while i < len(lines):
+                line = lines[i]
+                if in_fence:
+                    body.append(line[content:] if line[:content].strip() == "" else line.lstrip())
+                    if line.strip().startswith(in_fence):
+                        in_fence = None
+                    i += 1
+                    continue
+                if not line.strip():
+                    following = next((l for l in lines[i + 1 :] if l.strip()), None)
+                    if following is not None and len(following) - len(following.lstrip()) >= content:
+                        body.append("")
+                        i += 1
+                        continue
+                    break
+                lead = len(line) - len(line.lstrip())
+                nested = ITEM.match(line)
+                if nested and lead <= indent:
+                    break
+                if lead < content and self.starts_block(lines, i) and not nested:
+                    break
+                fence = FENCE.match(line)
+                if fence:
+                    in_fence = fence.group(2)
+                body.append(line[content:] if lead >= content else line.strip())
+                i += 1
+            rendered = self.blocks(body)
+            items.append(rendered)
+            if i < len(lines) and not lines[i].strip():
+                following = next((n for n in range(i, len(lines)) if lines[n].strip()), None)
+                nxt = ITEM.match(lines[following]) if following is not None else None
+                if nxt and len(nxt.group(1)) == indent:
+                    loose = True
+                    i = following
+                    continue
+                break
+        tag = "ol" if ordered else "ul"
+        html_items = []
+        for rendered in items:
+            if not loose and rendered.startswith("<p>"):
+                end = rendered.find("</p>")
+                rendered = rendered[3:end] + rendered[end + 4 :]
+            html_items.append("<li>" + rendered + "</li>")
+        out.append(f"<{tag}>" + "\n".join(html_items) + f"</{tag}>")
+        return i
+
+
+# --- Pages ----------------------------------------------------------------------------------
+
+
+def resolver(source):
+    folder = posixpath.dirname(source)
+
+    def resolve(href):
+        if re.match(r"^[a-z]+:", href) or href.startswith("#"):
+            return href
+        path, _, fragment = href.partition("#")
+        target = posixpath.normpath(posixpath.join(folder, path))
+        if target in BY_SOURCE:
+            return f"../{BY_SOURCE[target]}/" + (f"#{fragment}" if fragment else "")
+        kind = "tree" if path.endswith("/") or not posixpath.splitext(target)[1] else "blob"
+        return f"{REPO}/{kind}/main/{target}" + (f"#{fragment}" if fragment else "")
+
+    return resolve
+
+
+def reference_page(slug_name, source, label, summary):
+    markdown = Markdown(resolver(source))
+    body = markdown.blocks((ROOT / source).read_text().replace("\r\n", "\n").split("\n"))
+    contents = "".join(f'<li><a href="#{ident}">{inner}</a></li>' for ident, inner in markdown.toc)
+    toc = f'<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol>{contents}</ol></nav>\n' if len(markdown.toc) > 2 else ""
+    main = (
+        '<main id="content" class="reference">\n'
+        f'<p class="crumbs"><a href="../">Reference</a></p>\n'
+        f"{toc}<article>\n{body}\n"
+        f'<p class="source">This page is <a href="{REPO}/blob/main/{source}"><code>{source}</code></a>, rendered.</p>\n'
+        "</article>\n</main>"
+    )
+    title = f"{markdown.title or label} · bomcad reference"
+    return page(title, summary, "../../", "reference", main)
+
+
+def reference_index():
+    rows = "\n".join(
+        f'<li><a href="{slug_name}/">{label}</a><p>{html.escape(summary)}</p></li>' for slug_name, _, label, summary in PAGES
+    )
+    main = f"""<main id="content" class="reference">
+<h1>Reference</h1>
+<p class="lead">The formats and tools bomcad is built on, as plain pages. Each is a file in the repository, rendered; when they differ, the file wins. An agent connected to bomcad can read the project, rules, links and picks formats through the <code>reference</code> tool.</p>
+<ul class="index">
+{rows}
+</ul>
+</main>"""
+    return page("Reference · bomcad", "bomcad's formats and tools: links, picks, projects, agent tools, commands, file formats, fit and print.", "../", "reference", main)
+
+
+def main():
+    out = DOCS / "reference"
+    out.mkdir(exist_ok=True)
+    (out / "index.html").write_text(reference_index())
+    for slug_name, source, label, summary in PAGES:
+        folder = out / slug_name
+        folder.mkdir(exist_ok=True)
+        (folder / "index.html").write_text(reference_page(slug_name, source, label, summary))
+    print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Support · bomcad</title>
+<meta name="description" content="How to get help with bomcad, and answers to first questions: opening a folder, connecting an agent, links, STEP files and the cache.">
+<link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../brand/favicon-180.png">
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../"><img src="../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../reference/">Reference</a><a href="../support/" aria-current="page">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="prose">
+<h1>Support</h1>
+<p class="lead">bomcad is built in the open. To report a problem or ask a question, open an issue on GitHub.</p>
+<p class="actions"><a class="button" href="https://github.com/derekbreden/bomcad/issues/new">Open an issue</a><a class="button quiet" href="https://github.com/derekbreden/bomcad/issues">See open issues</a></p>
+
+<h2>What to include</h2>
+<ul>
+<li>What you did, what you expected, and what happened instead.</li>
+<li>Your macOS version, and the bomcad version from the welcome window or About Bomcad.</li>
+<li>The link to the view (Share › Copy Link, <kbd>⇧⌘C</kbd>). A link can hold your project folder's path after <code>in=</code>; remove it if you would rather not share it.</li>
+<li>A picture of the window (Share › Copy Picture) helps.</li>
+<li>For a file that does not read, the error bomcad shows, and the file itself if you can share it.</li>
+</ul>
+
+<h2>Questions</h2>
+
+<details>
+<summary>How do I open a project?</summary>
+<p>A project is any folder. Choose <strong>File › Open Folder…</strong> (<kbd>⌘O</kbd>), or <strong>Open a Folder…</strong> in the welcome window, and pick the folder. Nothing has to be added to it. To look around first, choose <strong>File › Open the Sample</strong>.</p>
+<p>From Terminal, <code>open -a Bomcad /path/to/folder</code> does the same.</p>
+</details>
+
+<details>
+<summary>How do I connect my agent?</summary>
+<p>Open <strong>Settings › Agents</strong> and turn on <strong>Let agents connect</strong>. Copy the line for your agent app (Claude Code, Codex, Antigravity, OpenCode, VS Code, Cursor or Claude Desktop) and paste it where it says: a command into Terminal, or JSON into the named file. Then ask your agent about a folder you have opened in bomcad.</p>
+<p>Agents can read only folders you have opened in the app. Without the app, the agent app can run <code>bomcad mcp</code> itself; see <a href="../reference/agent-tools/">the agent tools</a>.</p>
+</details>
+
+<details>
+<summary>A link does not open the app.</summary>
+<p>A link to <code>https://bomcad.com/open#…</code> opens a page that tries to open the app, and shows an <strong>Open in bomcad</strong> button to try again. The app has to be on your Mac and opened once, so that macOS knows it opens <code>bomcad:</code> links.</p>
+<p>If the link names a folder you have not opened in the app yet, bomcad asks you to choose that folder, once. If the link names something the project does not have, the tab says so and shows the name it looked for.</p>
+</details>
+
+<details>
+<summary>A STEP file does not read.</summary>
+<p>The app reads STEP files with OpenCascade, which it carries inside. The first time a file is opened it is converted, which can take a while for a large assembly; the result is kept in the cache, so it opens quickly after that. When a file cannot be read, bomcad says why. Please open an issue with that message, and the file if you can share it.</p>
+<p>The <code>bomcad</code> command reads STEP files with Node and the helper in the repository's <code>step/</code> folder. If it cannot find them, it says what is missing; <code>BOMCAD_STEP_HELPER</code> can point to the helper. See <a href="../reference/formats/#step-step-stp">File formats</a>.</p>
+</details>
+
+<details>
+<summary>Where is the cache, and how do I clear it?</summary>
+<p>Pictures of parts, converted models and check results are kept in <code>~/Library/Containers/com.bomcad.mac.app/Data/Library/Caches</code>. Converted STEP files are kept under 2 GB; the ones used least recently go first. To clear everything, quit bomcad and move that <code>Caches</code> folder to the Trash; bomcad makes what it needs again.</p>
+</details>
+
+<details>
+<summary>Which sliced files can it play?</summary>
+<p>Files from Bambu Studio, OrcaSlicer, PrusaSlicer and Cura, as <code>.gcode.3mf</code> or <code>.gcode</code>. Only Bambu Studio files have been tested on real output so far. If a print reads wrongly, an issue with the file helps most. See <a href="../reference/print/">Print</a>.</p>
+</details>
+
+<details>
+<summary>Where do I get the app?</summary>
+<p>It is headed to the Mac App Store. Until then, <a href="../#get">build it from source</a>.</p>
+</details>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../privacy/">Privacy</a> · <a href="../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Links, version 1 · bomcad reference</title>
+<meta name="description" content="Every view a link opens, its options, and how a link is written and read.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#two-carriers-one-body">Two carriers, one body</a></li><li><a href="#body">Body</a></li><li><a href="#views">Views</a></li><li><a href="#options">Options</a></li><li><a href="#numbers">Numbers</a></li><li><a href="#canonical-form">Canonical form</a></li><li><a href="#as-a-view-object">As a view object</a></li><li><a href="#same-view-same-tab">Same view, same tab</a></li><li><a href="#what-the-web-page-does">What the web page does</a></li></ol></nav>
+<article>
+<h1 id="links-version-1">Links, version 1</h1>
+<p>A link names one view of one project. A person clicks it and the app opens a tab on that view;
+clicking it again later shows the same view of the files as they are then. An agent hands links
+to a person. A person copies a link out of the app (<strong>Copy Link</strong>) to hand a view back.</p>
+<p>A link never opens anything by itself, and nothing in it reaches a server: everything after
+<code>#</code> stays on the Mac.</p>
+<pre><code>https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&amp;highlight=motor
+https://bomcad.com/open#print/BVM-0005?in=/Volumes/work/bench-valve&amp;layer=240
+https://bomcad.com/open#fit/spool-in-bore
+bomcad:3d/cad/assembly.glb?only=carriage,rail*&amp;section=0,15,0:1,0,0</code></pre>
+<p>The cases in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/fixtures/links.json"><code>fixtures/links.json</code></a> are the contract: every writer
+produces each case's <code>link</code> (and <code>direct</code>) from its <code>view</code> byte for byte, and every reader reads
+each back to the same <code>view</code>. <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/fixtures/accepted.json"><code>fixtures/accepted.json</code></a> lists other
+spellings a reader accepts, with the view each reads to and the canonical link a writer then
+writes. <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/fixtures/refused.json"><code>fixtures/refused.json</code></a> lists links a reader must refuse, with
+the reason it must give.</p>
+<h2 id="two-carriers-one-body"><a class="anchor" href="#two-carriers-one-body">Two carriers, one body</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Carrier</th><th scope="col">Form</th><th scope="col">When</th></tr></thead>
+<tbody>
+<tr><td>web</td><td><code>https://bomcad.com/open#BODY</code></td><td>The form to hand to a person. Opens the app directly where the system routes it, and otherwise a page whose one button opens the app.</td></tr>
+<tr><td>direct</td><td><code>bomcad:BODY</code></td><td>Straight to the app. What the web page's button uses.</td></tr>
+</tbody>
+</table></div>
+<p>A reader also accepts <code>http://bomcad.com/open#BODY</code>, <code>https://www.bomcad.com/open#BODY</code> and
+<code>bomcad://open#BODY</code>. A writer writes the web carrier unless asked for the direct one.</p>
+<h2 id="body"><a class="anchor" href="#body">Body</a></h2>
+<pre><code>BODY    = TARGET [ "?" OPTION *( "&amp;" OPTION ) ]
+TARGET  = VIEW [ "/" NAME ]
+OPTION  = KEY "=" VALUE</code></pre>
+<p><code>NAME</code> and every <code>VALUE</code> are percent-encoded UTF-8. A writer leaves <code>A-Z a-z 0-9 - . _ ~ / , : *</code>
+as they are in a <code>NAME</code> or <code>VALUE</code>, and <code>+</code> as it is in a <code>NAME</code> (so <code>fit/A+B</code> reads as
+written), and encodes every other byte as <code>%XX</code> in upper-case hex. A reader decodes any <code>%XX</code>
+in either case, refuses a <code>%</code> not followed by two hex digits, and refuses a body that is not
+valid UTF-8 after decoding. <code>KEY</code> is <code>a-z</code>, <code>0-9</code>, <code>-</code> and <code>_</code>, never encoded. A body holds no
+second <code>#</code>.</p>
+<h2 id="views"><a class="anchor" href="#views">Views</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col"><code>VIEW</code></th><th scope="col"><code>NAME</code></th><th scope="col">Shows</th></tr></thead>
+<tbody>
+<tr><td><code>3d</code></td><td>a part or a model file</td><td>The model, live.</td></tr>
+<tr><td><code>print</code></td><td>a part, a sliced file, or a model file</td><td>The sliced toolpaths, layer by layer, with the Print button. A model that is not sliced shows that it is not.</td></tr>
+<tr><td><code>fit</code></td><td>a fit's id, or <code>A+B</code> (two solids)</td><td>The two parts where they meet: clearances, sections, seated and apart.</td></tr>
+<tr><td><code>check</code></td><td>a check's id, or none</td><td>One check with its evidence, or every check.</td></tr>
+<tr><td><code>change</code></td><td>a change's id, or none</td><td>Before and after, or the list of changes.</td></tr>
+<tr><td><code>guide</code></td><td>a document's path, or none</td><td>A guide or drawing, or the shelf of them.</td></tr>
+<tr><td><code>cost</code></td><td>none</td><td>What a unit costs and what the next units need.</td></tr>
+<tr><td><code>build</code></td><td>a part, or none</td><td>What stock covers for building that part.</td></tr>
+<tr><td><code>parts</code></td><td>none</td><td>The catalog.</td></tr>
+</tbody>
+</table></div>
+<p><code>3d</code>, <code>print</code> and <code>fit</code> need a <code>NAME</code>; <code>cost</code> and <code>parts</code> take none. A fit between two solids
+is <code>A+B</code>, each side non-empty.</p>
+<h3 id="how-a-name-is-found"><a class="anchor" href="#how-a-name-is-found">How a <code>NAME</code> is found</a></h3>
+<p>In this order, and the first that exists wins:</p>
+<ol><li>A part's <code>id</code> in the catalog, exactly.</li>
+<li>A file path from the project root (<code>cad/bracket.step</code>).</li>
+<li>A part's alias, when exactly one part has it.</li></ol>
+<p>A name that finds nothing opens a tab that says so and shows the name; a reader never
+substitutes a near match.</p>
+<h2 id="options"><a class="anchor" href="#options">Options</a></h2>
+<p>Every option is optional and each key appears at most once, except <code>pick</code>; an empty value is
+refused. An option of one view on another (<code>layer</code> on a <code>3d</code> link) is refused. Unknown keys are
+kept and ignored, so an older app opens a newer link: a reader keeps their values as text, and
+a writer writes them back after the known keys, in alphabetical order. <code>view</code> and <code>name</code> are
+never options.</p>
+<h3 id="which-project"><a class="anchor" href="#which-project">Which project</a></h3>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>in</code></td><td>an absolute folder path, starting <code>/</code></td><td>The project folder the link was made in.</td></tr>
+<tr><td><code>project</code></td><td>a project id</td><td>The project's <code>id</code>; used when <code>in</code> is absent or is not on this Mac.</td></tr>
+</tbody>
+</table></div>
+<p>The app opens <code>in</code> when it is inside a folder the person has already opened. Otherwise it asks
+the person to choose the folder, once. A link with neither key applies to the project in the
+frontmost window.</p>
+<h3 id="the-model-3d-print-fit"><a class="anchor" href="#the-model-3d-print-fit">The model (<code>3d</code>, <code>print</code>, <code>fit</code>)</a></h3>
+<p>These are the flags of <code>bomcad render</code> without their dashes, with the same values (see
+<a href="https://github.com/derekbreden/bomcad/blob/main/crates/render/LOOK.md"><code>LOOK.md</code></a>), except that the named camera, <code>--view</code> to <code>render</code>, is <code>camera</code>
+here: <code>view</code> already names the view.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>camera</code></td><td><code>front</code> <code>back</code> <code>left</code> <code>right</code> <code>top</code> <code>bottom</code> <code>iso</code></td><td>A named camera.</td></tr>
+<tr><td><code>cam</code></td><td><code>x,y,z</code></td><td>Direction from the target to the camera.</td></tr>
+<tr><td><code>up</code></td><td><code>x,y,z</code></td><td>The camera's up.</td></tr>
+<tr><td><code>target</code></td><td><code>x,y,z</code></td><td>The point looked at, mm.</td></tr>
+<tr><td><code>distance</code></td><td>mm</td><td>Camera distance from the target.</td></tr>
+<tr><td><code>span</code></td><td>mm</td><td>Orthographic half-height; makes the camera orthographic.</td></tr>
+<tr><td><code>only</code></td><td>globs</td><td>These solids drawn solid, the rest faint.</td></tr>
+<tr><td><code>hide</code></td><td>globs</td><td>Not drawn.</td></tr>
+<tr><td><code>xray</code></td><td>globs</td><td>Faint faces and edges.</td></tr>
+<tr><td><code>ghost</code></td><td>globs</td><td>Edges alone, faint.</td></tr>
+<tr><td><code>highlight</code></td><td>globs</td><td>Drawn in the selection colour.</td></tr>
+<tr><td><code>select</code></td><td>globs</td><td>The selection colour through everything.</td></tr>
+<tr><td><code>section</code></td><td><code>x,y,z:nx,ny,nz</code></td><td>Cut by the plane through the point, removing the side the normal points to.</td></tr>
+<tr><td><code>clip</code></td><td><code>a:lo,hi</code></td><td>Keep geometry with coordinate <code>a</code> (x, y or z) between <code>lo</code> and <code>hi</code>.</td></tr>
+<tr><td><code>edges</code></td><td><code>1</code> or <code>0</code></td><td>Feature edges on or off. Default <code>1</code>.</td></tr>
+<tr><td><code>rulers</code></td><td><code>1</code> or <code>0</code></td><td>Rulers along the model's box, in mm. Default <code>0</code>.</td></tr>
+<tr><td><code>pick</code></td><td>pick text</td><td>Geometry to light and frame, in the <a href="../picks/">pick grammar</a>; one line per <code>pick</code>. Repeatable.</td></tr>
+</tbody>
+</table></div>
+<p>Globs are comma-separated <code>*</code> and <code>?</code> patterns over whole solid names, as everywhere else.</p>
+<h3 id="earlier-versions-3d"><a class="anchor" href="#earlier-versions-3d">Earlier versions (<code>3d</code>)</a></h3>
+<p>The engine keeps the last few versions of each model file it has read
+(<a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>, <code>versions.list</code>). These options show one of them, or compare one
+with the file as it is now from the same camera.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>compare</code></td><td><code>wipe</code> <code>difference</code> <code>flip</code></td><td>The file as it is now against <code>was</code>. <strong>Wipe</strong>: the earlier version left of a divider, the current right. <strong>Difference</strong>: the current version, with what was added in blue and what was removed faint in orange. <strong>Flip</strong>: one version at a time, swapped in place while the person holds Flip.</td></tr>
+<tr><td><code>was</code></td><td><code>previous</code>, or 8 to 64 lowercase hex digits of a version's digest</td><td>The earlier version. Without <code>compare</code>, the view shows it by itself. With <code>compare</code> it defaults to <code>previous</code>, the version the file had before it last changed, and a writer leaves <code>was=previous</code> out.</td></tr>
+<tr><td><code>wipe</code></td><td>a share from 0 to 1</td><td>Where the wipe's divider stands across the frame, from the left. Default <code>0.5</code>. At <code>0</code> the picture is the current version alone; at <code>1</code>, the earlier one.</td></tr>
+</tbody>
+</table></div>
+<p>The app writes the version a <code>compare</code> shows as its digest's first 12 digits, so a copied link
+keeps showing that version while the engine still holds it; once it no longer does, the link
+opens the file as it is now and says the earlier version is no longer kept.</p>
+<h3 id="print"><a class="anchor" href="#print">Print</a></h3>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>plate</code></td><td>a number from 1</td><td>Which plate of a sliced file. Default 1.</td></tr>
+<tr><td><code>layer</code></td><td>a number from 1</td><td>The layer shown.</td></tr>
+<tr><td><code>time</code></td><td>seconds</td><td>The moment shown; wins over <code>layer</code>.</td></tr>
+<tr><td><code>color</code></td><td><code>type</code> <code>height</code> <code>speed</code> <code>filament</code></td><td>What the toolpath colours mean. Default <code>type</code>.</td></tr>
+</tbody>
+</table></div>
+<h3 id="fit"><a class="anchor" href="#fit">Fit</a></h3>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>pose</code></td><td><code>seated</code> or <code>apart</code></td><td>Parts as assembled, or drawn apart along the fit's pull. Default <code>seated</code>.</td></tr>
+<tr><td><code>map</code></td><td><code>1</code> or <code>0</code></td><td>Clearance colours on the meeting surfaces. Default <code>1</code>.</td></tr>
+</tbody>
+</table></div>
+<h3 id="other-views"><a class="anchor" href="#other-views">Other views</a></h3>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">View</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>page</code></td><td><code>guide</code></td><td>a number from 1</td><td>The page shown. Default 1.</td></tr>
+<tr><td><code>quantity</code></td><td><code>build</code></td><td>a number from 1</td><td>How many to build. Default 1.</td></tr>
+</tbody>
+</table></div>
+<h2 id="numbers"><a class="anchor" href="#numbers">Numbers</a></h2>
+<p>A writer prints lengths, coordinates and times with up to three decimals and no trailing zeros
+(<code>12.5</code>, <code>0</code>, <code>-3.125</code>), and directions (<code>cam</code>, <code>up</code>, a section's normal) with up to four. A
+reader accepts any plain decimal (<code>-0.5</code>, <code>.5</code>, <code>3.</code>) and refuses exponents, a leading <code>+</code>,
+<code>inf</code> and <code>nan</code>. <code>distance</code> and <code>span</code> are above 0, <code>time</code> is 0 or more, a direction is not
+<code>0,0,0</code>, and a clip's <code>lo</code> is below its <code>hi</code>.</p>
+<h2 id="canonical-form"><a class="anchor" href="#canonical-form">Canonical form</a></h2>
+<p>A writer emits keys in the order of the tables above and leaves out any option that has its
+default value, so two links to the same view are the same text. A reader leaves defaults out of
+the view it reads, so <code>plate=1</code> reads as no <code>plate</code>.</p>
+<h2 id="as-a-view-object"><a class="anchor" href="#as-a-view-object">As a view object</a></h2>
+<p>The engine and the app carry a link as a JSON object (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>): <code>view</code>,
+<code>name</code>, and each option under its key. Globs and <code>pick</code> are arrays of text; <code>cam</code>, <code>up</code> and
+<code>target</code> arrays of three numbers; <code>section</code> is <code>{"at": [x, y, z], "normal": [x, y, z]}</code>; <code>clip</code>
+is <code>{"axis": "z", "lo": 0, "hi": 40}</code>; <code>edges</code>, <code>rulers</code> and <code>map</code> are <code>true</code> or <code>false</code>; counts, lengths,
+times and <code>wipe</code> are numbers; everything else is text.</p>
+<pre><code class="language-json">{ "view": "3d", "name": "bracket", "cam": [1, -1, 0.6], "highlight": ["motor"], "edges": false }</code></pre>
+<h2 id="same-view-same-tab"><a class="anchor" href="#same-view-same-tab">Same view, same tab</a></h2>
+<p>Two links show the same thing when their view, name and project match. Opening such a link
+brings forward the tab that already shows it and applies the link's options there; any other
+link opens a new tab.</p>
+<h2 id="what-the-web-page-does"><a class="anchor" href="#what-the-web-page-does">What the web page does</a></h2>
+<p><code>https://bomcad.com/open</code> is a static page. It reads the text after <code>#</code> in the browser, never
+sends it anywhere, tries <code>bomcad:BODY</code> once, and shows what the link names with a button that
+tries again.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/LINKS.md"><code>crates/link/LINKS.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

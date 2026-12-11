@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A project folder · bomcad reference</title>
+<meta name="description" content="What bomcad reads in a folder: bomcad.toml, the parts catalog, prints, fits, checks, changes and guides.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
+<article>
+<h1 id="a-project-folder">A project folder</h1>
+<p>A project is a folder, usually a git checkout. bomcad reads the files already in it. Nothing
+has to be added for the app to open it; a <code>bomcad.toml</code> at the folder's root says more.</p>
+<p>Every path in every file below is relative to the project root, with <code>/</code> separators, unless a
+key says otherwise. Lengths are millimetres.</p>
+<p>A file that is present but cannot be read (bad TOML, bad JSON, a key of the wrong type, an
+unknown key in <code>bomcad.toml</code>) is a problem that names the file, the line and the key. Nothing
+is skipped silently and no default stands in for a file that failed: a <code>bomcad.toml</code> that is
+not TOML is not read at all, so nothing it governs is read either (no discovery, no catalog);
+a section of it with a problem (<code>[parts]</code>, <code>[files]</code>, …) is not read, and neither is what that
+section governs. Everything else is read, and every problem is reported.</p>
+<h2 id="with-no-bomcadtoml"><a class="anchor" href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></h2>
+<p>bomcad walks the folder, leaving out hidden entries and the folders tools write (<code>target</code>,
+<code>node_modules</code>, <code>build</code>, <code>dist</code>, <code>.venv</code>, <code>venv</code>, <code>__pycache__</code> and <code>DerivedData</code>). What git
+ignores is walked too: exported models and sliced files are usually kept out of git, and they
+are what bomcad shows. <code>[files] include</code> and <code>exclude</code> narrow the walk. Discovery reads names,
+sizes and times only; the one model it opens is a glTF whose units the project does not state,
+and only its JSON (see <code>[files] units</code>). A folder of 100,000 files is read in well under a second.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Found</th><th scope="col">Becomes</th></tr></thead>
+<tbody>
+<tr><td>A model file (<code>.step</code> <code>.stp</code> <code>.3mf</code> <code>.glb</code> <code>.gltf</code> <code>.stl</code> <code>.obj</code> <code>.mesh</code>)</td><td>A part of kind <code>file</code>. Its id is the path without the extension (<code>cad/bracket</code>); its name is the file's stem. How many solids it holds is read when its details are asked for.</td></tr>
+<tr><td>Several model files with one stem in one folder (<code>bracket.step</code>, <code>bracket.stl</code>)</td><td>One part. The model shown is the first of <code>.mesh</code>, <code>.step</code>/<code>.stp</code>, <code>.3mf</code>, <code>.glb</code>/<code>.gltf</code>, <code>.obj</code>, <code>.stl</code>; the others are listed with it.</td></tr>
+<tr><td><code>X.step.mesh</code> beside <code>X.step</code> (or <code>X.glb.mesh</code> beside <code>X.glb</code>, and so on)</td><td>The triangles of <code>X.step</code>, as its producer wrote them. Read instead of converting <code>X.step</code>, here and wherever a catalog names <code>X.step</code>. Without <code>X.step</code> beside it, it is a model of its own whose part's id leaves out both extensions.</td></tr>
+<tr><td>A sliced file (<code>.gcode.3mf</code>, <code>.gcode</code>)</td><td>The print of the part with the same stem, in the same folder or any folder below the part's (the nearest part's folder wins); with no such part, a print by itself, whose id is its path. The newest wins when several match. A sliced file a catalog or <code>prints.json</code> names is not matched again.</td></tr>
+<tr><td>A PDF</td><td>A guide.</td></tr>
+<tr><td><code>changes/&lt;id&gt;/entry.md</code></td><td>A change (see Changes).</td></tr>
+<tr><td><code>bomcad.rules.toml</code></td><td>The project's rules (see Checks).</td></tr>
+</tbody>
+</table></div>
+<p>Parts are grouped by the folder they sit in, each group named by its folder's path and the
+top folder's by the project's name. When <code>bomcad.toml</code> names a <code>scene</code>, the part that model
+belongs to is the root, listed first.</p>
+<h2 id="bomcadtoml"><a class="anchor" href="#bomcadtoml"><code>bomcad.toml</code></a></h2>
+<p>Every key is optional.</p>
+<pre><code class="language-toml">name = "Bench Valve Module"     # shown in the window; default: the folder's name
+id = "bench-valve"              # names the project in links; default: the folder's name, lower-cased
+viewer = "https://example.org/viewer"   # the web viewer `bomcad pick link` opens picks in
+
+scene = "assembly"              # the scene CLI commands measure when none is named
+[scenes]                        # short names for model files
+assembly = "cad/assembly.glb"
+manifold = { path = "cad/manifold.stl", units = "mm", up = "z" }
+
+[files]
+include = ["cad/**", "prints/**", "docs/**"]   # default: everything, less what is left out above
+exclude = ["**/archive/**"]
+units = "mm"                    # for a file that states none (STL, OBJ); glTF's standard is metres
+up = "z"                        # for a file that states none; glTF's standard is y
+
+[parts]
+file = "parts.json"             # the catalog; default: parts.json at the root, when present
+base = "."                      # folder the catalog's paths are relative to; default: the root
+
+[prints]
+file = "prints.json"            # which sliced file is each part's print; default: discovery
+
+[guides]
+include = ["docs/**/*.pdf"]     # default: every PDF found
+
+[changes]
+dir = "changes"                 # default
+
+[rules]
+file = "bomcad.rules.toml"      # default
+
+[[fit]]                         # see Fits
+id = "spool-in-bore"
+a = "valve-spool"
+b = "manifold-block"</code></pre>
+<p>An <code>id</code> is letters, digits, <code>-</code>, <code>_</code> and <code>.</code>; a folder's name becomes its default id with
+anything else turned to <code>-</code>. <code>[files] include</code> and <code>exclude</code> are globs over paths from the root
+(<code>*</code> stays within one folder, <code>**</code> crosses folders). A <code>[scenes]</code> entry's <code>units</code> and <code>up</code> apply
+wherever that file is read (parts, links, thumbnails, the stage, measuring); <code>[files] units</code> and
+<code>up</code> apply to every other file. A file named by <code>[parts] file</code>, <code>[prints] file</code> or <code>[rules] file</code>
+that does not exist is a problem.</p>
+<p>glTF's standard unit is the metre, and many CAD tools write millimetres into a glTF without
+saying so. bomcad does not guess: a glTF whose units the project does not state and whose
+contents, read as metres, are more than 10 m long is a problem naming the file. Say what it
+holds with <code>units = "mm"</code> under <code>[files]</code>, or on the file's <code>[scenes]</code> entry:</p>
+<pre><code class="language-toml">[scenes]
+bracket = { path = "cad/bracket.glb", units = "mm" }</code></pre>
+<p>When a catalog is read (<code>[parts] file</code>, else <code>parts.json</code> at the root), the catalog is the list
+of parts; a model or sliced file no part names is still listed, under <strong>Other files</strong>, with its
+path as its id.</p>
+<h2 id="the-catalog-partsjson"><a class="anchor" href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></h2>
+<pre><code class="language-json">{
+  "schema": 1,
+  "roots": ["BVM-0001"],
+  "parts": [
+    {
+      "id": "BVM-0001",
+      "name": "Bench valve module",
+      "kind": "assembly",
+      "models": [{ "file": "cad/assembly.glb" }],
+      "bom": [
+        { "part": "BVM-0002", "quantity": 1 },
+        { "part": "BVM-0004", "quantity": 4, "solids": ["oring-*"] }
+      ]
+    },
+    {
+      "id": "BVM-0002",
+      "name": "Manifold block",
+      "description": "Manifold block, 6061-T6, anodized",
+      "kind": "made",
+      "aliases": ["manifold"],
+      "models": [{ "file": "cad/manifold.step" }],
+      "documents": [{ "title": "Drawing", "file": "drawings/manifold.pdf" }]
+    },
+    { "id": "BVM-0004", "name": "O-ring, FKM, dash 012", "kind": "bought", "maker_number": "AS568-012" }
+  ]
+}</code></pre>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Type</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>schema</code></td><td><code>1</code></td><td>Required.</td></tr>
+<tr><td><code>roots</code></td><td>ids</td><td>The parts a person builds or ships; listed first. Default: every part no other part's <code>bom</code> names.</td></tr>
+<tr><td><code>parts[].id</code></td><td>text</td><td>Required, unique, permanent. Letters, digits, <code>-</code>, <code>_</code>, <code>.</code>; no <code>/</code>.</td></tr>
+<tr><td><code>parts[].name</code></td><td>text</td><td>Required. What a parts list prints.</td></tr>
+<tr><td><code>parts[].description</code></td><td>text</td><td>A longer line.</td></tr>
+<tr><td><code>parts[].kind</code></td><td><code>assembly</code> <code>made</code> <code>bought</code> <code>tool</code></td><td>Required. <code>assembly</code>: put together from its <code>bom</code>. <code>made</code>: made from stock here or to order. <code>bought</code>: bought as is. <code>tool</code>: used to make or test, not part of the product. Any other kind is kept as <code>other</code>, and reported.</td></tr>
+<tr><td><code>parts[].aliases</code></td><td>texts</td><td>Other names a search or a link may use.</td></tr>
+<tr><td><code>parts[].models[]</code></td><td></td><td>The files that draw it. The first is the one shown.</td></tr>
+<tr><td><code>models[].file</code></td><td>path</td><td>A model file.</td></tr>
+<tr><td><code>models[].solids</code></td><td>globs</td><td>Which solids of that file are this part. Default: all.</td></tr>
+<tr><td><code>models[].groups[]</code></td><td><code>{ "name", "solids" }</code></td><td>Named sets of solids, offered as one switch in the 3D view.</td></tr>
+<tr><td><code>parts[].prints[]</code></td><td><code>{ "file", "plate" }</code></td><td>Its sliced files; <code>plate</code> counts from 1 and defaults to 1. Wins over <code>[prints]</code> and discovery. A <code>file</code> with no folder in it is the sliced file of that name discovery found (the newest when several are); none found is a problem.</td></tr>
+<tr><td><code>parts[].documents[]</code></td><td><code>{ "title", "file" }</code></td><td>Guides and drawings about it.</td></tr>
+<tr><td><code>parts[].bom[]</code></td><td></td><td>What one of it is made of.</td></tr>
+<tr><td><code>bom[].part</code></td><td>id</td><td>Required; must exist.</td></tr>
+<tr><td><code>bom[].quantity</code></td><td>number</td><td>Required, above 0.</td></tr>
+<tr><td><code>bom[].unit</code></td><td>text</td><td>Default <code>ea</code>.</td></tr>
+<tr><td><code>bom[].solids</code></td><td>globs</td><td>Which solids of this part's model are that child.</td></tr>
+<tr><td><code>bom[].note</code></td><td>text</td><td></td></tr>
+<tr><td><code>parts[].maker_number</code></td><td>text</td><td>The maker's or seller's number for it.</td></tr>
+</tbody>
+</table></div>
+<p>Keys bomcad does not name are kept and shown under <strong>More</strong> in the part's details, so a
+project can carry its own facts; so are the keys of an object-form <code>bom</code> besides <code>items</code>, and
+those of a model, document, print or bom entry. A part with no <code>id</code>, an <code>id</code> used twice, or no
+name (nor description) is left out and reported; a part whose <code>kind</code> is missing or is none of
+the four is kept, of kind <code>other</code>, and reported. A <code>bom</code> entry naming no part, a part that contains itself, and a
+root that is not a part are each reported with their line. A path that leaves the project is
+reported and left out.</p>
+<p>A reader also accepts these spellings, and a writer never writes them:</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Accepted</th><th scope="col">Read as</th></tr></thead>
+<tbody>
+<tr><td>top-level <code>materials</code></td><td><code>parts</code></td></tr>
+<tr><td><code>shortName</code>, <code>short_name</code></td><td><code>name</code>; then <code>description</code> stays the longer line. With neither, <code>description</code> is the name.</td></tr>
+<tr><td>kind <code>manufactured</code></td><td><code>made</code></td></tr>
+<tr><td>kind <code>purchased</code></td><td><code>bought</code></td></tr>
+<tr><td>kinds <code>tooling</code>, <code>equipment</code></td><td><code>tool</code></td></tr>
+<tr><td><code>bom</code> as <code>{ "items": [...] }</code></td><td>the list</td></tr>
+<tr><td><code>bom[].material</code></td><td><code>bom[].part</code></td></tr>
+<tr><td><code>bodies</code></td><td><code>solids</code></td></tr>
+<tr><td><code>documents[].path</code></td><td><code>documents[].file</code></td></tr>
+<tr><td><code>models[].componentGroups[]</code> with <code>bodyPrefixes</code></td><td><code>groups[]</code>, each prefix <code>p</code> as the glob <code>p*</code></td></tr>
+<tr><td><code>manufacturer_number</code></td><td><code>maker_number</code></td></tr>
+</tbody>
+</table></div>
+<h2 id="prints-printsjson"><a class="anchor" href="#prints-printsjson">Prints (<code>prints.json</code>)</a></h2>
+<p>An object keyed by part id:</p>
+<pre><code class="language-json">{
+  "BVM-0005": { "file": "prints/2026-12-01/bracket.gcode.3mf", "plate": 1, "title": "Bracket, PETG" }
+}</code></pre>
+<p><code>slice</code> is accepted for <code>file</code>. Paths are from the project root, as everywhere outside the
+catalog. A file named without a folder (<code>"bracket.gcode.3mf"</code>) is the sliced file of that name
+discovery found anywhere in the project, the newest when several are; when none is found, the
+entry is a problem. Other keys of an entry are kept. An entry whose key is not a part is reported. A part
+with no entry here and none in the catalog falls back to discovery.</p>
+<h2 id="fits"><a class="anchor" href="#fits">Fits</a></h2>
+<p>A fit is two solids that are meant to meet, and how. bomcad measures it from the geometry
+every time; no measured number is ever stored in the project.</p>
+<pre><code class="language-toml">[[fit]]
+id = "spool-in-bore"             # required, unique
+name = "Spool in the manifold bore"
+a = "valve-spool"                # required: solid globs, or a part id
+b = "manifold-block"             # required
+scene = "cad/assembly.glb"       # the model where they sit together; default: the first root's model
+kind = "sliding"                 # fixed | sliding | press | clear; default clear
+gap = [0.15, 0.35]               # the clearance meant, mm: least and most. Negative is interference.
+pull = [0, 0, 1]                 # the direction `a` leaves `b`; default: found from the geometry
+travel = 12.5                    # how far `a` must be able to move along `pull`, mm
+note = "Honed bore"</code></pre>
+<p>With no <code>gap</code>, <code>kind</code> gives it: <code>fixed</code> 0.05 to 0.30, <code>sliding</code> 0.15 to 0.50, <code>press</code> -0.20
+to -0.01, <code>clear</code> 0.5 and up. A fit passes when the least clearance measured between <code>a</code> and
+<code>b</code> lies in the range and, when <code>travel</code> is given, <code>a</code> can move that far along <code>pull</code> without
+cutting into anything.</p>
+<p>A fit's <code>id</code> holds no <code>/</code>, <code>+</code> or space. <code>a</code> and <code>b</code> are text (one part id, or solid globs
+separated by commas) or a list of globs. A side that is a part id stands for that part's
+solids in the fit's scene: its model's <code>solids</code> when the scene is its model (all of them when
+it names none), else the <code>solids</code> of the bom entries that name it in the parts that scene draws.</p>
+<p>Any two solids can also be compared without a <code>[[fit]]</code>: that is the <code>fit/A+B</code> link, meant to be
+<code>clear</code>, in <code>scene</code>, else the first root's model.</p>
+<h2 id="checks"><a class="anchor" href="#checks">Checks</a></h2>
+<p>A check is anything that can pass or fail:</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Check</th><th scope="col">Id</th><th scope="col">From</th></tr></thead>
+<tbody>
+<tr><td>Each <code>[[rule]]</code></td><td><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td><code>bomcad.rules.toml</code> (see <a href="../commands/"><code>COMMANDS.md</code></a>, <code>check</code>)</td></tr>
+<tr><td>Each <code>[[fit]]</code></td><td><code>fit:</code> and its id</td><td>above</td></tr>
+<tr><td>The catalog holds together</td><td><code>catalog</code></td><td>every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
+<tr><td>Each print is of the model as it is now</td><td><code>print:</code> and the part's id</td><td>a sliced file is newer than the model it was sliced from (or its <code>.mesh</code>)</td></tr>
+<tr><td>Solids the catalog does not account for</td><td><code>solids:</code> and the part's id</td><td>an assembly's model against its <code>bom</code> and its model's <code>groups</code>, when the <code>bom</code> names <code>solids</code></td></tr>
+</tbody>
+</table></div>
+<p>The rules measure the rules file's <code>scene</code> (a <code>[scenes]</code> name, or a path from the rules file's
+folder), else the project's.</p>
+<p>The catalog and print checks read only names and times, and are measured whenever they are
+listed. The others load a model: they are measured in the background after the project opens
+and after its files change, one at a time at low priority. Each result is kept by a digest of
+everything it depends on (the check as written, and every file it reads), so a check whose
+inputs have not changed is not measured again, even after the app restarts. Until a check has
+been measured it is <code>measuring</code>. A check that could not be measured is reported as that, with
+the reason in words, and is never counted as a pass.</p>
+<h2 id="changes"><a class="anchor" href="#changes">Changes</a></h2>
+<pre><code>changes/2026-12-09-1530-handholds/
+  entry.md               front matter, then prose
+  views.json             optional: the order of the pairs, their captions and cameras
+  seam-before.webp       a pair: &lt;label&gt;-before and &lt;label&gt;-after
+  seam-after.webp
+  2-before.png           a label may be a number
+  2-after.png</code></pre>
+<p>Pictures are <code>.webp</code>, <code>.png</code>, <code>.jpg</code> or <code>.jpeg</code>. Two pictures whose names share the label before
+<code>-before</code> and <code>-after</code> are a pair. <code>views.json</code> is a list of views, or an object whose <code>views</code>
+is one; a view names its pair by <code>name</code> (the label), <code>pair</code> (a numbered label's number) or its
+<code>before</code> and <code>after</code> files, and may give a <code>caption</code>. The pairs come in the order <code>views.json</code>
+lists them, then by the label's leading number, then by label; its other keys are kept. <code>entry.md</code> begins with front matter, one
+<code>key: value</code> a line, <code>[a, b]</code> for a list; keys besides these are kept:</p>
+<pre><code>---
+title: Handholds moved behind the seam
+date: 2026-12-09T15:30:00-06:00
+commit: 2527c01
+parts: [BVM-0002]
+---</code></pre>
+<p>A change needs a <code>title</code>. Besides recorded changes, the engine remembers the size and time of
+each model file when it last opened the project, and reports the files that differ since then.</p>
+<h2 id="guides"><a class="anchor" href="#guides">Guides</a></h2>
+<p>A PDF found by <code>[guides] include</code>, or named by a part's <code>documents</code>. <code>X.pdf.json</code> beside
+<code>X.pdf</code> may give <code>{ "title", "summary", "parts": [ids] }</code>; other keys are kept, and an id that is
+not a part is reported. A guide's parts are those its facts name and those whose <code>documents</code>
+name it. A document that is not a PDF is listed in its part's details only.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/project/PROJECT.md"><code>crates/project/PROJECT.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

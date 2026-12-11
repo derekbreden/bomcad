@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The agent tools · bomcad reference</title>
+<meta name="description" content="The MCP tools an agent is offered, by the command and by the app.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<article>
+<h1 id="the-agent-tools">The agent tools</h1>
+<p>What an agent is offered over MCP, by <code>bomcad mcp</code> (stdio, any folder on the Mac) and by the
+Mac app's connection (loopback HTTP, only the folders the person has opened in the app). Every
+tool only reads; none changes a file or what the app shows.</p>
+<p>Each tool takes <code>project</code>, the project folder as an absolute path, opened when needed and read
+again when its files change. <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code> take <code>scene</code>, one model
+file, instead. Paths in replies are from the project root; lengths are millimetres, volumes
+mm³, in the world frame with +Z up. Every reply that shows something carries the <code>link</code> to it
+(<a href="../links/">links</a>), which the person opens when they choose.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
+<tbody>
+<tr><td><code>project</code></td><td>What the folder holds: name, id, places, counts, the default scene, every problem with its file and line.</td></tr>
+<tr><td><code>parts</code></td><td>The parts in the sidebar's sections, kept to those that hold <code>query</code>, each with its link.</td></tr>
+<tr><td><code>part</code></td><td>One part's details (identity, model, contains and used in, print, fits, documents), with a link per view.</td></tr>
+<tr><td><code>link</code></td><td>The link to any view: <code>3d</code>, <code>print</code>, <code>fit</code>, <code>check</code>, <code>change</code>, <code>guide</code> or <code>parts</code>, with the camera and how each solid is drawn.</td></tr>
+<tr><td><code>picture</code></td><td>A PNG of a <code>3d</code>, <code>print</code> or <code>fit</code> view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours), with its link in the caption.</td></tr>
+<tr><td><code>measure</code></td><td><code>info</code>, <code>where</code>, <code>around</code>, <code>features</code>, <code>gap</code>, <code>overlap</code>, <code>move</code>, <code>section</code> and <code>ray</code> on a model (<a href="../commands/"><code>COMMANDS.md</code></a>).</td></tr>
+<tr><td><code>fit</code></td><td>How two parts meet: least clearance against the range meant, interference, travel, a verdict.</td></tr>
+<tr><td><code>print</code></td><td>A sliced file's summary: layers, time, filament, and whether the slice is older than the model.</td></tr>
+<tr><td><code>checks</code></td><td>Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; <code>measure: true</code> measures now and waits.</td></tr>
+<tr><td><code>pick</code></td><td>What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it.</td></tr>
+<tr><td><code>reference</code></td><td>The full text of a format: <code>project</code> (<a href="../projects/"><code>PROJECT.md</code></a>), <code>rules</code>, <code>links</code>, <code>picks</code>.</td></tr>
+</tbody>
+</table></div>
+<p>A failed call is a tool error whose first line says what happened and whose second says what to
+do, with the nearest names when a name found nothing. An argument a tool does not take, or of
+the wrong type, is refused by name before the tool runs.</p>
+<p>The text an agent reads when it connects is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/src/lib.rs"><code>INSTRUCTIONS</code></a>.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/TOOLS.md"><code>crates/tools/TOOLS.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

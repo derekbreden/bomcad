@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How two parts meet · bomcad reference</title>
+<meta name="description" content="How two parts that meet are measured: clearance, interference, the pull, travel and the verdict.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-two-sides">The two sides</a></li><li><a href="#the-band-and-the-meeting-region">The band and the meeting region</a></li><li><a href="#least-clearance">Least clearance</a></li><li><a href="#interference-volume">Interference volume</a></li><li><a href="#the-pull">The pull</a></li><li><a href="#travel">Travel</a></li><li><a href="#sections">Sections</a></li><li><a href="#histogram">Histogram</a></li><li><a href="#verdict">Verdict</a></li><li><a href="#poses">Poses</a></li></ol></nav>
+<article>
+<h1 id="how-two-parts-meet">How two parts meet</h1>
+<p><code>bomcad_fit::measure(prepared, a, b, around, meant, options)</code> measures one fit from the triangles
+of a prepared scene, every time. <code>a</code> is the part that moves; <code>b</code> is what it sits in or against;
+each is one or more solids (file indices). <code>around</code> are other solids <code>a</code> must not run into when it
+travels. <code>meant</code> is the project's <code>[[fit]]</code>: <code>kind</code>, <code>gap</code>, <code>pull</code>, <code>travel</code>
+(<a href="../projects/"><code>PROJECT.md</code></a>, "Fits"). Lengths are millimetres in the scene's world
+frame, +Z up.</p>
+<h2 id="the-two-sides"><a class="anchor" href="#the-two-sides">The two sides</a></h2>
+<p>Each side is its solids' own triangles (wound outward), and, when every solid is closed, their
+union as one Manifold solid. Near the other side (the overlap of the two sides' boxes, grown by
+twice the band and 5 mm) the side's outer surface is kept as a mesh with merged vertices and
+outward pseudo-normals, so the distance from a point to it is signed: negative inside. A side
+that is not closed has no volume and its distances are never negative.</p>
+<h2 id="the-band-and-the-meeting-region"><a class="anchor" href="#the-band-and-the-meeting-region">The band and the meeting region</a></h2>
+<p>The band is three times the most clearance meant (the least, when the range has no upper end),
+and at least 2 mm. The meeting region of a side is every triangle of its own solids whose box
+comes within the band of the other side's surface, split across its longest edge until no edge
+is longer than 1 mm. When that would make more than the budget (200,000 triangles over both
+sides), the edge grows until it does not. Each vertex is measured against the other side's
+surface; triangles with no vertex within the band are dropped.</p>
+<p><code>FitReport.meeting_a</code> (on <code>a</code>, measured against <code>b</code>) and <code>meeting_b</code> (on <code>b</code>, measured against
+<code>a</code>) are <code>Patch</code>es, laid out for upload as they are:</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Field</th><th scope="col">Per</th><th scope="col">Type</th><th scope="col">What</th></tr></thead>
+<tbody>
+<tr><td><code>positions</code></td><td>vertex</td><td><code>[f32; 3]</code></td><td>World millimetres.</td></tr>
+<tr><td><code>clearance</code></td><td>vertex</td><td><code>f32</code></td><td>Signed distance to the other side, mm; negative inside it.</td></tr>
+<tr><td><code>indices</code></td><td>triangle</td><td>3 × <code>u32</code></td><td>Into <code>positions</code>, wound as the solid's own triangle (outward).</td></tr>
+<tr><td><code>source</code></td><td>triangle</td><td><code>[u32; 2]</code></td><td>The solid's file index, and its own triangle number.</td></tr>
+</tbody>
+</table></div>
+<p>Vertices are shared between the pieces of one source triangle, and along a source edge that both
+neighbours split alike; elsewhere two source triangles may meet at a T-junction. The patch lies
+on the solid's own surface: draw it over the solid with a depth offset. <code>triangles</code>, <code>vertices</code>,
+<code>area_mm2</code> and <code>histogram</code> are the patch's summary; only these are serialised.</p>
+<h2 id="least-clearance"><a class="anchor" href="#least-clearance">Least clearance</a></h2>
+<p>When the parts do not cut into each other: the least distance between the two surfaces, found
+triangle against triangle (exact for the triangles), with the closest point on each. The search
+starts from the least clearance among the patch vertices, an upper bound, and opens only
+bounding boxes closer than the best so far.</p>
+<p>When they cut into each other: minus the depth of the deepest point of either surface inside the
+other, measured to the other's surface, that is along its local normal there; <code>on_a</code> and <code>on_b</code>
+are that point and its foot. This is the depth a gap range describes: the 0.05 mm interference
+of a 10.1 mm pin in a 10 mm bore, all round. It is also reported along the pull as
+<code>depth_along_pull_mm</code>: how far <code>a</code> must move along the pull before no measured point of either
+patch lies inside the other side (the farthest exit), which for a pressed pin is its whole
+engagement. When the volume says they cut in but no measured point lies inside (edges crossing
+between vertices), the least is minus the depth along the pull. <code>Least.from</code> says which.</p>
+<p>When a side is not closed and no point of the other is found inside it, the least is the
+unsigned surface distance, and the verdict is <code>unmeasured</code>: a part wholly inside another has a
+positive surface distance too.</p>
+<h2 id="interference-volume"><a class="anchor" href="#interference-volume">Interference volume</a></h2>
+<p>The volume of the Manifold intersection of the two sides. Touching and coincident faces leave a
+residue of either sign; a volume no larger than the touching area (patch area within 0.0001 mm)
+times 0.0001 mm, or than 1e-6 mm³, is zero. <code>None</code>, with <code>volume_error</code>, when a side is not
+closed.</p>
+<h2 id="the-pull"><a class="anchor" href="#the-pull">The pull</a></h2>
+<p>Given, or found. Candidates, from the meeting region of both sides (<code>b</code>'s outward normals and
+<code>a</code>'s inward normals, area weighted): the normal of each flat part holding at least 2% of the
+area (normals within 3°); the axis of the rest, both ways, when its normals all lie across one
+direction (a pin, a bore, a tube); and the six world axes. For each, its clear distance: how far
+<code>a</code> moves before nothing of <code>b</code> lies ahead of it or beside it within the band (the highest point
+along the direction of any triangle of <code>b</code> in the shadow of <code>a</code>'s box grown by the band, less
+<code>a</code>'s lowest point). Candidates are tried in order of clear distance; the first that frees <code>a</code>
+is the pull.</p>
+<p>The move test is a sweep. Every vertex of <code>a</code> (and of its patch) is cast forward along the
+direction into <code>b</code>, and every vertex of <code>b</code> (and of its patch) backward into <code>a</code>; the first ray
+that enters a surface (crossing a face against its outward normal) is the contact. A ray counts
+only when material of its own side lies just behind its start (an inside test 0.0001 mm back,
+by ray parity), so a face coincident with what it already cuts into, or a trailing face, carries
+nothing in: a pressed pin slides out freely, a box on a floor cannot move down. Contacts between
+two edges that pass between sampled points are not seen; the patch vertices, 1 mm apart or less,
+bound how far they can hide.</p>
+<h2 id="travel"><a class="anchor" href="#travel">Travel</a></h2>
+<p>Along the pull, the same sweep against <code>b</code> and every solid of <code>around</code> whose box meets the box
+<code>a</code> sweeps, up to 100 mm (or the travel meant, when longer). <code>blocked_by</code> is the solid met
+first. Surroundings are read as their own triangles: every crossing of them counts.</p>
+<h2 id="sections"><a class="anchor" href="#sections">Sections</a></h2>
+<p>Through the tightest point (the midpoint of the least clearance's two points). The first
+contains the pull and the direction across the gap there (the closest points' difference, less
+its part along the pull; when that is nothing, the way most of the region's normals face across
+the pull). A second, at right angles and also containing the pull, is added unless the region is
+the same all the way round: its normals, in eight sectors around the pull, hold like areas
+(each at least half the mean) and like least clearances (within 0.02 mm or 10%). Each <code>Section</code>
+gives <code>normal</code> and <code>offset_mm</code> (<code>normal · p = offset_mm</code>), the point, and <code>along</code> (the pull) and
+<code>across</code> as the drawn section's up and right.</p>
+<h2 id="histogram"><a class="anchor" href="#histogram">Histogram</a></h2>
+<p>Per patch: area in mm² per bin of the mean clearance of each triangle, at most 40 bins of a
+round width from the lowest clearance to the band. <code>Histogram::mode</code> and <code>lowest</code> give the bin
+with the most area and the lowest bin with any, which <code>FitReport::summary</code> puts in a sentence.</p>
+<h2 id="verdict"><a class="anchor" href="#verdict">Verdict</a></h2>
+<p>Against the range meant (the stated <code>gap</code>, or the kind's: fixed 0.05 to 0.30, sliding 0.15 to
+0.50, press -0.20 to -0.01, clear 0.5 and up):</p>
+<div class="table"><table>
+<thead><tr><th scope="col">State</th><th scope="col">When</th></tr></thead>
+<tbody>
+<tr><td><code>cuts</code></td><td>The parts cut into each other and the range has no negative values; or <code>a</code> cannot travel the distance meant.</td></tr>
+<tr><td><code>tight</code></td><td>The least clearance is below the range.</td></tr>
+<tr><td><code>loose</code></td><td>The least clearance is above the range.</td></tr>
+<tr><td><code>fits</code></td><td>The least clearance lies in the range, and the travel meant is free.</td></tr>
+<tr><td><code>unmeasured</code></td><td>No meeting region within the band (the parts do not meet); or a side is not closed and nothing shows they cut in.</td></tr>
+</tbody>
+</table></div>
+<p>A press fit whose interference depth lies in its range fits. <code>reasons</code> says why, one sentence
+each.</p>
+<h2 id="poses"><a class="anchor" href="#poses">Poses</a></h2>
+<p><code>seated</code> is the identity. <code>apart</code> moves <code>a</code> along the pull by its clear distance and a margin
+(a tenth of <code>a</code>'s length along the pull, at least 2 mm). When nothing frees <code>a</code>, <code>apart</code> follows
+the candidate with the least clear distance and <code>apart_frees</code> is false. Both carry a translation
+and a column-major 4×4 matrix.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/fit/FIT.md"><code>crates/fit/FIT.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>

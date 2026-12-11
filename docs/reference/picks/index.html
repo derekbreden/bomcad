@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pick grammar, version 1 · bomcad reference</title>
+<meta name="description" content="The text the app copies when you point at geometry, and how it is read back.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#frame-and-units">Frame and units</a></li><li><a href="#numbers">Numbers</a></li><li><a href="#lines">Lines</a></li><li><a href="#several-picks">Several picks</a></li><li><a href="#lines-a-reader-does-not-know">Lines a reader does not know</a></li><li><a href="#examples">Examples</a></li><li><a href="#links">Links</a></li><li><a href="#reading">Reading</a></li></ol></nav>
+<article>
+<h1 id="pick-grammar-version-1">Pick grammar, version 1</h1>
+<p>A pick is a line of text that locates geometry: a straight edge, an arc, a circle, a plane, a
+cylinder, a curved face, a point, a face at a point, or a box. A 3D view writes picks when a
+person clicks geometry and copies; an agent reads them, composes its own, and turns them into
+links that light the same spot in the view.</p>
+<p>A pick locates geometry. It does not say what the geometry means: whether a face is a seal, a
+datum or a mistake is a question for whoever reads the pick.</p>
+<p>The cases in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/pick/fixtures/picks.json"><code>fixtures/picks.json</code></a> are the contract. Every writer must
+produce each case's <code>text</code> from its <code>request</code> byte for byte, and every reader must read each
+<code>text</code> back. <a href="https://github.com/derekbreden/bomcad/blob/main/crates/pick/fixtures/refused.json"><code>fixtures/refused.json</code></a> lists texts a reader must refuse,
+with the line it must name.</p>
+<h2 id="frame-and-units"><a class="anchor" href="#frame-and-units">Frame and units</a></h2>
+<p>Every coordinate and length is in millimetres, in the world frame: +Z up, right-handed. A point
+is written <code>P</code> = <code>x=N y=N z=N</code>.</p>
+<h2 id="numbers"><a class="anchor" href="#numbers">Numbers</a></h2>
+<p>A writer prints every coordinate and length with exactly three decimals, rounding half away
+from zero on the number's exact binary value (<code>0.0625</code> → <code>0.063</code>, <code>-0.0625</code> → <code>-0.063</code>,
+<code>1.0005</code> → <code>1.000</code> because its binary value lies below the half). <code>-0.000</code> is written <code>0.000</code>.
+This is what JavaScript's <code>Number.prototype.toFixed(3)</code> does.</p>
+<p>Angles in a <code>view:</code> line are degrees, rounded the same way, then written without trailing zeros
+or a bare point: <code>-70</code>, <code>12.5</code>, <code>0</code>.</p>
+<p>A writer refuses a number that is not finite or whose size exceeds 1e9 mm.</p>
+<p>A reader accepts any plain decimal: an optional sign, digits, and an optional point followed by
+digits (<code>1</code>, <code>-2.5</code>, <code>+3</code>, <code>0.063</code>). It refuses exponents (<code>1e3</code>), <code>inf</code>, <code>nan</code> and a bare point.</p>
+<h2 id="lines"><a class="anchor" href="#lines">Lines</a></h2>
+<p>A text is lines separated by <code>\n</code>. A writer joins lines with <code>\n</code> and writes no newline after
+the last. A reader trims each line, accepts <code>\r\n</code>, and skips empty lines.</p>
+<p>Every line is <code>LABEL: BODY</code>. A label is a letter followed by letters, digits, <code>-</code> or <code>_</code>. Parts
+of a body are separated by <code>·</code> (space, U+00B7 middle dot, space). The edge arrow is <code>→</code>
+(U+2192) and the diameter sign is <code>⌀</code> (U+2300).</p>
+<h3 id="geometric-picks"><a class="anchor" href="#geometric-picks">Geometric picks</a></h3>
+<p>The label of a geometric pick is free; <code>edge</code> for edges and <code>face</code> for faces when none is given.
+The labels <code>file</code>, <code>solid</code>, <code>view</code>, <code>sources</code>, <code>click</code> and <code>box</code> belong to their own lines and
+cannot label a geometric pick. The kind is read from the body, not the label.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">kind</th><th scope="col">body</th><th scope="col">request fields</th></tr></thead>
+<tbody>
+<tr><td>straight</td><td><code>P → P · len N · straight · dir P</code></td><td><code>a</code>, <code>b</code></td></tr>
+<tr><td>arc</td><td><code>P → P · len N · arc r=N · center P · axis P</code></td><td><code>a</code>, <code>b</code>, <code>center</code>, <code>axis</code>, <code>r</code>, <code>length</code></td></tr>
+<tr><td>circle</td><td><code>circle ⌀N · center P · circumference N · axis P</code></td><td><code>center</code>, <code>d</code>, <code>axis</code>, <code>circumference</code></td></tr>
+<tr><td>plane</td><td><code>plane · n P · thru P</code></td><td><code>n</code>, <code>thru</code></td></tr>
+<tr><td>cylinder</td><td><code>cylinder · r=N · axis P · dir P</code></td><td><code>r</code>, <code>axis</code> (a point on the axis), <code>dir</code></td></tr>
+<tr><td>curved</td><td><code>curved · near P</code></td><td><code>near</code></td></tr>
+</tbody>
+</table></div>
+<p>A straight edge's <code>len</code> and <code>dir</code> are derived: the writer computes them from its endpoints
+before rounding (<code>dir</code> is the unit vector from <code>a</code> to <code>b</code>). A reader refuses a straight edge whose
+<code>len</code> differs from its endpoints' distance by more than 0.005 mm, or whose <code>dir</code> differs from
+theirs by more than 0.002 + 0.005 / len. Because a reader holds only the rounded endpoints,
+writing a read straight edge back may move <code>len</code> or <code>dir</code> by one in the last digit; every other
+line writes back byte for byte.</p>
+<p>An arc turns from <code>a</code> to <code>b</code> about <code>axis</code> through <code>len / r</code> radians, the way round that reaches
+<code>b</code>. Directions (<code>n</code>, <code>axis</code> of an arc or circle, <code>dir</code>) are written as given.</p>
+<h3 id="point-picks"><a class="anchor" href="#point-picks">Point picks</a></h3>
+<div class="table"><table>
+<thead><tr><th scope="col">line</th><th scope="col">meaning</th><th scope="col">request</th></tr></thead>
+<tbody>
+<tr><td><code>click: P</code></td><td>a point</td><td><code>{"kind":"click","point":[x,y,z]}</code></td></tr>
+<tr><td><code>face: P</code></td><td>the face that point lies on</td><td><code>{"kind":"face","point":[x,y,z]}</code></td></tr>
+<tr><td><code>box: P to P</code></td><td>the surface inside the axis-aligned box with these opposite corners, in either order</td><td><code>{"kind":"box","lo":[…],"hi":[…]}</code></td></tr>
+</tbody>
+</table></div>
+<p><code>face:</code> with a bare point is a face pick; <code>face:</code> with a body such as <code>plane · …</code> is that
+geometric pick labelled <code>face</code>.</p>
+<h3 id="words"><a class="anchor" href="#words">Words</a></h3>
+<p>Any pick line, geometric or point, may close on words in double quotes, after a space:
+<code>click: x=1.000 y=2.000 z=3.000 "upper keeper · 1.4 mm"</code>. The words are the pick's <code>text</code>; a
+viewer pins them to the pick on screen. Their numbers and <code>·</code> are never read as coordinates.
+Words cannot hold a quote mark or a line break; a writer trims them and writes none when they
+are empty. A reader also accepts curly quotes <code>“…”</code>, which chat programs substitute.</p>
+<h3 id="other-lines"><a class="anchor" href="#other-lines">Other lines</a></h3>
+<div class="table"><table>
+<thead><tr><th scope="col">line</th><th scope="col">meaning</th><th scope="col">request</th></tr></thead>
+<tbody>
+<tr><td><code>file: PATH</code></td><td>the file the picks were taken off, as the viewer names it</td><td><code>"file"</code> beside <code>"picks"</code></td></tr>
+<tr><td><code>solid: NAME</code></td><td>a solid the picks lie on</td><td><code>{"kind":"solid","name":…}</code></td></tr>
+<tr><td><code>view: az=N el=N</code></td><td>the side to look from: azimuth from +X toward +Y, elevation up from level, in degrees</td><td><code>{"kind":"view","az":…,"el":…}</code></td></tr>
+<tr><td><code>sources: R; R; …</code></td><td>what made the face of the pick on the line before</td><td><code>{"kind":"sources","records":[…]}</code></td></tr>
+</tbody>
+</table></div>
+<ul><li><code>file:</code> comes first or not at all, and at most once.</li>
+<li><code>solid:</code> may repeat. A reader reads only the solids named; a name also selects every solid of
+that body (<code>pump</code> selects <code>pump/2</code>). A name that matches no solid is an error. Without <code>solid:</code>
+lines every solid is read.</li>
+<li><code>view:</code> appears at most once.</li>
+<li><code>sources:</code> must follow a pick line. Each record is <code>SRC[ · OP][ · via [OP at ]SRC]</code>, from the
+face record <code>{"src", "op", "via": {"src", "op"}}</code>. A missing <code>src</code> is written
+<code>unknown source</code>; a record that is <code>null</code> is written <code>unknown provenance</code>; an empty list is
+written as one <code>unknown provenance</code>. Record parts cannot hold <code>·</code>, <code>;</code>, <code>at</code>, start with
+<code>via </code>, or be either reserved phrase. A reader reports the line beside its own reading of the
+face; it never locates anything by it.</li></ul>
+<h2 id="several-picks"><a class="anchor" href="#several-picks">Several picks</a></h2>
+<p>One text holds any number of picks, one per line, in any order but for the rules above. The
+<code>solid:</code> lines apply to every pick in the text, and the <code>view:</code> line to the whole text.</p>
+<h2 id="lines-a-reader-does-not-know"><a class="anchor" href="#lines-a-reader-does-not-know">Lines a reader does not know</a></h2>
+<p>A reader refuses the whole text at the first line it cannot read, and names that line by its
+1-based number and its text: <code>line 2: no pick kind reads this line: surface: bracket.step.mesh</code>.
+Nothing is skipped. A viewer's find box may treat a line that is not pick text as a name to
+search for; that is the find box's own behaviour and lies outside this grammar.</p>
+<h2 id="examples"><a class="anchor" href="#examples">Examples</a></h2>
+<pre><code class="language-text">edge: x=-10.000 y=-5.000 z=-2.000 → x=7.000 y=-5.000 z=-2.000 · len 17.000 · straight · dir x=1.000 y=0.000 z=0.000
+rim: x=0.000 y=0.000 z=0.000 → x=3.000 y=4.000 z=0.000 · len 5.000 · straight · dir x=0.600 y=0.800 z=0.000 "the lip · 1.4 mm"
+edge: x=7.000 y=5.000 z=-2.000 → x=10.000 y=2.000 z=-2.000 · len 4.712 · arc r=3.000 · center x=7.000 y=2.000 z=-2.000 · axis x=0.000 y=0.000 z=1.000
+edge: circle ⌀4.000 · center x=0.000 y=0.000 z=2.000 · circumference 12.566 · axis x=0.000 y=0.000 z=1.000
+face: plane · n x=0.000 y=-0.766 z=0.643 · thru x=0.000 y=-143.555 z=185.799
+faceB: cylinder · r=2.000 · axis x=0.000 y=0.000 z=0.000 · dir x=0.000 y=0.000 z=1.000
+face: curved · near x=12.500 y=-3.250 z=40.000
+click: x=1.000 y=-2.500 z=3.750 "the click · 3.75 up"
+face: x=0.000 y=0.000 z=2.000
+box: x=-10.000 y=-5.000 z=-2.000 to x=-6.000 y=5.000 z=2.000 "the far end"
+solid: bracket/2
+view: az=12.5 el=-30
+sources: unknown provenance; bracket.rs:8 · union · via import at unknown source; bracket.rs:12; unknown source</code></pre>
+<p>A whole text:</p>
+<pre><code class="language-text">file: models/bracket.step
+solid: bracket
+click: x=1.000 y=2.000 z=3.000
+face: x=4.000 y=5.000 z=6.000 "upper keeper"
+skin: curved · near x=7.000 y=8.000 z=9.000
+view: az=-70 el=25</code></pre>
+<h2 id="links"><a class="anchor" href="#links">Links</a></h2>
+<p>A link is <code>BASE?find=TEXT</code>, or <code>BASE&amp;find=TEXT</code> when <code>BASE</code> already holds a <code>?</code>. <code>TEXT</code> is the
+pick text's trimmed, non-empty lines joined by <code>\n</code>, view line included, with every byte other
+than <code>A-Z a-z 0-9 - . _ ~</code> percent-encoded from its UTF-8 (<code>%C2%B7</code> for <code>·</code>). The text is
+checked against this grammar first. <code>BASE</code> is the viewer's URL: <code>--base</code>, or <code>viewer = "…"</code> in
+the nearest <code>bomcad.toml</code> at or above the working folder; there is no default site.</p>
+<h2 id="reading"><a class="anchor" href="#reading">Reading</a></h2>
+<p><code>bomcad pick read</code> locates each pick on a scene ("drawn") and, with <code>--printed FILE.stl</code>, on a
+printed STL too:</p>
+<ul><li>every point of a pick (<code>a</code> and <code>b</code> of an edge, <code>thru</code> of a plane, <code>near</code>, a click or face
+point) is placed on the nearest triangle within <code>--radius</code> (1 mm unless given). The reply
+names its solid, CAD face, distance, the face's source records and any named features
+covering that triangle, and lists other faces also within the radius. A point farther than
+the radius from every surface is reported as on no surface, with the nearest surface's
+distance for orientation; it is never moved onto it.</li>
+<li>a plane: the least-squares plane of the face (or, without stated faces, of the flat region)
+under <code>thru</code>: its normal, its flatness, its angle to the pick's normal, and how far <code>thru</code>
+lies off it.</li>
+<li>a straight edge: the run of boundary mesh edges within 0.05 mm of the line, fitted: ends,
+length, direction, deviation, and the faces on either side.</li>
+<li>an arc or circle: the boundary mesh edges within 0.05 mm of the picked circle (and, for an
+arc, of its sweep), with a best-fit circle: centre, axis, radius or diameter, roundness,
+flatness, length, whether the loop closes, and the faces it borders.</li>
+<li>a cylinder: the triangles whose corners lie within 0.05 mm of the picked cylinder, with a
+best-fit radius and axis about the picked direction, deviation and extent along it.</li>
+<li>a curved face, click or face pick: the face under the point, its triangles, area and bounds.</li>
+<li>a box: every face with triangles inside the box.</li></ul>
+<p>A boundary mesh edge is one between two stated faces, or, without stated faces, between
+triangles folded more than 30°, or one held by other than two triangles.</p>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/pick/GRAMMAR.md"><code>crates/pick/GRAMMAR.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>
