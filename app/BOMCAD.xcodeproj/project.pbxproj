@@ -1,0 +1,797 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		03F91EFE770E4A90A5578D62 /* BOMCADThumbnail.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AD5AF3AC4B9BEDA16432976A /* BOMCADThumbnail.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		0457FA5E6D7A652F6B91B2A4 /* Quartz.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78A0B30D597FEF608D5177D5 /* Quartz.framework */; };
+		09E527A24CB800B01AE8455B /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 663B7D2FF3E1C5796CA989A2 /* UniformTypeIdentifiers.framework */; };
+		1081662CE12FECBB9F8EF91E /* GuidesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D46AC79BB5EB13569708C0C /* GuidesView.swift */; };
+		14D3C103641D110C6863B82C /* PDFKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 51CFA26D96B3332AD22B60F1 /* PDFKit.framework */; };
+		1548ED9A5E77CD7DA15A5006 /* BuildView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 928DEABC861BBD3982E0F85B /* BuildView.swift */; };
+		232DC2A5AAC065FDE067C21B /* QuickLookUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 294149582FDA2BCA36B9447C /* QuickLookUI.framework */; };
+		2C958ED16BE7FA13E5356929 /* MetalShaders.swift in Sources */ = {isa = PBXBuildFile; fileRef = B29FBCA64D344281928CEB3E /* MetalShaders.swift */; };
+		30E91DD0ED47469AAEB310D8 /* ThumbnailProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81EB9EA48793B58F7F3E5C32 /* ThumbnailProvider.swift */; };
+		320844F3DDF12119EA2DDBCA /* SearchPaletteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD341D82515ABFD38DE04D14 /* SearchPaletteView.swift */; };
+		40F3FCABB3650DBA976E3468 /* BomcadModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A3852FE9AD83D7BA746E97 /* BomcadModels.swift */; };
+		439B8B5EFD7F2D7E2C270B39 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A9D2EC845BEE7E1AE90C5FFB /* MetalKit.framework */; };
+		556C204B8BE80FB27936EF39 /* QuickLookThumbnailing.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BE60F707E9EF625BC05375B1 /* QuickLookThumbnailing.framework */; };
+		5A08602AF0533898A4848E27 /* CostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28050BEF63E2AFA69831BA4D /* CostView.swift */; };
+		5AF9FB3865538804A1070DDD /* BomcadBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEDB55D80805C019AF9609CF /* BomcadBridge.swift */; };
+		6BBFDAAA2ACF1A2DBA03008F /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CAB92C862EB883D4A3643D6 /* Theme.swift */; };
+		6FA0A5B914E76CA21441B039 /* PartsWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A878C907E4C4C09313FB7F57 /* PartsWorkspaceView.swift */; };
+		73DDC6C5D958984E3E6A2496 /* ViewCubeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4069C88D9C6D1B42260F6897 /* ViewCubeView.swift */; };
+		7B750670F9E32CE121134571 /* AppKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 75E0A1B6D318853B36960325 /* AppKit.framework */; };
+		83FD195A7D2B3CF55A841502 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 33965549B7F3481BAFA1CDCC /* Assets.xcassets */; };
+		8645A0411CD8ECA12E2AE1FD /* AppKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 75E0A1B6D318853B36960325 /* AppKit.framework */; };
+		86ED121226C7ACE5D9D0ED5A /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 663B7D2FF3E1C5796CA989A2 /* UniformTypeIdentifiers.framework */; };
+		895EED42A05565F4B1EC627F /* BOMCADPreview.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A20D9219B28ECFA15F2951C7 /* BOMCADPreview.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		8EC074141B422D25E1BDDCCF /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 663B7D2FF3E1C5796CA989A2 /* UniformTypeIdentifiers.framework */; };
+		917AE52BA726A8F55074FD32 /* ChangesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288167CA707F45E8850CBA13 /* ChangesView.swift */; };
+		99554D4F7F795EEBC71F7252 /* PreviewProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29ADFA52AB99B5EFE26025B3 /* PreviewProvider.swift */; };
+		99FAB44D4BE9EE1A15318C41 /* CoreServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6F335DBA1817ADB475508635 /* CoreServices.framework */; };
+		A18AC1A4348DAE3C3C8AFE2A /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC17F4D8F139053FB6324596 /* MainWindowView.swift */; };
+		ABCDD39A3B6ECC1306AD8924 /* CADMetalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55A68827C622557BADE4D79F /* CADMetalView.swift */; };
+		AF8F40AC85C52044026A5015 /* Quartz.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78A0B30D597FEF608D5177D5 /* Quartz.framework */; };
+		B5CE0B65E2FA2F5DBA91881B /* PrintMetalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F695E00BEEEF21E5C3FC0E3F /* PrintMetalView.swift */; };
+		BBD3436473F078782FCE72C6 /* AgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 711128CCC4CBFE1F399C7E9A /* AgentView.swift */; };
+		D3B1B17C92019203DB205043 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1FF907411A077D416ED5CEB2 /* Metal.framework */; };
+		D6A63793151D82ED529FE517 /* BOMCADApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C021EF3689D872B001A20552 /* BOMCADApp.swift */; };
+		DD37308833F4F42D491D71B7 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C37BEFC2EAF432F7612672E4 /* AppStore.swift */; };
+		DE8068339B5DEA9917CBBF88 /* AppKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 75E0A1B6D318853B36960325 /* AppKit.framework */; };
+		FEF8E3FADEC1D2EC4E1E0CCA /* OrbitCamera.swift in Sources */ = {isa = PBXBuildFile; fileRef = 855DD608FFAF2FB1D1C54171 /* OrbitCamera.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		89FABDE088F4CB30EF4B15EF /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F6CCB3EF768482AC5866450D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BDA7867D53F70B35174881F1;
+			remoteInfo = BOMCADThumbnail;
+		};
+		A63E21C523CDA73FF13B854A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F6CCB3EF768482AC5866450D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 806C6F4F4A4952F68EB070AC;
+			remoteInfo = BOMCADPreview;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B1C93B9E88CF9867AD76D613 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				03F91EFE770E4A90A5578D62 /* BOMCADThumbnail.appex in Embed Foundation Extensions */,
+				895EED42A05565F4B1EC627F /* BOMCADPreview.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		015A8A58575743A610C6B542 /* BOMCAD.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BOMCAD.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1FF907411A077D416ED5CEB2 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		28050BEF63E2AFA69831BA4D /* CostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CostView.swift; sourceTree = "<group>"; };
+		288167CA707F45E8850CBA13 /* ChangesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangesView.swift; sourceTree = "<group>"; };
+		294149582FDA2BCA36B9447C /* QuickLookUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuickLookUI.framework; path = System/Library/Frameworks/QuickLookUI.framework; sourceTree = SDKROOT; };
+		29ADFA52AB99B5EFE26025B3 /* PreviewProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewProvider.swift; sourceTree = "<group>"; };
+		33965549B7F3481BAFA1CDCC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		4069C88D9C6D1B42260F6897 /* ViewCubeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewCubeView.swift; sourceTree = "<group>"; };
+		4CAB92C862EB883D4A3643D6 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		4D46AC79BB5EB13569708C0C /* GuidesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuidesView.swift; sourceTree = "<group>"; };
+		51CFA26D96B3332AD22B60F1 /* PDFKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = PDFKit.framework; path = System/Library/Frameworks/PDFKit.framework; sourceTree = SDKROOT; };
+		55A68827C622557BADE4D79F /* CADMetalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CADMetalView.swift; sourceTree = "<group>"; };
+		663B7D2FF3E1C5796CA989A2 /* UniformTypeIdentifiers.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UniformTypeIdentifiers.framework; path = System/Library/Frameworks/UniformTypeIdentifiers.framework; sourceTree = SDKROOT; };
+		6F335DBA1817ADB475508635 /* CoreServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreServices.framework; path = System/Library/Frameworks/CoreServices.framework; sourceTree = SDKROOT; };
+		711128CCC4CBFE1F399C7E9A /* AgentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentView.swift; sourceTree = "<group>"; };
+		75E0A1B6D318853B36960325 /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = System/Library/Frameworks/AppKit.framework; sourceTree = SDKROOT; };
+		78A0B30D597FEF608D5177D5 /* Quartz.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Quartz.framework; path = System/Library/Frameworks/Quartz.framework; sourceTree = SDKROOT; };
+		81EB9EA48793B58F7F3E5C32 /* ThumbnailProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailProvider.swift; sourceTree = "<group>"; };
+		855DD608FFAF2FB1D1C54171 /* OrbitCamera.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitCamera.swift; sourceTree = "<group>"; };
+		928DEABC861BBD3982E0F85B /* BuildView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildView.swift; sourceTree = "<group>"; };
+		A20D9219B28ECFA15F2951C7 /* BOMCADPreview.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = BOMCADPreview.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A878C907E4C4C09313FB7F57 /* PartsWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PartsWorkspaceView.swift; sourceTree = "<group>"; };
+		A9D2EC845BEE7E1AE90C5FFB /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		AD341D82515ABFD38DE04D14 /* SearchPaletteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchPaletteView.swift; sourceTree = "<group>"; };
+		AD5AF3AC4B9BEDA16432976A /* BOMCADThumbnail.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = BOMCADThumbnail.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B29FBCA64D344281928CEB3E /* MetalShaders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalShaders.swift; sourceTree = "<group>"; };
+		BE60F707E9EF625BC05375B1 /* QuickLookThumbnailing.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuickLookThumbnailing.framework; path = System/Library/Frameworks/QuickLookThumbnailing.framework; sourceTree = SDKROOT; };
+		C021EF3689D872B001A20552 /* BOMCADApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BOMCADApp.swift; sourceTree = "<group>"; };
+		C37BEFC2EAF432F7612672E4 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
+		C5A3852FE9AD83D7BA746E97 /* BomcadModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BomcadModels.swift; sourceTree = "<group>"; };
+		EEDB55D80805C019AF9609CF /* BomcadBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BomcadBridge.swift; sourceTree = "<group>"; };
+		F695E00BEEEF21E5C3FC0E3F /* PrintMetalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrintMetalView.swift; sourceTree = "<group>"; };
+		FC17F4D8F139053FB6324596 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		2A91EAB10B7A8AFB2C5E0E92 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				556C204B8BE80FB27936EF39 /* QuickLookThumbnailing.framework in Frameworks */,
+				8645A0411CD8ECA12E2AE1FD /* AppKit.framework in Frameworks */,
+				09E527A24CB800B01AE8455B /* UniformTypeIdentifiers.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7FB6768BB5C2AF9DDEBA9AC6 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D3B1B17C92019203DB205043 /* Metal.framework in Frameworks */,
+				439B8B5EFD7F2D7E2C270B39 /* MetalKit.framework in Frameworks */,
+				0457FA5E6D7A652F6B91B2A4 /* Quartz.framework in Frameworks */,
+				14D3C103641D110C6863B82C /* PDFKit.framework in Frameworks */,
+				7B750670F9E32CE121134571 /* AppKit.framework in Frameworks */,
+				8EC074141B422D25E1BDDCCF /* UniformTypeIdentifiers.framework in Frameworks */,
+				99FAB44D4BE9EE1A15318C41 /* CoreServices.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8E0D8EEA8FF13187F5903040 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AF8F40AC85C52044026A5015 /* Quartz.framework in Frameworks */,
+				232DC2A5AAC065FDE067C21B /* QuickLookUI.framework in Frameworks */,
+				DE8068339B5DEA9917CBBF88 /* AppKit.framework in Frameworks */,
+				86ED121226C7ACE5D9D0ED5A /* UniformTypeIdentifiers.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		40E54AAFCFC1E9CEE042A96C /* Metal */ = {
+			isa = PBXGroup;
+			children = (
+				55A68827C622557BADE4D79F /* CADMetalView.swift */,
+				B29FBCA64D344281928CEB3E /* MetalShaders.swift */,
+				855DD608FFAF2FB1D1C54171 /* OrbitCamera.swift */,
+				F695E00BEEEF21E5C3FC0E3F /* PrintMetalView.swift */,
+				4069C88D9C6D1B42260F6897 /* ViewCubeView.swift */,
+			);
+			path = Metal;
+			sourceTree = "<group>";
+		};
+		449993D03037E7820502B96B /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				C5A3852FE9AD83D7BA746E97 /* BomcadModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		46F969B627C9E6988A020BD6 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				75E0A1B6D318853B36960325 /* AppKit.framework */,
+				6F335DBA1817ADB475508635 /* CoreServices.framework */,
+				1FF907411A077D416ED5CEB2 /* Metal.framework */,
+				A9D2EC845BEE7E1AE90C5FFB /* MetalKit.framework */,
+				51CFA26D96B3332AD22B60F1 /* PDFKit.framework */,
+				78A0B30D597FEF608D5177D5 /* Quartz.framework */,
+				BE60F707E9EF625BC05375B1 /* QuickLookThumbnailing.framework */,
+				294149582FDA2BCA36B9447C /* QuickLookUI.framework */,
+				663B7D2FF3E1C5796CA989A2 /* UniformTypeIdentifiers.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		497D83533ECB452DA2397BF7 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				711128CCC4CBFE1F399C7E9A /* AgentView.swift */,
+				928DEABC861BBD3982E0F85B /* BuildView.swift */,
+				288167CA707F45E8850CBA13 /* ChangesView.swift */,
+				28050BEF63E2AFA69831BA4D /* CostView.swift */,
+				4D46AC79BB5EB13569708C0C /* GuidesView.swift */,
+				FC17F4D8F139053FB6324596 /* MainWindowView.swift */,
+				A878C907E4C4C09313FB7F57 /* PartsWorkspaceView.swift */,
+				AD341D82515ABFD38DE04D14 /* SearchPaletteView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		6CD903A2A1FCF4E9194EF868 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				C021EF3689D872B001A20552 /* BOMCADApp.swift */,
+				4CAB92C862EB883D4A3643D6 /* Theme.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		7591B800AC47FEFE3BD5D306 /* BOMCADQuickLook */ = {
+			isa = PBXGroup;
+			children = (
+				29ADFA52AB99B5EFE26025B3 /* PreviewProvider.swift */,
+				81EB9EA48793B58F7F3E5C32 /* ThumbnailProvider.swift */,
+			);
+			path = BOMCADQuickLook;
+			sourceTree = "<group>";
+		};
+		8BE2EEE6DCEAE526F00DC307 /* BOMCAD */ = {
+			isa = PBXGroup;
+			children = (
+				6CD903A2A1FCF4E9194EF868 /* App */,
+				8D22ABE92D17049B6E66EC8E /* Bridge */,
+				40E54AAFCFC1E9CEE042A96C /* Metal */,
+				449993D03037E7820502B96B /* Models */,
+				D0B6A6D1C363136017E5EA06 /* Resources */,
+				497D83533ECB452DA2397BF7 /* Views */,
+			);
+			path = BOMCAD;
+			sourceTree = "<group>";
+		};
+		8D22ABE92D17049B6E66EC8E /* Bridge */ = {
+			isa = PBXGroup;
+			children = (
+				C37BEFC2EAF432F7612672E4 /* AppStore.swift */,
+				EEDB55D80805C019AF9609CF /* BomcadBridge.swift */,
+			);
+			path = Bridge;
+			sourceTree = "<group>";
+		};
+		C48D95D09B6F6BA880C9F2FA /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				015A8A58575743A610C6B542 /* BOMCAD.app */,
+				A20D9219B28ECFA15F2951C7 /* BOMCADPreview.appex */,
+				AD5AF3AC4B9BEDA16432976A /* BOMCADThumbnail.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		C53F5D26CBA8E7E1F6275ECA = {
+			isa = PBXGroup;
+			children = (
+				8BE2EEE6DCEAE526F00DC307 /* BOMCAD */,
+				7591B800AC47FEFE3BD5D306 /* BOMCADQuickLook */,
+				46F969B627C9E6988A020BD6 /* Frameworks */,
+				C48D95D09B6F6BA880C9F2FA /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D0B6A6D1C363136017E5EA06 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				33965549B7F3481BAFA1CDCC /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		5D38F47EDE37FBE0E844E0F4 /* BOMCAD */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F1B1BB18F231A11994A17466 /* Build configuration list for PBXNativeTarget "BOMCAD" */;
+			buildPhases = (
+				02472BB9C1BFF91BC915298B /* Sources */,
+				7846DCB0DF8DCDDCCAB4810C /* Resources */,
+				7FB6768BB5C2AF9DDEBA9AC6 /* Frameworks */,
+				B1C93B9E88CF9867AD76D613 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				55401BD45356D05E133B4F7C /* PBXTargetDependency */,
+				910A056B852418EBBED6D789 /* PBXTargetDependency */,
+			);
+			name = BOMCAD;
+			packageProductDependencies = (
+			);
+			productName = BOMCAD;
+			productReference = 015A8A58575743A610C6B542 /* BOMCAD.app */;
+			productType = "com.apple.product-type.application";
+		};
+		806C6F4F4A4952F68EB070AC /* BOMCADPreview */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3D39E2655BD3BB6429166576 /* Build configuration list for PBXNativeTarget "BOMCADPreview" */;
+			buildPhases = (
+				09BA39B4BF9F910F1DD11592 /* Sources */,
+				8E0D8EEA8FF13187F5903040 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = BOMCADPreview;
+			packageProductDependencies = (
+			);
+			productName = BOMCADPreview;
+			productReference = A20D9219B28ECFA15F2951C7 /* BOMCADPreview.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		BDA7867D53F70B35174881F1 /* BOMCADThumbnail */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 09B808936FD6E389A287F40E /* Build configuration list for PBXNativeTarget "BOMCADThumbnail" */;
+			buildPhases = (
+				725705F7F29AA473D92EFF45 /* Sources */,
+				2A91EAB10B7A8AFB2C5E0E92 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = BOMCADThumbnail;
+			packageProductDependencies = (
+			);
+			productName = BOMCADThumbnail;
+			productReference = AD5AF3AC4B9BEDA16432976A /* BOMCADThumbnail.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F6CCB3EF768482AC5866450D /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					5D38F47EDE37FBE0E844E0F4 = {
+						DevelopmentTeam = T5WDQ2QJCS;
+						ProvisioningStyle = Automatic;
+					};
+					806C6F4F4A4952F68EB070AC = {
+						DevelopmentTeam = T5WDQ2QJCS;
+						ProvisioningStyle = Automatic;
+					};
+					BDA7867D53F70B35174881F1 = {
+						DevelopmentTeam = T5WDQ2QJCS;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 878436ACE237146DD20CECB0 /* Build configuration list for PBXProject "BOMCAD" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = C53F5D26CBA8E7E1F6275ECA;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C48D95D09B6F6BA880C9F2FA /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5D38F47EDE37FBE0E844E0F4 /* BOMCAD */,
+				806C6F4F4A4952F68EB070AC /* BOMCADPreview */,
+				BDA7867D53F70B35174881F1 /* BOMCADThumbnail */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		7846DCB0DF8DCDDCCAB4810C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				83FD195A7D2B3CF55A841502 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		02472BB9C1BFF91BC915298B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BBD3436473F078782FCE72C6 /* AgentView.swift in Sources */,
+				DD37308833F4F42D491D71B7 /* AppStore.swift in Sources */,
+				D6A63793151D82ED529FE517 /* BOMCADApp.swift in Sources */,
+				5AF9FB3865538804A1070DDD /* BomcadBridge.swift in Sources */,
+				40F3FCABB3650DBA976E3468 /* BomcadModels.swift in Sources */,
+				1548ED9A5E77CD7DA15A5006 /* BuildView.swift in Sources */,
+				ABCDD39A3B6ECC1306AD8924 /* CADMetalView.swift in Sources */,
+				917AE52BA726A8F55074FD32 /* ChangesView.swift in Sources */,
+				5A08602AF0533898A4848E27 /* CostView.swift in Sources */,
+				1081662CE12FECBB9F8EF91E /* GuidesView.swift in Sources */,
+				A18AC1A4348DAE3C3C8AFE2A /* MainWindowView.swift in Sources */,
+				2C958ED16BE7FA13E5356929 /* MetalShaders.swift in Sources */,
+				FEF8E3FADEC1D2EC4E1E0CCA /* OrbitCamera.swift in Sources */,
+				6FA0A5B914E76CA21441B039 /* PartsWorkspaceView.swift in Sources */,
+				B5CE0B65E2FA2F5DBA91881B /* PrintMetalView.swift in Sources */,
+				320844F3DDF12119EA2DDBCA /* SearchPaletteView.swift in Sources */,
+				6BBFDAAA2ACF1A2DBA03008F /* Theme.swift in Sources */,
+				73DDC6C5D958984E3E6A2496 /* ViewCubeView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		09BA39B4BF9F910F1DD11592 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				99554D4F7F795EEBC71F7252 /* PreviewProvider.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		725705F7F29AA473D92EFF45 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				30E91DD0ED47469AAEB310D8 /* ThumbnailProvider.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		55401BD45356D05E133B4F7C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BDA7867D53F70B35174881F1 /* BOMCADThumbnail */;
+			targetProxy = 89FABDE088F4CB30EF4B15EF /* PBXContainerItemProxy */;
+		};
+		910A056B852418EBBED6D789 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 806C6F4F4A4952F68EB070AC /* BOMCADPreview */;
+			targetProxy = A63E21C523CDA73FF13B854A /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		2330FF83ADC778FE2203B3FA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = T5WDQ2QJCS;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../crates/bomcad-ffi/include",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../target/release",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lbomcad_ffi",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-liconv",
+					"-lz",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../crates/bomcad-ffi/include",
+				);
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		2D8571394A59A0E0DA8CBE84 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = BOMCAD/Resources/BOMCAD.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BOMCAD/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.derekbreden.BOMCAD;
+				PRODUCT_NAME = BOMCAD;
+				SDKROOT = macosx;
+				SKIP_INSTALL = NO;
+			};
+			name = Debug;
+		};
+		398E854020CFEA0178EB23F0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = BOMCAD/Resources/BOMCAD.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BOMCAD/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.derekbreden.BOMCAD;
+				PRODUCT_NAME = BOMCAD;
+				SDKROOT = macosx;
+				SKIP_INSTALL = NO;
+			};
+			name = Release;
+		};
+		636CD94692184B5DA013A7F8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = BOMCADQuickLook/BOMCADQuickLook.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "BOMCADQuickLook/Thumbnail-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.derekbreden.BOMCAD.Thumbnail;
+				PRODUCT_NAME = BOMCADThumbnail;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		66B2ABA9ADE3F2D33F4725C0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = BOMCADQuickLook/BOMCADQuickLook.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "BOMCADQuickLook/Preview-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.derekbreden.BOMCAD.Preview;
+				PRODUCT_NAME = BOMCADPreview;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		771EE9E4F60CD1291E5D6D95 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = T5WDQ2QJCS;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../crates/bomcad-ffi/include",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../target/release",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lbomcad_ffi",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-liconv",
+					"-lz",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_INCLUDE_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../crates/bomcad-ffi/include",
+				);
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		EC28C12441BA444DD6BE28ED /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = BOMCADQuickLook/BOMCADQuickLook.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "BOMCADQuickLook/Preview-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.derekbreden.BOMCAD.Preview;
+				PRODUCT_NAME = BOMCADPreview;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		F7D37024AC116ACC2C818E30 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = BOMCADQuickLook/BOMCADQuickLook.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "BOMCADQuickLook/Thumbnail-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.derekbreden.BOMCAD.Thumbnail;
+				PRODUCT_NAME = BOMCADThumbnail;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		09B808936FD6E389A287F40E /* Build configuration list for PBXNativeTarget "BOMCADThumbnail" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F7D37024AC116ACC2C818E30 /* Debug */,
+				636CD94692184B5DA013A7F8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		3D39E2655BD3BB6429166576 /* Build configuration list for PBXNativeTarget "BOMCADPreview" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				66B2ABA9ADE3F2D33F4725C0 /* Debug */,
+				EC28C12441BA444DD6BE28ED /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		878436ACE237146DD20CECB0 /* Build configuration list for PBXProject "BOMCAD" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2330FF83ADC778FE2203B3FA /* Debug */,
+				771EE9E4F60CD1291E5D6D95 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F1B1BB18F231A11994A17466 /* Build configuration list for PBXNativeTarget "BOMCAD" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2D8571394A59A0E0DA8CBE84 /* Debug */,
+				398E854020CFEA0178EB23F0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = F6CCB3EF768482AC5866450D /* Project object */;
+}

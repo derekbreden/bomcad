@@ -1,0 +1,10 @@
+/target/
+app/build/
+app/DerivedData/
+app/BOMCAD.xcodeproj/xcuserdata/
+app/BOMCAD.xcodeproj/project.xcworkspace/xcuserdata/
+app/lib/
+.DS_Store
+*.swp
+*.tmp
+.bomcad-cache/

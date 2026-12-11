@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — BOMCAD</title>
+  <meta name="description" content="BOMCAD privacy policy: local-first macOS app with zero telemetry, zero cloud uploads, user-granted folder access, and an opt-in 127.0.0.1 loopback MCP server.">
+  <link rel="icon" type="image/png" href="../assets/app-icon.png">
+  <link rel="stylesheet" href="../site.css">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('bomcad-theme');
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="../">
+        <img class="brand-icon" src="../assets/app-icon.png" alt="BOMCAD icon" width="28" height="28">
+        <span>BOMCAD</span>
+      </a>
+
+      <nav class="nav-links" id="site-nav" aria-label="Primary">
+        <a href="../#app">App</a>
+        <a href="../#how-it-works">How it works</a>
+        <a href="../#agent">Agent MCP</a>
+        <a href="../#install">CLI</a>
+        <a href="../support/">Support</a>
+        <a href="https://github.com/derekbreden/bomcad" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button type="button" class="theme-btn" id="theme-toggle" aria-label="Switch color theme">
+          <svg id="theme-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="3.4" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <span class="theme-label" id="theme-label">Light</span>
+        </button>
+        <button type="button" class="menu-btn" id="menu-toggle" aria-expanded="false" aria-controls="site-nav">
+          Menu
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="page-hero">
+      <div class="container-narrow">
+        <div style="margin-bottom: 10px;">
+          <span class="badge badge-ok">Local-only</span>
+          <span class="badge">Effective December 2026</span>
+        </div>
+        <h1>Privacy Policy</h1>
+        <p>
+          BOMCAD runs locally on your Mac. It does not collect personal information, does not send analytics or telemetry, and does not upload your hardware files anywhere.
+        </p>
+      </div>
+    </div>
+
+    <article class="prose">
+      <div class="container-narrow">
+        <div class="callout callout-ok">
+          <p>
+            <strong>Short version:</strong> Zero accounts, zero telemetry, zero cloud sync, zero third-party tracking. Your CAD models, print plates, BOMs, drawings, and stock ledgers never leave your machine.
+          </p>
+        </div>
+
+        <h2>1. Data We Collect</h2>
+        <p>
+          <strong>None.</strong> The BOMCAD macOS application (<code>com.derekbreden.BOMCAD</code>), its Quick Look extensions (<code>BOMCADThumbnail</code> and <code>BOMCADPreview</code>), and the <code>bomcad</code> CLI do not collect, transmit, sell, or share any personal data, usage metrics, crash reports, device identifiers, or project files.
+        </p>
+
+        <h2>2. Local File &amp; Folder Access</h2>
+        <p>
+          BOMCAD only accesses folders and files that you explicitly grant access to using the macOS Open dialog, drag-and-drop, or Finder Quick Look.
+        </p>
+        <ul>
+          <li><strong>Reading project files:</strong> BOMCAD reads 3D meshes, sliced <code>.gcode.3mf</code>/<code>.gcode</code> plates, BOM/cost/stock ledgers, PDF guides, and before/after renders solely to display them and answer local queries.</li>
+          <li><strong>Writing project files:</strong> BOMCAD only writes inside a user-selected project folder when you explicitly trigger a stock event (Receive Stock, Record Count, or Record Finished Build), which performs an atomic update to <code>stock.json</code>, or when you explicitly save a PNG snapshot via the Save dialog.</li>
+          <li><strong>Recent Projects bookmarks:</strong> When you open a project folder, BOMCAD stores a macOS security-scoped bookmark locally in standard app preferences so you can reopen that folder from <em>File &rarr; Open Recent</em>. Selecting <em>Clear Recent</em> removes these stored bookmarks.</li>
+        </ul>
+
+        <h2>3. Local Loopback MCP Server (Opt-In)</h2>
+        <p>
+          BOMCAD includes an embedded Model Context Protocol (MCP) server so local coding agents (such as Claude Code, Antigravity, Codex, OpenCode, VS Code, or Cursor) can query the open project.
+        </p>
+        <ul>
+          <li><strong>Off by default:</strong> The MCP server does not listen until you explicitly toggle it <strong>On</strong> in the <em>Your Agent</em> view or <em>Agent</em> menu.</li>
+          <li><strong>Loopback only:</strong> When enabled, it binds strictly to <code>127.0.0.1</code> (default port <code>48271</code>) and checks HTTP <code>Origin</code> headers to reject cross-site browser requests. It never binds to public network interfaces and never connects to any cloud relay.</li>
+          <li><strong>Scope:</strong> While turned on, local processes running on the same Mac can call the 15 BOMCAD MCP tools against the currently open project. Turning the switch off immediately closes the socket.</li>
+        </ul>
+
+        <h2>4. External Apps &amp; Universal Links</h2>
+        <ul>
+          <li><strong>Slicers:</strong> Clicking <em>Print</em> in Print Playback passes the local file path of your <code>.3mf</code> or <code>.stl</code> plate directly to Bambu Studio, OrcaSlicer, or your macOS default handler through standard macOS <code>NSWorkspace</code> APIs.</li>
+          <li><strong>Universal Links:</strong> Links of the form <code>https://bomcad.com/open?...</code> are associated with BOMCAD via Apple Universal Links (<code>apple-app-site-association</code>). When BOMCAD is installed, macOS intercepts these links locally without loading project contents on any server. If opened in a browser, the static page at <code>bomcad.com/open/</code> parses query parameters purely in client-side JavaScript to construct a local <code>bomcad://open?...</code> link and sends nothing to any backend.</li>
+        </ul>
+
+        <h2>5. This Website (bomcad.com)</h2>
+        <p>
+          <code>bomcad.com</code> is a static site hosted on GitHub Pages with no analytics scripts, no advertising pixels, no external font CDNs, and no tracking cookies. Choosing Light or Dark mode stores a single browser preference key (<code>bomcad-theme</code>) in <code>localStorage</code>.
+        </p>
+
+        <h2>6. Changes &amp; Contact</h2>
+        <p>
+          If this policy changes in a future release, the updated text and effective date will be published on this page and committed to the public repository. Questions or privacy requests can be opened at
+          <a href="https://github.com/derekbreden/bomcad/issues" target="_blank" rel="noopener">github.com/derekbreden/bomcad/issues</a>.
+        </p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <div>BOMCAD &middot; MIT License &middot; Local macOS desktop app &amp; Rust hardware toolkit</div>
+      <div class="footer-links">
+        <a href="../">Home</a>
+        <a href="./" aria-current="page">Privacy Policy</a>
+        <a href="../support/">Support</a>
+        <a href="../open/">Open Link Launcher</a>
+        <a href="https://github.com/derekbreden/bomcad" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var themeBtn = document.getElementById('theme-toggle');
+      var themeLabel = document.getElementById('theme-label');
+      var themeIcon = document.getElementById('theme-icon');
+      function cur() { return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'; }
+      function set(t) {
+        document.documentElement.setAttribute('data-theme', t);
+        try { localStorage.setItem('bomcad-theme', t); } catch (_) {}
+        if (t === 'light') {
+          themeLabel.textContent = 'Dark';
+          themeIcon.innerHTML = '<path d="M12.5 9.8A5.2 5.2 0 0 1 6.2 3.5a5.5 5.5 0 1 0 6.3 6.3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>';
+        } else {
+          themeLabel.textContent = 'Light';
+          themeIcon.innerHTML = '<circle cx="8" cy="8" r="3.4" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>';
+        }
+      }
+      set(cur());
+      themeBtn.addEventListener('click', function () { set(cur() === 'light' ? 'dark' : 'light'); });
+
+      var menuBtn = document.getElementById('menu-toggle');
+      var siteNav = document.getElementById('site-nav');
+      menuBtn.addEventListener('click', function () {
+        var open = siteNav.classList.toggle('is-open');
+        menuBtn.setAttribute('aria-expanded', String(open));
+      });
+    })();
+  </script>
+</body>
+</html>

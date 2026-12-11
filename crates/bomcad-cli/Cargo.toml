@@ -1,0 +1,19 @@
+[package]
+name = "bomcad-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bomcad"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bomcad-mcp = { path = "../bomcad-mcp" }
+bomcad-mesh = { path = "../bomcad-mesh" }
+bomcad-print = { path = "../bomcad-print" }
+bomcad-project = { path = "../bomcad-project" }
+bomcad-render = { path = "../bomcad-render" }
+clap.workspace = true
+serde_json.workspace = true

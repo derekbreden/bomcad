@@ -1,0 +1,150 @@
+name: BOMCAD
+options:
+  bundleIdPrefix: com.derekbreden
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Release
+
+settings:
+  base:
+    ARCHS: arm64
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    DEVELOPMENT_TEAM: T5WDQ2QJCS
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    CLANG_ENABLE_MODULES: YES
+    DEAD_CODE_STRIPPING: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_INCLUDE_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../crates/bomcad-ffi/include
+    HEADER_SEARCH_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../crates/bomcad-ffi/include
+    LIBRARY_SEARCH_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../target/release
+    OTHER_LDFLAGS:
+      - $(inherited)
+      - -lbomcad_ffi
+      - -framework
+      - Security
+      - -framework
+      - CoreFoundation
+      - -liconv
+      - -lz
+  configs:
+    Debug:
+      ONLY_ACTIVE_ARCH: YES
+      SWIFT_OPTIMIZATION_LEVEL: -Onone
+      DEBUG_INFORMATION_FORMAT: dwarf
+    Release:
+      ONLY_ACTIVE_ARCH: NO
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+
+targets:
+  BOMCAD:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: BOMCAD
+        excludes:
+          - "Resources/Info.plist"
+          - "Resources/*.entitlements"
+    settings:
+      base:
+        PRODUCT_NAME: BOMCAD
+        PRODUCT_BUNDLE_IDENTIFIER: com.derekbreden.BOMCAD
+        INFOPLIST_FILE: BOMCAD/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: BOMCAD/Resources/BOMCAD.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        COMBINE_HIDPI_IMAGES: YES
+        SKIP_INSTALL: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - target: BOMCADThumbnail
+        embed: true
+        codeSign: true
+      - target: BOMCADPreview
+        embed: true
+        codeSign: true
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: Quartz.framework
+      - sdk: PDFKit.framework
+      - sdk: AppKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: CoreServices.framework
+
+  BOMCADThumbnail:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: BOMCADQuickLook/ThumbnailProvider.swift
+    settings:
+      base:
+        PRODUCT_NAME: BOMCADThumbnail
+        PRODUCT_BUNDLE_IDENTIFIER: com.derekbreden.BOMCAD.Thumbnail
+        INFOPLIST_FILE: BOMCADQuickLook/Thumbnail-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: BOMCADQuickLook/BOMCADQuickLook.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/../Frameworks"
+          - "@executable_path/../../../../Frameworks"
+    dependencies:
+      - sdk: QuickLookThumbnailing.framework
+      - sdk: AppKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+  BOMCADPreview:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: BOMCADQuickLook/PreviewProvider.swift
+    settings:
+      base:
+        PRODUCT_NAME: BOMCADPreview
+        PRODUCT_BUNDLE_IDENTIFIER: com.derekbreden.BOMCAD.Preview
+        INFOPLIST_FILE: BOMCADQuickLook/Preview-Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: BOMCADQuickLook/BOMCADQuickLook.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/../Frameworks"
+          - "@executable_path/../../../../Frameworks"
+    dependencies:
+      - sdk: Quartz.framework
+      - sdk: QuickLookUI.framework
+      - sdk: AppKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+schemes:
+  BOMCAD:
+    build:
+      targets:
+        BOMCAD: all
+        BOMCADThumbnail: all
+        BOMCADPreview: all
+    run:
+      config: Debug
+    archive:
+      config: Release
