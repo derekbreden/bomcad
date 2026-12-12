@@ -14,7 +14,7 @@ struct SlicerButton: View {
         Group {
             if let source = resolution.model ?? resolution.project {
                 if let target = PrintTargets.main(of: installed, chosen: chosen) {
-                    PrintActions(hint: "Prepare \(source.lastPathComponent) in \(target.name)", action: { open(source, in: target) }) {
+                    PrintActions(title: "Slice", hint: "Prepare \(source.lastPathComponent) in \(target.name)", action: { open(source, in: target) }) {
                         Section(source.lastPathComponent) {
                             ForEach(installed) { app in
                                 Button("Open in \(app.name)") { open(source, in: app) }
@@ -54,20 +54,21 @@ struct SlicerButton: View {
 }
 
 struct PrintActions<Options: View>: View {
+    var title = "Print"
     let hint: String
     let action: () -> Void
     @ViewBuilder let options: () -> Options
 
     var body: some View {
         HStack(spacing: 3) {
-            Button("Print…", systemImage: "printer", action: action)
+            Button("\(title)…", systemImage: "printer", action: action)
                 .buttonStyle(.borderedProminent).tint(Palette.enamel)
-                .help(hint).accessibilityLabel("Print").accessibilityHint(hint)
+                .help(hint).accessibilityLabel(title).accessibilityHint(hint)
             Menu(content: options) {
                 Image(systemName: "chevron.down").font(.caption.weight(.semibold)).frame(width: 23, height: 26)
             }
             .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden)
-            .accessibilityLabel("Print options").help("Choose an app or reveal the file")
+            .accessibilityLabel("\(title) options").help("Choose an app or reveal the file")
         }
     }
 }

@@ -91,6 +91,15 @@ public struct FitReport: Decodable, Equatable, Sendable {
         public var why: String?
     }
 
+    var surfaceHistogram: Histogram? {
+        guard meets != false, let histogram, histogram.areaMm2.contains(where: { $0 > 0 }) else { return nil }
+        return histogram
+    }
+
+    var hasMeasurements: Bool {
+        status == "measured" && (surfaceHistogram != nil || FitWords.travel(self) != nil)
+    }
+
     /// Reads the JSON `fit.report` answers.
     public static func decode(_ data: Data) throws -> FitReport {
         let decoder = JSONDecoder()
@@ -163,7 +172,7 @@ public enum FitWords {
     public static func travel(_ report: FitReport) -> String? {
         if report.meets == false { return nil }
         guard report.pull?.direction != nil else {
-            return report.apart?.why ?? (report.state == nil ? nil : "Nothing lets this part out without cutting in.")
+            return report.apart?.why
         }
         guard let travel = report.travel else { return nil }
         var text: String

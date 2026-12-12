@@ -49,10 +49,19 @@ struct FitResolution: Decodable, Equatable, Sendable {
 struct FitOverlay: View {
     let tab: TabModel
     let stage: StageModel
+    @Environment(FitWorkspace.self) private var workspace: FitWorkspace?
+    @State private var measurement: FitMeasurement
     @State private var resolution: FitResolution?
-    @State private var report: FitReport?
     @State private var refused: String?
     @State private var error: EngineError?
+
+    init(tab: TabModel, stage: StageModel) {
+        self.tab = tab
+        self.stage = stage
+        _measurement = State(initialValue: FitMeasurement(tabID: tab.id, view: tab.current))
+    }
+
+    private var report: FitReport? { measurement.report }
 
     var body: some View {
         ZStack {
@@ -80,15 +89,20 @@ struct FitOverlay: View {
             }
         }
         .animation(.snappy, value: refused)
+        .onAppear { workspace?.active = measurement }
         .task(id: stage.isLoading) {
-            guard !stage.isLoading else { return }
+            guard !stage.isLoading else {
+                measurement.report = nil
+                return
+            }
             await follow()
         }
         .onChange(of: report) { _, report in
-            guard tab.current.view == "fit" else { return }
+            guard measurement.matches(tabID: tab.id, view: tab.current) else { return }
             tab.agentNote = report.flatMap(FitWords.agentNote)
         }
         .onDisappear {
+            if workspace?.active === measurement { workspace?.active = nil }
             if let note = report.flatMap(FitWords.agentNote), tab.agentNote == note { tab.agentNote = nil }
         }
     }
@@ -124,11 +138,12 @@ struct FitOverlay: View {
     }
 
     private func take(_ value: JSONValue) {
-        guard !Task.isCancelled, let data = try? JSONEncoder().encode(value), var next = try? FitReport.decode(data),
+        guard !Task.isCancelled, !stage.isLoading, measurement.matches(tabID: tab.id, view: tab.current),
+            let data = try? JSONEncoder().encode(value), var next = try? FitReport.decode(data),
             resolution?.matches(next) == true
         else { return }
         if tab.current.options["fixed"] != nil { next.meant = [] }
-        if next != report { report = next }
+        if next != report { measurement.report = next }
     }
 
     /// Tells the stage something; what it answers is the readout, or why it refused.

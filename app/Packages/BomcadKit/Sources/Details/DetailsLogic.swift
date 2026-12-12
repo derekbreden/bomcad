@@ -28,6 +28,17 @@ struct DetailSection: Hashable, Identifiable {
     var id: String { title }
 }
 
+func fitSection(_ section: DetailSection, view: ViewSpec, hasReport: Bool) -> DetailSection? {
+    guard view.view == "fit" else { return section }
+    if view.options["fixed"] != nil {
+        if section.title == "Measured" { return nil }
+        if section.title == "Fit", section.rows.allSatisfy({ $0.label == "Pull" }) { return nil }
+    }
+    guard hasReport, section.title == "Measured" else { return section }
+    let rows = section.rows.filter { !["Least clearance", "Travel free", "Interference"].contains($0.label) }
+    return rows.isEmpty ? nil : DetailSection(title: section.title, rows: rows)
+}
+
 /// One line of details: a value, links to follow, or text to copy.
 enum DetailRow: Hashable {
     case value(label: String, String)
@@ -38,10 +49,13 @@ enum DetailRow: Hashable {
     case code(label: String, String)
     /// A value with the evidence behind it kept for a tooltip, such as a slice's verdict.
     case explained(label: String, String, evidence: String)
+    case staleSlice(evidence: String)
 
     /// The row, or nil when it has nothing in it.
     init?(_ row: PartDetails.Row) {
-        if let links = row.links, !links.isEmpty {
+        if row.stale == true {
+            self = .staleSlice(evidence: row.help ?? row.value ?? "")
+        } else if let links = row.links, !links.isEmpty {
             self = .links(label: row.label, links, more: row.value.flatMap { $0.isEmpty ? nil : $0 })
         } else if let copy = row.copy, !copy.isEmpty {
             self = .copy(label: row.label, copy)
@@ -60,6 +74,7 @@ enum DetailRow: Hashable {
 
     var label: String {
         switch self {
+        case .staleSlice: "Slice"
         case .file(let label, _, _), .value(let label, _), .links(let label, _, _), .copy(let label, _), .code(let label, _),
             .explained(let label, _, _):
             label
@@ -104,6 +119,7 @@ private func renamedGroup(_ row: DetailRow) -> DetailRow {
     case .copy(_, let text): return .copy(label: name, text)
     case .code(_, let text): return .code(label: name, text)
     case .explained(_, let value, let evidence): return .explained(label: name, value, evidence: evidence)
+    case .staleSlice: return row
     }
 }
 

@@ -112,7 +112,7 @@ struct PrintOverlay: View {
                 VStack(spacing: Spacing.s) {
                     HStack(alignment: .top, spacing: Spacing.m) {
                         PrintSummary(info: info, tab: tab, resolution: resolution)
-                            .padding(.trailing, 90)
+                            .padding(.trailing, info.needsReslice ? 0 : 90)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                                 stage.framingInsets.top = $0 + 2 * Spacing.l
@@ -134,7 +134,7 @@ struct PrintOverlay: View {
                 Group {
                     if info.recording {
                         SlicerButton(resolution: resolution)
-                    } else {
+                    } else if !info.needsReslice {
                         PrintButton(file: URL(fileURLWithPath: info.file))
                     }
                 }

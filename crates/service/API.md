@@ -81,7 +81,7 @@ rows:
 | View | `item` | Sections |
 | --- | --- | --- |
 | `3d` | the part's | **Compare** for a view with `compare` (Summary, Shape, Against with its Digest, Changed, Added, Removed, Volume added, Volume removed or Volume, Moved up to, Size, Size before: `compare.summary` in words), or **Version** for one with `was` alone (Read, Digest); **Selection** (one row, `{ "label": "Pick", "copy" }`, holding the view's whole `pick` text, lines joined by newlines), then `part.details`' |
-| `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced: the slice's summary, the file's own time when the archive states none; Slice: whether it is of the model as it is now, in words; Next: what to do when it is not), then the part's sections but its own Print |
+| `print` | the part's | **Print** (File, Plate, Layers, Time, Filament, Material, Nozzle, Printer, Slicer, Sliced: the slice's summary, the file's own time when the archive states none; Slice: current status with supporting evidence and a stale flag for outdated plates), then the part's sections but its own Print |
 | `fit` | the part's, for `fit/<part>` | **Fit** (Kind, Meant, Pull, Travel meant, Scene; for a part with no declared fit only Against), **Sides** (Moves and Against: links to the parts, else the solid globs), **Measured** (State, Least clearance, Interference, Travel free, Why not, Measured at, and a link to the check; for two solids with no declared fit, "Measured on the stage") |
 | `check/<id>` | | **Check** (Statement, Kind, State, Measured, Meant, Measured at, Why not, Found: the evidence as lines, Evidence: a link that draws it) |
 | `check` | | **Checks**: how many pass, fail, are measuring and are not measured |
@@ -122,7 +122,8 @@ Row = { "label": "Size", "value": "120 × 64 × 40 mm" }
 A row with `time` is a moment: `value` is how an agent reads it, `time` the same moment in ISO
 8601 (with its zone when it is known), which the app writes in the person's own date and time
 format, after `lead` when there is one. A row with `code` holds code, such as a digest. A row
-with `help` keeps the evidence behind its value out of sight, for a tooltip.
+with `help` carries evidence for a tooltip. A Slice row includes `"stale": true` only when
+the plate is out of date, so a client can offer to re-slice independently of the wording.
 
 ## Views and links
 

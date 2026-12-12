@@ -93,7 +93,7 @@ private struct CatalogSidebar: View {
             }
             Group {
                 if model.places.isEmpty {
-                    EmptyState("Nothing to show", systemImage: "folder", message: "No models, checks, changes or guides were found in this folder.")
+                    Spacer(minLength: 0)
                 } else {
                     switch model.place {
                     case .parts where browsingCatalog: CatalogSections(tab: tab, model: model)
@@ -148,12 +148,9 @@ private struct CatalogSidebar: View {
             await model.loadPlace()
         }
         .task(id: model.searchQuery) { await model.searchEngine() }
+        .onChange(of: model.place) { model.query = "" }
         .onChange(of: tab.current) { _, current in
             if current.view != "parts" || current.name != nil { tab.catalogSection = nil }
-            if let place = Place.browser(for: current, among: model.places), place != model.place {
-                model.query = ""
-                model.place = place
-            }
         }
     }
 }

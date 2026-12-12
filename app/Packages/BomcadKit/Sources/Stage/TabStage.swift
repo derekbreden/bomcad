@@ -112,7 +112,8 @@ private struct TabStageHost<Overlay: View>: View {
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { studio = $0 }
             if let model {
                 StageView(model: model, backdrop: backdrop)
-                    .opacity(model.hasDrawn ? 1 : 0)
+                    .opacity(model.hasDrawn && model.failure == nil ? 1 : 0)
+                    .allowsHitTesting(model.failure == nil)
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { area = $0 }
                 StageStatus(model: model, name: tab.current.name ?? "the model") {
                     show(tab.current, keepCamera: false)

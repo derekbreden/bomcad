@@ -22,6 +22,54 @@ import Testing
         return true
     }
 
+    @Test func theFirstModelUpdatesAnOpenFolderWithoutNavigating() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "bomcad-empty-\(UUID())")
+        let root = dir.appending(path: "project")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = try Engine(cacheDirectory: dir.appending(path: "cache"))
+        let project: ProjectInfo = try await engine.call("project.open", ["root": root.path])
+        let tab = TabModel(engine: engine, project: project, view: ViewSpec(view: "parts"))
+        let model = CatalogModel(tab: tab, requests: .engine(engine))
+        let following = Task { await model.follow() }
+        defer { following.cancel() }
+        await model.loadPlace()
+        #expect(model.places.isEmpty)
+        #expect(model.count(for: .parts) == 0)
+
+        let file = root.appending(path: "bracket.stl")
+        try FileManager.default.copyItem(at: Self.sample.appending(path: "cad/bracket.stl"), to: file)
+        func refresh() async throws {
+            let _: RefreshResult = try await engine.call("project.refresh", ["project": project.project])
+            let summary: ProjectInfo = try await engine.call("project.open", ["root": project.root])
+            #expect(summary.project == project.project)
+            tab.updateProject(summary)
+        }
+        try await refresh()
+        #expect(model.places == [.parts])
+        #expect(tab.project.counts?.parts == 1)
+        #expect(await until(5) { model.count(for: .parts) == 1 })
+        #expect(tab.current == ViewSpec(view: "parts"))
+        #expect(!tab.canGoBack)
+
+        let item = try #require(model.parts.value?.first?.items.first)
+        tab.show(item.defaultView)
+        let history = tab.history
+        try FileManager.default.copyItem(at: Self.sample.appending(path: "docs/assembly.pdf"), to: root.appending(path: "assembly.pdf"))
+        try await refresh()
+        #expect(model.places == [.parts, .guides])
+        #expect(tab.project.counts?.guides == 1)
+        #expect(tab.current == item.defaultView)
+        #expect(tab.history == history)
+
+        tab.goBack()
+        try FileManager.default.removeItem(at: file)
+        try await refresh()
+        #expect(model.places == [.guides])
+        #expect(model.place == .guides)
+        #expect(tab.canGoForward)
+    }
+
     @Test func tilesOnScreenShowTheirModelsAsTheyAreNowAfterARebuild() async throws {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") else { return }
         let dir = FileManager.default.temporaryDirectory.appending(path: "bomcad-rebuild-\(ProcessInfo.processInfo.processIdentifier)")
@@ -36,7 +84,6 @@ import Testing
         let model = CatalogModel(tab: tab, requests: .engine(engine))
         let following = Task { await model.follow() }
         defer { following.cancel() }
-        model.place = .parts
         await model.loadPlace()
         let items = (model.parts.value ?? []).flatMap(\.items).filter { !$0.views.isEmpty }
         for item in items { model.want(item) }

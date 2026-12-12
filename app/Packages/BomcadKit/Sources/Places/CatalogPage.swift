@@ -14,11 +14,12 @@ struct CatalogPage: View {
     @State private var thumbs: Thumbs?
 
     private var requests: PageRequests { PageRequests(injected: injected, tab: tab) }
+    private var empty: Bool { sections.value?.allSatisfy(\.items.isEmpty) ?? (tab.project.counts?.parts == 0) }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.xl) {
-                header
+                if !empty { header }
                 if !tab.project.problems.isEmpty {
                     ProblemsList(tab: tab)
                 }
@@ -27,6 +28,7 @@ struct CatalogPage: View {
             .padding(Spacing.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .defaultScrollAnchor(empty ? .center : .top, for: .alignment)
         .task {
             if thumbs == nil { thumbs = Thumbs(requests: requests) }
             await reload(clearing: false)
@@ -49,17 +51,15 @@ struct CatalogPage: View {
             Text(tab.catalogSection ?? tab.project.name)
                 .font(.largeTitle.weight(.semibold))
                 .textSelection(.enabled)
-            if tab.catalogSection == nil, let counts = tab.project.counts {
+            if tab.catalogSection == nil, let counts = tab.project.counts, counts.parts > 0 {
                 Text(holdings(counts))
                     .font(.title3)
                     .numberRole()
                     .foregroundStyle(.secondary)
             }
-            if tab.project.counts?.parts != 0 {
-                SearchField(text: $query, prompt: "Search parts")
-                    .frame(maxWidth: 320)
-                    .padding(.top, Spacing.s)
-            }
+            SearchField(text: $query, prompt: "Search parts")
+                .frame(maxWidth: 320)
+                .padding(.top, Spacing.s)
         }
     }
 
@@ -73,10 +73,19 @@ struct CatalogPage: View {
             FailureState("Couldn't list the parts", error: error) { Task { await reload(clearing: true) } }
         case .loaded(let all):
             let shown = filtered(all)
-            if all.allSatisfy(\.items.isEmpty) {
-                EmptyState(
-                    "No models in this folder", systemImage: "square.grid.2x2",
-                    message: "Bomcad shows the STEP, STL, 3MF, OBJ, glTF and GLB files in this folder and its subfolders. Add one, or a parts.json that names them, and it appears here.")
+            if empty {
+                ContentUnavailableView {
+                    Label("No models in “\(tab.project.name)”", systemImage: "folder")
+                } description: {
+                    Text("Add a STEP, STL, 3MF, OBJ, glTF or GLB file to this folder or a subfolder. It will appear here automatically.")
+                } actions: {
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: tab.project.root)])
+                    }
+                    Button("Open Another Folder…") {
+                        NSApp.sendAction(Selector(("openFolder:")), to: nil, from: nil)
+                    }
+                }
             } else if shown.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {
@@ -115,6 +124,7 @@ struct CatalogPage: View {
         do {
             let list: PartsList = try await requests.current.call("parts.list", ["project": requests.project])
             sections = .loaded(list.sections)
+            if empty { query = "" }
             if let group = tab.catalogSection, !list.sections.contains(where: { $0.title == group }) {
                 tab.catalogSection = nil
             }

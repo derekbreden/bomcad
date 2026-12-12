@@ -1,5 +1,7 @@
 import Design
 import Engine
+import PartFit
+import PartPrint
 import SwiftUI
 
 /// The inspector: what is known about whatever the tab shows (a part, a fit, a check, a guide, a
@@ -71,6 +73,10 @@ private struct Inspector: View {
             }
         }
         .task(id: shown) { await load(shown, keepShown: shown == loadedFor) }
+        .onChange(of: tab.project) {
+            guard !record, shown.view == "parts" || shown.name == nil else { return }
+            Task { await load(shown, keepShown: true) }
+        }
         .task(id: tab.id) {
             for await event in tab.engine.events() where event.name == "project.changed" || event.name == "checks.changed" {
                 guard let notice = try? event.decode(ProjectNotice.self), notice.project == tab.project.project else { continue }
@@ -170,26 +176,26 @@ private struct DetailsContent: View {
     let tab: TabModel
     let details: ShownDetails
     let record: Bool
+    @Environment(FitWorkspace.self) private var fit: FitWorkspace?
 
     var body: some View {
         let pick = pickText(stage: tab.pick, view: tab.current)
         let sections = shownSections(details.sections, pick: pick)
-        let content = inspectorSections(sections, item: details.picture, components: details.components).compactMap { section -> DetailSection? in
-            guard tab.current.view == "fit", tab.current.options["fixed"] != nil else { return section }
-            if section.title == "Measured" {
-                return tab.agentNote.map { DetailSection(title: "Seated fit", rows: [.value(label: "Result", $0)]) }
-            }
-            if section.title == "Fit", section.rows.allSatisfy({ $0.label == "Pull" }) { return nil }
-            return section
-        }
+        let hasReport = tab.current.view == "fit" && fit?.hasReport(for: tab) == true
+        let content = inspectorSections(sections, item: details.picture, components: details.components)
+            .compactMap { fitSection($0, view: tab.current, hasReport: hasReport) }
         ScrollView {
             VStack(alignment: .leading, spacing: record ? 22 : 15) {
                 if details.picture != nil || content.isEmpty { heading }
                 if record, let item = details.picture, !item.views.isEmpty {
                     Button("Open \(item.views.first == "print" ? "Print" : "Model")") { tab.show(item.defaultView) }
                 }
+                if hasReport {
+                    if details.picture != nil { Divider() }
+                    FitReportView(tab: tab)
+                }
                 ForEach(content) { section in
-                    if details.picture != nil || section.id != content.first?.id { Divider() }
+                    if hasReport || details.picture != nil || section.id != content.first?.id { Divider() }
                     DetailSectionView(tab: tab, section: section)
                 }
             }
@@ -284,6 +290,8 @@ private struct DetailSectionView: View {
                 case .explained(let label, let value, let evidence):
                     Fact(label: factTitle(label), value: value, code: false)
                         .help(evidence)
+                case .staleSlice(let evidence):
+                    StaleSliceNotice(tab: tab, evidence: evidence)
                 case .links(let label, let links, let more):
                     VStack(alignment: .leading, spacing: 2) {
                         if label != section.title && label != "Open" {

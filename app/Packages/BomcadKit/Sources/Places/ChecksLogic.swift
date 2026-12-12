@@ -95,7 +95,7 @@ func evidenceLines(of check: ChecksList.Check) -> [String] {
 func openTitle(for view: ViewSpec) -> String {
     switch view.view {
     case "fit": "Open the Fit"
-    case "print": "Open the Print"
+    case "print": "Preview Print"
     default: "Open in 3D"
     }
 }

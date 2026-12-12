@@ -45,13 +45,17 @@ struct Bench {
 impl Bench {
     /// The limit switch on an off-screen stage through `view`, read and ready.
     fn new(view: Value) -> Bench {
+        Self::open(&spec(view))
+    }
+
+    fn open(spec: &StageSpec) -> Bench {
         let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
         let into = heard.clone();
         let emit: Emit = Arc::new(move |e| into.lock().unwrap().push(e));
         let viewport = Viewport::new(Stage::new(), None, emit);
         viewport.resize(W, H, 1.0);
         let service = Service::new(&std::env::temp_dir().join("bomcad-stage-print-tests")).unwrap();
-        let stage = open_stage(&viewport, &service, &spec(view), false).unwrap();
+        let stage = open_stage(&viewport, &service, spec, false).unwrap();
         let bench = Bench {
             view: viewport,
             stage,
@@ -99,6 +103,23 @@ impl Bench {
         self.tell(json!({"do": "show", "groups": EVERY_GROUP}));
         plate
     }
+}
+
+#[test]
+fn a_new_slice_at_the_same_path_requires_a_fresh_stage() {
+    let path = std::env::temp_dir().join(format!("bomcad-reslice-{}.gcode.3mf", std::process::id()));
+    std::fs::copy(sliced(), &path).unwrap();
+    let mut selection = spec(json!({"view": "print"}));
+    selection.print.as_mut().unwrap().path = path.clone();
+    let bench = Bench::open(&selection);
+    selection.view["layer"] = json!(2);
+    assert!(bench.stage.retarget(&selection));
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/pump-mount/prints/bracket.gcode.3mf"),
+        &path,
+    ).unwrap();
+    assert!(!bench.stage.retarget(&selection));
+    std::fs::remove_file(path).unwrap();
 }
 
 /// The pixels where two pictures differ by more than a small step.

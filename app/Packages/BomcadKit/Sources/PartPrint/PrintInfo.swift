@@ -12,6 +12,7 @@ struct PrintInfo: Decodable, Hashable, Sendable {
     let stale: Bool?
     /// What the engine says of the slice: its verdict, the evidence, and what to do next.
     let slice: Slice?
+    var needsReslice: Bool { !recording && (slice?.state == "stale" || stale == true) }
     /// How long playback runs, seconds: where the last move ends.
     let seconds: Double
     let layers: Int

@@ -18,6 +18,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     private var pendingView: ViewSpec?
     private var pendingHistory: TabModel.History
     private let split = ProjectSplitViewController()
+    private var inspectorVisibility: NSKeyValueObservation?
     private var navigation: NSToolbarItemGroup?
     private var modeGroup: NSToolbarItemGroup?
     private var modes: [String] = []
@@ -113,6 +114,10 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
         split.splitViewItems = [sidebar, content, inspector]
         split.splitView.autosaveName = "ProjectWindowSplit"
+        inspectorVisibility = inspector.observe(\.isCollapsed, options: [.initial, .new]) { [weak slot] _, change in
+            guard let collapsed = change.newValue else { return }
+            Task { @MainActor in slot?.fit.inspectorVisible = !collapsed }
+        }
         window?.contentViewController = split
     }
 

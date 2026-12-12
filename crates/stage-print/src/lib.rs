@@ -76,7 +76,7 @@ enum Progress {
 /// One plate of one file, read once however many stages on one GPU show it.
 struct Load {
     /// The file, the plate, the file's time and length, and the GPU it is uploaded to.
-    key: (PathBuf, u32, Option<SystemTime>, u64, usize),
+    key: (PathBuf, u32, Option<(SystemTime, u64)>, usize),
     state: Mutex<(Progress, Vec<Weak<Shared>>)>,
 }
 
@@ -88,15 +88,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Load {
+    fn revision(path: &Path) -> Option<(SystemTime, u64)> {
+        let file = std::fs::metadata(path).ok()?;
+        Some((file.modified().ok()?, file.len()))
+    }
+
     /// The load of `path`'s plate `plate`, started on a worker thread if no stage holds it, with
     /// `shared` told what it says.
     fn join(path: &Path, plate: u32, gpu: Arc<Gpu>, shared: &Arc<Shared>) -> Arc<Load> {
-        let meta = std::fs::metadata(path).ok();
         let key = (
             path.to_path_buf(),
             plate,
-            meta.as_ref().and_then(|m| m.modified().ok()),
-            meta.map_or(0, |m| m.len()),
+            Self::revision(path),
             Arc::as_ptr(&gpu) as usize,
         );
         let mut loads = lock(&LOADS);
@@ -428,7 +431,7 @@ pub struct PrintStage {
     print: bomcad_service::PrintFile,
     /// The view as resolved, without the camera; the person's changes are in the clock.
     view: Mutex<Value>,
-    _load: Arc<Load>,
+    load: Arc<Load>,
 }
 
 impl Drop for PrintStage {
@@ -483,7 +486,7 @@ pub fn open_stage(
         service: service.clone(),
         print,
         view: Mutex::new(without(&spec.view, &CAMERA_KEYS)),
-        _load: load,
+        load,
     }))
 }
 
@@ -681,7 +684,9 @@ impl PrintStage {
 
 impl Companion for PrintStage {
     fn retarget(&self, spec: &StageSpec) -> bool {
-        if spec.print.as_ref() != Some(&self.print) {
+        if spec.print.as_ref() != Some(&self.print)
+            || self.load.key.2 != Load::revision(&self.print.path)
+        {
             return false;
         }
         let mut clock = lock(&self.shared.clock).clone();

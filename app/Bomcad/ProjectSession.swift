@@ -17,6 +17,7 @@ final class ProjectSession {
     @ObservationIgnored private(set) var windows: [ProjectWindowController] = []
     @ObservationIgnored private var lease: FolderLease?
     @ObservationIgnored private var watcher: FolderWatcher?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
     @ObservationIgnored private weak var app: AppModel?
 
     init(root: URL, lease: FolderLease?, isSample: Bool, app: AppModel) {
@@ -37,6 +38,7 @@ final class ProjectSession {
 
     /// Asks the engine to open the project.
     func start() {
+        summaryTask?.cancel()
         state = .opening
         notifyWindows()
         Task {
@@ -55,6 +57,25 @@ final class ProjectSession {
     }
 
     private func startWatching() {
+        let events = engine.events()
+        summaryTask = Task { [weak self] in
+            for await event in events where event.name == "project.changed" {
+                guard let self, let info, let notice = try? event.decode(ProjectNotice.self),
+                    notice.project == info.project else { continue }
+                do {
+                    // Opening a known root returns the current summary for the same handle.
+                    let updated: ProjectInfo = try await engine.call("project.open", ["root": info.root])
+                    guard !Task.isCancelled, updated.project == info.project, updated != info else { continue }
+                    state = .open(updated)
+                    for window in windows {
+                        if let tab = window.tab { tab.updateProject(updated) }
+                        else { window.sessionDidChange() }
+                    }
+                } catch {
+                    AppModel.log.error("Couldn’t refresh the project summary: \(describe(error), privacy: .public)")
+                }
+            }
+        }
         watcher = FolderWatcher(root: root) { [weak self] paths in self?.refresh(paths) }
     }
 
@@ -74,10 +95,13 @@ final class ProjectSession {
         }
     }
 
-    /// The view a new window opens on: the first root part on the stage, or the catalog.
+    /// Open the first root model or browse what the project contains.
     func firstView() async -> ViewSpec {
-        guard let info,
-            let list = try? await engine.call("parts.list", ["project": info.project], as: PartsList.self),
+        guard let info else { return ViewSpec(view: "parts") }
+        if !info.places.contains("parts"), let place = info.places.first(where: Place.all.contains) {
+            return ViewSpec(view: Place.view(of: place))
+        }
+        guard let list = try? await engine.call("parts.list", ["project": info.project], as: PartsList.self),
             let first = list.sections.first?.items.first
         else { return ViewSpec(view: "parts") }
         return first.views.contains("3d") ? ViewSpec(view: "3d", name: first.name) : ViewSpec(view: "parts")
@@ -177,6 +201,8 @@ final class ProjectSession {
     }
 
     private func close() {
+        summaryTask?.cancel()
+        summaryTask = nil
         watcher?.stop()
         watcher = nil
         if let info {
@@ -187,4 +213,8 @@ final class ProjectSession {
         lease = nil
         app?.sessionDidClose(self)
     }
+}
+
+private nonisolated struct ProjectNotice: Decodable {
+    let project: String
 }

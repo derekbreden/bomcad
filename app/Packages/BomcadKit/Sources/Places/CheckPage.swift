@@ -1,5 +1,6 @@
 import Design
 import Engine
+import PartPrint
 import Stage
 import SwiftUI
 
@@ -125,7 +126,9 @@ private struct CheckHeader: View {
                 Button("Open in 3D") { open(ViewSpec(view: "3d", name: name), in: tab, ClickIntent.current) }
                     .help("Show the part's model")
             }
-            if let model = evidenceFile(of: check, "model") {
+            if check.kind == "print", check.state == .fail, let view = stageView(of: check) {
+                ResliceButton(tab: tab, view: view)
+            } else if let model = evidenceFile(of: check, "model") {
                 Button("Reveal in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: tab.project.root).appending(path: model)])
                 }

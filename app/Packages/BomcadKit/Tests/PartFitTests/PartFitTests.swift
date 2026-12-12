@@ -81,6 +81,45 @@ private func report(_ extra: String) throws -> FitReport {
 @Test func partsThatDoNotMeetSayNothingOfTravel() throws {
     let apartFar = try report(#""state": "unmeasured", "meets": false, "pull": {"frees": false}, "apart": {"available": false, "why": "Apart needs a way out."}"#)
     #expect(FitWords.travel(apartFar) == nil)
+    #expect(!apartFar.hasMeasurements)
+}
+
+@Test func fitReportNeedsMeasuredSurfaceAreaOrTravel() throws {
+    var measured = try report(#""state": "fits", "histogram": {"start_mm": 0, "bin_mm": 0.05, "area_mm2": [0, 0]}"#)
+    #expect(!measured.hasMeasurements)
+    measured.histogram?.areaMm2[1] = 0.012
+    #expect(measured.hasMeasurements)
+    #expect(measured.surfaceHistogram?.areaMm2 == [0, 0.012])
+    measured.status = "measuring"
+    #expect(!measured.hasMeasurements)
+    measured.status = "failed"
+    #expect(!measured.hasMeasurements)
+    let travelOnly = try report(#""pull": {"direction": [1,0,0], "frees": true}, "travel": {"free_mm": 10, "limit_mm": 10}"#)
+    #expect(travelOnly.hasMeasurements)
+    #expect(travelOnly.surfaceHistogram == nil)
+}
+
+@Test @MainActor func fitInspectorFollowsOnlyItsOwnLivePair() throws {
+    let tabID = UUID()
+    let workspace = FitWorkspace()
+    let pair = FitPair(ViewSpec(view: "fit", name: "assembly", options: ["moving": .string("pump"), "fixed": .string("bracket")]))
+    let stage = FitMeasurement(tabID: tabID, view: pair.view)
+    workspace.active = stage
+    #expect(workspace.report(tabID: tabID, view: pair.view) == nil)
+
+    let measured = try report(#""state": "fits", "histogram": {"start_mm": 0, "bin_mm": 0.05, "area_mm2": [12, 4]}"#)
+    stage.report = measured
+    var apart = pair.view
+    apart.options["pose"] = .string("apart")
+    #expect(workspace.report(tabID: tabID, view: apart) == measured)
+    #expect(workspace.report(tabID: UUID(), view: pair.view) == nil)
+    #expect(workspace.report(tabID: tabID, view: pair.swapped) == nil)
+    #expect(workspace.report(tabID: tabID, view: pair.replacingFixed) == nil)
+    #expect(workspace.report(tabID: tabID, view: ViewSpec(view: "fit", name: "assembly")) == nil)
+
+    workspace.active = FitMeasurement(tabID: tabID, view: pair.view)
+    stage.report = measured
+    #expect(workspace.report(tabID: tabID, view: pair.view) == nil)
 }
 
 @Test func fitPicksStayInTheAssemblyAndNeverCompareASolidToItself() throws {

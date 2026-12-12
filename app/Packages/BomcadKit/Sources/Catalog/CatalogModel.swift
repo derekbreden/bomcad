@@ -11,8 +11,11 @@ import SwiftUI
 final class CatalogModel {
     let tab: TabModel
     @ObservationIgnored var requests: Requests
-    let places: [Place]
-    var place: Place
+    var places: [Place] { Place.shown(for: tab.project) }
+    var place: Place {
+        let available = places
+        return Place.browser(for: tab.current, among: available) ?? available.first ?? .parts
+    }
     var query = "" {
         didSet { if SearchQuery(query) != SearchQuery(oldValue) { searchQuery = SearchQuery(query) } }
     }
@@ -48,8 +51,6 @@ final class CatalogModel {
     init(tab: TabModel, requests: Requests) {
         self.tab = tab
         self.requests = requests
-        places = Place.shown(for: tab.project)
-        place = Place.browser(for: tab.current, among: places) ?? places.first ?? .parts
     }
 
     func count(for place: Place) -> Int? {

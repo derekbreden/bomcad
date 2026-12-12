@@ -10,7 +10,7 @@ import Observation
 public final class TabModel: Identifiable {
     public nonisolated let id = UUID()
     public let engine: Engine
-    public let project: ProjectInfo
+    public private(set) var project: ProjectInfo
     /// What the tab shows now.
     public private(set) var current: ViewSpec
     /// The group selected while browsing this tab's parts catalog.
@@ -27,6 +27,11 @@ public final class TabModel: Identifiable {
         self.engine = engine
         self.project = project
         self.current = view
+    }
+
+    public func updateProject(_ summary: ProjectInfo) {
+        guard summary.project == project.project, summary.root == project.root else { return }
+        project = summary
     }
 
     /// Shows a view in this tab and remembers where it came from, as it stood (its camera, its

@@ -55,12 +55,9 @@ struct PrintSummary: View {
             if info.recording {
                 Label("Recorded preview · Plate \(info.plate)", systemImage: "film")
                     .foregroundStyle(.secondary)
-                    .help("This recording shows sampled layers. Print opens the model in a slicer.")
-            } else if let slice = info.slice, slice.state == "stale" {
-                Label(slice.shownVerdict, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(Palette.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(PrintFormat.sentence(slice.said))
+                    .help("This recording shows sampled layers. Slice opens the model in a slicer.")
+            } else if info.needsReslice {
+                StaleSliceNotice(tab: tab, evidence: PrintFormat.sentence(info.slice?.said ?? ""))
             } else if let slice = info.slice, slice.state == "unknown" {
                 Label(slice.shownVerdict, systemImage: "questionmark.circle")
                     .foregroundStyle(.secondary)

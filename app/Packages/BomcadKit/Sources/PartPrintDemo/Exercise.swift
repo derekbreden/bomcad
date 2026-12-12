@@ -168,7 +168,8 @@ enum Exercise {
 
         if let stale = argument("--stale") {
             await show(stale)
-            check(await texts { $0 == "Sliced before the model last changed" }.contains("Sliced before the model last changed"), "a slice older than its model says so")
+            check(await texts { $0 == "Slice out of date" }.contains("Slice out of date"), "a slice older than its model says so")
+            check(await element("Re-slice") != nil, "an outdated plate offers Re-slice")
             picture("06-stale")
         }
 

@@ -3,7 +3,7 @@ import Design
 import Engine
 import SwiftUI
 
-/// Keep the contact area visible. The full report opens beside the measurement.
+/// The gap and the controls for the two sides stay on the model.
 struct ReadoutPanel: View {
     let tab: TabModel
     let report: FitReport?
@@ -91,6 +91,7 @@ private struct Measured: View {
     let report: FitReport
     let frameTightest: () async -> Void
 
+    @Environment(FitWorkspace.self) private var workspace: FitWorkspace?
     @State private var showingReport = false
 
     var body: some View {
@@ -130,30 +131,44 @@ private struct Measured: View {
                     Button("Locate gap", systemImage: "viewfinder") { Task { await frameTightest() } }
                         .help("Show where the fit is tightest")
                 }
-                if FitWords.travel(report) != nil || report.histogram?.areaMm2.contains(where: { $0 > 0 }) == true {
-                    Button("Details", systemImage: "chart.bar") { showingReport.toggle() }
+                if workspace?.inspectorVisible != true, report.hasMeasurements {
+                    Button("Fit report", systemImage: "chart.bar") { showingReport.toggle() }
                         .help("Show travel and clearance distribution")
                         .popover(isPresented: $showingReport) {
-                            VStack(alignment: .leading, spacing: Spacing.m) {
-                                Text("Fit measurements").font(.headline)
-                                if let least = FitWords.least(report) {
-                                    Text(least).numberRole()
-                                }
-                                if let travel = FitWords.travel(report) {
-                                    Text(travel).fixedSize(horizontal: false, vertical: true)
-                                }
-                                if let histogram = report.histogram, histogram.areaMm2.contains(where: { $0 > 0 }) {
-                                    ClearanceChart(histogram: histogram, legend: report.legend, meant: report.meant)
-                                }
-                            }
-                            .frame(width: 312, alignment: .leading)
-                            .padding(Spacing.l)
+                            FitMeasurements(report: report)
+                                .frame(width: 312, alignment: .leading)
+                                .padding(Spacing.l)
                         }
                 }
             }
             .font(.callout.weight(.medium))
             .buttonStyle(.borderless)
         }
+    }
+}
+
+/// Shared by the inspector and the popover available when the inspector is closed.
+struct FitMeasurements: View {
+    let report: FitReport
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.l) {
+            if let histogram = report.surfaceHistogram {
+                ClearanceChart(histogram: histogram, legend: report.legend, meant: report.meant)
+            }
+            if let travel = FitWords.travel(report) {
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    Text("Travel")
+                        .font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(travel)
+                        .font(.callout.monospacedDigit())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -204,8 +219,8 @@ struct ClearanceChart: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
             Text("Surface area by clearance")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             Chart {
                 if let lo = meant.first ?? nil {
                     RectangleMark(xStart: .value("From", lo), xEnd: .value("To", (meant.count > 1 ? meant[1] : nil) ?? (bins.last?.to ?? lo)))
@@ -222,19 +237,23 @@ struct ClearanceChart: View {
                     .accessibilityValue(String(format: "%.1f mm²", bin.area))
                 }
             }
-            .chartYAxis(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 3))
+            }
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 4)) { value in
                     AxisGridLine()
                     AxisValueLabel {
-                        if let mm = value.as(Double.self) { Text(String(format: "%.2f", mm)).monospacedDigit() }
+                        if let mm = value.as(Double.self) { Text(FitWords.mm(mm)).monospacedDigit() }
                     }
                 }
             }
-            .frame(height: 72)
-            Text(meant.isEmpty ? "Clearance in mm" : "The shaded band marks the target clearance in mm.")
-                .font(.caption2)
+            .frame(height: 116)
+            .padding(.top, Spacing.s)
+            Text(meant.isEmpty ? "Surface area in mm² by seated clearance in mm." : "Surface area in mm² by seated clearance in mm. The shaded band marks the target.")
+                .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

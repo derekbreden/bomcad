@@ -235,3 +235,18 @@ private func details() throws -> PartDetails {
     #expect(DetailRow(row) == .explained(label: "Slice", "Matches the current model", evidence: "Matching geometry · 12720 mm³"))
     #expect(DetailRow(row)?.label == "Slice")
 }
+
+@Test func onlyAnExplicitStaleVerdictOffersReslicing() {
+    let warning = PartDetails.Row(label: "Slice", value: "Older", help: "Different volume", stale: true)
+    #expect(DetailRow(warning) == .staleSlice(evidence: "Different volume"))
+    let unknown = PartDetails.Row(label: "Slice", value: "Unknown", help: "No model")
+    #expect(DetailRow(unknown) == .explained(label: "Slice", "Unknown", evidence: "No model"))
+}
+
+@Test func theFitChartTakesThePlaceOfOnlyTheMeasurementsItShows() {
+    let measured = DetailSection(title: "Measured", rows: [.value(label: "Least clearance", "1 mm"), .value(label: "Contact area", "9 mm²")])
+    let fit = ViewSpec(view: "fit", name: "cover")
+    #expect(fitSection(measured, view: fit, hasReport: false) == measured)
+    #expect(fitSection(measured, view: fit, hasReport: true)?.rows == [.value(label: "Contact area", "9 mm²")])
+    #expect(fitSection(measured, view: ViewSpec(view: "check"), hasReport: true) == measured)
+}

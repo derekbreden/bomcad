@@ -249,10 +249,11 @@ public struct PartDetails: Decodable, Hashable, Sendable {
         public let code: Bool?
         /// The evidence behind the value, kept out of sight for a tooltip.
         public let help: String?
+        public let stale: Bool?
 
         public init(
             label: String, value: String? = nil, links: [Link]? = nil, copy: String? = nil, time: String? = nil, lead: String? = nil,
-            code: Bool? = nil, help: String? = nil
+            code: Bool? = nil, help: String? = nil, stale: Bool? = nil
         ) {
             self.label = label
             self.value = value
@@ -262,6 +263,7 @@ public struct PartDetails: Decodable, Hashable, Sendable {
             self.lead = lead
             self.code = code
             self.help = help
+            self.stale = stale
         }
     }
 

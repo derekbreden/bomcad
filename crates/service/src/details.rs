@@ -236,6 +236,9 @@ fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     }
     if let Some(verdict) = summary["slice"]["verdict"].as_str() {
         let mut slice = row("Slice", verdict);
+        if summary["slice"]["state"] == "stale" {
+            slice["stale"] = json!(true);
+        }
         if let Some(said) = summary["slice"]["said"].as_str() {
             slice["help"] = json!(capital(said));
         }
@@ -468,6 +471,15 @@ mod tests {
         assert_eq!(crate::parts::file_size(950), "950 bytes");
         assert_eq!(crate::parts::file_size(12_400), "12 KB");
         assert_eq!(crate::parts::file_size(1_234_567), "1.2 MB");
+    }
+
+    #[test]
+    fn a_stale_slice_is_actionable_independently_of_its_wording() {
+        let mut summary = json!({"slice": {"state":"stale", "verdict":"Different shape", "said":"different volumes"}});
+        let slice = |s: &Value| print_rows(s, std::path::Path::new(".")).into_iter().find(|r| r["label"] == "Slice").unwrap();
+        assert_eq!(slice(&summary)["stale"], true);
+        summary["slice"]["state"] = json!("unknown");
+        assert!(slice(&summary).get("stale").is_none());
     }
 
     #[test]
