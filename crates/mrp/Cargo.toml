@@ -1,0 +1,21 @@
+[package]
+name = "bomcad-mrp"
+description = "High-performance time-phased MRP (MD04), low-level coding, lot sizing, multi-level pegging, finite-capacity APS scheduling, and branchable what-if simulations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+rayon.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ops.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

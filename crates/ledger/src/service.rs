@@ -1,0 +1,3027 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::{Decimal, RoundingStrategy};
+
+use bomcad_erp_core::{
+    AccountCode, Actor, Authorizer, CompanyCode, CostCenter, Currency, ErpError, ErpResult,
+    EventEnvelope, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine, LotId, Money,
+    PartId, Permission, Qty, WbsId, accounts,
+};
+
+use crate::projection::StockLedger;
+use crate::types::{
+    CostLayer, LayerDelta, LedgerPolicy, MovementRequest, MovementType,
+    PartValuationConfig, PostMovementResult, ReservationDelta, StockBucket, StockEventPayload,
+    StockKey, ValuationMethod,
+};
+
+/// Atomic MATDOC + ACDOCA posting and reversal service.
+pub struct LedgerService;
+
+type BuiltMovement = (
+    StockEventPayload,
+    Option<JournalEntry>,
+    Option<(AccountCode, Money)>,
+);
+
+struct DepletionOutcome {
+    total_value: Decimal,
+    layer_deltas: Vec<LayerDelta>,
+    reservation_deltas: Vec<ReservationDelta>,
+    consumed_slices: Vec<(CostLayer, Decimal, Decimal)>,
+}
+
+struct ReceiptValuation {
+    inv_value_func: Decimal,
+    actual_value_func: Decimal,
+    actual_value_tx: Decimal,
+    variance_func: Decimal,
+    layer_delta: LayerDelta,
+}
+
+impl LedgerService {
+    /// Enforces RBAC, validates stock availability & UoM conversion, computes exact valuation and
+    /// cost-layer deltas, builds a balanced Universal Journal entry (`ACDOCA`), and atomically
+    /// appends both the `stock.*` event(s) and `journal.posted` event(s) to `store`.
+    pub fn post_movement(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        movement: MovementRequest,
+    ) -> ErpResult<PostMovementResult> {
+        if movement.movement_type == MovementType::Reversal {
+            let orig_id = movement.reverses_event_id.ok_or_else(|| {
+                ErpError::Validation(
+                    "MovementType::Reversal requires reverses_event_id; or call LedgerService::reverse_movement"
+                        .into(),
+                )
+            })?;
+            let reason = movement
+                .reason
+                .unwrap_or_else(|| format!("reversal of {orig_id}"));
+            return Self::reverse_movement(store, actor, orig_id, reason, movement.posting_date);
+        }
+
+        // 1. RBAC enforcement on primary company & plant
+        Authorizer::check(
+            actor,
+            Permission::PostStock,
+            &movement.company,
+            Some(&movement.plant),
+        )?;
+
+        let is_intercompany_sto_receive = movement.movement_type == MovementType::StoReceive
+            && movement
+                .partner_company
+                .as_ref()
+                .is_some_and(|p| p != &movement.company);
+        let is_intercompany_sto_ship = movement.movement_type == MovementType::StoShip
+            && movement
+                .partner_company
+                .as_ref()
+                .is_some_and(|p| p != &movement.company);
+
+        if let Some(dp) = &movement.dest_plant
+            && !is_intercompany_sto_ship
+        {
+            Authorizer::check(actor, Permission::PostStock, &movement.company, Some(dp))?;
+        }
+        if is_intercompany_sto_receive {
+            let sender_co = movement.partner_company.as_ref().unwrap();
+            Authorizer::check(actor, Permission::PostStock, sender_co, None)?;
+        }
+
+        // 2. Part policy, currency & UoM conversion via Qty::convert_to
+        let part_cfg = policy.part_config(&movement.company, &movement.part_id);
+        let func_ccy = policy.functional_currency(&movement.company);
+        let tx_ccy = movement.currency.unwrap_or(func_ccy);
+
+        if let ValuationMethod::StandardCost { standard_unit_cost } = part_cfg.valuation_method
+            && standard_unit_cost < Decimal::ZERO
+        {
+            return Err(ErpError::Validation(format!(
+                "standard_unit_cost for part '{}' cannot be negative",
+                movement.part_id
+            )));
+        }
+        if let Some(uc) = movement.unit_cost
+            && uc < Decimal::ZERO
+        {
+            return Err(ErpError::Validation("unit_cost cannot be negative".into()));
+        }
+
+        let base_qty = part_cfg.to_base_qty(movement.qty)?;
+        match movement.movement_type {
+            MovementType::CycleCountAdjustment => {
+                if base_qty.value.is_zero() {
+                    return Err(ErpError::Validation(
+                        "cycle-count adjustment quantity must be non-zero".into(),
+                    ));
+                }
+            }
+            _ => {
+                if base_qty.value <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "movement {:?} requires positive quantity, got {}",
+                        movement.movement_type, base_qty
+                    )));
+                }
+            }
+        }
+        if movement.serial_no.is_some() && base_qty.value.abs() != Decimal::ONE {
+            return Err(ErpError::Validation(format!(
+                "serialized movement must have base quantity of 1, got {}",
+                base_qty
+            )));
+        }
+
+        // 3. Project current state and determine monotonic timestamp
+        let ledger = StockLedger::project(store, &movement.company)?;
+        let occurred_at = resolve_occurred_at(&ledger, movement.posting_date, movement.occurred_at);
+
+        // 4. Dispatch by movement type
+        if is_intercompany_sto_receive {
+            return Self::post_intercompany_sto_receive(
+                store,
+                actor,
+                policy,
+                &ledger,
+                &part_cfg,
+                movement,
+                base_qty,
+                occurred_at,
+            );
+        }
+
+        let fx_rate = resolve_fx_rate(policy, tx_ccy, func_ccy, movement.posting_date, movement.fx_rate)?;
+        let stock_event_id = EventId::now();
+        let journal_event_id = if movement.movement_type.is_financial() {
+            Some(EventId::now())
+        } else {
+            None
+        };
+
+        let (payload, journal_entry, variance) = match movement.movement_type {
+            MovementType::GoodsReceiptPo => Self::build_goods_receipt_po(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                tx_ccy,
+                func_ccy,
+                fx_rate,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::GoodsIssueToOrder => Self::build_goods_issue_to_order(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::GoodsReceiptFromOrder => Self::build_goods_receipt_from_order(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                tx_ccy,
+                func_ccy,
+                fx_rate,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::StorageTransfer => Self::build_storage_transfer(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::PlantTransfer => Self::build_plant_transfer(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::StoShip => Self::build_sto_ship(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::StoReceive => Self::build_intracompany_sto_receive(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::SalesDelivery => Self::build_sales_delivery(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::Scrap => Self::build_scrap(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::CycleCountAdjustment => Self::build_cycle_count(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::MoveToQuarantine => Self::build_move_to_quarantine(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::ReleaseFromQuarantine => Self::build_release_from_quarantine(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+                occurred_at,
+                stock_event_id,
+                journal_event_id,
+                actor,
+            )?,
+            MovementType::Reserve => Self::build_reserve(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+            )?,
+            MovementType::Unreserve => Self::build_unreserve(
+                &ledger,
+                &part_cfg,
+                &movement,
+                base_qty,
+                func_ccy,
+            )?,
+            MovementType::Reversal => unreachable!("handled above"),
+        };
+
+        let total_value = Money::new(payload.total_value, func_ccy);
+
+        let mut stock_env = EventEnvelope::new(
+            movement.company.clone(),
+            Some(movement.plant.clone()),
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "stock",
+            movement.part_id.as_str(),
+            movement.movement_type.event_type(),
+            serde_json::to_value(&payload)?,
+        )
+        .with_occurred_at(occurred_at);
+        stock_env.id = stock_event_id;
+        stock_env.git_commit = movement.git_commit.clone();
+        stock_env.correlation_id = movement.correlation_id.clone();
+
+        let mut batch = vec![stock_env];
+        if let (Some(je), Some(je_id)) = (&journal_entry, journal_event_id) {
+            je.validate_balanced()?;
+            let mut je_env = EventEnvelope::new(
+                movement.company.clone(),
+                Some(movement.plant.clone()),
+                actor.id.clone(),
+                policy.writer_id.clone(),
+                "journal",
+                je.id.clone(),
+                "journal.posted",
+                serde_json::to_value(je)?,
+            )
+            .with_occurred_at(occurred_at + chrono::Duration::microseconds(1));
+            je_env.id = je_id;
+            je_env.causation_id = Some(stock_event_id);
+            je_env.git_commit = movement.git_commit.clone();
+            je_env.correlation_id = movement.correlation_id.clone();
+            batch.push(je_env);
+        }
+
+        let appended = store.append(&batch)?;
+        let stock_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "stock")
+            .cloned()
+            .collect();
+        let journal_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "journal")
+            .cloned()
+            .collect();
+
+        Ok(PostMovementResult {
+            stock_event_id,
+            stock_events,
+            journal_events,
+            journal_entry,
+            base_qty,
+            total_value,
+            variance,
+        })
+    }
+
+    /// Posts an exact immutable reversal movement (`stock.reversed`) and paired reversing
+    /// Universal Journal entry (`journal.reversed`) for a previously posted stock event.
+    pub fn reverse_movement(
+        store: &dyn EventStore,
+        actor: &Actor,
+        orig_event_id: EventId,
+        reason: impl Into<String>,
+        posting_date: NaiveDate,
+    ) -> ErpResult<PostMovementResult> {
+        let reason = reason.into();
+        let orig_ev = store.get(orig_event_id)?.ok_or_else(|| {
+            ErpError::NotFound(format!("stock event '{orig_event_id}' not found"))
+        })?;
+
+        if orig_ev.aggregate_type != "stock" {
+            return Err(ErpError::Validation(format!(
+                "event '{orig_event_id}' is aggregate '{}', expected 'stock'",
+                orig_ev.aggregate_type
+            )));
+        }
+        if orig_ev.event_type == "stock.reversed" {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse reversal event '{orig_event_id}'"
+            )));
+        }
+
+        let orig_payload: StockEventPayload = serde_json::from_value(orig_ev.payload.clone())?;
+
+        // Collect the primary event and any paired intercompany event to reverse atomically.
+        let mut targets = vec![(orig_ev.clone(), orig_payload.clone())];
+        if let Some(paired_id) = orig_payload.paired_event_id
+            && let Some(paired_ev) = store.get(paired_id)?
+        {
+            let paired_payload: StockEventPayload =
+                serde_json::from_value(paired_ev.payload.clone())?;
+            targets.push((paired_ev, paired_payload));
+        }
+
+        // RBAC + state checks for every event in the atomic reversal group.
+        let mut batch: Vec<EventEnvelope> = Vec::new();
+        let mut primary_rev_id = EventId::now();
+        let mut primary_rev_je: Option<JournalEntry> = None;
+
+        for (idx, (ev, payload)) in targets.iter().enumerate() {
+            Authorizer::check(actor, Permission::PostStock, &ev.company, ev.plant.as_ref())?;
+            let ledger = StockLedger::project(store, &ev.company)?;
+            if ledger.is_event_reversed(ev.id) {
+                return Err(ErpError::Validation(format!(
+                    "stock event '{}' has already been reversed",
+                    ev.id
+                )));
+            }
+
+            validate_reversal_feasibility(&ledger, payload)?;
+
+            let rev_stock_id = if idx == 0 {
+                primary_rev_id
+            } else {
+                EventId::now()
+            };
+            let occurred_at = resolve_occurred_at(&ledger, posting_date, None);
+
+            let rev_layer_deltas: Vec<LayerDelta> = payload
+                .layer_deltas
+                .iter()
+                .map(|d| LayerDelta {
+                    stock_key: d.stock_key.clone(),
+                    layer_id: d.layer_id.clone(),
+                    received_at: d.received_at,
+                    source_event_id: d.source_event_id,
+                    unit_cost: d.unit_cost,
+                    qty_delta: -d.qty_delta,
+                    value_delta: -d.value_delta,
+                    currency: d.currency,
+                    base_unit: d.base_unit,
+                    inventory_class: d.inventory_class,
+                    valuation_method: d.valuation_method,
+                })
+                .collect();
+
+            let rev_res_deltas: Vec<ReservationDelta> = payload
+                .reservation_deltas
+                .iter()
+                .map(|r| ReservationDelta {
+                    stock_key: r.stock_key.clone(),
+                    reserved_delta: -r.reserved_delta,
+                    base_unit: r.base_unit,
+                    currency: r.currency,
+                    inventory_class: r.inventory_class,
+                    valuation_method: r.valuation_method,
+                })
+                .collect();
+
+            let mut rev_je_env: Option<EventEnvelope> = None;
+            let mut rev_je_id_opt: Option<EventId> = None;
+
+            if let Some(orig_je_event_id) = payload.journal_event_id {
+                let orig_je_ev = store.get(orig_je_event_id)?.ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "paired journal event '{orig_je_event_id}' not found for reversal"
+                    ))
+                })?;
+                let orig_je: JournalEntry = serde_json::from_value(orig_je_ev.payload.clone())?;
+                let je_event_id = EventId::now();
+                let mut rev_je = orig_je.reversal(
+                    format!("JE-REV-{rev_stock_id}"),
+                    posting_date,
+                    actor.id.clone(),
+                );
+                rev_je.source_event_id = Some(rev_stock_id);
+                rev_je.validate_balanced()?;
+
+                let mut je_env = EventEnvelope::new(
+                    ev.company.clone(),
+                    ev.plant.clone(),
+                    actor.id.clone(),
+                    ev.writer_id.clone(),
+                    "journal",
+                    rev_je.id.clone(),
+                    "journal.reversed",
+                    serde_json::to_value(&rev_je)?,
+                )
+                .with_occurred_at(occurred_at + chrono::Duration::microseconds(1))
+                .with_reverses(orig_je_event_id);
+                je_env.id = je_event_id;
+                je_env.causation_id = Some(rev_stock_id);
+                je_env.correlation_id = ev.correlation_id.clone();
+
+                if idx == 0 {
+                    primary_rev_je = Some(rev_je);
+                }
+                rev_je_id_opt = Some(je_event_id);
+                rev_je_env = Some(je_env);
+            }
+
+            let rev_payload = StockEventPayload {
+                movement_type: MovementType::Reversal,
+                sap_code: MovementType::Reversal.sap_code().to_string(),
+                part_id: payload.part_id.clone(),
+                posting_date,
+                reference: format!("REV:{}", payload.reference),
+                base_unit: payload.base_unit,
+                base_qty: -payload.base_qty,
+                tx_qty: Qty::new(-payload.tx_qty.value, payload.tx_qty.unit),
+                currency: payload.currency,
+                valuation_method: payload.valuation_method,
+                inventory_class: payload.inventory_class,
+                total_value: -payload.total_value,
+                variance_account: payload.variance_account.clone(),
+                variance_amount: payload.variance_amount.map(|v| -v),
+                source_key: payload.dest_key.clone(),
+                dest_key: payload.source_key.clone(),
+                lot_id: payload.lot_id.clone(),
+                serial_no: payload.serial_no.clone(),
+                order_id: payload.order_id.clone(),
+                wbs_id: payload.wbs_id.clone(),
+                partner_company: payload.partner_company.clone(),
+                wip_delta: -payload.wip_delta,
+                layer_deltas: rev_layer_deltas,
+                reservation_deltas: rev_res_deltas,
+                journal_event_id: rev_je_id_opt,
+                paired_event_id: None,
+                reason: Some(reason.clone()),
+            };
+
+            let mut rev_stock_env = EventEnvelope::new(
+                ev.company.clone(),
+                ev.plant.clone(),
+                actor.id.clone(),
+                ev.writer_id.clone(),
+                "stock",
+                payload.part_id.as_str(),
+                "stock.reversed",
+                serde_json::to_value(&rev_payload)?,
+            )
+            .with_occurred_at(occurred_at)
+            .with_reverses(ev.id);
+            rev_stock_env.id = rev_stock_id;
+            rev_stock_env.correlation_id = ev.correlation_id.clone();
+
+            if idx == 0 {
+                primary_rev_id = rev_stock_id;
+            }
+            batch.push(rev_stock_env);
+            if let Some(je_env) = rev_je_env {
+                batch.push(je_env);
+            }
+        }
+
+        let appended = store.append(&batch)?;
+        let stock_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "stock")
+            .cloned()
+            .collect();
+        let journal_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "journal")
+            .cloned()
+            .collect();
+
+        Ok(PostMovementResult {
+            stock_event_id: primary_rev_id,
+            stock_events,
+            journal_events,
+            journal_entry: primary_rev_je,
+            base_qty: Qty::new(-orig_payload.base_qty, orig_payload.base_unit),
+            total_value: Money::new(-orig_payload.total_value, orig_payload.currency),
+            variance: orig_payload.variance_account.zip(
+                orig_payload
+                    .variance_amount
+                    .map(|v| Money::new(-v, orig_payload.currency)),
+            ),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_goods_receipt_po(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        tx_ccy: Currency,
+        func_ccy: Currency,
+        fx_rate: Decimal,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(m.bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "GoodsReceiptPo cannot receive directly into InTransit bucket".into(),
+            ));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+        let unit_cost = m.unit_cost.ok_or_else(|| {
+            ErpError::Validation("GoodsReceiptPo requires unit_cost".into())
+        })?;
+
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        ensure_serial_not_on_hand(ledger, &dest_key)?;
+
+        let rv = compute_receipt_valuation(
+            &dest_key,
+            part_cfg,
+            base_qty.value,
+            m.qty.value,
+            unit_cost,
+            tx_ccy,
+            func_ccy,
+            fx_rate,
+            occurred_at,
+            stock_event_id,
+        );
+
+        let inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+
+        let lines = build_receipt_journal_lines(
+            &inv_acct,
+            AccountCode::from(accounts::GR_IR_CLEARING),
+            AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE),
+            &rv,
+            tx_ccy,
+            func_ccy,
+            part_cfg.valuation_method,
+            &eff_wbs,
+            m.cost_center.as_ref(),
+            m.partner_company.as_ref(),
+            &m.part_id,
+            m.lot_id.as_ref(),
+            &format!("PO GR 101 {}", m.reference),
+            "GR/IR clearing",
+            "Purchase price variance",
+        );
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let (var_acct, var_amt, var_out) = variance_fields(
+            accounts::PURCHASE_PRICE_VARIANCE,
+            rv.variance_func,
+            func_ccy,
+        );
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::GoodsReceiptPo,
+            sap_code: "101".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: rv.inv_value_func,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: None,
+            dest_key: Some(dest_key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: Decimal::ZERO,
+            layer_deltas: vec![rv.layer_delta],
+            reservation_deltas: vec![],
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), var_out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_goods_issue_to_order(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        _occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if !m.bucket.can_issue_or_deliver() {
+            return Err(ErpError::Validation(format!(
+                "cannot issue stock to work order from {:?} bucket",
+                m.bucket
+            )));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dep = deplete_stock(
+            ledger,
+            &source_key,
+            part_cfg,
+            base_qty.value,
+            func_ccy,
+            m.consume_reservation,
+        )?;
+
+        let dp = func_ccy.minor_units();
+        let (wip_val, usage_var) = if let Some(planned) = m.planned_qty {
+            let planned_base = part_cfg.to_base_qty(planned)?;
+            if planned_base.value < Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "planned_qty cannot be negative".into(),
+                ));
+            }
+            let wip_v = match part_cfg.valuation_method {
+                ValuationMethod::StandardCost { standard_unit_cost } => {
+                    round_money(planned_base.value * standard_unit_cost, dp)
+                }
+                _ => round_money(dep.total_value * planned_base.value / base_qty.value, dp),
+            };
+            (wip_v, dep.total_value - wip_v)
+        } else {
+            (dep.total_value, Decimal::ZERO)
+        };
+
+        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+        let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
+
+        let mut lines = Vec::new();
+        if !wip_val.is_zero() || (usage_var.is_zero() && dep.total_value.is_zero()) {
+            lines.push(
+                JournalLine::debit(
+                    accounts::INVENTORY_WIP,
+                    wip_val,
+                    func_ccy,
+                    format!("WO issue 261 {order_id}"),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+        }
+        if usage_var > Decimal::ZERO {
+            let mut l = JournalLine::debit(
+                accounts::MFG_USAGE_VARIANCE,
+                usage_var,
+                func_ccy,
+                format!("Mfg usage variance {order_id}"),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            l.cost_center = m.cost_center.clone();
+            lines.push(l);
+        } else if usage_var < Decimal::ZERO {
+            let mut l = JournalLine::credit(
+                accounts::MFG_USAGE_VARIANCE,
+                -usage_var,
+                func_ccy,
+                format!("Mfg usage variance (favorable) {order_id}"),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            l.cost_center = m.cost_center.clone();
+            lines.push(l);
+        }
+        if !dep.total_value.is_zero() || lines.len() == 1 {
+            lines.push(
+                JournalLine::credit(
+                    src_inv_acct,
+                    dep.total_value,
+                    func_ccy,
+                    format!("Inventory issue 261 {order_id}"),
+                )
+                .with_wbs(eff_wbs.clone())
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+        }
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let (var_acct, var_amt, var_out) =
+            variance_fields(accounts::MFG_USAGE_VARIANCE, usage_var, func_ccy);
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::GoodsIssueToOrder,
+            sap_code: "261".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: dep.total_value,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: Some(source_key),
+            dest_key: None,
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: Some(order_id),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: wip_val,
+            layer_deltas: dep.layer_deltas,
+            reservation_deltas: dep.reservation_deltas,
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), var_out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_goods_receipt_from_order(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        tx_ccy: Currency,
+        func_ccy: Currency,
+        fx_rate: Decimal,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(m.bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "GoodsReceiptFromOrder cannot receive directly into InTransit bucket".into(),
+            ));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let unit_cost = match (m.unit_cost, part_cfg.valuation_method) {
+            (Some(c), _) => c,
+            (None, ValuationMethod::StandardCost { standard_unit_cost }) => {
+                // Express standard unit cost per transaction unit
+                standard_unit_cost * base_qty.value / m.qty.value
+            }
+            (None, _) => {
+                return Err(ErpError::Validation(
+                    "GoodsReceiptFromOrder requires unit_cost for FIFO/MovingAverage parts".into(),
+                ));
+            }
+        };
+
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        ensure_serial_not_on_hand(ledger, &dest_key)?;
+
+        let rv = compute_receipt_valuation(
+            &dest_key,
+            part_cfg,
+            base_qty.value,
+            m.qty.value,
+            unit_cost,
+            tx_ccy,
+            func_ccy,
+            fx_rate,
+            occurred_at,
+            stock_event_id,
+        );
+
+        let inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+        let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
+
+        let lines = build_receipt_journal_lines(
+            &inv_acct,
+            AccountCode::from(accounts::INVENTORY_WIP),
+            AccountCode::from(accounts::MFG_USAGE_VARIANCE),
+            &rv,
+            tx_ccy,
+            func_ccy,
+            part_cfg.valuation_method,
+            &eff_wbs,
+            m.cost_center.as_ref(),
+            m.partner_company.as_ref(),
+            &m.part_id,
+            m.lot_id.as_ref(),
+            &format!("WO receipt 101-WO {order_id}"),
+            &format!("WIP absorption {order_id}"),
+            &format!("Mfg usage variance {order_id}"),
+        );
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let (var_acct, var_amt, var_out) =
+            variance_fields(accounts::MFG_USAGE_VARIANCE, rv.variance_func, func_ccy);
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::GoodsReceiptFromOrder,
+            sap_code: "101-WO".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: rv.inv_value_func,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: None,
+            dest_key: Some(dest_key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: Some(order_id),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: -rv.actual_value_func,
+            layer_deltas: vec![rv.layer_delta],
+            reservation_deltas: vec![],
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), var_out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_storage_transfer(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if let Some(dp) = &m.dest_plant
+            && dp != &m.plant
+        {
+            return Err(ErpError::Validation(
+                "StorageTransfer (311) must be within the same plant; use PlantTransfer (301)"
+                    .into(),
+            ));
+        }
+        let dest_bucket = m.dest_bucket.clone().unwrap_or_else(|| m.bucket.clone());
+        if matches!(m.bucket, StockBucket::InTransit) || matches!(dest_bucket, StockBucket::InTransit)
+        {
+            return Err(ErpError::Validation(
+                "StorageTransfer cannot move to/from InTransit; use StoShip/StoReceive".into(),
+            ));
+        }
+
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            dest_loc,
+            m.part_id.clone(),
+            dest_bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        if source_key == dest_key {
+            return Err(ErpError::Validation(
+                "StorageTransfer source and destination StockKey are identical".into(),
+            ));
+        }
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::StorageTransfer,
+            "311",
+            source_key,
+            dest_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_plant_transfer(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        let dest_plant = m.dest_plant.clone().ok_or_else(|| {
+            ErpError::Validation("PlantTransfer (301) requires dest_plant".into())
+        })?;
+        if dest_plant == m.plant {
+            return Err(ErpError::Validation(
+                "PlantTransfer (301) requires dest_plant != plant".into(),
+            ));
+        }
+        if !m.bucket.can_issue_or_deliver() {
+            return Err(ErpError::Validation(format!(
+                "PlantTransfer (301) cannot ship from {:?} bucket",
+                m.bucket
+            )));
+        }
+        let dest_bucket = m.dest_bucket.clone().unwrap_or_else(|| m.bucket.clone());
+        if matches!(dest_bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "PlantTransfer (301) cannot target InTransit; use StoShip (641)".into(),
+            ));
+        }
+
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            dest_plant,
+            dest_loc,
+            m.part_id.clone(),
+            dest_bucket,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::PlantTransfer,
+            "301",
+            source_key,
+            dest_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sto_ship(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if !m.bucket.can_issue_or_deliver() {
+            return Err(ErpError::Validation(format!(
+                "StoShip (641) cannot ship from {:?} bucket",
+                m.bucket
+            )));
+        }
+        let dest_plant = m.dest_plant.clone().ok_or_else(|| {
+            ErpError::Validation("StoShip (641) requires dest_plant".into())
+        })?;
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let in_transit_key = StockKey::new(
+            m.company.clone(),
+            dest_plant,
+            dest_loc,
+            m.part_id.clone(),
+            StockBucket::InTransit,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::StoShip,
+            "641",
+            source_key,
+            in_transit_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_intracompany_sto_receive(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        let src_plant = m.source_plant.clone().unwrap_or_else(|| m.plant.clone());
+        let src_loc = m
+            .source_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
+        if matches!(dest_bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "StoReceive (101-STO) destination bucket cannot be InTransit".into(),
+            ));
+        }
+
+        let in_transit_key = StockKey::new(
+            m.company.clone(),
+            src_plant,
+            src_loc,
+            m.part_id.clone(),
+            StockBucket::InTransit,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            dest_bucket,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::StoReceive,
+            "101-STO",
+            in_transit_key,
+            dest_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    /// Intercompany STO receipt (`101-STO` across legal entities): atomically clears sender's
+    /// `InTransit` (`1390` -> `5050` IC COGS & `1250` IC AR / `4050` IC Rev) and receives into
+    /// receiver's inventory (`1300`/`1320`/`1330`/`1340` + optional `5100` PPV -> `2300` IC AP).
+    #[allow(clippy::too_many_arguments)]
+    fn post_intercompany_sto_receive(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        recv_ledger: &StockLedger,
+        recv_part_cfg: &PartValuationConfig,
+        m: MovementRequest,
+        base_qty: Qty,
+        recv_occurred_at: DateTime<Utc>,
+    ) -> ErpResult<PostMovementResult> {
+        let sender_co = m.partner_company.clone().ok_or_else(|| {
+            ErpError::Validation("intercompany StoReceive requires partner_company".into())
+        })?;
+        let sender_ledger = StockLedger::project(store, &sender_co)?;
+        let sender_part_cfg = policy.part_config(&sender_co, &m.part_id);
+        let sender_ccy = policy.functional_currency(&sender_co);
+        let recv_ccy = policy.functional_currency(&m.company);
+
+        let src_plant = m.source_plant.clone().unwrap_or_else(|| m.plant.clone());
+        let src_loc = m
+            .source_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let sender_transit_key = StockKey::new(
+            sender_co.clone(),
+            src_plant,
+            src_loc,
+            m.part_id.clone(),
+            StockBucket::InTransit,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
+        if matches!(dest_bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "StoReceive destination bucket cannot be InTransit".into(),
+            ));
+        }
+        validate_q_stock_wbs(&dest_bucket, m.wbs_id.as_ref())?;
+
+        let recv_dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            dest_bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        ensure_serial_not_on_hand(recv_ledger, &recv_dest_key)?;
+
+        // Deplete sender's InTransit stock
+        let sender_dep = deplete_stock(
+            &sender_ledger,
+            &sender_transit_key,
+            &sender_part_cfg,
+            base_qty.value,
+            sender_ccy,
+            false,
+        )?;
+        let sender_cost_val = sender_dep.total_value;
+
+        // Compute transfer price in both receiver and sender functional currencies
+        let (transfer_recv, transfer_sender) = if let Some(uc) = m.unit_cost {
+            let tx_ccy = m.currency.unwrap_or(recv_ccy);
+            let tx_total = round_money(m.qty.value * uc, tx_ccy.minor_units());
+            let r_rate = resolve_fx_rate(policy, tx_ccy, recv_ccy, m.posting_date, m.fx_rate)?;
+            let t_recv = if tx_ccy == recv_ccy {
+                tx_total
+            } else {
+                round_money(tx_total * r_rate, recv_ccy.minor_units())
+            };
+            let s_rate = resolve_fx_rate(policy, tx_ccy, sender_ccy, m.posting_date, None)?;
+            let t_send = if tx_ccy == sender_ccy {
+                tx_total
+            } else {
+                round_money(tx_total * s_rate, sender_ccy.minor_units())
+            };
+            (t_recv, t_send)
+        } else {
+            // Transfer at sender's cost
+            let rate = resolve_fx_rate(policy, sender_ccy, recv_ccy, m.posting_date, m.fx_rate)?;
+            let t_recv = if sender_ccy == recv_ccy {
+                sender_cost_val
+            } else {
+                round_money(sender_cost_val * rate, recv_ccy.minor_units())
+            };
+            (t_recv, sender_cost_val)
+        };
+
+        let sender_stock_id = EventId::now();
+        let sender_je_id = EventId::now();
+        let recv_stock_id = EventId::now();
+        let recv_je_id = EventId::now();
+        let corr_id = m
+            .correlation_id
+            .clone()
+            .unwrap_or_else(|| format!("IC-STO-{recv_stock_id}"));
+        let sender_occurred_at = resolve_occurred_at(&sender_ledger, m.posting_date, m.occurred_at);
+
+        // Build receiver layer & valuation
+        let recv_unit_cost_tx = if !m.qty.value.is_zero() {
+            transfer_recv / m.qty.value
+        } else {
+            Decimal::ZERO
+        };
+        let rv = compute_receipt_valuation_from_total(
+            &recv_dest_key,
+            recv_part_cfg,
+            base_qty.value,
+            transfer_recv,
+            recv_unit_cost_tx,
+            recv_ccy,
+            recv_occurred_at,
+            recv_stock_id,
+        );
+
+        let recv_inv_acct = recv_dest_key
+            .bucket
+            .inventory_account(recv_part_cfg.inventory_class);
+        let eff_wbs = effective_wbs(&dest_bucket, None, m.wbs_id.as_ref());
+
+        // Receiver JE (in recv_ccy): Dr Inv / Dr/Cr 5100 PPV / Cr 2300 IC Payable
+        let recv_lines = build_receipt_journal_lines(
+            &recv_inv_acct,
+            AccountCode::from(accounts::INTERCOMPANY_PAYABLE),
+            AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE),
+            &rv,
+            recv_ccy,
+            recv_ccy,
+            recv_part_cfg.valuation_method,
+            &eff_wbs,
+            m.cost_center.as_ref(),
+            Some(&sender_co),
+            &m.part_id,
+            m.lot_id.as_ref(),
+            &format!("IC STO receipt 101-STO {}", m.reference),
+            &format!("IC payable to {sender_co} {}", m.reference),
+            "IC STO purchase price variance",
+        );
+        let recv_je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            recv_stock_id,
+            &actor.id,
+            recv_lines,
+        );
+        recv_je.validate_balanced()?;
+
+        // Sender JE (in sender_ccy): Dr 5050 IC COGS / Cr 1390 In-Transit + Dr 1250 IC AR / Cr 4050 IC Rev
+        let mut sender_lines = Vec::new();
+        sender_lines.push(
+            JournalLine::debit(
+                accounts::INTERCOMPANY_COGS,
+                sender_cost_val,
+                sender_ccy,
+                format!("IC STO COGS {}", m.reference),
+            )
+            .with_partner(Some(m.company.clone()))
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+        );
+        sender_lines.push(
+            JournalLine::credit(
+                accounts::INTERCOMPANY_IN_TRANSIT,
+                sender_cost_val,
+                sender_ccy,
+                format!("Clear IC in-transit {}", m.reference),
+            )
+            .with_partner(Some(m.company.clone()))
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+        );
+        if !transfer_sender.is_zero() {
+            sender_lines.push(
+                JournalLine::debit(
+                    accounts::INTERCOMPANY_RECEIVABLE,
+                    transfer_sender,
+                    sender_ccy,
+                    format!("IC receivable from {} {}", m.company, m.reference),
+                )
+                .with_partner(Some(m.company.clone()))
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+            sender_lines.push(
+                JournalLine::credit(
+                    accounts::INTERCOMPANY_REVENUE,
+                    transfer_sender,
+                    sender_ccy,
+                    format!("IC revenue {}", m.reference),
+                )
+                .with_partner(Some(m.company.clone()))
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            );
+        }
+        let sender_je = make_journal_entry(
+            &sender_co,
+            m.posting_date,
+            &m.reference,
+            sender_stock_id,
+            &actor.id,
+            sender_lines,
+        );
+        sender_je.validate_balanced()?;
+
+        let sender_payload = StockEventPayload {
+            movement_type: MovementType::StoReceive,
+            sap_code: "101-STO".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: sender_part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: sender_ccy,
+            valuation_method: sender_part_cfg.valuation_method,
+            inventory_class: sender_part_cfg.inventory_class,
+            total_value: sender_cost_val,
+            variance_account: None,
+            variance_amount: None,
+            source_key: Some(sender_transit_key.clone()),
+            dest_key: Some(recv_dest_key.clone()),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: None,
+            partner_company: Some(m.company.clone()),
+            wip_delta: Decimal::ZERO,
+            layer_deltas: sender_dep.layer_deltas,
+            reservation_deltas: vec![],
+            journal_event_id: Some(sender_je_id),
+            paired_event_id: Some(recv_stock_id),
+            reason: m.reason.clone(),
+        };
+
+        let (var_acct, var_amt, var_out) =
+            variance_fields(accounts::PURCHASE_PRICE_VARIANCE, rv.variance_func, recv_ccy);
+
+        let recv_payload = StockEventPayload {
+            movement_type: MovementType::StoReceive,
+            sap_code: "101-STO".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: recv_part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: recv_ccy,
+            valuation_method: recv_part_cfg.valuation_method,
+            inventory_class: recv_part_cfg.inventory_class,
+            total_value: rv.inv_value_func,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: Some(sender_transit_key),
+            dest_key: Some(recv_dest_key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: Some(sender_co.clone()),
+            wip_delta: Decimal::ZERO,
+            layer_deltas: vec![rv.layer_delta],
+            reservation_deltas: vec![],
+            journal_event_id: Some(recv_je_id),
+            paired_event_id: Some(sender_stock_id),
+            reason: m.reason.clone(),
+        };
+
+        let mut sender_stock_env = EventEnvelope::new(
+            sender_co.clone(),
+            None,
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "stock",
+            m.part_id.as_str(),
+            "stock.sto_received",
+            serde_json::to_value(&sender_payload)?,
+        )
+        .with_occurred_at(sender_occurred_at)
+        .with_correlation(corr_id.clone());
+        sender_stock_env.id = sender_stock_id;
+        sender_stock_env.git_commit = m.git_commit.clone();
+
+        let mut sender_je_env = EventEnvelope::new(
+            sender_co,
+            None,
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "journal",
+            sender_je.id.clone(),
+            "journal.posted",
+            serde_json::to_value(&sender_je)?,
+        )
+        .with_occurred_at(sender_occurred_at + chrono::Duration::microseconds(1))
+        .with_correlation(corr_id.clone());
+        sender_je_env.id = sender_je_id;
+        sender_je_env.causation_id = Some(sender_stock_id);
+        sender_je_env.git_commit = m.git_commit.clone();
+
+        let mut recv_stock_env = EventEnvelope::new(
+            m.company.clone(),
+            Some(m.plant.clone()),
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "stock",
+            m.part_id.as_str(),
+            "stock.sto_received",
+            serde_json::to_value(&recv_payload)?,
+        )
+        .with_occurred_at(recv_occurred_at)
+        .with_correlation(corr_id.clone());
+        recv_stock_env.id = recv_stock_id;
+        recv_stock_env.git_commit = m.git_commit.clone();
+
+        let mut recv_je_env = EventEnvelope::new(
+            m.company.clone(),
+            Some(m.plant.clone()),
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "journal",
+            recv_je.id.clone(),
+            "journal.posted",
+            serde_json::to_value(&recv_je)?,
+        )
+        .with_occurred_at(recv_occurred_at + chrono::Duration::microseconds(1))
+        .with_correlation(corr_id);
+        recv_je_env.id = recv_je_id;
+        recv_je_env.causation_id = Some(recv_stock_id);
+        recv_je_env.git_commit = m.git_commit.clone();
+
+        let appended = store.append(&[
+            sender_stock_env,
+            sender_je_env,
+            recv_stock_env,
+            recv_je_env,
+        ])?;
+        let stock_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "stock")
+            .cloned()
+            .collect();
+        let journal_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "journal")
+            .cloned()
+            .collect();
+
+        Ok(PostMovementResult {
+            stock_event_id: recv_stock_id,
+            stock_events,
+            journal_events,
+            journal_entry: Some(recv_je),
+            base_qty,
+            total_value: Money::new(rv.inv_value_func, recv_ccy),
+            variance: var_out,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sales_delivery(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        _occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if !m.bucket.can_issue_or_deliver() {
+            return Err(ErpError::Validation(format!(
+                "SalesDelivery (601) cannot ship from {:?} bucket",
+                m.bucket
+            )));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dep = deplete_stock(
+            ledger,
+            &source_key,
+            part_cfg,
+            base_qty.value,
+            func_ccy,
+            m.consume_reservation,
+        )?;
+
+        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let cogs_acct = if m.partner_company.is_some() {
+            accounts::INTERCOMPANY_COGS
+        } else {
+            accounts::COGS
+        };
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+
+        let lines = vec![
+            JournalLine::debit(
+                cogs_acct,
+                dep.total_value,
+                func_ccy,
+                format!("Sales delivery COGS 601 {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_partner(m.partner_company.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            JournalLine::credit(
+                src_inv_acct,
+                dep.total_value,
+                func_ccy,
+                format!("Inventory delivery 601 {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_partner(m.partner_company.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+        ];
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::SalesDelivery,
+            sap_code: "601".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: dep.total_value,
+            variance_account: None,
+            variance_amount: None,
+            source_key: Some(source_key),
+            dest_key: None,
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: Decimal::ZERO,
+            layer_deltas: dep.layer_deltas,
+            reservation_deltas: dep.reservation_deltas,
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_scrap(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        _occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(m.bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "cannot scrap InTransit stock directly".into(),
+            ));
+        }
+
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dep = deplete_stock(
+            ledger,
+            &source_key,
+            part_cfg,
+            base_qty.value,
+            func_ccy,
+            m.consume_reservation,
+        )?;
+
+        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+
+        let mut dr = JournalLine::debit(
+            accounts::SCRAP_CYCLE_VARIANCE,
+            dep.total_value,
+            func_ccy,
+            format!("Scrap write-off 551 {}", m.reference),
+        )
+        .with_wbs(eff_wbs.clone())
+        .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+        dr.cost_center = m.cost_center.clone();
+
+        let cr = JournalLine::credit(
+            src_inv_acct,
+            dep.total_value,
+            func_ccy,
+            format!("Inventory scrap 551 {}", m.reference),
+        )
+        .with_wbs(eff_wbs.clone())
+        .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            vec![dr, cr],
+        );
+
+        let (var_acct, var_amt, var_out) =
+            variance_fields(accounts::SCRAP_CYCLE_VARIANCE, dep.total_value, func_ccy);
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::Scrap,
+            sap_code: "551".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: dep.total_value,
+            variance_account: var_acct,
+            variance_amount: var_amt,
+            source_key: Some(source_key),
+            dest_key: None,
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: None,
+            wip_delta: Decimal::ZERO,
+            layer_deltas: dep.layer_deltas,
+            reservation_deltas: dep.reservation_deltas,
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), var_out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_cycle_count(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(m.bucket, StockBucket::InTransit) {
+            return Err(ErpError::Validation(
+                "cannot post cycle-count adjustment directly to InTransit bucket".into(),
+            ));
+        }
+        validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
+
+        let key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let inv_acct = key.bucket.inventory_account(part_cfg.inventory_class);
+        let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
+        let dp = func_ccy.minor_units();
+
+        if base_qty.value > Decimal::ZERO {
+            // SAP 701: Inventory gain
+            ensure_serial_not_on_hand(ledger, &key)?;
+            let gain_val = match part_cfg.valuation_method {
+                ValuationMethod::StandardCost { standard_unit_cost } => {
+                    round_money(base_qty.value * standard_unit_cost, dp)
+                }
+                _ => {
+                    if let Some(uc) = m.unit_cost {
+                        round_money(m.qty.value * uc, dp)
+                    } else if let Some(avg) = ledger
+                        .position(&key)
+                        .and_then(|p| p.average_unit_cost())
+                        .or_else(|| ledger.weighted_average_cost(&m.plant, &m.part_id))
+                    {
+                        round_money(base_qty.value * avg, dp)
+                    } else {
+                        return Err(ErpError::Validation(
+                            "positive cycle-count adjustment (701) requires unit_cost when part has no existing cost"
+                                .into(),
+                        ));
+                    }
+                }
+            };
+            let base_uc = match part_cfg.valuation_method {
+                ValuationMethod::StandardCost { standard_unit_cost } => standard_unit_cost,
+                _ => (gain_val / base_qty.value).round_dp(6),
+            };
+            let layer_id = layer_id_for_receipt(part_cfg.valuation_method, &key, stock_event_id);
+            let delta = LayerDelta {
+                stock_key: key.clone(),
+                layer_id,
+                received_at: occurred_at,
+                source_event_id: stock_event_id,
+                unit_cost: base_uc,
+                qty_delta: base_qty.value,
+                value_delta: gain_val,
+                currency: func_ccy,
+                base_unit: part_cfg.base_unit,
+                inventory_class: part_cfg.inventory_class,
+                valuation_method: part_cfg.valuation_method,
+            };
+
+            let dr = JournalLine::debit(
+                inv_acct,
+                gain_val,
+                func_ccy,
+                format!("Cycle count gain 701 {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            let mut cr = JournalLine::credit(
+                accounts::SCRAP_CYCLE_VARIANCE,
+                gain_val,
+                func_ccy,
+                format!("Cycle count variance 701 {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            cr.cost_center = m.cost_center.clone();
+
+            let je = make_journal_entry(
+                &m.company,
+                m.posting_date,
+                &m.reference,
+                stock_event_id,
+                &actor.id,
+                vec![dr, cr],
+            );
+
+            let (var_acct, var_amt, var_out) =
+                variance_fields(accounts::SCRAP_CYCLE_VARIANCE, -gain_val, func_ccy);
+
+            let payload = StockEventPayload {
+                movement_type: MovementType::CycleCountAdjustment,
+                sap_code: "701".to_string(),
+                part_id: m.part_id.clone(),
+                posting_date: m.posting_date,
+                reference: m.reference.clone(),
+                base_unit: part_cfg.base_unit,
+                base_qty: base_qty.value,
+                tx_qty: m.qty,
+                currency: func_ccy,
+                valuation_method: part_cfg.valuation_method,
+                inventory_class: part_cfg.inventory_class,
+                total_value: gain_val,
+                variance_account: var_acct,
+                variance_amount: var_amt,
+                source_key: None,
+                dest_key: Some(key),
+                lot_id: m.lot_id.clone(),
+                serial_no: m.serial_no.clone(),
+                order_id: m.order_id.clone(),
+                wbs_id: eff_wbs,
+                partner_company: None,
+                wip_delta: Decimal::ZERO,
+                layer_deltas: vec![delta],
+                reservation_deltas: vec![],
+                journal_event_id,
+                paired_event_id: None,
+                reason: m.reason.clone(),
+            };
+
+            Ok((payload, Some(je), var_out))
+        } else {
+            // SAP 702: Inventory shrinkage / shortage
+            let abs_qty = base_qty.value.abs();
+            let dep = deplete_stock(
+                ledger,
+                &key,
+                part_cfg,
+                abs_qty,
+                func_ccy,
+                m.consume_reservation,
+            )?;
+
+            let mut dr = JournalLine::debit(
+                accounts::SCRAP_CYCLE_VARIANCE,
+                dep.total_value,
+                func_ccy,
+                format!("Cycle count shrinkage 702 {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            dr.cost_center = m.cost_center.clone();
+
+            let cr = JournalLine::credit(
+                inv_acct,
+                dep.total_value,
+                func_ccy,
+                format!("Inventory shrinkage 702 {}", m.reference),
+            )
+            .with_wbs(eff_wbs.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+
+            let je = make_journal_entry(
+                &m.company,
+                m.posting_date,
+                &m.reference,
+                stock_event_id,
+                &actor.id,
+                vec![dr, cr],
+            );
+
+            let (var_acct, var_amt, var_out) =
+                variance_fields(accounts::SCRAP_CYCLE_VARIANCE, dep.total_value, func_ccy);
+
+            let payload = StockEventPayload {
+                movement_type: MovementType::CycleCountAdjustment,
+                sap_code: "702".to_string(),
+                part_id: m.part_id.clone(),
+                posting_date: m.posting_date,
+                reference: m.reference.clone(),
+                base_unit: part_cfg.base_unit,
+                base_qty: base_qty.value,
+                tx_qty: m.qty,
+                currency: func_ccy,
+                valuation_method: part_cfg.valuation_method,
+                inventory_class: part_cfg.inventory_class,
+                total_value: dep.total_value,
+                variance_account: var_acct,
+                variance_amount: var_amt,
+                source_key: Some(key),
+                dest_key: None,
+                lot_id: m.lot_id.clone(),
+                serial_no: m.serial_no.clone(),
+                order_id: m.order_id.clone(),
+                wbs_id: eff_wbs,
+                partner_company: None,
+                wip_delta: Decimal::ZERO,
+                layer_deltas: dep.layer_deltas,
+                reservation_deltas: dep.reservation_deltas,
+                journal_event_id,
+                paired_event_id: None,
+                reason: m.reason.clone(),
+            };
+
+            Ok((payload, Some(je), var_out))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_move_to_quarantine(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if matches!(m.bucket, StockBucket::Quarantine | StockBucket::InTransit) {
+            return Err(ErpError::Validation(format!(
+                "MoveToQuarantine (322) invalid source bucket {:?}",
+                m.bucket
+            )));
+        }
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            dest_loc,
+            m.part_id.clone(),
+            StockBucket::Quarantine,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::MoveToQuarantine,
+            "322",
+            source_key,
+            dest_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_release_from_quarantine(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        if !matches!(m.bucket, StockBucket::Quarantine) {
+            return Err(ErpError::Validation(format!(
+                "ReleaseFromQuarantine (321) requires Quarantine source bucket, got {:?}",
+                m.bucket
+            )));
+        }
+        let dest_bucket = m.dest_bucket.clone().unwrap_or(StockBucket::Unrestricted);
+        if matches!(dest_bucket, StockBucket::Quarantine | StockBucket::InTransit) {
+            return Err(ErpError::Validation(format!(
+                "ReleaseFromQuarantine (321) invalid destination bucket {:?}",
+                dest_bucket
+            )));
+        }
+
+        let dest_loc = m
+            .dest_storage_location
+            .clone()
+            .unwrap_or_else(|| m.storage_location.clone());
+        let source_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            StockBucket::Quarantine,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let dest_key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            dest_loc,
+            m.part_id.clone(),
+            dest_bucket,
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+
+        Self::build_value_preserving_transfer(
+            ledger,
+            part_cfg,
+            m,
+            MovementType::ReleaseFromQuarantine,
+            "321",
+            source_key,
+            dest_key,
+            base_qty,
+            func_ccy,
+            occurred_at,
+            stock_event_id,
+            journal_event_id,
+            actor,
+        )
+    }
+
+    fn build_reserve(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+    ) -> ErpResult<BuiltMovement> {
+        if !m.bucket.can_reserve() {
+            return Err(ErpError::Validation(format!(
+                "cannot reserve stock in {:?} bucket",
+                m.bucket
+            )));
+        }
+        let key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let avail = ledger.available(&key);
+        if avail < base_qty.value {
+            return Err(ErpError::Validation(format!(
+                "insufficient available stock to reserve for part '{}': available={}, requested={}",
+                m.part_id, avail, base_qty.value
+            )));
+        }
+
+        let res_delta = ReservationDelta {
+            stock_key: key.clone(),
+            reserved_delta: base_qty.value,
+            base_unit: part_cfg.base_unit,
+            currency: func_ccy,
+            inventory_class: part_cfg.inventory_class,
+            valuation_method: part_cfg.valuation_method,
+        };
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::Reserve,
+            sap_code: "RES".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: Decimal::ZERO,
+            variance_account: None,
+            variance_amount: None,
+            source_key: Some(key),
+            dest_key: None,
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: effective_wbs(&m.bucket, None, m.wbs_id.as_ref()),
+            partner_company: None,
+            wip_delta: Decimal::ZERO,
+            layer_deltas: vec![],
+            reservation_deltas: vec![res_delta],
+            journal_event_id: None,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, None, None))
+    }
+
+    fn build_unreserve(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        base_qty: Qty,
+        func_ccy: Currency,
+    ) -> ErpResult<BuiltMovement> {
+        let key = StockKey::new(
+            m.company.clone(),
+            m.plant.clone(),
+            m.storage_location.clone(),
+            m.part_id.clone(),
+            m.bucket.clone(),
+            m.lot_id.clone(),
+            m.serial_no.clone(),
+        );
+        let currently_reserved = ledger.reserved(&key);
+        if currently_reserved < base_qty.value {
+            return Err(ErpError::Validation(format!(
+                "cannot unreserve {} for part '{}': only {} reserved",
+                base_qty.value, m.part_id, currently_reserved
+            )));
+        }
+
+        let res_delta = ReservationDelta {
+            stock_key: key.clone(),
+            reserved_delta: -base_qty.value,
+            base_unit: part_cfg.base_unit,
+            currency: func_ccy,
+            inventory_class: part_cfg.inventory_class,
+            valuation_method: part_cfg.valuation_method,
+        };
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::Unreserve,
+            sap_code: "UNRES".to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: Decimal::ZERO,
+            variance_account: None,
+            variance_amount: None,
+            source_key: Some(key),
+            dest_key: None,
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: effective_wbs(&m.bucket, None, m.wbs_id.as_ref()),
+            partner_company: None,
+            wip_delta: Decimal::ZERO,
+            layer_deltas: vec![],
+            reservation_deltas: vec![res_delta],
+            journal_event_id: None,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, None, None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_value_preserving_transfer(
+        ledger: &StockLedger,
+        part_cfg: &PartValuationConfig,
+        m: &MovementRequest,
+        movement_type: MovementType,
+        sap_code: &str,
+        source_key: StockKey,
+        dest_key: StockKey,
+        base_qty: Qty,
+        func_ccy: Currency,
+        occurred_at: DateTime<Utc>,
+        stock_event_id: EventId,
+        journal_event_id: Option<EventId>,
+        actor: &Actor,
+    ) -> ErpResult<BuiltMovement> {
+        let dep = deplete_stock(
+            ledger,
+            &source_key,
+            part_cfg,
+            base_qty.value,
+            func_ccy,
+            m.consume_reservation,
+        )?;
+
+        let mut layer_deltas = dep.layer_deltas;
+        match part_cfg.valuation_method {
+            ValuationMethod::Fifo => {
+                for (idx, (src_layer, take_qty, taken_val)) in
+                    dep.consumed_slices.into_iter().enumerate()
+                {
+                    layer_deltas.push(LayerDelta {
+                        stock_key: dest_key.clone(),
+                        layer_id: format!("L-{stock_event_id}-{idx}"),
+                        received_at: src_layer.received_at,
+                        source_event_id: src_layer.source_event_id,
+                        unit_cost: src_layer.unit_cost,
+                        qty_delta: take_qty,
+                        value_delta: taken_val,
+                        currency: func_ccy,
+                        base_unit: part_cfg.base_unit,
+                        inventory_class: part_cfg.inventory_class,
+                        valuation_method: part_cfg.valuation_method,
+                    });
+                }
+            }
+            ValuationMethod::MovingAverage => {
+                let uc = if base_qty.value > Decimal::ZERO {
+                    (dep.total_value / base_qty.value).round_dp(6)
+                } else {
+                    Decimal::ZERO
+                };
+                layer_deltas.push(LayerDelta {
+                    stock_key: dest_key.clone(),
+                    layer_id: format!("MA:{}", dest_key.pool_slug()),
+                    received_at: occurred_at,
+                    source_event_id: stock_event_id,
+                    unit_cost: uc,
+                    qty_delta: base_qty.value,
+                    value_delta: dep.total_value,
+                    currency: func_ccy,
+                    base_unit: part_cfg.base_unit,
+                    inventory_class: part_cfg.inventory_class,
+                    valuation_method: part_cfg.valuation_method,
+                });
+            }
+            ValuationMethod::StandardCost { standard_unit_cost } => {
+                layer_deltas.push(LayerDelta {
+                    stock_key: dest_key.clone(),
+                    layer_id: format!("STD:{}", dest_key.pool_slug()),
+                    received_at: occurred_at,
+                    source_event_id: stock_event_id,
+                    unit_cost: standard_unit_cost,
+                    qty_delta: base_qty.value,
+                    value_delta: dep.total_value,
+                    currency: func_ccy,
+                    base_unit: part_cfg.base_unit,
+                    inventory_class: part_cfg.inventory_class,
+                    valuation_method: part_cfg.valuation_method,
+                });
+            }
+        }
+
+        let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
+        let dest_inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
+        let src_wbs = source_key.bucket.wbs_id().cloned();
+        let dest_wbs = dest_key.bucket.wbs_id().cloned();
+        let eff_wbs = effective_wbs(&source_key.bucket, Some(&dest_key.bucket), m.wbs_id.as_ref());
+
+        let lines = vec![
+            JournalLine::debit(
+                dest_inv_acct,
+                dep.total_value,
+                func_ccy,
+                format!("Transfer in ({sap_code}) {}", m.reference),
+            )
+            .with_wbs(dest_wbs)
+            .with_partner(m.partner_company.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+            JournalLine::credit(
+                src_inv_acct,
+                dep.total_value,
+                func_ccy,
+                format!("Transfer out ({sap_code}) {}", m.reference),
+            )
+            .with_wbs(src_wbs)
+            .with_partner(m.partner_company.clone())
+            .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
+        ];
+
+        let je = make_journal_entry(
+            &m.company,
+            m.posting_date,
+            &m.reference,
+            stock_event_id,
+            &actor.id,
+            lines,
+        );
+
+        let payload = StockEventPayload {
+            movement_type,
+            sap_code: sap_code.to_string(),
+            part_id: m.part_id.clone(),
+            posting_date: m.posting_date,
+            reference: m.reference.clone(),
+            base_unit: part_cfg.base_unit,
+            base_qty: base_qty.value,
+            tx_qty: m.qty,
+            currency: func_ccy,
+            valuation_method: part_cfg.valuation_method,
+            inventory_class: part_cfg.inventory_class,
+            total_value: dep.total_value,
+            variance_account: None,
+            variance_amount: None,
+            source_key: Some(source_key),
+            dest_key: Some(dest_key),
+            lot_id: m.lot_id.clone(),
+            serial_no: m.serial_no.clone(),
+            order_id: m.order_id.clone(),
+            wbs_id: eff_wbs,
+            partner_company: m.partner_company.clone(),
+            wip_delta: Decimal::ZERO,
+            layer_deltas,
+            reservation_deltas: dep.reservation_deltas,
+            journal_event_id,
+            paired_event_id: None,
+            reason: m.reason.clone(),
+        };
+
+        Ok((payload, Some(je), None))
+    }
+}
+
+// ============================================================================
+// Pure valuation, validation & journal helpers
+// ============================================================================
+
+fn round_money(val: Decimal, dp: u32) -> Decimal {
+    val.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)
+}
+
+fn resolve_occurred_at(
+    ledger: &StockLedger,
+    posting_date: NaiveDate,
+    explicit: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    if let Some(ts) = explicit {
+        return ts;
+    }
+    let base = posting_date
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight")
+        .and_utc();
+    match ledger.max_occurred_at_on_date(posting_date) {
+        Some(max_ts) if max_ts >= base => max_ts + chrono::Duration::milliseconds(1),
+        _ => base,
+    }
+}
+
+fn resolve_fx_rate(
+    policy: &LedgerPolicy,
+    from: Currency,
+    to: Currency,
+    date: NaiveDate,
+    explicit: Option<Decimal>,
+) -> ErpResult<Decimal> {
+    if from == to {
+        return Ok(Decimal::ONE);
+    }
+    if let Some(rate) = explicit {
+        if rate <= Decimal::ZERO {
+            return Err(ErpError::Validation("fx_rate must be positive".into()));
+        }
+        return Ok(rate);
+    }
+    policy.fx_table.rate(from, to, date)
+}
+
+fn validate_q_stock_wbs(bucket: &StockBucket, explicit_wbs: Option<&WbsId>) -> ErpResult<()> {
+    if let (StockBucket::ProjectQStock(bw), Some(ew)) = (bucket, explicit_wbs)
+        && bw != ew
+    {
+        return Err(ErpError::Validation(format!(
+            "Q-stock WBS mismatch: bucket is '{bw}', movement specifies '{ew}'"
+        )));
+    }
+    Ok(())
+}
+
+fn effective_wbs(
+    primary: &StockBucket,
+    secondary: Option<&StockBucket>,
+    explicit: Option<&WbsId>,
+) -> Option<WbsId> {
+    explicit
+        .cloned()
+        .or_else(|| primary.wbs_id().cloned())
+        .or_else(|| secondary.and_then(|b| b.wbs_id().cloned()))
+}
+
+fn ensure_serial_not_on_hand(ledger: &StockLedger, key: &StockKey) -> ErpResult<()> {
+    if let Some(sn) = &key.serial_no
+        && let Some(pos) = ledger.active_serial_position(sn)
+    {
+        return Err(ErpError::Validation(format!(
+            "serial '{}' is already on hand at {}/{}/{:?}",
+            sn, pos.key.plant, pos.key.storage_location, pos.key.bucket
+        )));
+    }
+    Ok(())
+}
+
+fn layer_id_for_receipt(
+    method: ValuationMethod,
+    key: &StockKey,
+    stock_event_id: EventId,
+) -> String {
+    match method {
+        ValuationMethod::Fifo => format!("L-{stock_event_id}-0"),
+        ValuationMethod::MovingAverage => format!("MA:{}", key.pool_slug()),
+        ValuationMethod::StandardCost { .. } => format!("STD:{}", key.pool_slug()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_receipt_valuation(
+    dest_key: &StockKey,
+    part_cfg: &PartValuationConfig,
+    qty_base: Decimal,
+    tx_qty: Decimal,
+    tx_unit_cost: Decimal,
+    tx_ccy: Currency,
+    func_ccy: Currency,
+    fx_rate: Decimal,
+    occurred_at: DateTime<Utc>,
+    stock_event_id: EventId,
+) -> ReceiptValuation {
+    let actual_tx = round_money(tx_qty * tx_unit_cost, tx_ccy.minor_units());
+    let actual_func = if tx_ccy == func_ccy {
+        actual_tx
+    } else {
+        round_money(actual_tx * fx_rate, func_ccy.minor_units())
+    };
+    let mut rv = compute_receipt_valuation_from_total(
+        dest_key,
+        part_cfg,
+        qty_base,
+        actual_func,
+        tx_unit_cost,
+        func_ccy,
+        occurred_at,
+        stock_event_id,
+    );
+    rv.actual_value_tx = actual_tx;
+    rv
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_receipt_valuation_from_total(
+    dest_key: &StockKey,
+    part_cfg: &PartValuationConfig,
+    qty_base: Decimal,
+    actual_func: Decimal,
+    _tx_unit_cost: Decimal,
+    func_ccy: Currency,
+    occurred_at: DateTime<Utc>,
+    stock_event_id: EventId,
+) -> ReceiptValuation {
+    let dp = func_ccy.minor_units();
+    let (inv_value_func, base_unit_cost, variance_func) = match part_cfg.valuation_method {
+        ValuationMethod::Fifo | ValuationMethod::MovingAverage => {
+            let uc = if qty_base > Decimal::ZERO {
+                (actual_func / qty_base).round_dp(6)
+            } else {
+                Decimal::ZERO
+            };
+            (actual_func, uc, Decimal::ZERO)
+        }
+        ValuationMethod::StandardCost { standard_unit_cost } => {
+            let std_val = round_money(qty_base * standard_unit_cost, dp);
+            (std_val, standard_unit_cost, actual_func - std_val)
+        }
+    };
+
+    let layer_id = layer_id_for_receipt(part_cfg.valuation_method, dest_key, stock_event_id);
+    let layer_delta = LayerDelta {
+        stock_key: dest_key.clone(),
+        layer_id,
+        received_at: occurred_at,
+        source_event_id: stock_event_id,
+        unit_cost: base_unit_cost,
+        qty_delta: qty_base,
+        value_delta: inv_value_func,
+        currency: func_ccy,
+        base_unit: part_cfg.base_unit,
+        inventory_class: part_cfg.inventory_class,
+        valuation_method: part_cfg.valuation_method,
+    };
+
+    ReceiptValuation {
+        inv_value_func,
+        actual_value_func: actual_func,
+        actual_value_tx: actual_func,
+        variance_func,
+        layer_delta,
+    }
+}
+
+fn deplete_stock(
+    ledger: &StockLedger,
+    source_key: &StockKey,
+    part_cfg: &PartValuationConfig,
+    qty_base: Decimal,
+    func_ccy: Currency,
+    consume_reservation: bool,
+) -> ErpResult<DepletionOutcome> {
+    let pos = ledger.position(source_key).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "insufficient stock for part '{}' in {:?} at {}/{}: on_hand=0, requested={}",
+            source_key.part_id,
+            source_key.bucket,
+            source_key.plant,
+            source_key.storage_location,
+            qty_base
+        ))
+    })?;
+
+    if pos.on_hand < qty_base {
+        return Err(ErpError::Validation(format!(
+            "insufficient stock for part '{}' in {:?} at {}/{}: on_hand={}, requested={}",
+            source_key.part_id,
+            source_key.bucket,
+            source_key.plant,
+            source_key.storage_location,
+            pos.on_hand,
+            qty_base
+        )));
+    }
+
+    let mut reservation_deltas = Vec::new();
+    if consume_reservation {
+        if pos.reserved < qty_base {
+            return Err(ErpError::Validation(format!(
+                "insufficient reserved stock for part '{}': reserved={}, requested={}",
+                source_key.part_id, pos.reserved, qty_base
+            )));
+        }
+        reservation_deltas.push(ReservationDelta {
+            stock_key: source_key.clone(),
+            reserved_delta: -qty_base,
+            base_unit: pos.base_unit,
+            currency: func_ccy,
+            inventory_class: pos.inventory_class,
+            valuation_method: pos.valuation_method,
+        });
+    } else if source_key.bucket.can_reserve() && pos.available() < qty_base {
+        return Err(ErpError::Validation(format!(
+            "insufficient available stock for part '{}' in {:?} at {}/{}: available={} (on_hand={}, reserved={}), requested={}",
+            source_key.part_id,
+            source_key.bucket,
+            source_key.plant,
+            source_key.storage_location,
+            pos.available(),
+            pos.on_hand,
+            pos.reserved,
+            qty_base
+        )));
+    }
+
+    let dp = func_ccy.minor_units();
+    let mut layer_deltas = Vec::new();
+    let mut consumed_slices = Vec::new();
+    let mut total_value = Decimal::ZERO;
+
+    match pos.valuation_method {
+        ValuationMethod::Fifo => {
+            let mut remaining = qty_base;
+            for layer in &pos.layers {
+                if remaining.is_zero() {
+                    break;
+                }
+                if layer.remaining_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let take = remaining.min(layer.remaining_qty);
+                let taken_val = if take == layer.remaining_qty {
+                    layer.remaining_value
+                } else {
+                    round_money(layer.remaining_value * take / layer.remaining_qty, dp)
+                        .min(layer.remaining_value)
+                };
+                total_value += taken_val;
+                layer_deltas.push(LayerDelta {
+                    stock_key: source_key.clone(),
+                    layer_id: layer.layer_id.clone(),
+                    received_at: layer.received_at,
+                    source_event_id: layer.source_event_id,
+                    unit_cost: layer.unit_cost,
+                    qty_delta: -take,
+                    value_delta: -taken_val,
+                    currency: func_ccy,
+                    base_unit: part_cfg.base_unit,
+                    inventory_class: pos.inventory_class,
+                    valuation_method: pos.valuation_method,
+                });
+                consumed_slices.push((layer.clone(), take, taken_val));
+                remaining -= take;
+            }
+            if !remaining.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "FIFO layer quantity mismatch for part '{}': shortfall={remaining}",
+                    source_key.part_id
+                )));
+            }
+        }
+        ValuationMethod::MovingAverage => {
+            let pos_val = pos.total_value();
+            let taken_val = if qty_base == pos.on_hand {
+                pos_val
+            } else {
+                round_money(pos_val * qty_base / pos.on_hand, dp).min(pos_val)
+            };
+            let pool = pos.layers.first().ok_or_else(|| {
+                ErpError::Validation("missing MovingAverage valuation layer".into())
+            })?;
+            total_value = taken_val;
+            layer_deltas.push(LayerDelta {
+                stock_key: source_key.clone(),
+                layer_id: pool.layer_id.clone(),
+                received_at: pool.received_at,
+                source_event_id: pool.source_event_id,
+                unit_cost: pool.unit_cost,
+                qty_delta: -qty_base,
+                value_delta: -taken_val,
+                currency: func_ccy,
+                base_unit: part_cfg.base_unit,
+                inventory_class: pos.inventory_class,
+                valuation_method: pos.valuation_method,
+            });
+            consumed_slices.push((pool.clone(), qty_base, taken_val));
+        }
+        ValuationMethod::StandardCost { standard_unit_cost } => {
+            let pos_val = pos.total_value();
+            let taken_val = if qty_base == pos.on_hand {
+                pos_val
+            } else {
+                round_money(qty_base * standard_unit_cost, dp).min(pos_val)
+            };
+            let pool = pos.layers.first().ok_or_else(|| {
+                ErpError::Validation("missing StandardCost valuation layer".into())
+            })?;
+            total_value = taken_val;
+            layer_deltas.push(LayerDelta {
+                stock_key: source_key.clone(),
+                layer_id: pool.layer_id.clone(),
+                received_at: pool.received_at,
+                source_event_id: pool.source_event_id,
+                unit_cost: standard_unit_cost,
+                qty_delta: -qty_base,
+                value_delta: -taken_val,
+                currency: func_ccy,
+                base_unit: part_cfg.base_unit,
+                inventory_class: pos.inventory_class,
+                valuation_method: pos.valuation_method,
+            });
+            consumed_slices.push((pool.clone(), qty_base, taken_val));
+        }
+    }
+
+    Ok(DepletionOutcome {
+        total_value,
+        layer_deltas,
+        reservation_deltas,
+        consumed_slices,
+    })
+}
+
+/// Verifies that reversing `payload` against `ledger` will not drive any stock balance,
+/// reservation, available stock, or cost layer negative, nor duplicate an active serial number.
+fn validate_reversal_feasibility(
+    ledger: &StockLedger,
+    payload: &StockEventPayload,
+) -> ErpResult<()> {
+    let mut layer_net: BTreeMap<(&StockKey, &str), (Decimal, Decimal)> = BTreeMap::new();
+    let mut key_qty_net: BTreeMap<&StockKey, Decimal> = BTreeMap::new();
+    let mut key_res_net: BTreeMap<&StockKey, Decimal> = BTreeMap::new();
+
+    for d in &payload.layer_deltas {
+        let entry = layer_net
+            .entry((&d.stock_key, d.layer_id.as_str()))
+            .or_insert((Decimal::ZERO, Decimal::ZERO));
+        entry.0 -= d.qty_delta;
+        entry.1 -= d.value_delta;
+        *key_qty_net.entry(&d.stock_key).or_insert(Decimal::ZERO) -= d.qty_delta;
+    }
+    for r in &payload.reservation_deltas {
+        *key_res_net.entry(&r.stock_key).or_insert(Decimal::ZERO) -= r.reserved_delta;
+    }
+
+    // Check layer-level non-negativity and exact zero-qty => zero-value.
+    for ((key, layer_id), (dq, dv)) in &layer_net {
+        let (cur_q, cur_v) = ledger
+            .position(key)
+            .and_then(|p| p.layers.iter().find(|l| l.layer_id == *layer_id))
+            .map(|l| (l.remaining_qty, l.remaining_value))
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        let new_q = cur_q + *dq;
+        let new_v = cur_v + *dv;
+        if new_q < Decimal::ZERO || new_v < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse movement for part '{}': cost layer '{}' has already been consumed (remaining_qty={}, remaining_value={})",
+                key.part_id, layer_id, cur_q, cur_v
+            )));
+        }
+        if new_q.is_zero() && !new_v.is_zero() {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse movement for part '{}': reversal would leave non-zero value ({}) at zero quantity",
+                key.part_id, new_v
+            )));
+        }
+    }
+
+    // Check StockKey-level on-hand, reserved, available, and serial uniqueness.
+    let mut all_keys: std::collections::BTreeSet<&StockKey> = std::collections::BTreeSet::new();
+    all_keys.extend(key_qty_net.keys().copied());
+    all_keys.extend(key_res_net.keys().copied());
+
+    for key in &all_keys {
+        let cur_on_hand = ledger.on_hand(key);
+        let cur_res = ledger.reserved(key);
+        let new_on_hand = cur_on_hand + key_qty_net.get(key).copied().unwrap_or(Decimal::ZERO);
+        let new_res = cur_res + key_res_net.get(key).copied().unwrap_or(Decimal::ZERO);
+        if new_on_hand < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse movement for part '{}': would result in negative stock ({})",
+                key.part_id, new_on_hand
+            )));
+        }
+        if new_res < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse movement for part '{}': would result in negative reserved qty ({})",
+                key.part_id, new_res
+            )));
+        }
+        if new_on_hand < new_res {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse movement for part '{}': on_hand ({}) would fall below reserved ({})",
+                key.part_id, new_on_hand, new_res
+            )));
+        }
+    }
+
+    // Check serialized uniqueness across the company after reversal.
+    if let Some(sn) = &payload.serial_no {
+        let mut cur_total: Decimal = ledger
+            .positions()
+            .filter(|p| p.key.serial_no.as_ref() == Some(sn))
+            .map(|p| p.on_hand)
+            .sum();
+        for (k, dq) in &key_qty_net {
+            if k.serial_no.as_ref() == Some(sn) {
+                cur_total += *dq;
+            }
+        }
+        if cur_total > Decimal::ONE {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse movement: serial '{sn}' is already on hand elsewhere"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_receipt_journal_lines(
+    inv_acct: &AccountCode,
+    offset_acct: AccountCode,
+    var_acct: AccountCode,
+    rv: &ReceiptValuation,
+    tx_ccy: Currency,
+    func_ccy: Currency,
+    method: ValuationMethod,
+    wbs: &Option<WbsId>,
+    cost_center: Option<&CostCenter>,
+    partner: Option<&CompanyCode>,
+    part_id: &PartId,
+    lot_id: Option<&LotId>,
+    inv_memo: &str,
+    offset_memo: &str,
+    var_memo: &str,
+) -> Vec<JournalLine> {
+    // Foreign-currency FIFO / MovingAverage: preserve both transaction currency and exact functional amount.
+    if tx_ccy != func_ccy && !matches!(method, ValuationMethod::StandardCost { .. }) {
+        let mut dr = JournalLine::debit(inv_acct.clone(), rv.actual_value_tx, tx_ccy, inv_memo)
+            .with_wbs(wbs.clone())
+            .with_partner(partner.cloned())
+            .with_part(Some(part_id.clone()), lot_id.cloned());
+        dr.functional_currency = func_ccy;
+        dr.functional_debit = rv.inv_value_func;
+
+        let mut cr = JournalLine::credit(offset_acct, rv.actual_value_tx, tx_ccy, offset_memo)
+            .with_wbs(wbs.clone())
+            .with_partner(partner.cloned())
+            .with_part(Some(part_id.clone()), lot_id.cloned());
+        cr.functional_currency = func_ccy;
+        cr.functional_credit = rv.actual_value_func;
+
+        return vec![dr, cr];
+    }
+
+    // Functional-currency posting (same currency or StandardCost with PPV / Mfg Variance).
+    let mut lines = Vec::new();
+    if !rv.inv_value_func.is_zero() {
+        lines.push(
+            JournalLine::debit(inv_acct.clone(), rv.inv_value_func, func_ccy, inv_memo)
+                .with_wbs(wbs.clone())
+                .with_partner(partner.cloned())
+                .with_part(Some(part_id.clone()), lot_id.cloned()),
+        );
+    }
+    if rv.variance_func > Decimal::ZERO {
+        let mut l = JournalLine::debit(var_acct, rv.variance_func, func_ccy, var_memo)
+            .with_wbs(wbs.clone())
+            .with_partner(partner.cloned())
+            .with_part(Some(part_id.clone()), lot_id.cloned());
+        l.cost_center = cost_center.cloned();
+        lines.push(l);
+    } else if rv.variance_func < Decimal::ZERO {
+        let mut l = JournalLine::credit(var_acct, -rv.variance_func, func_ccy, var_memo)
+            .with_wbs(wbs.clone())
+            .with_partner(partner.cloned())
+            .with_part(Some(part_id.clone()), lot_id.cloned());
+        l.cost_center = cost_center.cloned();
+        lines.push(l);
+    }
+    if !rv.actual_value_func.is_zero() {
+        lines.push(
+            JournalLine::credit(offset_acct.clone(), rv.actual_value_func, func_ccy, offset_memo)
+                .with_wbs(wbs.clone())
+                .with_partner(partner.cloned())
+                .with_part(Some(part_id.clone()), lot_id.cloned()),
+        );
+    }
+
+    if lines.is_empty() {
+        // Zero-cost receipt still emits a balanced 0.00 entry for full audit linkage.
+        lines.push(
+            JournalLine::debit(inv_acct.clone(), Decimal::ZERO, func_ccy, inv_memo)
+                .with_wbs(wbs.clone())
+                .with_partner(partner.cloned())
+                .with_part(Some(part_id.clone()), lot_id.cloned()),
+        );
+        lines.push(
+            JournalLine::credit(offset_acct, Decimal::ZERO, func_ccy, offset_memo)
+                .with_wbs(wbs.clone())
+                .with_partner(partner.cloned())
+                .with_part(Some(part_id.clone()), lot_id.cloned()),
+        );
+    }
+
+    lines
+}
+
+fn make_journal_entry(
+    company: &CompanyCode,
+    posting_date: NaiveDate,
+    reference: &str,
+    source_event_id: EventId,
+    actor_id: &str,
+    lines: Vec<JournalLine>,
+) -> JournalEntry {
+    JournalEntry {
+        id: format!("JE-{source_event_id}"),
+        company: company.clone(),
+        posting_date,
+        document_date: posting_date,
+        period: FiscalPeriod::from_date(posting_date),
+        reference: reference.to_string(),
+        source_event_id: Some(source_event_id),
+        reverses_entry_id: None,
+        lines,
+        posted_by: actor_id.to_string(),
+    }
+}
+
+fn variance_fields(
+    acct: &str,
+    amount: Decimal,
+    ccy: Currency,
+) -> (Option<AccountCode>, Option<Decimal>, Option<(AccountCode, Money)>) {
+    if amount.is_zero() {
+        (None, None, None)
+    } else {
+        let code = AccountCode::from(acct);
+        (Some(code.clone()), Some(amount), Some((code, Money::new(amount, ccy))))
+    }
+}

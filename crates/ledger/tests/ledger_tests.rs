@@ -1,0 +1,2172 @@
+use chrono::NaiveDate;
+use proptest::prelude::*;
+use rust_decimal::Decimal;
+use tempfile::TempDir;
+
+use bomcad_erp_core::{
+    AccountCode, Actor, CompanyCode, Currency, ErpError, InMemoryEventStore,
+    JsonlSqliteStore, LotId, PartId, PlantId, Qty, Role, SerialNo, SqliteWalServerStore,
+    StorageLocation, Unit, WbsId, accounts,
+};
+use bomcad_ledger::*;
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).unwrap()
+}
+
+fn dec(val: i64, scale: u32) -> Decimal {
+    Decimal::new(val, scale)
+}
+
+fn assert_fully_reconciled(ledger: &StockLedger) {
+    let rec = ledger.reconcile();
+    assert!(
+        rec.is_reconciled,
+        "Subledger != GL! subledger={}, gl={}, diff={}\nrec={rec:#?}",
+        rec.subledger_total_value, rec.gl_inventory_total, rec.difference
+    );
+    assert_eq!(rec.difference, Decimal::ZERO);
+    // Verify each of the 6 inventory GL accounts matches its subledger bucket individually!
+    assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_RAW)],
+        rec.gl_raw_1300,
+        "1300 Raw mismatch"
+    );
+    assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_WIP)],
+        rec.gl_wip_1310,
+        "1310 WIP mismatch"
+    );
+    assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_FG)],
+        rec.gl_fg_1320,
+        "1320 FG mismatch"
+    );
+    assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_Q_STOCK)],
+        rec.gl_q_stock_1330,
+        "1330 Q-Stock mismatch"
+    );
+    assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_QUARANTINE)],
+        rec.gl_quarantine_1340,
+        "1340 Quarantine mismatch"
+    );
+    assert_eq!(
+        rec.subledger_by_account[&AccountCode::from(accounts::INTERCOMPANY_IN_TRANSIT)],
+        rec.gl_in_transit_1390,
+        "1390 In-Transit mismatch"
+    );
+}
+
+#[test]
+fn fifo_layers_strict_ordering_and_transfers() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("warehouse-lead");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "BRG-608",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    // Layer 1: 10 ea @ $2.00 = $20.00
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "BRG-608",
+            Qty::each(10),
+            dec(200, 2),
+            d(2026, 3, 1),
+            "PO-1001",
+        ),
+    )
+    .unwrap();
+
+    // Layer 2: 10 ea @ $3.50 = $35.00
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "BRG-608",
+            Qty::each(10),
+            dec(350, 2),
+            d(2026, 3, 5),
+            "PO-1002",
+        ),
+    )
+    .unwrap();
+
+    // Layer 3: 3 ea @ $3.3333 -> total $10.00 (fractional cent test!)
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "BRG-608",
+            Qty::each(3),
+            dec(33333, 4),
+            d(2026, 3, 8),
+            "PO-1003",
+        ),
+    )
+    .unwrap();
+
+    // Deliver 14 ea -> must consume all 10 of Layer 1 ($20) + 4 of Layer 2 ($14) = $34.00
+    let del = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01",
+            "US-01",
+            "RAW",
+            "BRG-608",
+            Qty::each(14),
+            d(2026, 3, 10),
+            "SO-5001",
+        ),
+    )
+    .unwrap();
+    assert_eq!(del.total_value.amount, dec(3400, 2));
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+    assert_eq!(ledger.gl_balance(accounts::COGS), dec(3400, 2));
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), dec(3100, 2)); // $21 + $10
+
+    // Storage transfer (311) 7 ea from RAW -> LINE: takes remaining 6 of Layer 2 ($21) + 1 of Layer 3 ($3.33)
+    let xfer = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::storage_transfer(
+            "US01",
+            "US-01",
+            "RAW",
+            "LINE",
+            "BRG-608",
+            Qty::each(7),
+            d(2026, 3, 12),
+            "TR-311-1",
+        ),
+    )
+    .unwrap();
+    assert_eq!(xfer.total_value.amount, dec(2433, 2));
+
+    // Plant transfer (301) remaining 2 ea from US-01/RAW -> US-02/RAW: takes exact remaining $6.67 of Layer 3
+    let pxfer = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::plant_transfer(
+            "US01",
+            "US-01",
+            "RAW",
+            "US-02",
+            "RAW",
+            "BRG-608",
+            Qty::each(2),
+            d(2026, 3, 13),
+            "TR-301-1",
+        ),
+    )
+    .unwrap();
+    assert_eq!(pxfer.total_value.amount, dec(667, 2));
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+
+    // US-01/RAW is now completely empty (0 qty, 0.00 value — zero residual pennies!)
+    let raw_key = StockKey::new(
+        "US01",
+        "US-01",
+        "RAW",
+        "BRG-608",
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    assert_eq!(ledger.on_hand(&raw_key), Decimal::ZERO);
+    assert_eq!(ledger.fifo_layers(&raw_key).len(), 0);
+
+    // Verify FIFO age preserved at US-01/LINE: 2 layers (6 @ $3.50 first, then 1 @ $3.33)
+    let line_key = StockKey::new(
+        "US01",
+        "US-01",
+        "LINE",
+        "BRG-608",
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    let line_layers = ledger.fifo_layers(&line_key);
+    assert_eq!(line_layers.len(), 2);
+    assert_eq!(line_layers[0].remaining_qty, Decimal::from(6));
+    assert_eq!(line_layers[0].remaining_value, dec(2100, 2));
+    assert_eq!(line_layers[1].remaining_qty, Decimal::from(1));
+    assert_eq!(line_layers[1].remaining_value, dec(333, 2));
+
+    // Total inventory value across all plants still equals $31.00
+    assert_eq!(ledger.total_fifo_layer_value(), dec(3100, 2));
+    assert_eq!(ledger.inventory_gl_balance(), dec(3100, 2));
+}
+
+#[test]
+fn moving_average_updates_on_receipts_and_drains_cleanly() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("buyer");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "ALU-BAR",
+        Unit::Kg,
+        ValuationMethod::MovingAverage,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    // Receive 10 kg @ $10.00 = $100.00 (avg = $10.00)
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(10), Unit::Kg),
+            dec(1000, 2),
+            d(2026, 4, 1),
+            "PO-MA-1",
+        ),
+    )
+    .unwrap();
+
+    // Receive 10 kg @ $20.00 = $200.00 (total 20 kg = $300.00 -> avg = $15.00)
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(10), Unit::Kg),
+            dec(2000, 2),
+            d(2026, 4, 2),
+            "PO-MA-2",
+        ),
+    )
+    .unwrap();
+
+    // Issue 5 kg to WO-10 -> 5 * $15.00 = $75.00; remaining 15 kg = $225.00
+    let iss1 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(5), Unit::Kg),
+            d(2026, 4, 3),
+            "WO-10",
+        ),
+    )
+    .unwrap();
+    assert_eq!(iss1.total_value.amount, dec(7500, 2));
+
+    // Receive 5 kg @ $30.00 = $150.00 -> total 20 kg = $375.00 -> avg = $18.75
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(5), Unit::Kg),
+            dec(3000, 2),
+            d(2026, 4, 4),
+            "PO-MA-3",
+        ),
+    )
+    .unwrap();
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    let key = StockKey::new(
+        "US01",
+        "US-01",
+        "RAW",
+        "ALU-BAR",
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    assert_eq!(
+        ledger.position(&key).unwrap().average_unit_cost().unwrap(),
+        dec(1875, 2)
+    );
+    assert_fully_reconciled(&ledger);
+
+    // Issue in 3 uneven slices (7 kg, 7 kg, 6 kg) until empty — exact drain with zero penny drift!
+    let d1 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(7), Unit::Kg),
+            d(2026, 4, 5),
+            "SO-1",
+        ),
+    )
+    .unwrap();
+    let d2 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(7), Unit::Kg),
+            d(2026, 4, 6),
+            "SO-2",
+        ),
+    )
+    .unwrap();
+    let d3 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01",
+            "US-01",
+            "RAW",
+            "ALU-BAR",
+            Qty::new(Decimal::from(6), Unit::Kg),
+            d(2026, 4, 7),
+            "SO-3",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        d1.total_value.amount + d2.total_value.amount + d3.total_value.amount,
+        dec(37500, 2)
+    );
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_eq!(ledger.on_hand(&key), Decimal::ZERO);
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_WIP), dec(7500, 2));
+    assert_fully_reconciled(&ledger);
+}
+
+#[test]
+fn standard_cost_ppv_mfg_usage_and_scrap_cycle_variances() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("cost-accountant");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "VALVE-RAW",
+        Unit::Ea,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(5000, 2), // $50.00 standard
+        },
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+    policy.register_part(PartValuationConfig::new(
+        "PUMP-FG",
+        Unit::Ea,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(20000, 2), // $200.00 standard
+        },
+        InventoryClass::FinishedGoods,
+        Currency::USD,
+    ));
+
+    // 1. Unfavorable PPV (5100): PO buys 10 @ $55.00 = $550.00 vs std $500.00 -> PPV Dr $50.00
+    let gr1 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "VALVE-RAW",
+            Qty::each(10),
+            dec(5500, 2),
+            d(2026, 5, 1),
+            "PO-STD-1",
+        ),
+    )
+    .unwrap();
+    assert_eq!(gr1.total_value.amount, dec(50000, 2));
+    let (var_acct, var_money) = gr1.variance.unwrap();
+    assert_eq!(var_acct, AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE));
+    assert_eq!(var_money.amount, dec(5000, 2));
+
+    // 2. Favorable PPV (5100): PO buys 4 @ $47.00 = $188.00 vs std $200.00 -> PPV Cr $12.00
+    let gr2 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "VALVE-RAW",
+            Qty::each(4),
+            dec(4700, 2),
+            d(2026, 5, 2),
+            "PO-STD-2",
+        ),
+    )
+    .unwrap();
+    assert_eq!(gr2.variance.unwrap().1.amount, dec(-1200, 2));
+
+    // 3. Issue 5 valves to WO-200 when planned_qty was 4 -> $200 WIP, $50 Mfg Usage Variance (5110)
+    let gi = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "VALVE-RAW",
+            Qty::each(5),
+            d(2026, 5, 3),
+            "WO-200",
+        )
+        .with_planned_qty(Qty::each(4)),
+    )
+    .unwrap();
+    assert_eq!(gi.variance.as_ref().unwrap().0, AccountCode::from(accounts::MFG_USAGE_VARIANCE));
+    assert_eq!(gi.variance.as_ref().unwrap().1.amount, dec(5000, 2));
+
+    // 4. Complete 1 PUMP-FG from WO-200 with actual absorbed WIP cost $185.00 vs standard $200.00
+    //    -> Dr 1320 $200, Cr 1310 $185, Cr 5110 $15 (favorable mfg variance!)
+    let gr_wo = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_from_order(
+            "US01",
+            "US-01",
+            "FG",
+            "PUMP-FG",
+            Qty::each(1),
+            dec(18500, 2),
+            d(2026, 5, 4),
+            "WO-200",
+        ),
+    )
+    .unwrap();
+    assert_eq!(gr_wo.total_value.amount, dec(20000, 2));
+    assert_eq!(gr_wo.variance.unwrap().1.amount, dec(-1500, 2));
+
+    // 5. Scrap 1 valve (551 -> Dr 5120 $50) + Cycle count gain +2 (701 -> Cr 5120 $100) + loss -1 (702 -> Dr 5120 $50)
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::scrap(
+            "US01",
+            "US-01",
+            "RAW",
+            "VALVE-RAW",
+            Qty::each(1),
+            d(2026, 5, 5),
+            "SCRAP-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::cycle_count(
+            "US01",
+            "US-01",
+            "RAW",
+            "VALVE-RAW",
+            Qty::each(2),
+            d(2026, 5, 6),
+            "CC-701",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::cycle_count(
+            "US01",
+            "US-01",
+            "RAW",
+            "VALVE-RAW",
+            Qty::each(-1),
+            d(2026, 5, 7),
+            "CC-702",
+        ),
+    )
+    .unwrap();
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+
+    // Net PPV (5100) = +$50 - $12 = +$38.00
+    assert_eq!(ledger.gl_balance(accounts::PURCHASE_PRICE_VARIANCE), dec(3800, 2));
+    // Net Mfg Usage Variance (5110) = +$50 - $15 = +$35.00
+    assert_eq!(ledger.gl_balance(accounts::MFG_USAGE_VARIANCE), dec(3500, 2));
+    // Net Scrap/Cycle Variance (5120) = +$50 - $100 + $50 = $0.00
+    assert_eq!(ledger.gl_balance(accounts::SCRAP_CYCLE_VARIANCE), dec(0, 2));
+    // WIP (1310) = $200 issued - $185 absorbed = $15.00 remaining
+    assert_eq!(ledger.wip_balance_for_order("WO-200"), dec(1500, 2));
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_WIP), dec(1500, 2));
+    // FG (1320) = 1 @ $200
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_FG), dec(20000, 2));
+    // Raw (1300) = (10 + 4 - 5 - 1 + 2 - 1) = 9 @ $50 = $450
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), dec(45000, 2));
+}
+
+#[test]
+fn q_stock_isolation_and_quarantine_workflows() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("eto-ops");
+    let policy = LedgerPolicy::new(Currency::USD);
+    let wbs_a = WbsId::from("WBS-ETO-A");
+    let wbs_b = WbsId::from("WBS-ETO-B");
+
+    // Receive 5 into Project Q-Stock WBS-A -> GL 1330
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            "SERVO-X",
+            Qty::each(5),
+            dec(40000, 2),
+            d(2026, 6, 1),
+            "PO-ETO-1",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs_a.clone())),
+    )
+    .unwrap();
+
+    // Unrestricted issue MUST fail — Q-stock is strictly isolated!
+    let err = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            "SERVO-X",
+            Qty::each(1),
+            d(2026, 6, 2),
+            "WO-STD",
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+
+    // WBS-B issue MUST fail — cannot steal WBS-A's project stock!
+    let err = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            "SERVO-X",
+            Qty::each(1),
+            d(2026, 6, 2),
+            "WO-B",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs_b.clone())),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+
+    // WBS mismatch on explicit wbs_id MUST fail!
+    let err = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            "SERVO-X",
+            Qty::each(1),
+            d(2026, 6, 2),
+            "WO-B",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs_a.clone()))
+        .with_wbs(wbs_b.clone()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+
+    // Move 3 units from WBS-A Q-Stock into Quarantine (322): Dr 1340 $1200 / Cr 1330 $1200
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::move_to_quarantine(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            "SERVO-X",
+            Qty::each(3),
+            d(2026, 6, 3),
+            "NCR-101",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs_a.clone()))
+        .with_dest_location("QA"),
+    )
+    .unwrap();
+
+    // Quarantined stock CANNOT be issued to WO, delivered, or reserved!
+    for bad in [
+        MovementRequest::goods_issue_to_order("US01", "US-01", "QA", "SERVO-X", Qty::each(1), d(2026, 6, 4), "WO-A")
+            .with_bucket(StockBucket::Quarantine),
+        MovementRequest::sales_delivery("US01", "US-01", "QA", "SERVO-X", Qty::each(1), d(2026, 6, 4), "SO-1")
+            .with_bucket(StockBucket::Quarantine),
+        MovementRequest::reserve("US01", "US-01", "QA", "SERVO-X", Qty::each(1), d(2026, 6, 4), "RES-1")
+            .with_bucket(StockBucket::Quarantine),
+    ] {
+        assert!(matches!(
+            LedgerService::post_movement(&store, &admin, &policy, bad),
+            Err(ErpError::Validation(_))
+        ));
+    }
+
+    // Release 2 from Quarantine back to WBS-A Q-Stock (321) and scrap 1 directly from Quarantine (551)
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::release_from_quarantine(
+            "US01",
+            "US-01",
+            "QA",
+            "SERVO-X",
+            Qty::each(2),
+            d(2026, 6, 5),
+            "QM-PASS-1",
+        )
+        .with_dest_location("Q-PROJ")
+        .with_dest_bucket(StockBucket::ProjectQStock(wbs_a.clone())),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::scrap(
+            "US01",
+            "US-01",
+            "QA",
+            "SERVO-X",
+            Qty::each(1),
+            d(2026, 6, 5),
+            "NCR-SCRAP-1",
+        )
+        .with_bucket(StockBucket::Quarantine),
+    )
+    .unwrap();
+
+    // Issue 2 from WBS-A Q-Stock to WO-A
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "Q-PROJ",
+            "SERVO-X",
+            Qty::each(2),
+            d(2026, 6, 6),
+            "WO-A",
+        )
+        .with_bucket(StockBucket::ProjectQStock(wbs_a.clone())),
+    )
+    .unwrap();
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+
+    let sum = ledger.part_summary(&PartId::from("SERVO-X"));
+    assert_eq!(sum.unrestricted, Decimal::ZERO);
+    assert_eq!(sum.q_stock, Decimal::from(2)); // 5 - 3 + 2 - 2 = 2
+    assert_eq!(sum.q_stock_by_wbs[&wbs_a], Decimal::from(2));
+    assert_eq!(sum.quarantine, Decimal::ZERO);
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_Q_STOCK), dec(80000, 2));
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_QUARANTINE), Decimal::ZERO);
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_WIP), dec(80000, 2));
+    assert_eq!(ledger.gl_balance(accounts::SCRAP_CYCLE_VARIANCE), dec(40000, 2));
+}
+
+#[test]
+fn intercompany_sto_in_transit_multi_currency_and_reversal() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("global-logistics");
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("DE01", Currency::EUR);
+    policy
+        .fx_table
+        .add_rate(Currency::USD, Currency::EUR, dec(92, 2), d(2026, 1, 1), "ECB")
+        .unwrap();
+    policy.register_part(PartValuationConfig::new(
+        "CTRL-PCB",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::FinishedGoods,
+        Currency::USD,
+    ));
+
+    // US01 receives 10 units @ $100 = $1,000 USD
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "FG",
+            "CTRL-PCB",
+            Qty::each(10),
+            dec(10000, 2),
+            d(2026, 7, 1),
+            "PO-US-1",
+        ),
+    )
+    .unwrap();
+
+    // US01 ships 4 units via Intercompany STO (641) to DE01/DE-01
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sto_ship(
+            "US01",
+            "US-01",
+            "FG",
+            "DE-01",
+            "FG",
+            "CTRL-PCB",
+            Qty::each(4),
+            d(2026, 7, 2),
+            "IC-STO-900",
+        )
+        .with_partner_company("DE01"),
+    )
+    .unwrap();
+
+    // While in transit: US01 has 6 FG ($600) + 4 InTransit ($400) in 1390; DE01 has 0.
+    let us_mid = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    let de_mid = StockLedger::project(&store, &CompanyCode::from("DE01")).unwrap();
+    assert_fully_reconciled(&us_mid);
+    assert_fully_reconciled(&de_mid);
+    assert_eq!(us_mid.part_summary(&PartId::from("CTRL-PCB")).in_transit, Decimal::from(4));
+    assert_eq!(us_mid.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT), dec(40000, 2));
+    assert_eq!(de_mid.part_summary(&PartId::from("CTRL-PCB")).total_on_hand, Decimal::ZERO);
+
+    // DE01 receives 4 units via Intercompany STO Receive (101-STO) at transfer price 115.00 EUR/ea = 460.00 EUR
+    let recv = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sto_receive(
+            "DE01",
+            "DE-01",
+            "FG",
+            "CTRL-PCB",
+            Qty::each(4),
+            d(2026, 7, 5),
+            "IC-STO-900",
+        )
+        .with_partner_company("US01")
+        .with_unit_cost(dec(11500, 2)),
+    )
+    .unwrap();
+
+    let us_after = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    let de_after = StockLedger::project(&store, &CompanyCode::from("DE01")).unwrap();
+    assert_fully_reconciled(&us_after);
+    assert_fully_reconciled(&de_after);
+
+    // US01 cleared 1390 -> 0, booked IC COGS (5050) = $400.00, IC AR (1250) = IC Rev (4050) = $500.00 (460 / 0.92)
+    assert_eq!(us_after.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT), Decimal::ZERO);
+    assert_eq!(us_after.gl_balance(accounts::INTERCOMPANY_COGS), dec(40000, 2));
+    assert_eq!(us_after.gl_balance(accounts::INTERCOMPANY_RECEIVABLE), dec(50000, 2));
+    assert_eq!(us_after.gl_balance(accounts::INTERCOMPANY_REVENUE), dec(-50000, 2));
+
+    // DE01 received 4 units @ 115 EUR = 460.00 EUR in 1320 FG, Cr 2300 IC Payable 460.00 EUR
+    assert_eq!(de_after.part_summary(&PartId::from("CTRL-PCB")).unrestricted, Decimal::from(4));
+    assert_eq!(de_after.gl_balance(accounts::INVENTORY_FG), dec(46000, 2));
+    assert_eq!(de_after.gl_balance(accounts::INTERCOMPANY_PAYABLE), dec(-46000, 2));
+
+    // Reverse the intercompany STO receipt! Both US01 and DE01 revert atomically!
+    LedgerService::reverse_movement(
+        &store,
+        &admin,
+        recv.stock_event_id,
+        "customs hold — shipment returned to transit",
+        d(2026, 7, 6),
+    )
+    .unwrap();
+
+    let us_rev = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    let de_rev = StockLedger::project(&store, &CompanyCode::from("DE01")).unwrap();
+    assert_fully_reconciled(&us_rev);
+    assert_fully_reconciled(&de_rev);
+    assert_eq!(us_rev.part_summary(&PartId::from("CTRL-PCB")).in_transit, Decimal::from(4));
+    assert_eq!(us_rev.gl_balance(accounts::INTERCOMPANY_IN_TRANSIT), dec(40000, 2));
+    assert_eq!(us_rev.gl_balance(accounts::INTERCOMPANY_COGS), Decimal::ZERO);
+    assert_eq!(de_rev.part_summary(&PartId::from("CTRL-PCB")).unrestricted, Decimal::ZERO);
+    assert_eq!(de_rev.gl_balance(accounts::INVENTORY_FG), Decimal::ZERO);
+    assert_eq!(de_rev.gl_balance(accounts::INTERCOMPANY_PAYABLE), Decimal::ZERO);
+}
+
+#[test]
+fn reservations_negative_stock_guard_and_reversals() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("wh-mgr");
+    let policy = LedgerPolicy::new(Currency::USD);
+
+    // Receipt 1: 10 @ $10
+    let gr1 = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "BOLT-M8",
+            Qty::each(10),
+            dec(1000, 2),
+            d(2026, 8, 1),
+            "PO-1",
+        ),
+    )
+    .unwrap();
+    // Receipt 2: 10 @ $20
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "BOLT-M8",
+            Qty::each(10),
+            dec(2000, 2),
+            d(2026, 8, 2),
+            "PO-2",
+        ),
+    )
+    .unwrap();
+
+    // Reserve 12 units for WO-50
+    let res = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::reserve(
+            "US01",
+            "US-01",
+            "RAW",
+            "BOLT-M8",
+            Qty::each(12),
+            d(2026, 8, 3),
+            "WO-50",
+        ),
+    )
+    .unwrap();
+    assert!(res.journal_entry.is_none());
+
+    // Cannot reserve 9 more (only 8 available)
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::reserve("US01", "US-01", "RAW", "BOLT-M8", Qty::each(9), d(2026, 8, 3), "WO-51"),
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Cannot deliver 9 unreserved units when only 8 are available!
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery("US01", "US-01", "RAW", "BOLT-M8", Qty::each(9), d(2026, 8, 4), "SO-9"),
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Unreserve 2 -> reserved=10, available=10
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::unreserve(
+            "US01",
+            "US-01",
+            "RAW",
+            "BOLT-M8",
+            Qty::each(2),
+            d(2026, 8, 4),
+            "WO-50",
+        ),
+    )
+    .unwrap();
+
+    // Issue 10 consuming the reservation (depletes all of Layer 1 @ $10 = $100)
+    let iss = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "BOLT-M8",
+            Qty::each(10),
+            d(2026, 8, 5),
+            "WO-50",
+        )
+        .with_consume_reservation(true),
+    )
+    .unwrap();
+    assert_eq!(iss.total_value.amount, dec(10000, 2));
+
+    // Cannot reverse gr1 because Layer 1 was already consumed!
+    assert!(matches!(
+        LedgerService::reverse_movement(&store, &admin, gr1.stock_event_id, "too late", d(2026, 8, 6)),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Reverse the issue -> restores Layer 1 (10 @ $10) at the front of FIFO AND restores reserved = 10!
+    let rev = LedgerService::reverse_movement(
+        &store,
+        &admin,
+        iss.stock_event_id,
+        "wrong work order",
+        d(2026, 8, 6),
+    )
+    .unwrap();
+    assert!(rev.journal_entry.is_some());
+
+    // Double-reversal MUST fail!
+    assert!(matches!(
+        LedgerService::reverse_movement(&store, &admin, iss.stock_event_id, "duplicate", d(2026, 8, 6)),
+        Err(ErpError::Validation(_))
+    ));
+    // Reversing a reversal MUST fail!
+    assert!(matches!(
+        LedgerService::reverse_movement(&store, &admin, rev.stock_event_id, "rev of rev", d(2026, 8, 6)),
+        Err(ErpError::Validation(_))
+    ));
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+    let key = StockKey::new(
+        "US01",
+        "US-01",
+        "RAW",
+        "BOLT-M8",
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    assert_eq!(ledger.on_hand(&key), Decimal::from(20));
+    assert_eq!(ledger.reserved(&key), Decimal::from(10));
+    assert_eq!(ledger.available(&key), Decimal::from(10));
+    // Verify restored Layer 1 is back at index 0 (oldest FIFO)!
+    let layers = ledger.fifo_layers(&key);
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].unit_cost, dec(1000, 2));
+    assert_eq!(layers[0].remaining_qty, Decimal::from(10));
+    assert_eq!(layers[1].unit_cost, dec(2000, 2));
+    assert_eq!(layers[1].remaining_qty, Decimal::from(10));
+}
+
+#[test]
+fn uom_conversion_and_rbac_enforcement() {
+    let store = InMemoryEventStore::new();
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "TUBE-SS",
+        Unit::Mm,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+    policy.register_part(
+        PartValuationConfig::new(
+            "SCR-M3",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        )
+        .with_unit_factor(Unit::Pack, Decimal::from(100)),
+    );
+
+    // RBAC checks: Agent and Accountant cannot post stock; scoped WarehouseOperator can only post in scope
+    let agent = Actor {
+        id: "ai-agent".into(),
+        display_name: "AI Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    let wh_us1 = Actor {
+        id: "wh-us1".into(),
+        display_name: "US-01 Warehouse".into(),
+        roles: vec![Role::WarehouseOperator],
+        allowed_companies: vec![CompanyCode::from("US01")],
+        allowed_plants: vec![PlantId::from("US-01")],
+    };
+
+    let req = MovementRequest::goods_receipt_po(
+        "US01",
+        "US-01",
+        "RAW",
+        "TUBE-SS",
+        Qty::new(dec(25, 1), Unit::M), // 2.5 M -> 2500 Mm
+        dec(4000, 2),                  // $40.00 / M -> $100.00 total ($0.04 / Mm)
+        d(2026, 9, 1),
+        "PO-TUBE-1",
+    );
+    assert!(matches!(
+        LedgerService::post_movement(&store, &agent, &policy, req.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // Wrong plant denied for scoped operator
+    let wrong_plant = MovementRequest::goods_receipt_po(
+        "US01",
+        "US-02",
+        "RAW",
+        "TUBE-SS",
+        Qty::new(Decimal::from(1), Unit::M),
+        dec(4000, 2),
+        d(2026, 9, 1),
+        "PO-TUBE-2",
+    );
+    assert!(matches!(
+        LedgerService::post_movement(&store, &wh_us1, &policy, wrong_plant),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // Authorized receipt with M -> Mm conversion
+    let gr = LedgerService::post_movement(&store, &wh_us1, &policy, req).unwrap();
+    assert_eq!(gr.base_qty, Qty::new(Decimal::from(2500), Unit::Mm));
+    assert_eq!(gr.total_value.amount, dec(10000, 2));
+
+    // Issue 50 Cm -> 500 Mm ($20.00)
+    let iss = LedgerService::post_movement(
+        &store,
+        &wh_us1,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "TUBE-SS",
+            Qty::new(Decimal::from(50), Unit::Cm),
+            d(2026, 9, 2),
+            "WO-CUT-1",
+        ),
+    )
+    .unwrap();
+    assert_eq!(iss.base_qty, Qty::new(Decimal::from(500), Unit::Mm));
+    assert_eq!(iss.total_value.amount, dec(2000, 2));
+
+    // Dimension mismatch (Kg on Mm part) MUST fail!
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &wh_us1,
+            &policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "US-01",
+                "RAW",
+                "TUBE-SS",
+                Qty::new(Decimal::from(1), Unit::Kg),
+                d(2026, 9, 3),
+                "WO-BAD",
+            ),
+        ),
+        Err(ErpError::DimensionMismatch { .. })
+    ));
+
+    // Custom Pack factor: 3 Packs of SCR-M3 = 300 Ea
+    let gr_pack = LedgerService::post_movement(
+        &store,
+        &wh_us1,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "SCR-M3",
+            Qty::new(Decimal::from(3), Unit::Pack),
+            dec(1200, 2), // $12/pack -> $36 total
+            d(2026, 9, 3),
+            "PO-SCR-1",
+        ),
+    )
+    .unwrap();
+    assert_eq!(gr_pack.base_qty, Qty::each(300));
+    assert_eq!(gr_pack.total_value.amount, dec(3600, 2));
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+}
+
+#[test]
+fn lot_and_serial_genealogy_end_to_end() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("mfg-ops");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "SODA-ASM",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::FinishedGoods,
+        Currency::USD,
+    ));
+
+    // 1. Receive raw steel lot LOT-STL-42 -> Quarantine -> Release -> Issue to WO-800
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "QA",
+            "STEEL-PLATE",
+            Qty::each(10),
+            dec(1500, 2),
+            d(2026, 10, 1),
+            "PO-STL-1",
+        )
+        .with_bucket(StockBucket::Quarantine)
+        .with_lot("LOT-STL-42"),
+    )
+    .unwrap();
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::release_from_quarantine(
+            "US01",
+            "US-01",
+            "QA",
+            "STEEL-PLATE",
+            Qty::each(10),
+            d(2026, 10, 2),
+            "QM-OK-42",
+        )
+        .with_dest_location("RAW")
+        .with_lot("LOT-STL-42"),
+    )
+    .unwrap();
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "STEEL-PLATE",
+            Qty::each(2),
+            d(2026, 10, 3),
+            "WO-800",
+        )
+        .with_lot("LOT-STL-42"),
+    )
+    .unwrap();
+
+    // 2. Receive serialized PCB SN-PCB-007 (lot LOT-PCB-7) -> verify duplicate serial blocked -> issue to WO-800
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "PCB-MAIN",
+            Qty::each(1),
+            dec(8500, 2),
+            d(2026, 10, 2),
+            "PO-PCB-1",
+        )
+        .with_lot("LOT-PCB-7")
+        .with_serial("SN-PCB-007"),
+    )
+    .unwrap();
+
+    // Duplicate active serial rejected!
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-01",
+                "RAW",
+                "PCB-MAIN",
+                Qty::each(1),
+                dec(8500, 2),
+                d(2026, 10, 2),
+                "PO-PCB-DUP",
+            )
+            .with_serial("SN-PCB-007"),
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "PCB-MAIN",
+            Qty::each(1),
+            d(2026, 10, 3),
+            "WO-800",
+        )
+        .with_lot("LOT-PCB-7")
+        .with_serial("SN-PCB-007"),
+    )
+    .unwrap();
+
+    // 3. Complete finished assembly SN-ASM-9001 (LOT-FG-800) from WO-800 and ship on SO-999
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_from_order(
+            "US01",
+            "US-01",
+            "FG",
+            "SODA-ASM",
+            Qty::each(1),
+            dec(11500, 2), // $30 steel + $85 PCB
+            d(2026, 10, 4),
+            "WO-800",
+        )
+        .with_lot("LOT-FG-800")
+        .with_serial("SN-ASM-9001"),
+    )
+    .unwrap();
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01",
+            "US-01",
+            "FG",
+            "SODA-ASM",
+            Qty::each(1),
+            d(2026, 10, 5),
+            "SO-999",
+        )
+        .with_lot("LOT-FG-800")
+        .with_serial("SN-ASM-9001"),
+    )
+    .unwrap();
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+
+    // Forward genealogy from raw steel lot -> finished serial!
+    let steel_trace = ledger.trace_lot(&LotId::from("LOT-STL-42"));
+    assert_eq!(steel_trace.steps.len(), 3);
+    assert_eq!(steel_trace.current_on_hand, Decimal::from(8));
+    assert!(steel_trace.issued_to_orders.contains("WO-800"));
+    assert!(steel_trace.downstream_lots.contains(&LotId::from("LOT-FG-800")));
+    assert!(steel_trace.downstream_serials.contains(&SerialNo::from("SN-ASM-9001")));
+
+    // Backward genealogy from delivered serial -> raw steel lot & PCB serial!
+    let asm_trace = ledger.trace_serial(&SerialNo::from("SN-ASM-9001"));
+    assert_eq!(
+        asm_trace.status,
+        SerialStatus::Delivered {
+            reference: "SO-999".to_string()
+        }
+    );
+    assert_eq!(asm_trace.produced_from_order.as_deref(), Some("WO-800"));
+    assert!(asm_trace.upstream_lots.contains(&LotId::from("LOT-STL-42")));
+    assert!(asm_trace.upstream_lots.contains(&LotId::from("LOT-PCB-7")));
+    assert!(asm_trace.upstream_serials.contains(&SerialNo::from("SN-PCB-007")));
+}
+
+#[test]
+fn jsonl_sqlite_wal_replay_and_graduation_equivalence() {
+    let dir = TempDir::new().unwrap();
+    let jsonl_store = JsonlSqliteStore::open(dir.path()).unwrap();
+    let admin = Actor::system_admin("derek");
+    let mut policy = LedgerPolicy::new(Currency::USD).with_writer("macbook-m3");
+    policy.register_part(PartValuationConfig::new(
+        "P-FIFO",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+    policy.register_part(PartValuationConfig::new(
+        "P-STD",
+        Unit::Ea,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(1250, 2),
+        },
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    // Post a full variety of movements into Tier 1 JsonlSqliteStore
+    LedgerService::post_movement(
+        &jsonl_store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "P-FIFO",
+            Qty::each(20),
+            dec(525, 2),
+            d(2026, 11, 1),
+            "PO-1",
+        )
+        .with_lot("L1"),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &jsonl_store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "P-FIFO",
+            Qty::each(10),
+            dec(675, 2),
+            d(2026, 11, 1),
+            "PO-2",
+        )
+        .with_lot("L1"),
+    )
+    .unwrap();
+    let iss = LedgerService::post_movement(
+        &jsonl_store,
+        &admin,
+        &policy,
+        MovementRequest::goods_issue_to_order(
+            "US01",
+            "US-01",
+            "RAW",
+            "P-FIFO",
+            Qty::each(12),
+            d(2026, 11, 1),
+            "WO-1",
+        )
+        .with_lot("L1"),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &jsonl_store,
+        &admin,
+        &policy,
+        MovementRequest::sto_ship(
+            "US01",
+            "US-01",
+            "RAW",
+            "US-02",
+            "RAW",
+            "P-FIFO",
+            Qty::each(5),
+            d(2026, 11, 2),
+            "STO-1",
+        )
+        .with_lot("L1"),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &jsonl_store,
+        &admin,
+        &policy,
+        MovementRequest::sto_receive(
+            "US01",
+            "US-02",
+            "RAW",
+            "P-FIFO",
+            Qty::each(3),
+            d(2026, 11, 3),
+            "STO-1",
+        )
+        .with_lot("L1"),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &jsonl_store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "P-STD",
+            Qty::each(8),
+            dec(1310, 2),
+            d(2026, 11, 3),
+            "PO-STD",
+        ),
+    )
+    .unwrap();
+    LedgerService::reverse_movement(
+        &jsonl_store,
+        &admin,
+        iss.stock_event_id,
+        "re-kit",
+        d(2026, 11, 4),
+    )
+    .unwrap();
+
+    let co = CompanyCode::from("US01");
+    let proj_live = StockLedger::project(&jsonl_store, &co).unwrap();
+    assert_fully_reconciled(&proj_live);
+
+    // Simulate fresh git clone: delete SQLite index and rebuild purely from sharded JSONL files!
+    drop(jsonl_store);
+    std::fs::remove_file(dir.path().join(".bomcad/ledger.sqlite")).unwrap();
+    let rebuilt_jsonl = JsonlSqliteStore::open(dir.path()).unwrap();
+    let proj_rebuilt = StockLedger::project(&rebuilt_jsonl, &co).unwrap();
+    assert_fully_reconciled(&proj_rebuilt);
+
+    // Graduate to Tier 2-4 SqliteWalServerStore
+    let server = SqliteWalServerStore::open(dir.path().join("server.sqlite")).unwrap();
+    let migrated = server.graduate_from_jsonl(&rebuilt_jsonl).unwrap();
+    assert!(migrated >= 14);
+    let proj_server = StockLedger::project(&server, &co).unwrap();
+    assert_fully_reconciled(&proj_server);
+
+    // Fork into InMemoryEventStore
+    let mem = InMemoryEventStore::fork_from(&server).unwrap();
+    let proj_mem = StockLedger::project(&mem, &co).unwrap();
+    assert_fully_reconciled(&proj_mem);
+
+    // Assert exact equivalence across ALL four projections!
+    for other in [&proj_rebuilt, &proj_server, &proj_mem] {
+        assert_eq!(proj_live.reconcile(), other.reconcile());
+        assert_eq!(
+            proj_live.part_summary(&PartId::from("P-FIFO")),
+            other.part_summary(&PartId::from("P-FIFO"))
+        );
+        assert_eq!(
+            proj_live.part_summary(&PartId::from("P-STD")),
+            other.part_summary(&PartId::from("P-STD"))
+        );
+        assert_eq!(
+            proj_live.trace_lot(&LotId::from("L1")),
+            other.trace_lot(&LotId::from("L1"))
+        );
+    }
+}
+
+#[test]
+fn foreign_currency_po_receipt_balances_tx_and_functional() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("buyer");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy
+        .fx_table
+        .add_rate(Currency::EUR, Currency::USD, dec(110, 2), d(2026, 1, 1), "ECB")
+        .unwrap();
+
+    // US01 (USD functional) buys 10 ea @ 25.00 EUR (250.00 EUR = 275.00 USD)
+    let res = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "SENSOR-DE",
+            Qty::each(10),
+            dec(2500, 2),
+            d(2026, 5, 10),
+            "PO-EUR-1",
+        )
+        .with_currency(Currency::EUR),
+    )
+    .unwrap();
+
+    let je = res.journal_entry.unwrap();
+    je.validate_balanced().unwrap();
+    assert_eq!(je.lines[0].currency, Currency::EUR);
+    assert_eq!(je.lines[0].debit, dec(25000, 2));
+    assert_eq!(je.lines[0].functional_currency, Currency::USD);
+    assert_eq!(je.lines[0].functional_debit, dec(27500, 2));
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+    assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), dec(27500, 2));
+}
+
+// ============================================================================
+// Property-Based Tests (proptest): Stock Conservation & Subledger == GL
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum Op {
+    ReceivePo { qty: i64, cents: i64, q_stock: bool },
+    IssueToWo { qty: i64, q_stock: bool },
+    ReceiveFromWo { qty: i64, cents: i64 },
+    StorageTransfer { qty: i64, to_line: bool },
+    MoveToQuarantine { qty: i64 },
+    ReleaseFromQuarantine { qty: i64 },
+    StoShip { qty: i64 },
+    StoReceive { qty: i64 },
+    SalesDelivery { qty: i64 },
+    Scrap { qty: i64, from_quarantine: bool },
+    CycleCountGain { qty: i64, cents: i64 },
+    CycleCountLoss { qty: i64 },
+    Reserve { qty: i64 },
+    Unreserve { qty: i64 },
+    ReverseLast,
+}
+
+fn arb_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (1i64..=30, 10i64..=10_000, any::<bool>()).prop_map(|(qty, cents, q_stock)| Op::ReceivePo { qty, cents, q_stock }),
+        3 => (1i64..=15, any::<bool>()).prop_map(|(qty, q_stock)| Op::IssueToWo { qty, q_stock }),
+        2 => (1i64..=10, 50i64..=10_000).prop_map(|(qty, cents)| Op::ReceiveFromWo { qty, cents }),
+        2 => (1i64..=15, any::<bool>()).prop_map(|(qty, to_line)| Op::StorageTransfer { qty, to_line }),
+        2 => (1i64..=10).prop_map(|qty| Op::MoveToQuarantine { qty }),
+        2 => (1i64..=10).prop_map(|qty| Op::ReleaseFromQuarantine { qty }),
+        2 => (1i64..=10).prop_map(|qty| Op::StoShip { qty }),
+        2 => (1i64..=10).prop_map(|qty| Op::StoReceive { qty }),
+        3 => (1i64..=15).prop_map(|qty| Op::SalesDelivery { qty }),
+        2 => (1i64..=10, any::<bool>()).prop_map(|(qty, from_quarantine)| Op::Scrap { qty, from_quarantine }),
+        2 => (1i64..=10, 10i64..=5_000).prop_map(|(qty, cents)| Op::CycleCountGain { qty, cents }),
+        2 => (1i64..=10).prop_map(|qty| Op::CycleCountLoss { qty }),
+        2 => (1i64..=10).prop_map(|qty| Op::Reserve { qty }),
+        2 => (1i64..=10).prop_map(|qty| Op::Unreserve { qty }),
+        2 => Just(Op::ReverseLast),
+    ]
+}
+
+fn arb_valuation_method() -> impl Strategy<Value = ValuationMethod> {
+    prop_oneof![
+        Just(ValuationMethod::Fifo),
+        Just(ValuationMethod::MovingAverage),
+        (50i64..=5_000).prop_map(|c| ValuationMethod::StandardCost {
+            standard_unit_cost: Decimal::new(c, 2),
+        }),
+    ]
+}
+
+#[test]
+fn blocked_bucket_zero_cost_fractional_standard_and_tuple_stock_key() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("qa-lead");
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "RES-0402",
+        Unit::Ea,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(33, 4), // $0.0033 per resistor
+        },
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+    policy.register_part(PartValuationConfig::new(
+        "SAMPLE-FREE",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    // Verify 7-tuple StockKey round-trip
+    let tuple = (
+        CompanyCode::from("US01"),
+        PlantId::from("US-01"),
+        StorageLocation::from("RAW"),
+        PartId::from("RES-0402"),
+        StockBucket::Unrestricted,
+        Some(LotId::from("L-R1")),
+        None,
+    );
+    let key = StockKey::from(tuple.clone());
+    assert_eq!(key.as_tuple(), tuple);
+
+    // Receive 3 resistors @ $0.0033 std ($0.01 std value) at $0.00 PO cost (free reel sample -> favorable PPV -$0.01)
+    let gr_res = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "RES-0402",
+            Qty::each(3),
+            Decimal::ZERO,
+            d(2026, 5, 1),
+            "PO-FREE-STD",
+        )
+        .with_lot("L-R1"),
+    )
+    .unwrap();
+    assert_eq!(gr_res.total_value.amount, dec(1, 2));
+    assert_eq!(gr_res.variance.unwrap().1.amount, dec(-1, 2));
+
+    // Issue 1, 1, 1 until empty -> zero residual penny!
+    for i in 1..=3 {
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "US-01",
+                "RAW",
+                "RES-0402",
+                Qty::each(1),
+                d(2026, 5, 2),
+                format!("WO-R-{i}"),
+            )
+            .with_lot("L-R1"),
+        )
+        .unwrap();
+    }
+
+    // Free FIFO sample ($0.00): balanced zero-amount JE, then move to Quarantine -> Blocked -> Unblocked
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "SAMPLE-FREE",
+            Qty::each(5),
+            Decimal::ZERO,
+            d(2026, 5, 3),
+            "PO-FREE-FIFO",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::move_to_quarantine(
+            "US01",
+            "US-01",
+            "RAW",
+            "SAMPLE-FREE",
+            Qty::each(5),
+            d(2026, 5, 3),
+            "QA-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::release_from_quarantine(
+            "US01",
+            "US-01",
+            "RAW",
+            "SAMPLE-FREE",
+            Qty::each(5),
+            d(2026, 5, 4),
+            "QA-BLOCK",
+        )
+        .with_dest_bucket(StockBucket::Blocked),
+    )
+    .unwrap();
+
+    // Blocked stock cannot be issued, delivered, or reserved
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery("US01", "US-01", "RAW", "SAMPLE-FREE", Qty::each(1), d(2026, 5, 5), "SO-1")
+                .with_bucket(StockBucket::Blocked),
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Unblock via StorageTransfer (311) to Unrestricted, then reverse via MovementType::Reversal!
+    let unblock = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::storage_transfer(
+            "US01",
+            "US-01",
+            "RAW",
+            "RAW",
+            "SAMPLE-FREE",
+            Qty::each(5),
+            d(2026, 5, 6),
+            "UNBLOCK-1",
+        )
+        .with_bucket(StockBucket::Blocked)
+        .with_dest_bucket(StockBucket::Unrestricted),
+    )
+    .unwrap();
+
+    let mut rev_req = MovementRequest::scrap(
+        "US01",
+        "US-01",
+        "RAW",
+        "SAMPLE-FREE",
+        Qty::each(5),
+        d(2026, 5, 7),
+        "REV-UNBLOCK",
+    );
+    rev_req.movement_type = MovementType::Reversal;
+    rev_req.reverses_event_id = Some(unblock.stock_event_id);
+    LedgerService::post_movement(&store, &admin, &policy, rev_req).unwrap();
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    assert_fully_reconciled(&ledger);
+    assert_eq!(ledger.on_hand(&key), Decimal::ZERO);
+    assert_eq!(ledger.part_summary(&PartId::from("SAMPLE-FREE")).blocked, Decimal::from(5));
+}
+
+#[test]
+fn intercompany_sto_standard_cost_ppv_and_serial_reversal_guard() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("global-admin");
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("DE01", Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "MOTOR-STD",
+        Unit::Ea,
+        ValuationMethod::StandardCost {
+            standard_unit_cost: dec(10000, 2),
+        },
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    // US01 receives 2 @ $100 -> ships 1 to DE01 -> DE01 receives at IC transfer price $115 -> $15 PPV in DE01
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01", "US-01", "RAW", "MOTOR-STD", Qty::each(1), dec(10000, 2), d(2026, 7, 1), "PO-M1",
+        )
+        .with_serial("SN-M-1"),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sto_ship(
+            "US01", "US-01", "RAW", "DE-01", "RAW", "MOTOR-STD", Qty::each(1), d(2026, 7, 2), "STO-M1",
+        )
+        .with_partner_company("DE01")
+        .with_serial("SN-M-1"),
+    )
+    .unwrap();
+    let recv = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sto_receive(
+            "DE01", "DE-01", "RAW", "MOTOR-STD", Qty::each(1), d(2026, 7, 3), "STO-M1",
+        )
+        .with_partner_company("US01")
+        .with_unit_cost(dec(11500, 2))
+        .with_serial("SN-M-1"),
+    )
+    .unwrap();
+    assert_eq!(recv.variance.unwrap().1.amount, dec(1500, 2));
+
+    // Serial qty != 1 rejected!
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01", "US-01", "RAW", "MOTOR-STD", Qty::each(2), dec(10000, 2), d(2026, 7, 4), "PO-BAD-SN",
+            )
+            .with_serial("SN-M-2"),
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Deliver SN-M-1 in DE01, re-receive SN-M-1 in DE01 (RMA/new receipt), then reversing old delivery MUST fail!
+    let del = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "DE01", "DE-01", "RAW", "MOTOR-STD", Qty::each(1), d(2026, 7, 5), "SO-DE-1",
+        )
+        .with_serial("SN-M-1"),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "DE01", "DE-01", "RAW", "MOTOR-STD", Qty::each(1), dec(10000, 2), d(2026, 7, 6), "PO-DE-RMA",
+        )
+        .with_serial("SN-M-1"),
+    )
+    .unwrap();
+    assert!(matches!(
+        LedgerService::reverse_movement(&store, &admin, del.stock_event_id, "would duplicate serial", d(2026, 7, 7)),
+        Err(ErpError::Validation(_))
+    ));
+
+    let us = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+    let de = StockLedger::project(&store, &CompanyCode::from("DE01")).unwrap();
+    assert_fully_reconciled(&us);
+    assert_fully_reconciled(&de);
+    assert_eq!(de.gl_balance(accounts::PURCHASE_PRICE_VARIANCE), dec(1500, 2));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(80))]
+
+    #[test]
+    fn prop_stock_conservation_and_exact_gl_reconciliation(
+        method in arb_valuation_method(),
+        ops in prop::collection::vec(arb_op(), 1..40),
+    ) {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("prop-runner");
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "PROP-PART",
+            Unit::Ea,
+            method,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        let co = CompanyCode::from("US01");
+        let wbs = WbsId::from("WBS-PROP");
+        let date = d(2026, 6, 15);
+
+        // Track net external stock delta (receipts/gains - issues/deliveries/scrap/losses)
+        let mut expected_total_on_hand = Decimal::ZERO;
+        // Track reversible events and their external qty effect
+        let mut posted_history: Vec<(bomcad_erp_core::EventId, Decimal)> = Vec::new();
+
+        for (step_idx, op) in ops.into_iter().enumerate() {
+            let ref_id = format!("OP-{step_idx}");
+            match op {
+                Op::ReceivePo { qty, cents, q_stock } => {
+                    let mut req = MovementRequest::goods_receipt_po(
+                        "US01", "US-01", "RAW", "PROP-PART",
+                        Qty::each(qty), Decimal::new(cents, 2), date, &ref_id,
+                    );
+                    if q_stock {
+                        req = req.with_bucket(StockBucket::ProjectQStock(wbs.clone()));
+                    }
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::IssueToWo { qty, q_stock } => {
+                    let mut req = MovementRequest::goods_issue_to_order(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, "WO-PROP",
+                    );
+                    if q_stock {
+                        req = req.with_bucket(StockBucket::ProjectQStock(wbs.clone()));
+                    }
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = -Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::ReceiveFromWo { qty, cents } => {
+                    let req = MovementRequest::goods_receipt_from_order(
+                        "US01", "US-01", "RAW", "PROP-PART",
+                        Qty::each(qty), Decimal::new(cents, 2), date, "WO-PROP",
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::StorageTransfer { qty, to_line } => {
+                    let (from_loc, to_loc) = if to_line { ("RAW", "LINE") } else { ("LINE", "RAW") };
+                    let req = MovementRequest::storage_transfer(
+                        "US01", "US-01", from_loc, to_loc, "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        // Internal transfer conserves total stock (dq = 0)
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::MoveToQuarantine { qty } => {
+                    let req = MovementRequest::move_to_quarantine(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::ReleaseFromQuarantine { qty } => {
+                    let req = MovementRequest::release_from_quarantine(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::StoShip { qty } => {
+                    let req = MovementRequest::sto_ship(
+                        "US01", "US-01", "RAW", "US-02", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::StoReceive { qty } => {
+                    let req = MovementRequest::sto_receive(
+                        "US01", "US-02", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::SalesDelivery { qty } => {
+                    let req = MovementRequest::sales_delivery(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = -Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::Scrap { qty, from_quarantine } => {
+                    let mut req = MovementRequest::scrap(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if from_quarantine {
+                        req = req.with_bucket(StockBucket::Quarantine);
+                    }
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = -Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::CycleCountGain { qty, cents } => {
+                    let req = MovementRequest::cycle_count(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    )
+                    .with_unit_cost(Decimal::new(cents, 2));
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::CycleCountLoss { qty } => {
+                    let req = MovementRequest::cycle_count(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(-qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        let dq = -Decimal::from(qty);
+                        expected_total_on_hand += dq;
+                        posted_history.push((res.stock_event_id, dq));
+                    }
+                }
+                Op::Reserve { qty } => {
+                    let req = MovementRequest::reserve(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::Unreserve { qty } => {
+                    let req = MovementRequest::unreserve(
+                        "US01", "US-01", "RAW", "PROP-PART", Qty::each(qty), date, &ref_id,
+                    );
+                    if let Ok(res) = LedgerService::post_movement(&store, &admin, &policy, req) {
+                        posted_history.push((res.stock_event_id, Decimal::ZERO));
+                    }
+                }
+                Op::ReverseLast => {
+                    if let Some((orig_id, orig_dq)) = posted_history.pop()
+                        && LedgerService::reverse_movement(&store, &admin, orig_id, "prop-rev", date).is_ok()
+                    {
+                        expected_total_on_hand -= orig_dq;
+                    }
+                }
+            }
+
+            // Assert EVERY invariant after EVERY single operation!
+            let ledger = StockLedger::project(&store, &co).unwrap();
+            let sum = ledger.part_summary(&PartId::from("PROP-PART"));
+
+            // 1. Stock conservation
+            prop_assert_eq!(sum.total_on_hand, expected_total_on_hand);
+
+            // 2. Non-negative balances & zero-qty => zero-value
+            for pos in ledger.positions() {
+                prop_assert!(pos.on_hand >= Decimal::ZERO);
+                prop_assert!(pos.reserved >= Decimal::ZERO);
+                prop_assert!(pos.reserved <= pos.on_hand);
+                prop_assert!(pos.total_value() >= Decimal::ZERO);
+                if pos.on_hand.is_zero() {
+                    prop_assert_eq!(pos.total_value(), Decimal::ZERO);
+                }
+            }
+
+            // 3. Exact subledger == inventory GL (1300+1310+1320+1330+1340+1390) to 0.00!
+            let rec = ledger.reconcile();
+            prop_assert!(rec.is_reconciled);
+            prop_assert_eq!(rec.difference, Decimal::ZERO);
+            prop_assert_eq!(rec.subledger_total_value, rec.gl_inventory_total);
+            prop_assert_eq!(rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_RAW)], rec.gl_raw_1300);
+            prop_assert_eq!(rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_WIP)], rec.gl_wip_1310);
+            prop_assert_eq!(rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_FG)], rec.gl_fg_1320);
+            prop_assert_eq!(rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_Q_STOCK)], rec.gl_q_stock_1330);
+            prop_assert_eq!(rec.subledger_by_account[&AccountCode::from(accounts::INVENTORY_QUARANTINE)], rec.gl_quarantine_1340);
+            prop_assert_eq!(rec.subledger_by_account[&AccountCode::from(accounts::INTERCOMPANY_IN_TRANSIT)], rec.gl_in_transit_1390);
+        }
+
+        // Every posted journal entry in the store is strictly balanced!
+        let final_ledger = StockLedger::project(&store, &co).unwrap();
+        for je in final_ledger.journal_entries() {
+            prop_assert!(je.validate_balanced().is_ok());
+        }
+    }
+
+    #[test]
+    fn prop_fifo_cost_conservation_under_partial_deliveries(
+        receipts in prop::collection::vec((1i64..=50, 1i64..=20_000), 1..15),
+        deliveries in prop::collection::vec(1i64..=40, 1..20),
+    ) {
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("fifo-prop");
+        let policy = LedgerPolicy::new(Currency::USD);
+        let date = d(2026, 4, 1);
+
+        let mut total_received_qty = Decimal::ZERO;
+        let mut total_received_val = Decimal::ZERO;
+        for (i, (qty, cents)) in receipts.into_iter().enumerate() {
+            let res = LedgerService::post_movement(
+                &store,
+                &admin,
+                &policy,
+                MovementRequest::goods_receipt_po(
+                    "US01", "US-01", "RAW", "FIFO-X",
+                    Qty::each(qty), Decimal::new(cents, 2), date, format!("PO-{i}"),
+                ),
+            )
+            .unwrap();
+            total_received_qty += Decimal::from(qty);
+            total_received_val += res.total_value.amount;
+        }
+
+        let mut total_delivered_qty = Decimal::ZERO;
+        let mut total_cogs = Decimal::ZERO;
+        for (i, qty) in deliveries.into_iter().enumerate() {
+            if let Ok(res) = LedgerService::post_movement(
+                &store,
+                &admin,
+                &policy,
+                MovementRequest::sales_delivery(
+                    "US01", "US-01", "RAW", "FIFO-X", Qty::each(qty), date, format!("SO-{i}"),
+                ),
+            ) {
+                total_delivered_qty += Decimal::from(qty);
+                total_cogs += res.total_value.amount;
+            }
+        }
+
+        let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
+        let sum = ledger.part_summary(&PartId::from("FIFO-X"));
+        prop_assert_eq!(sum.total_on_hand + total_delivered_qty, total_received_qty);
+        prop_assert_eq!(ledger.total_fifo_layer_value() + total_cogs, total_received_val);
+        prop_assert_eq!(ledger.gl_balance(accounts::COGS), total_cogs);
+        prop_assert!(ledger.reconcile().is_reconciled);
+    }
+}

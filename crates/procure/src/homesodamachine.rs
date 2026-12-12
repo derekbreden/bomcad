@@ -1,0 +1,1683 @@
+//! Read-only real-world ledger reconciliation engine for `homesodamachine/hardware/ledger/`.
+//!
+//! Strictly read-only on `hsm_root`: parses `materials.json`, `stock.json`, `purchases.export.json`,
+//! `labor.md`, `machine-time.md`, `fitted.json` (and optional `bom.md` / `purchases.figures.json`),
+//! ingests normalized domain events into an isolated [`JsonlSqliteStore`] under a caller-supplied
+//! `store_dir`, and verifies BOM integrity, exact-cent spend reconciliation, stock & fitted
+//! referential integrity, and labor/machine-time totals.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use regex::Regex;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use bomcad_erp_core::{
+    CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventStore, JsonlSqliteStore, Money,
+    PlantId,
+};
+
+// ============================================================================
+// Public Reconciliation Report
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HsmReconciliationReport {
+    pub hsm_root: String,
+    pub store_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+
+    // Materials & BOM
+    pub parts_total: usize,
+    pub parts_by_kind: BTreeMap<String, usize>,
+    pub bom_roots: usize,
+    pub bom_assemblies: usize,
+    pub bom_edges: usize,
+    pub bom_max_depth: usize,
+    pub bom_is_acyclic: bool,
+    pub bom_md_line_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_md_unit_cost: Option<Money>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_md_declared_total: Option<Money>,
+
+    // Purchases & Spend Reconciliation
+    pub vendors_total: usize,
+    pub orders_total: usize,
+    pub purchase_lines_total: usize,
+    pub purchase_lines_contributing: usize,
+    pub purchase_lines_excluded: usize,
+    pub payment_events_total: usize,
+    pub allocations_total: usize,
+    pub csv_purchase_rows_verified: Option<usize>,
+    pub purchase_spend_computed: Money,
+    pub purchase_spend_summary_declared: Money,
+    pub purchase_spend_delta: Money,
+    pub spend_by_fulfillment: BTreeMap<String, Money>,
+    pub spend_by_purpose: BTreeMap<String, Money>,
+
+    // Stock
+    pub stock_resources_total: usize,
+    pub stock_events_total: usize,
+    pub stock_with_reported_baseline: usize,
+    pub stock_with_deductions: usize,
+    pub stock_with_unknown_balance: usize,
+
+    // Labor & Machine Time
+    pub labor_sections: usize,
+    pub labor_operations: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub labor_total_minutes: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labor_declared_minutes: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labor_rate_per_hour: Option<Money>,
+
+    pub machine_time_sections: usize,
+    pub machine_time_operations: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub machine_time_row_sum_minutes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub machine_time_declared_minutes: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_turnaround_hours: Option<Decimal>,
+
+    // Physical Fit / Clearance Coupons
+    pub fitted_checks_total: usize,
+    pub fitted_unique_materials: usize,
+
+    // Event Store Ingestion & Health
+    pub events_ingested: u64,
+    pub source_validation_warnings: usize,
+    pub discrepancies: Vec<String>,
+}
+
+impl HsmReconciliationReport {
+    /// Returns `true` when BOM is acyclic, spend reconciles to the exact cent, and zero discrepancies exist.
+    pub fn is_clean(&self) -> bool {
+        self.discrepancies.is_empty()
+            && self.purchase_spend_delta.is_zero()
+            && self.bom_is_acyclic
+    }
+}
+
+// ============================================================================
+// Raw File Schemas (Read-Only Parsers)
+// ============================================================================
+
+fn deserialize_opt_decimal<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => Decimal::from_str(&n.to_string())
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Decimal::from_str(trimmed)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected number or string for decimal, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_decimal<'de, D>(deserializer: D) -> Result<Decimal, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_opt_decimal(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("missing required decimal value"))
+}
+
+#[derive(Debug, Deserialize)]
+struct MaterialsFile {
+    #[allow(dead_code)]
+    schema: u32,
+    #[serde(default)]
+    roots: Vec<String>,
+    #[serde(default)]
+    cost_root: Option<String>,
+    materials: Vec<RawMaterial>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMaterial {
+    id: String,
+    description: String,
+    #[serde(default, rename = "shortName")]
+    short_name: Option<String>,
+    kind: String,
+    #[serde(default)]
+    manufacturer_number: Option<String>,
+    #[serde(default)]
+    bom: Option<RawBom>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBom {
+    #[serde(default)]
+    items: Vec<RawBomItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBomItem {
+    material: String,
+    #[serde(deserialize_with = "deserialize_decimal")]
+    quantity: Decimal,
+    unit: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StockFile {
+    #[allow(dead_code)]
+    schema: u32,
+    #[serde(default)]
+    opening: Option<StockOpening>,
+    #[serde(default)]
+    resources: Vec<RawStockResource>,
+    #[serde(default)]
+    events: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StockOpening {
+    #[serde(default, rename = "asOf")]
+    as_of: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStockResource {
+    id: String,
+    name: String,
+    unit: String,
+    #[serde(default)]
+    materials: Vec<String>,
+    #[serde(default)]
+    purchases: Vec<RawStockPurchaseRef>,
+    #[serde(default)]
+    reported: Option<RawStockReported>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal")]
+    deducted: Option<Decimal>,
+    #[serde(default, rename = "balanceUnknown")]
+    balance_unknown: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStockPurchaseRef {
+    id: String,
+    #[serde(default, rename = "packSize", deserialize_with = "deserialize_opt_decimal")]
+    pack_size: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal")]
+    quantity: Option<Decimal>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStockReported {
+    #[serde(rename = "onHand", deserialize_with = "deserialize_decimal")]
+    on_hand: Decimal,
+    #[serde(default, rename = "asOf")]
+    as_of: Option<String>,
+    #[serde(default)]
+    through: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FittedFile {
+    #[allow(dead_code)]
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    fitted: Vec<RawFittedEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFittedEntry {
+    material: String,
+    date: String,
+    said: String,
+    tried: String,
+    #[serde(default)]
+    record: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PurchasesExportFile {
+    #[allow(dead_code)]
+    schema_version: u32,
+    #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    currency_scales: BTreeMap<String, u32>,
+    #[serde(default)]
+    orders: Vec<RawOrder>,
+    #[serde(default)]
+    purchases: Vec<RawPurchase>,
+    #[serde(default)]
+    events: Vec<RawPaymentEvent>,
+    #[serde(default)]
+    allocations: Vec<RawAllocation>,
+    summary: RawPurchaseSummary,
+    validation: RawValidation,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOrder {
+    order_id: String,
+    vendor: String,
+    reference: String,
+    #[serde(default)]
+    order_date: Option<serde_json::Value>,
+    #[serde(default)]
+    purchase_ids: Vec<String>,
+    #[serde(default)]
+    allocation_status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPurchase {
+    purchase_id: String,
+    #[serde(default)]
+    ledger_purchase_id: Option<String>,
+    vendor: String,
+    description: String,
+    section: String,
+    purpose: String,
+    stream: String,
+    record_role: String,
+    fulfillment: String,
+    contributes: bool,
+    currency: String,
+    #[serde(default)]
+    amount_minor: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal")]
+    quantity: Option<Decimal>,
+    #[serde(default)]
+    order_ids: Vec<String>,
+    #[serde(default)]
+    order_date: Option<serde_json::Value>,
+    #[serde(default)]
+    row_date: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPaymentEvent {
+    event_id: String,
+    event_type: String,
+    vendor: String,
+    currency: String,
+    #[serde(default)]
+    amount_minor: Option<i64>,
+    #[serde(default)]
+    confirmation: Option<String>,
+    #[serde(default)]
+    event_date: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAllocation {
+    allocation_id: String,
+    event_id: String,
+    order_id: String,
+    #[serde(default)]
+    purchase_id: Option<String>,
+    currency: String,
+    amount_minor: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPurchaseSummary {
+    fulfillment: RawFulfillmentSummary,
+    procurement: RawProcurementSummary,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFulfillmentSummary {
+    #[serde(default)]
+    by_status: Vec<RawFulfillmentBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFulfillmentBucket {
+    fulfillment: String,
+    currency: String,
+    amount_minor: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProcurementSummary {
+    #[serde(default)]
+    totals: Vec<RawProcurementTotal>,
+    #[serde(default)]
+    purpose_totals: Vec<RawPurposeTotal>,
+    #[serde(default)]
+    monthly: Vec<RawMonthlyTotal>,
+    #[serde(default)]
+    undated_unallocated: Vec<RawUndatedTotal>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProcurementTotal {
+    currency: String,
+    total_minor: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPurposeTotal {
+    purpose: String,
+    currency: String,
+    amount_minor: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMonthlyTotal {
+    #[allow(dead_code)]
+    month: String,
+    currency: String,
+    total_minor: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUndatedTotal {
+    currency: String,
+    total_minor: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawValidation {
+    #[serde(default)]
+    errors: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+// ============================================================================
+// Helpers: Read-Only Guard, Date & Markdown Parsing
+// ============================================================================
+
+fn ensure_store_outside_hsm_root(hsm_root: &Path, store_dir: &Path) -> ErpResult<()> {
+    let canonical_hsm = fs::canonicalize(hsm_root).map_err(|e| {
+        ErpError::Io(std::io::Error::new(
+            e.kind(),
+            format!("cannot read hsm_root '{}': {e}", hsm_root.display()),
+        ))
+    })?;
+
+    // Resolve the deepest existing ancestor of store_dir and append remaining segments.
+    let mut existing = store_dir.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|s| s.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved_store = if existing.exists() {
+        fs::canonicalize(&existing)?
+    } else {
+        PathBuf::from(store_dir)
+    };
+    for seg in tail.into_iter().rev() {
+        resolved_store.push(seg);
+    }
+
+    if resolved_store.starts_with(&canonical_hsm) {
+        return Err(ErpError::Validation(format!(
+            "refusing to create JsonlSqliteStore inside read-only hsm_root: store_dir='{}', hsm_root='{}'",
+            resolved_store.display(),
+            canonical_hsm.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_flexible_date(val: Option<&serde_json::Value>, fallback: DateTime<Utc>) -> DateTime<Utc> {
+    let Some(v) = val else {
+        return fallback;
+    };
+    let s_opt = match v {
+        serde_json::Value::String(s) => Some(s.as_str()),
+        serde_json::Value::Object(map) => map.get("value").and_then(|x| x.as_str()),
+        _ => None,
+    };
+    let Some(raw) = s_opt else {
+        return fallback;
+    };
+    if let Ok(d) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Utc
+            .with_ymd_and_hms(d.year_ce().1 as i32, d.month(), d.day(), 12, 0, 0)
+            .single()
+            .unwrap_or(fallback);
+    }
+    if raw.len() == 7 {
+        let with_day = format!("{raw}-01");
+        if let Ok(d) = NaiveDate::parse_from_str(&with_day, "%Y-%m-%d") {
+            return Utc
+                .with_ymd_and_hms(d.year_ce().1 as i32, d.month(), d.day(), 12, 0, 0)
+                .single()
+                .unwrap_or(fallback);
+        }
+    }
+    fallback
+}
+
+use chrono::Datelike;
+
+fn money_from_minor(minor: i64, currency_str: &str, scales: &BTreeMap<String, u32>) -> ErpResult<Money> {
+    let ccy = Currency::new(currency_str)?;
+    let scale = scales
+        .get(ccy.as_str())
+        .copied()
+        .unwrap_or_else(|| ccy.minor_units());
+    Ok(Money::new(Decimal::new(minor, scale), ccy))
+}
+
+fn parse_dollar_money(raw: &str) -> Option<Money> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('$')
+        .replace(',', "");
+    let dec = Decimal::from_str(&cleaned).ok()?;
+    Some(Money::new(dec, Currency::USD).rounded())
+}
+
+fn parse_hm_to_minutes(s: &str) -> Option<Decimal> {
+    let re_hm = Regex::new(r"(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?").ok()?;
+    let caps = re_hm.captures(s.trim())?;
+    let h = caps
+        .get(1)
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .unwrap_or(0);
+    let m = caps
+        .get(2)
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .unwrap_or(0);
+    if caps.get(1).is_none() && caps.get(2).is_none() {
+        return None;
+    }
+    Some(Decimal::from(h * 60 + m))
+}
+
+struct ParsedLaborOp {
+    section: String,
+    operation: String,
+    minutes: Decimal,
+    parts: Vec<String>,
+}
+
+struct ParsedLabor {
+    sections: usize,
+    operations: Vec<ParsedLaborOp>,
+    total_minutes: Decimal,
+    declared_total_minutes: Option<Decimal>,
+    rate_per_hour: Option<Money>,
+    discrepancies: Vec<String>,
+}
+
+fn parse_labor_md(content: &str, known_materials: &BTreeSet<String>) -> ParsedLabor {
+    let re_sec = Regex::new(r"^##\s+(\d+\.\s+.+)$").unwrap();
+    let re_bracket_num = Regex::new(r"\[([0-9]+(?:\.[0-9]+)?)\]").unwrap();
+    let re_leading_num = Regex::new(r"^([0-9]+(?:\.[0-9]+)?)").unwrap();
+    let re_parts = Regex::new(r"<!--parts\s+([^>]+)-->").unwrap();
+    let re_rate = Regex::new(r"\[\$([0-9,]+(?:\.[0-9]+)?)\]\(LABOR_RATE\)").unwrap();
+    let re_total_hm = Regex::new(r"\[([^\]]+)\]\(LAB_HM\)").unwrap();
+
+    let rate_per_hour = re_rate
+        .captures(content)
+        .and_then(|c| c.get(1))
+        .and_then(|m| parse_dollar_money(m.as_str()));
+
+    let mut current_section: Option<String> = None;
+    let mut in_totals = false;
+    let mut section_count = 0usize;
+    let mut section_sum = Decimal::ZERO;
+    let mut operations = Vec::new();
+    let mut declared_total_minutes = None;
+    let mut discrepancies = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(caps) = re_sec.captures(trimmed) {
+            current_section = Some(caps[1].trim().to_string());
+            in_totals = false;
+            section_count += 1;
+            section_sum = Decimal::ZERO;
+            continue;
+        }
+        if trimmed.starts_with("## Totals") {
+            current_section = None;
+            in_totals = true;
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            current_section = None;
+            in_totals = false;
+            continue;
+        }
+
+        if in_totals && trimmed.starts_with("|") && trimmed.contains("LAB_HM") {
+            if let Some(caps) = re_total_hm.captures(trimmed) {
+                declared_total_minutes = parse_hm_to_minutes(&caps[1]);
+            }
+            continue;
+        }
+
+        if let Some(ref sec) = current_section {
+            if !trimmed.starts_with('|') || trimmed.starts_with("|---") || trimmed.starts_with("| Operation") {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim())
+                .collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let first = cells[0];
+            let last = cells[cells.len() - 1];
+
+            if first.starts_with("**") || last.starts_with("**[") {
+                if let Some(caps) = re_bracket_num.captures(last) {
+                    if let Ok(declared) = Decimal::from_str(&caps[1]) {
+                        if (section_sum - declared).abs() > Decimal::ZERO {
+                            discrepancies.push(format!(
+                                "labor.md section '{sec}': row sum ({section_sum}) != declared subtotal ({declared})"
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Some(caps) = re_leading_num.captures(last) {
+                match Decimal::from_str(&caps[1]) {
+                    Ok(mins) => {
+                        section_sum += mins;
+                        let mut parts = Vec::new();
+                        for pc in re_parts.captures_iter(last) {
+                            for tok in pc[1].split_whitespace() {
+                                let pid = tok.split(':').next().unwrap_or("").trim();
+                                if !pid.is_empty() {
+                                    if !known_materials.contains(pid) {
+                                        discrepancies.push(format!(
+                                            "labor.md section '{sec}' references unknown material '{pid}'"
+                                        ));
+                                    }
+                                    parts.push(pid.to_string());
+                                }
+                            }
+                        }
+                        operations.push(ParsedLaborOp {
+                            section: sec.clone(),
+                            operation: first.to_string(),
+                            minutes: mins,
+                            parts,
+                        });
+                    }
+                    Err(e) => discrepancies.push(format!(
+                        "labor.md section '{sec}' failed to parse minutes '{}': {e}",
+                        &caps[1]
+                    )),
+                }
+            }
+        }
+    }
+
+    let total_minutes: Decimal = operations.iter().map(|o| o.minutes).sum();
+    if let Some(decl) = declared_total_minutes {
+        if (total_minutes - decl).abs() > Decimal::ZERO {
+            discrepancies.push(format!(
+                "labor.md total minutes ({total_minutes}) != declared Totals ({decl})"
+            ));
+        }
+    }
+
+    ParsedLabor {
+        sections: section_count,
+        operations,
+        total_minutes: total_minutes.normalize(),
+        declared_total_minutes,
+        rate_per_hour,
+        discrepancies,
+    }
+}
+
+struct ParsedMachineOp {
+    section: String,
+    process: String,
+    hours: Decimal,
+}
+
+struct ParsedMachineTime {
+    sections: usize,
+    operations: Vec<ParsedMachineOp>,
+    row_sum_hours: Decimal,
+    declared_hours: Decimal,
+    turnaround_hours: Option<Decimal>,
+    discrepancies: Vec<String>,
+}
+
+fn parse_machine_time_md(content: &str) -> ParsedMachineTime {
+    let re_sec = Regex::new(r"^##\s+(\d+\.\s+.+)$").unwrap();
+    let re_bracket_num = Regex::new(r"\[([0-9]+(?:\.[0-9]+)?)\]").unwrap();
+    let re_leading_num = Regex::new(r"^([0-9]+(?:\.[0-9]+)?)").unwrap();
+    let re_turn = Regex::new(r"\[([0-9]+(?:\.[0-9]+)?)\]\(MT_H_TURN\)").unwrap();
+
+    let turnaround_hours = re_turn
+        .captures(content)
+        .and_then(|c| Decimal::from_str(&c[1]).ok());
+
+    let mut current_section: Option<String> = None;
+    let mut section_count = 0usize;
+    let mut section_row_sum = Decimal::ZERO;
+    let mut section_row_count = 0usize;
+    let mut declared_total_hours = Decimal::ZERO;
+    let mut operations = Vec::new();
+    let mut discrepancies = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(caps) = re_sec.captures(trimmed) {
+            current_section = Some(caps[1].trim().to_string());
+            section_count += 1;
+            section_row_sum = Decimal::ZERO;
+            section_row_count = 0;
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            current_section = None;
+            continue;
+        }
+        if let Some(ref sec) = current_section {
+            if !trimmed.starts_with('|')
+                || trimmed.starts_with("|---")
+                || trimmed.starts_with("| Group")
+                || trimmed.starts_with("| Process")
+            {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim())
+                .collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let first = cells[0];
+            let last = cells[cells.len() - 1];
+
+            if first.starts_with("**") || last.starts_with("**[") {
+                if let Some(caps) = re_bracket_num.captures(last) {
+                    if let Ok(declared) = Decimal::from_str(&caps[1]) {
+                        declared_total_hours += declared;
+                        // Each displayed row is rounded to 0.1 h, so up to 0.05 * N display drift is expected.
+                        let max_rounding_drift =
+                            Decimal::new(5, 2) * Decimal::from(section_row_count as u64);
+                        if (section_row_sum - declared).abs() > max_rounding_drift {
+                            discrepancies.push(format!(
+                                "machine-time.md section '{sec}': row sum ({section_row_sum} h) differs from declared ({declared} h) beyond rounding bound ({max_rounding_drift} h)"
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let parsed_h = re_bracket_num
+                .captures(last)
+                .and_then(|c| Decimal::from_str(&c[1]).ok())
+                .or_else(|| {
+                    re_leading_num
+                        .captures(last)
+                        .and_then(|c| Decimal::from_str(&c[1]).ok())
+                });
+
+            if let Some(h) = parsed_h {
+                section_row_sum += h;
+                section_row_count += 1;
+                operations.push(ParsedMachineOp {
+                    section: sec.clone(),
+                    process: first.to_string(),
+                    hours: h,
+                });
+            }
+        }
+    }
+
+    let row_sum_hours: Decimal = operations.iter().map(|o| o.hours).sum();
+    if declared_total_hours.is_zero() {
+        declared_total_hours = row_sum_hours;
+    }
+
+    ParsedMachineTime {
+        sections: section_count,
+        operations,
+        row_sum_hours: row_sum_hours.normalize(),
+        declared_hours: declared_total_hours.normalize(),
+        turnaround_hours,
+        discrepancies,
+    }
+}
+
+struct ParsedBomMd {
+    priced_rows: usize,
+    computed_total: Money,
+    declared_total: Option<Money>,
+    discrepancies: Vec<String>,
+}
+
+fn parse_bom_md(content: &str, known_materials: &BTreeSet<String>) -> ParsedBomMd {
+    let re_sec = Regex::new(r"^##\s+(\d+\.\s+.+)$").unwrap();
+    let re_dollar = Regex::new(r"\$([0-9,]+\.\d+)").unwrap();
+    let re_parts = Regex::new(r"<!--parts\s+([^>]+)-->").unwrap();
+    let re_grand = Regex::new(r"\[\$([0-9,]+\.\d+)\]\(BOM_GRAND\)").unwrap();
+
+    let mut in_section = false;
+    let mut priced_rows = 0usize;
+    let mut sum = Decimal::ZERO;
+    let mut discrepancies = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if re_sec.is_match(trimmed) {
+            in_section = true;
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            in_section = false;
+            continue;
+        }
+        if !in_section
+            || !trimmed.starts_with('|')
+            || trimmed.starts_with("|---")
+            || trimmed.starts_with("| Part")
+        {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(|c| c.trim())
+            .collect();
+        if cells.len() < 2 || cells[0].starts_with("**") {
+            continue;
+        }
+        let last = cells[cells.len() - 1];
+        for pc in re_parts.captures_iter(last) {
+            for tok in pc[1].split_whitespace() {
+                let pid = tok.split(':').next().unwrap_or("").trim();
+                if !pid.is_empty() && !known_materials.contains(pid) {
+                    discrepancies.push(format!("bom.md references unknown material '{pid}'"));
+                }
+            }
+        }
+        if let Some(caps) = re_dollar.captures(last) {
+            if let Some(m) = parse_dollar_money(&caps[1]) {
+                sum += m.amount;
+                priced_rows += 1;
+            }
+        }
+    }
+
+    let declared_total = re_grand
+        .captures(content)
+        .and_then(|c| parse_dollar_money(&c[1]));
+    let computed_total = Money::new(sum, Currency::USD).rounded();
+
+    if let Some(decl) = declared_total {
+        if computed_total != decl {
+            discrepancies.push(format!(
+                "bom.md priced row sum ({computed_total}) != BOM_GRAND ({decl})"
+            ));
+        }
+    }
+
+    ParsedBomMd {
+        priced_rows,
+        computed_total,
+        declared_total,
+        discrepancies,
+    }
+}
+
+/// Checks BOM graph acyclicity via 3-color DFS and returns `(is_acyclic, max_depth, cycle_descriptions)`.
+fn verify_bom_dag(
+    adj: &BTreeMap<String, Vec<String>>,
+) -> (bool, usize, Vec<String>) {
+    // state: 0 = unvisited, 1 = visiting, 2 = visited
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut depth_memo: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut cycles = Vec::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        adj: &'a BTreeMap<String, Vec<String>>,
+        state: &mut BTreeMap<&'a str, u8>,
+        depth_memo: &mut BTreeMap<&'a str, usize>,
+        cycles: &mut Vec<String>,
+    ) -> usize {
+        if let Some(&d) = depth_memo.get(node) {
+            return d;
+        }
+        state.insert(node, 1);
+        let mut max_child_depth = 0usize;
+        if let Some(children) = adj.get(node) {
+            for child in children {
+                match state.get(child.as_str()).copied().unwrap_or(0) {
+                    1 => {
+                        cycles.push(format!("BOM cycle detected: {node} -> {child}"));
+                    }
+                    0 => {
+                        let cd = dfs(child.as_str(), adj, state, depth_memo, cycles);
+                        max_child_depth = max_child_depth.max(cd + 1);
+                    }
+                    _ => {
+                        let cd = depth_memo.get(child.as_str()).copied().unwrap_or(0);
+                        max_child_depth = max_child_depth.max(cd + 1);
+                    }
+                }
+            }
+        }
+        state.insert(node, 2);
+        depth_memo.insert(node, max_child_depth);
+        max_child_depth
+    }
+
+    let mut max_depth = 0usize;
+    for node in adj.keys() {
+        let d = dfs(node.as_str(), adj, &mut state, &mut depth_memo, &mut cycles);
+        max_depth = max_depth.max(d);
+    }
+
+    (cycles.is_empty(), max_depth, cycles)
+}
+
+// ============================================================================
+// Main Read-Only Reconciliation Engine
+// ============================================================================
+
+/// Reads `/hardware/ledger/` under `hsm_root` strictly read-only, ingests normalized domain events
+/// into an isolated [`JsonlSqliteStore`] under `store_dir`, and verifies cross-file referential
+/// integrity, BOM acyclicity, exact-cent spend totals, stock, labor/machine minutes, and fitted checks.
+pub fn reconcile_homesodamachine(
+    hsm_root: &Path,
+    store_dir: &Path,
+) -> ErpResult<HsmReconciliationReport> {
+    ensure_store_outside_hsm_root(hsm_root, store_dir)?;
+
+    let ledger_dir = hsm_root.join("hardware").join("ledger");
+    if !ledger_dir.is_dir() {
+        return Err(ErpError::NotFound(format!(
+            "homesodamachine ledger directory not found at '{}'",
+            ledger_dir.display()
+        )));
+    }
+
+    let materials_path = ledger_dir.join("materials.json");
+    let stock_path = ledger_dir.join("stock.json");
+    let purchases_path = ledger_dir.join("purchases.export.json");
+    let labor_path = ledger_dir.join("labor.md");
+    let machine_time_path = ledger_dir.join("machine-time.md");
+    let fitted_path = ledger_dir.join("fitted.json");
+    let bom_md_path = ledger_dir.join("bom.md");
+    let purchases_figures_path = ledger_dir.join("purchases.figures.json");
+
+    let materials_file: MaterialsFile = serde_json::from_str(&fs::read_to_string(&materials_path)?)?;
+    let stock_file: StockFile = serde_json::from_str(&fs::read_to_string(&stock_path)?)?;
+    let purchases_file: PurchasesExportFile =
+        serde_json::from_str(&fs::read_to_string(&purchases_path)?)?;
+    let labor_md = fs::read_to_string(&labor_path)?;
+    let machine_time_md = fs::read_to_string(&machine_time_path)?;
+    let fitted_file: FittedFile = serde_json::from_str(&fs::read_to_string(&fitted_path)?)?;
+
+    let mut discrepancies: Vec<String> = Vec::new();
+    let company = CompanyCode::new("HSM01");
+    let plant = PlantId::new("HSM-SHOP");
+    let actor_id = "hsm-reconciler";
+    let writer_id = "hsm-reconcile";
+
+    let default_ts = purchases_file
+        .as_of
+        .as_deref()
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .and_then(|d| Utc.with_ymd_and_hms(d.year(), d.month(), d.day(), 12, 0, 0).single())
+        .unwrap_or_else(Utc::now);
+
+    let mut events_to_append: Vec<EventEnvelope> = Vec::with_capacity(
+        materials_file.materials.len()
+            + purchases_file.purchases.len()
+            + purchases_file.orders.len()
+            + stock_file.resources.len()
+            + fitted_file.fitted.len()
+            + 200,
+    );
+
+    // ------------------------------------------------------------------------
+    // 1. Materials & BOM Integrity
+    // ------------------------------------------------------------------------
+    let mut known_materials: BTreeSet<String> = BTreeSet::new();
+    let mut parts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bom_adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut bom_assemblies = 0usize;
+    let mut bom_edges = 0usize;
+
+    for m in &materials_file.materials {
+        if !known_materials.insert(m.id.clone()) {
+            discrepancies.push(format!("materials.json duplicate material id '{}'", m.id));
+        }
+        *parts_by_kind.entry(m.kind.clone()).or_insert(0) += 1;
+    }
+
+    for r in &materials_file.roots {
+        if !known_materials.contains(r) {
+            discrepancies.push(format!("materials.json root '{r}' not found in materials"));
+        }
+    }
+    if let Some(ref cr) = materials_file.cost_root {
+        if !known_materials.contains(cr) {
+            discrepancies.push(format!(
+                "materials.json cost_root '{cr}' not found in materials"
+            ));
+        }
+    }
+
+    for m in &materials_file.materials {
+        let mut children = Vec::new();
+        if let Some(ref bom) = m.bom {
+            bom_assemblies += 1;
+            for item in &bom.items {
+                bom_edges += 1;
+                if !known_materials.contains(&item.material) {
+                    discrepancies.push(format!(
+                        "materials.json BOM for '{}' references unknown part '{}'",
+                        m.id, item.material
+                    ));
+                }
+                if item.quantity <= Decimal::ZERO {
+                    discrepancies.push(format!(
+                        "materials.json BOM for '{}' -> '{}' has non-positive qty {}",
+                        m.id, item.material, item.quantity
+                    ));
+                }
+                if item.unit.trim().is_empty() {
+                    discrepancies.push(format!(
+                        "materials.json BOM for '{}' -> '{}' has empty unit",
+                        m.id, item.material
+                    ));
+                }
+                children.push(item.material.clone());
+            }
+        }
+        bom_adj.insert(m.id.clone(), children);
+
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "master",
+                &m.id,
+                "part.ingested",
+                serde_json::json!({
+                    "id": m.id,
+                    "description": m.description,
+                    "short_name": m.short_name,
+                    "kind": m.kind,
+                    "manufacturer_number": m.manufacturer_number,
+                    "bom_item_count": m.bom.as_ref().map(|b| b.items.len()).unwrap_or(0),
+                }),
+            )
+            .with_occurred_at(default_ts),
+        );
+    }
+
+    let (bom_is_acyclic, bom_max_depth, bom_cycles) = verify_bom_dag(&bom_adj);
+    discrepancies.extend(bom_cycles);
+
+    // Optional bom.md cross-check
+    let (bom_md_line_count, bom_md_unit_cost, bom_md_declared_total) = if bom_md_path.is_file() {
+        let bom_md_raw = fs::read_to_string(&bom_md_path)?;
+        let parsed = parse_bom_md(&bom_md_raw, &known_materials);
+        discrepancies.extend(parsed.discrepancies);
+        (
+            parsed.priced_rows,
+            Some(parsed.computed_total),
+            parsed.declared_total,
+        )
+    } else {
+        (0, None, None)
+    };
+
+    // ------------------------------------------------------------------------
+    // 2. Purchases, Vendors, Orders, Allocations & Exact-Cent Spend Reconciliation
+    // ------------------------------------------------------------------------
+    for err in &purchases_file.validation.errors {
+        discrepancies.push(format!("purchases.export.json validation error: {err}"));
+    }
+
+    let mut vendors: BTreeSet<String> = BTreeSet::new();
+    let mut purchase_ids: BTreeSet<String> = BTreeSet::new();
+    let mut order_ids: BTreeSet<String> = BTreeSet::new();
+    let mut payment_event_ids: BTreeSet<String> = BTreeSet::new();
+
+    for o in &purchases_file.orders {
+        vendors.insert(o.vendor.clone());
+        order_ids.insert(o.order_id.clone());
+        let ts = parse_flexible_date(o.order_date.as_ref(), default_ts);
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "po",
+                &o.order_id,
+                "po.ingested",
+                serde_json::json!({
+                    "order_id": o.order_id,
+                    "vendor": o.vendor,
+                    "reference": o.reference,
+                    "purchase_count": o.purchase_ids.len(),
+                    "allocation_status": o.allocation_status,
+                }),
+            )
+            .with_occurred_at(ts),
+        );
+    }
+
+    let mut contributing_count = 0usize;
+    let mut excluded_count = 0usize;
+    let mut contributing_minor_total = 0i64;
+    let mut by_fulfillment_minor: BTreeMap<String, i64> = BTreeMap::new();
+    let mut by_purpose_minor: BTreeMap<String, i64> = BTreeMap::new();
+
+    for p in &purchases_file.purchases {
+        vendors.insert(p.vendor.clone());
+        if !purchase_ids.insert(p.purchase_id.clone()) {
+            discrepancies.push(format!(
+                "purchases.export.json duplicate purchase_id '{}'",
+                p.purchase_id
+            ));
+        }
+        if p.contributes {
+            contributing_count += 1;
+            let amt = p.amount_minor.unwrap_or(0);
+            contributing_minor_total += amt;
+            *by_fulfillment_minor.entry(p.fulfillment.clone()).or_insert(0) += amt;
+            *by_purpose_minor.entry(p.purpose.clone()).or_insert(0) += amt;
+        } else {
+            excluded_count += 1;
+        }
+
+        let ts = parse_flexible_date(
+            p.order_date.as_ref().or(p.row_date.as_ref()),
+            default_ts,
+        );
+        let money = p
+            .amount_minor
+            .map(|m| money_from_minor(m, &p.currency, &purchases_file.currency_scales))
+            .transpose()?;
+
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "po",
+                &p.purchase_id,
+                "po.line_ingested",
+                serde_json::json!({
+                    "purchase_id": p.purchase_id,
+                    "ledger_purchase_id": p.ledger_purchase_id,
+                    "vendor": p.vendor,
+                    "description": p.description,
+                    "section": p.section,
+                    "purpose": p.purpose,
+                    "stream": p.stream,
+                    "record_role": p.record_role,
+                    "fulfillment": p.fulfillment,
+                    "contributes": p.contributes,
+                    "amount": money,
+                    "quantity": p.quantity.map(|q| q.to_string()),
+                    "order_ids": p.order_ids,
+                }),
+            )
+            .with_occurred_at(ts),
+        );
+    }
+
+    for v in &vendors {
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "vendor",
+                v,
+                "vendor.upserted",
+                serde_json::json!({ "vendor": v, "source": "homesodamachine" }),
+            )
+            .with_occurred_at(default_ts),
+        );
+    }
+
+    for ev in &purchases_file.events {
+        payment_event_ids.insert(ev.event_id.clone());
+        let ts = parse_flexible_date(ev.event_date.as_ref(), default_ts);
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "ap",
+                &ev.event_id,
+                "ap.payment_event_ingested",
+                serde_json::json!({
+                    "event_id": ev.event_id,
+                    "event_type": ev.event_type,
+                    "vendor": ev.vendor,
+                    "currency": ev.currency,
+                    "amount_minor": ev.amount_minor,
+                    "confirmation": ev.confirmation,
+                }),
+            )
+            .with_occurred_at(ts),
+        );
+    }
+
+    for alloc in &purchases_file.allocations {
+        if Currency::new(&alloc.currency).is_err() {
+            discrepancies.push(format!(
+                "allocation '{}' has invalid currency '{}'",
+                alloc.allocation_id, alloc.currency
+            ));
+        }
+        if alloc.amount_minor < 0 {
+            discrepancies.push(format!(
+                "allocation '{}' has negative amount_minor {}",
+                alloc.allocation_id, alloc.amount_minor
+            ));
+        }
+        if !payment_event_ids.contains(&alloc.event_id) {
+            discrepancies.push(format!(
+                "allocation '{}' references unknown event '{}'",
+                alloc.allocation_id, alloc.event_id
+            ));
+        }
+        if !order_ids.contains(&alloc.order_id) {
+            discrepancies.push(format!(
+                "allocation '{}' references unknown order '{}'",
+                alloc.allocation_id, alloc.order_id
+            ));
+        }
+        if let Some(ref pid) = alloc.purchase_id {
+            if !purchase_ids.contains(pid) {
+                discrepancies.push(format!(
+                    "allocation '{}' references unknown purchase '{}'",
+                    alloc.allocation_id, pid
+                ));
+            }
+        }
+    }
+
+    // Reconcile computed contributing spend against all summary tables to the exact minor unit (cent).
+    let mut summary_declared_minor = 0i64;
+    for t in &purchases_file.summary.procurement.totals {
+        if Currency::new(&t.currency).is_err() {
+            discrepancies.push(format!(
+                "summary.procurement.totals has invalid currency '{}'",
+                t.currency
+            ));
+        }
+        summary_declared_minor += t.total_minor;
+    }
+    if contributing_minor_total != summary_declared_minor {
+        discrepancies.push(format!(
+            "purchase spend mismatch: computed contributing minor ({contributing_minor_total}) != summary.procurement.totals ({summary_declared_minor})"
+        ));
+    }
+
+    let mut fulfillment_summary_minor = 0i64;
+    for bucket in &purchases_file.summary.fulfillment.by_status {
+        if Currency::new(&bucket.currency).is_err() {
+            discrepancies.push(format!(
+                "summary.fulfillment.by_status '{}' has invalid currency '{}'",
+                bucket.fulfillment, bucket.currency
+            ));
+        }
+        fulfillment_summary_minor += bucket.amount_minor;
+        let calc = by_fulfillment_minor
+            .get(&bucket.fulfillment)
+            .copied()
+            .unwrap_or(0);
+        if calc != bucket.amount_minor {
+            discrepancies.push(format!(
+                "fulfillment bucket '{}' mismatch: computed ({calc}) != summary ({})",
+                bucket.fulfillment, bucket.amount_minor
+            ));
+        }
+    }
+    if contributing_minor_total != fulfillment_summary_minor {
+        discrepancies.push(format!(
+            "fulfillment spend mismatch: computed ({contributing_minor_total}) != summary.fulfillment.by_status ({fulfillment_summary_minor})"
+        ));
+    }
+
+    let mut purpose_summary_minor = 0i64;
+    for bucket in &purchases_file.summary.procurement.purpose_totals {
+        if Currency::new(&bucket.currency).is_err() {
+            discrepancies.push(format!(
+                "summary.procurement.purpose_totals '{}' has invalid currency '{}'",
+                bucket.purpose, bucket.currency
+            ));
+        }
+        purpose_summary_minor += bucket.amount_minor;
+        let calc = by_purpose_minor.get(&bucket.purpose).copied().unwrap_or(0);
+        if calc != bucket.amount_minor {
+            discrepancies.push(format!(
+                "purpose bucket '{}' mismatch: computed ({calc}) != summary ({})",
+                bucket.purpose, bucket.amount_minor
+            ));
+        }
+    }
+    if contributing_minor_total != purpose_summary_minor {
+        discrepancies.push(format!(
+            "purpose spend mismatch: computed ({contributing_minor_total}) != summary.procurement.purpose_totals ({purpose_summary_minor})"
+        ));
+    }
+
+    let mut monthly_plus_undated_minor = 0i64;
+    for m in &purchases_file.summary.procurement.monthly {
+        if Currency::new(&m.currency).is_err() {
+            discrepancies.push(format!(
+                "summary.procurement.monthly has invalid currency '{}'",
+                m.currency
+            ));
+        }
+        monthly_plus_undated_minor += m.total_minor;
+    }
+    for u in &purchases_file.summary.procurement.undated_unallocated {
+        if Currency::new(&u.currency).is_err() {
+            discrepancies.push(format!(
+                "summary.procurement.undated_unallocated has invalid currency '{}'",
+                u.currency
+            ));
+        }
+        monthly_plus_undated_minor += u.total_minor;
+    }
+    if contributing_minor_total != monthly_plus_undated_minor {
+        discrepancies.push(format!(
+            "monthly + undated spend mismatch: computed ({contributing_minor_total}) != monthly+undated ({monthly_plus_undated_minor})"
+        ));
+    }
+
+    // Optional cross-check against purchases.export.csv when present.
+    let csv_path = ledger_dir.join("purchases.export.csv");
+    let csv_purchase_rows_verified = if csv_path.is_file() {
+        let mut rdr = csv::Reader::from_path(&csv_path)
+            .map_err(|e| ErpError::Validation(format!("failed to read purchases.export.csv: {e}")))?;
+        let headers = rdr
+            .headers()
+            .map_err(|e| ErpError::Validation(format!("failed to read CSV headers: {e}")))?
+            .clone();
+        let idx_type = headers.iter().position(|h| h == "record_type");
+        let idx_contrib = headers.iter().position(|h| h == "contributes");
+        let idx_amt = headers.iter().position(|h| h == "amount_minor");
+        if let (Some(it), Some(ic), Some(ia)) = (idx_type, idx_contrib, idx_amt) {
+            let mut csv_pur_count = 0usize;
+            let mut csv_pur_minor = 0i64;
+            for rec in rdr.records() {
+                let rec = rec.map_err(|e| {
+                    ErpError::Validation(format!("failed to parse purchases.export.csv row: {e}"))
+                })?;
+                if rec.get(it) == Some("purchase") {
+                    csv_pur_count += 1;
+                    if rec.get(ic) == Some("true") {
+                        if let Some(amt_s) = rec.get(ia).filter(|s| !s.is_empty()) {
+                            match amt_s.parse::<i64>() {
+                                Ok(v) => csv_pur_minor += v,
+                                Err(e) => discrepancies.push(format!(
+                                    "purchases.export.csv invalid amount_minor '{amt_s}': {e}"
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+            if csv_pur_count != purchases_file.purchases.len() {
+                discrepancies.push(format!(
+                    "purchases.export.csv purchase row count ({csv_pur_count}) != JSON ({})",
+                    purchases_file.purchases.len()
+                ));
+            }
+            if csv_pur_minor != contributing_minor_total {
+                discrepancies.push(format!(
+                    "purchases.export.csv contributing minor ({csv_pur_minor}) != JSON ({contributing_minor_total})"
+                ));
+            }
+            Some(csv_pur_count)
+        } else {
+            discrepancies.push("purchases.export.csv missing expected columns".into());
+            None
+        }
+    } else {
+        None
+    };
+
+    let purchase_spend_computed =
+        money_from_minor(contributing_minor_total, "USD", &purchases_file.currency_scales)?;
+    let purchase_spend_summary_declared =
+        money_from_minor(summary_declared_minor, "USD", &purchases_file.currency_scales)?;
+    let purchase_spend_delta =
+        purchase_spend_computed.checked_sub(purchase_spend_summary_declared)?;
+
+    // Optional cross-check against purchases.figures.json LEDGER_GRAND_TOTAL
+    if purchases_figures_path.is_file() {
+        let figs_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&purchases_figures_path)?)?;
+        if let Some(grand_str) = figs_val
+            .as_object()
+            .and_then(|obj| obj.values().next())
+            .and_then(|inner| inner.get("LEDGER_GRAND_TOTAL"))
+            .and_then(|v| v.as_str())
+        {
+            if let Some(fig_money) = parse_dollar_money(grand_str) {
+                if fig_money != purchase_spend_computed {
+                    discrepancies.push(format!(
+                        "purchases.figures.json LEDGER_GRAND_TOTAL ({fig_money}) != computed spend ({purchase_spend_computed})"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut spend_by_fulfillment = BTreeMap::new();
+    for (k, minor) in &by_fulfillment_minor {
+        spend_by_fulfillment.insert(
+            k.clone(),
+            money_from_minor(*minor, "USD", &purchases_file.currency_scales)?,
+        );
+    }
+    let mut spend_by_purpose = BTreeMap::new();
+    for (k, minor) in &by_purpose_minor {
+        spend_by_purpose.insert(
+            k.clone(),
+            money_from_minor(*minor, "USD", &purchases_file.currency_scales)?,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Stock Resources & Cross-File Referential Integrity
+    // ------------------------------------------------------------------------
+    let stock_ts = stock_file
+        .opening
+        .as_ref()
+        .and_then(|o| o.as_of.as_deref())
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .and_then(|d| Utc.with_ymd_and_hms(d.year(), d.month(), d.day(), 12, 0, 0).single())
+        .unwrap_or(default_ts);
+
+    let mut stock_with_reported_baseline = 0usize;
+    let mut stock_with_deductions = 0usize;
+    let mut stock_with_unknown_balance = 0usize;
+
+    for res in &stock_file.resources {
+        if res.reported.is_some() {
+            stock_with_reported_baseline += 1;
+        }
+        if res.deducted.is_some() {
+            stock_with_deductions += 1;
+        }
+        if res.balance_unknown == Some(true) {
+            stock_with_unknown_balance += 1;
+        }
+        for mid in &res.materials {
+            if !known_materials.contains(mid) {
+                discrepancies.push(format!(
+                    "stock.json resource '{}' references unknown material '{mid}'",
+                    res.id
+                ));
+            }
+        }
+        for pr in &res.purchases {
+            if !purchase_ids.contains(&pr.id) {
+                discrepancies.push(format!(
+                    "stock.json resource '{}' references unknown purchase '{}'",
+                    res.id, pr.id
+                ));
+            }
+        }
+
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "stock",
+                &res.id,
+                "stock.balance_ingested",
+                serde_json::json!({
+                    "id": res.id,
+                    "name": res.name,
+                    "unit": res.unit,
+                    "materials": res.materials,
+                    "purchase_refs": res.purchases.iter().map(|p| serde_json::json!({
+                        "id": p.id,
+                        "pack_size": p.pack_size.map(|d| d.to_string()),
+                        "quantity": p.quantity.map(|d| d.to_string()),
+                    })).collect::<Vec<_>>(),
+                    "reported_on_hand": res.reported.as_ref().map(|r| r.on_hand.to_string()),
+                    "reported_as_of": res.reported.as_ref().and_then(|r| r.as_of.clone()),
+                    "reported_through": res.reported.as_ref().and_then(|r| r.through.clone()),
+                    "deducted": res.deducted.map(|d| d.to_string()),
+                    "balance_unknown": res.balance_unknown.unwrap_or(false),
+                }),
+            )
+            .with_occurred_at(stock_ts),
+        );
+    }
+
+    for (idx, ev_val) in stock_file.events.iter().enumerate() {
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "stock",
+                format!("stock-event-{idx}"),
+                "stock.event_ingested",
+                ev_val.clone(),
+            )
+            .with_occurred_at(stock_ts),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Labor & Machine-Time Markdown Tables
+    // ------------------------------------------------------------------------
+    let labor = parse_labor_md(&labor_md, &known_materials);
+    discrepancies.extend(labor.discrepancies);
+    for (idx, op) in labor.operations.iter().enumerate() {
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "routing",
+                format!("labor-{:03}", idx + 1),
+                "labor.operation_ingested",
+                serde_json::json!({
+                    "section": op.section,
+                    "operation": op.operation,
+                    "minutes": op.minutes.to_string(),
+                    "parts": op.parts,
+                }),
+            )
+            .with_occurred_at(default_ts),
+        );
+    }
+
+    let mt = parse_machine_time_md(&machine_time_md);
+    discrepancies.extend(mt.discrepancies);
+    let sixty = Decimal::from(60);
+    for (idx, op) in mt.operations.iter().enumerate() {
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "routing",
+                format!("machine-time-{:03}", idx + 1),
+                "machine_time.operation_ingested",
+                serde_json::json!({
+                    "section": op.section,
+                    "process": op.process,
+                    "hours": op.hours.to_string(),
+                    "minutes": (op.hours * sixty).normalize().to_string(),
+                }),
+            )
+            .with_occurred_at(default_ts),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Fitted Physical Clearance & Acceptance Coupons
+    // ------------------------------------------------------------------------
+    let mut fitted_unique: BTreeSet<String> = BTreeSet::new();
+    for (idx, entry) in fitted_file.fitted.iter().enumerate() {
+        if !known_materials.contains(&entry.material) {
+            discrepancies.push(format!(
+                "fitted.json row {} references unknown material '{}'",
+                idx, entry.material
+            ));
+        }
+        fitted_unique.insert(entry.material.clone());
+        let ts = match NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d") {
+            Ok(d) => Utc
+                .with_ymd_and_hms(d.year(), d.month(), d.day(), 12, 0, 0)
+                .single()
+                .unwrap_or(default_ts),
+            Err(e) => {
+                discrepancies.push(format!(
+                    "fitted.json row {} has invalid date '{}': {e}",
+                    idx, entry.date
+                ));
+                default_ts
+            }
+        };
+        events_to_append.push(
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor_id,
+                writer_id,
+                "qm",
+                format!("fitted-{}-{:03}", entry.material, idx + 1),
+                "fitted.check_ingested",
+                serde_json::json!({
+                    "material": entry.material,
+                    "date": entry.date,
+                    "tried": entry.tried,
+                    "said": entry.said,
+                    "record": entry.record,
+                }),
+            )
+            .with_occurred_at(ts),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Isolated JsonlSqliteStore Ingestion & Round-Trip Verification
+    // ------------------------------------------------------------------------
+    let store = JsonlSqliteStore::open(store_dir)?;
+    let expected_count = events_to_append.len() as u64;
+    let appended = store.append(&events_to_append)?;
+    if appended.len() as u64 != expected_count {
+        discrepancies.push(format!(
+            "event ingestion count mismatch: attempted {expected_count}, appended {}",
+            appended.len()
+        ));
+    }
+    let latest_seq = store.latest_seq()?;
+    if latest_seq < expected_count {
+        discrepancies.push(format!(
+            "JsonlSqliteStore latest_seq ({latest_seq}) < ingested events ({expected_count})"
+        ));
+    }
+
+    Ok(HsmReconciliationReport {
+        hsm_root: hsm_root.display().to_string(),
+        store_dir: store_dir.display().to_string(),
+        as_of: purchases_file.as_of,
+        parts_total: materials_file.materials.len(),
+        parts_by_kind,
+        bom_roots: materials_file.roots.len(),
+        bom_assemblies,
+        bom_edges,
+        bom_max_depth,
+        bom_is_acyclic,
+        bom_md_line_count,
+        bom_md_unit_cost,
+        bom_md_declared_total,
+        vendors_total: vendors.len(),
+        orders_total: purchases_file.orders.len(),
+        purchase_lines_total: purchases_file.purchases.len(),
+        purchase_lines_contributing: contributing_count,
+        purchase_lines_excluded: excluded_count,
+        payment_events_total: purchases_file.events.len(),
+        allocations_total: purchases_file.allocations.len(),
+        csv_purchase_rows_verified,
+        purchase_spend_computed,
+        purchase_spend_summary_declared,
+        purchase_spend_delta,
+        spend_by_fulfillment,
+        spend_by_purpose,
+        stock_resources_total: stock_file.resources.len(),
+        stock_events_total: stock_file.events.len(),
+        stock_with_reported_baseline,
+        stock_with_deductions,
+        stock_with_unknown_balance,
+        labor_sections: labor.sections,
+        labor_operations: labor.operations.len(),
+        labor_total_minutes: labor.total_minutes,
+        labor_declared_minutes: labor.declared_total_minutes,
+        labor_rate_per_hour: labor.rate_per_hour,
+        machine_time_sections: mt.sections,
+        machine_time_operations: mt.operations.len(),
+        machine_time_row_sum_minutes: (mt.row_sum_hours * sixty).normalize(),
+        machine_time_declared_minutes: (mt.declared_hours * sixty).normalize(),
+        machine_turnaround_hours: mt.turnaround_hours,
+        fitted_checks_total: fitted_file.fitted.len(),
+        fitted_unique_materials: fitted_unique.len(),
+        events_ingested: appended.len() as u64,
+        source_validation_warnings: purchases_file.validation.warnings.len(),
+        discrepancies,
+    })
+}

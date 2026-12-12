@@ -1,0 +1,574 @@
+use bomcad_erp_core::{
+    accounts, Actor, CompanyCode, Currency, EventFilter, EventStore, InMemoryEventStore, LotId,
+    PartId, PlantId, Qty, Revision, Role, SerialNo, Unit, WbsId,
+};
+use bomcad_quality::{
+    CapaId, CapaStatus, Characteristic, CheckVerdict, CorrectiveAction, DigitalCheckEvidence,
+    DigitalCheckKind, Disposition, DispositionDecision, EffectivenessVerification, InspectionPlan,
+    InspectionPlanId, InspectionStage, InspectionVerdict, NcrId, NcrSeverity, NcrStatus,
+    OpenCapaInput, OpenNcrInput, PhysicalMeasurement, QualityEngine, RecordInspectionInput,
+};
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).unwrap()
+}
+
+fn qa_inspector() -> Actor {
+    Actor {
+        id: "qa-lead-01".into(),
+        display_name: "Lead Quality Inspector".into(),
+        roles: vec![Role::QualityInspector],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    }
+}
+
+fn atex_stator_plan() -> InspectionPlan {
+    InspectionPlan {
+        id: InspectionPlanId::new("IP-STATOR-ATEX-A"),
+        part_id: PartId::new("STATOR-HOUSING-ATEX"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::Atex,
+        title: "ATEX Zone-1 Stator Housing Digital + Physical Coupon Inspection".into(),
+        characteristics: vec![
+            // Sliding fit clearance coupon: nominal 0.20 mm, limits [0.15, 0.30] mm
+            Characteristic::bilateral(
+                "COUPON-GAP",
+                "Printed Stator-to-Bearing Clearance Coupon",
+                Decimal::new(20, 2),
+                Decimal::new(-5, 2),
+                Decimal::new(10, 2),
+                Unit::Mm,
+            )
+            .with_critical(true)
+            .with_method("Go/No-Go pin gauge on test coupon"),
+            // Flamepath length: nominal 25.40 mm ± 0.15 mm (1.000 in!)
+            Characteristic::symmetric(
+                "FLAMEPATH-LEN",
+                "ATEX Ex-d Flamepath Joint Length",
+                Decimal::new(2540, 2),
+                Decimal::new(15, 2),
+                Unit::Mm,
+            )
+            .with_critical(true)
+            .with_method("CMM / Caliper"),
+        ],
+        required_digital_checks: vec![
+            DigitalCheckKind::Fit,
+            DigitalCheckKind::Rule,
+            DigitalCheckKind::Print,
+        ],
+        atex_certificate_ref: Some("TUV-ATEX-2026-0091X".into()),
+    }
+}
+
+#[test]
+fn passing_inspection_links_cad_checks_coupon_calibration_and_unit_conversion() {
+    let mut engine = QualityEngine::new("writer-qm-1");
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+
+    engine.register_plan(atex_stator_plan()).unwrap();
+
+    let out = engine
+        .record_inspection(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-2026-0001".into(),
+                company: CompanyCode::new("DE01"),
+                plant: PlantId::new("DE-01"),
+                plan_id: InspectionPlanId::new("IP-STATOR-ATEX-A"),
+                lot_id: Some(LotId::new("LOT-2603-01")),
+                serial_no: Some(SerialNo::new("SN-ATEX-0042")),
+                work_order_id: Some("WO-2026-0001".into()),
+                purchase_order_id: None,
+                wbs_id: Some(WbsId::new("WBS-ATEX-2026-01")),
+                inspected_at: d(2026, 3, 10),
+                git_commit: Some("f00dbabe1234".into()),
+                digital_checks: vec![
+                    DigitalCheckEvidence {
+                        check_id: "FIT-001".into(),
+                        kind: DigitalCheckKind::Fit,
+                        name: "stator_to_bearing_sliding_fit".into(),
+                        verdict: CheckVerdict::Pass,
+                        git_commit: Some("f00dbabe1234".into()),
+                        measured_value: Some(Decimal::new(25, 2)), // 0.25 mm in CAD
+                        limit_min: Some(Decimal::new(15, 2)),
+                        limit_max: Some(Decimal::new(30, 2)),
+                        unit: Some(Unit::Mm),
+                        linked_characteristic_id: Some("COUPON-GAP".into()),
+                        artifact_ref: Some("checks/stator_fit.json".into()),
+                        notes: "bomcad-fit sliding clearance 0.25 mm".into(),
+                    },
+                    DigitalCheckEvidence {
+                        check_id: "RULE-ATEX-01".into(),
+                        kind: DigitalCheckKind::Rule,
+                        name: "atex_ex_d_wall_and_flamepath".into(),
+                        verdict: CheckVerdict::Pass,
+                        git_commit: Some("f00dbabe1234".into()),
+                        measured_value: Some(Decimal::new(42, 1)),
+                        limit_min: Some(Decimal::new(30, 1)),
+                        limit_max: None,
+                        unit: Some(Unit::Mm),
+                        linked_characteristic_id: None,
+                        artifact_ref: Some("checks/atex_rules.json".into()),
+                        notes: "Min wall 4.2 mm >= 3.0 mm".into(),
+                    },
+                    DigitalCheckEvidence {
+                        check_id: "PRINT-PLATE-1".into(),
+                        kind: DigitalCheckKind::Print,
+                        name: "stator_plate1_overhang_check".into(),
+                        verdict: CheckVerdict::Pass,
+                        git_commit: Some("f00dbabe1234".into()),
+                        measured_value: None,
+                        limit_min: None,
+                        limit_max: None,
+                        unit: None,
+                        linked_characteristic_id: None,
+                        artifact_ref: Some("plates/stator_p1.gcode.3mf".into()),
+                        notes: "Toolpath verified clean".into(),
+                    },
+                ],
+                measurements: vec![
+                    // Physical printed coupon sample 1 & 2 (measured tighter than CAD by -0.04 mm!)
+                    PhysicalMeasurement {
+                        characteristic_id: "COUPON-GAP".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(20, 2), Unit::Mm),
+                        is_coupon: true,
+                        gauge_id: Some("PIN-SET-04".into()),
+                        notes: Some("Coupon A".into()),
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "COUPON-GAP".into(),
+                        sample_no: 2,
+                        measured: Qty::new(Decimal::new(22, 2), Unit::Mm),
+                        is_coupon: true,
+                        gauge_id: Some("PIN-SET-04".into()),
+                        notes: Some("Coupon B".into()),
+                    },
+                    // Measured in INCHES (1.000 in = 25.40 mm) against MM characteristic!
+                    PhysicalMeasurement {
+                        characteristic_id: "FLAMEPATH-LEN".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::ONE, Unit::In),
+                        is_coupon: false,
+                        gauge_id: Some("CALIPER-IMP-2".into()),
+                        notes: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(out.record.verdict, InspectionVerdict::Pass);
+    assert!(out.record.failure_reasons.is_empty());
+    assert_eq!(out.events[0].event_type, "qm.inspection_recorded");
+    assert_eq!(out.events[0].aggregate_type, "qm");
+    assert_eq!(out.events[0].git_commit.as_deref(), Some("f00dbabe1234"));
+
+    // Verify coupon-vs-CAD calibration delta: mean(0.20, 0.22) = 0.21 mm vs CAD 0.25 mm => offset = -0.04 mm
+    assert_eq!(out.record.coupon_vs_cad_deltas.len(), 1);
+    let delta = &out.record.coupon_vs_cad_deltas[0];
+    assert_eq!(delta.cad_value, Decimal::new(25, 2));
+    assert_eq!(delta.physical_coupon_mean, Decimal::new(21, 2));
+    assert_eq!(delta.offset, Decimal::new(-4, 2));
+    assert_eq!(delta.unit, Unit::Mm);
+}
+
+#[test]
+fn failing_inspection_drives_ncr_dispositions_capa_and_event_replay() {
+    let mut engine = QualityEngine::new("writer-qm-2");
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+
+    engine.register_plan(atex_stator_plan()).unwrap();
+
+    // Fail BOTH physical coupon clearance (0.11 mm < 0.15 mm) AND digital Print check!
+    let fail_insp = engine
+        .record_inspection(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-2026-0002".into(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                plan_id: InspectionPlanId::new("IP-STATOR-ATEX-A"),
+                lot_id: Some(LotId::new("LOT-2603-02")),
+                serial_no: None,
+                work_order_id: Some("WO-2026-0002".into()),
+                purchase_order_id: None,
+                wbs_id: None,
+                inspected_at: d(2026, 3, 12),
+                git_commit: None,
+                digital_checks: vec![
+                    DigitalCheckEvidence {
+                        check_id: "FIT-002".into(),
+                        kind: DigitalCheckKind::Fit,
+                        name: "stator_fit".into(),
+                        verdict: CheckVerdict::Pass,
+                        git_commit: None,
+                        measured_value: Some(Decimal::new(20, 2)),
+                        limit_min: None,
+                        limit_max: None,
+                        unit: Some(Unit::Mm),
+                        linked_characteristic_id: Some("COUPON-GAP".into()),
+                        artifact_ref: None,
+                        notes: "OK".into(),
+                    },
+                    DigitalCheckEvidence {
+                        check_id: "PRINT-002".into(),
+                        kind: DigitalCheckKind::Print,
+                        name: "plate_check".into(),
+                        verdict: CheckVerdict::Fail,
+                        git_commit: None,
+                        measured_value: None,
+                        limit_min: None,
+                        limit_max: None,
+                        unit: None,
+                        linked_characteristic_id: None,
+                        artifact_ref: None,
+                        notes: "Unsupported 68 deg overhang on bearing seat".into(),
+                    },
+                    // Intentionally missing required `Rule` digital check too!
+                ],
+                measurements: vec![
+                    PhysicalMeasurement {
+                        characteristic_id: "COUPON-GAP".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(11, 2), Unit::Mm), // < 0.15 mm FAIL!
+                        is_coupon: true,
+                        gauge_id: Some("PIN-SET-04".into()),
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "FLAMEPATH-LEN".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::new(2540, 2), Unit::Mm),
+                        is_coupon: false,
+                        gauge_id: None,
+                        notes: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(fail_insp.record.verdict, InspectionVerdict::Fail);
+    assert_eq!(fail_insp.record.failure_reasons.len(), 3); // out-of-tol + Print fail + missing Rule
+
+    // Open NCR -> quarantines 5 units @ $120 = $600 into 1340 INVENTORY_QUARANTINE
+    let ncr_id = NcrId::new("NCR-2026-0001");
+    let opened = engine
+        .open_ncr(
+            &store,
+            &inspector,
+            OpenNcrInput {
+                id: ncr_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                inspection_record_id: Some("INSP-2026-0002".into()),
+                part_id: PartId::new("STATOR-HOUSING-ATEX"),
+                revision: Revision::new("A"),
+                lot_id: Some(LotId::new("LOT-2603-02")),
+                serial_no: None,
+                affected_qty: Qty::each(5),
+                unit_cost: Decimal::from(120),
+                currency: Currency::USD,
+                source_inventory_account: accounts::INVENTORY_WIP.into(),
+                severity: NcrSeverity::Critical,
+                description: "Bearing seat clearance 0.11mm below 0.15mm min + overhang defect".into(),
+                defect_codes: vec!["DIM-UNDERSIZE".into(), "AM-OVERHANG".into()],
+                opened_at: d(2026, 3, 12),
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(opened.ncr.status, NcrStatus::Open);
+    assert_eq!(opened.events[0].event_type, "ncr.opened");
+    let q_je = opened.journal_entry.as_ref().unwrap();
+    q_je.validate_balanced().unwrap();
+    assert_eq!(q_je.lines[0].account.as_str(), accounts::INVENTORY_QUARANTINE);
+    assert_eq!(q_je.lines[0].debit, Decimal::from(600));
+    assert_eq!(q_je.lines[1].account.as_str(), accounts::INVENTORY_WIP);
+    assert_eq!(q_je.lines[1].credit, Decimal::from(600));
+
+    // Disposition NCR as Scrap -> DR 5120 SCRAP_CYCLE_VARIANCE / CR 1340 INVENTORY_QUARANTINE
+    let disp = engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &ncr_id,
+            DispositionDecision {
+                disposition: Disposition::Scrap,
+                decided_by: "mrb-chair".into(),
+                decided_at: d(2026, 3, 13),
+                rationale: "ATEX Ex-d housing cannot be reworked safely; scrap lot".into(),
+                concession_approver: None,
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(disp.ncr.status, NcrStatus::Dispositioned);
+    assert_eq!(disp.events[0].event_type, "ncr.dispositioned");
+    let d_je = disp.journal_entry.as_ref().unwrap();
+    d_je.validate_balanced().unwrap();
+    assert_eq!(d_je.lines[0].account.as_str(), accounts::SCRAP_CYCLE_VARIANCE);
+    assert_eq!(d_je.lines[0].debit, Decimal::from(600));
+    assert_eq!(d_je.lines[1].account.as_str(), accounts::INVENTORY_QUARANTINE);
+    assert_eq!(d_je.lines[1].credit, Decimal::from(600));
+
+    // Open CAPA linking root cause + corrective action
+    let capa_id = CapaId::new("CAPA-2026-0001");
+    engine
+        .open_capa(
+            &store,
+            &inspector,
+            OpenCapaInput {
+                id: capa_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                ncr_ids: vec![ncr_id.clone()],
+                root_cause: "Nozzle 0.4mm wear + missing XY hole-compensation offset (-0.04mm) in slicer profile".into(),
+                containment_action: Some("Quarantined LOT-2603-02 and halted Bambu Bay 1".into()),
+                corrective_actions: vec![CorrectiveAction {
+                    action_id: "CA-1".into(),
+                    description: "Update PETG-CF slicer profile XY compensation +0.05mm and add chamfer for <45 deg overhang".into(),
+                    owner: "mfg-eng-01".into(),
+                    due_date: d(2026, 3, 20),
+                    completed_at: None,
+                    linked_eco_id: None,
+                }],
+                preventive_actions: vec!["Require bomcad-print CI check before releasing print plates".into()],
+                opened_at: d(2026, 3, 13),
+            },
+        )
+        .unwrap();
+
+    // Closing CAPA before action completion MUST fail!
+    assert!(engine
+        .verify_and_close_capa(
+            &store,
+            &inspector,
+            &capa_id,
+            EffectivenessVerification {
+                verified_by: "qa-mgr".into(),
+                verified_at: d(2026, 3, 22),
+                method: "3 consecutive lots passed".into(),
+                effective: true,
+                evidence_inspection_ids: vec!["INSP-2026-0003".into()],
+                notes: "All coupons 0.21-0.23mm".into(),
+            },
+        )
+        .is_err());
+
+    // Complete corrective action linked to ECO-2026-04
+    engine
+        .complete_corrective_action(&capa_id, "CA-1", d(2026, 3, 16), Some("ECO-2026-04".into()))
+        .unwrap();
+
+    // Closing CAPA with effective=false MUST fail!
+    assert!(engine
+        .verify_and_close_capa(
+            &store,
+            &inspector,
+            &capa_id,
+            EffectivenessVerification {
+                verified_by: "qa-mgr".into(),
+                verified_at: d(2026, 3, 22),
+                method: "Trial print".into(),
+                effective: false,
+                evidence_inspection_ids: vec![],
+                notes: "Still slightly tight".into(),
+            },
+        )
+        .is_err());
+
+    // Verify effectiveness and close CAPA -> emits `capa.closed` and transitions NCR to Closed!
+    let closed = engine
+        .verify_and_close_capa(
+            &store,
+            &inspector,
+            &capa_id,
+            EffectivenessVerification {
+                verified_by: "qa-mgr".into(),
+                verified_at: d(2026, 3, 25),
+                method: "3 consecutive production lots + printed coupons within [0.19, 0.24] mm".into(),
+                effective: true,
+                evidence_inspection_ids: vec!["INSP-2026-0001".into()],
+                notes: "Zero recurrence".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.capa.status, CapaStatus::Closed);
+    assert_eq!(closed.closed_ncrs, vec![ncr_id.clone()]);
+    assert_eq!(engine.ncr(&ncr_id).unwrap().status, NcrStatus::Closed);
+    assert_eq!(closed.events[0].event_type, "capa.closed");
+    assert_eq!(closed.events[0].aggregate_type, "capa");
+
+    // Verify canonical event types in EventStore and deterministic replay!
+    let events = store.query(&EventFilter::default()).unwrap();
+    let ev_types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        ev_types,
+        vec![
+            "qm.inspection_recorded",
+            "ncr.opened",
+            "ncr.dispositioned",
+            "capa.opened",
+            "capa.closed",
+        ]
+    );
+
+    let mut replayed = QualityEngine::new("replay-qm");
+    replayed.replay_from_store(&store, None).unwrap();
+    assert_eq!(replayed.inspection("INSP-2026-0002").unwrap(), &fail_insp.record);
+    assert_eq!(replayed.ncr(&ncr_id).unwrap(), engine.ncr(&ncr_id).unwrap());
+    assert_eq!(replayed.capa(&capa_id).unwrap(), engine.capa(&capa_id).unwrap());
+}
+
+#[test]
+fn all_four_dispositions_and_governance_validations() {
+    let mut engine = QualityEngine::new("writer-disp");
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+
+    let mk_ncr = |id: &str| OpenNcrInput {
+        id: NcrId::new(id),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        inspection_record_id: None,
+        part_id: PartId::new("SHAFT-10"),
+        revision: Revision::new("A"),
+        lot_id: Some(LotId::new("LOT-1")),
+        serial_no: None,
+        affected_qty: Qty::each(2),
+        unit_cost: Decimal::from(50),
+        currency: Currency::USD,
+        source_inventory_account: accounts::INVENTORY_RAW.into(),
+        severity: NcrSeverity::Minor,
+        description: "Surface finish mark".into(),
+        defect_codes: vec!["COSMETIC".into()],
+        opened_at: d(2026, 4, 1),
+        wbs_id: None,
+    };
+
+    // 1. UseAsIs requires concession_approver, debits original inventory account (1300)
+    engine.open_ncr(&store, &inspector, mk_ncr("NCR-UAI")).unwrap();
+    assert!(engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &NcrId::new("NCR-UAI"),
+            DispositionDecision {
+                disposition: Disposition::UseAsIs,
+                decided_by: "eng".into(),
+                decided_at: d(2026, 4, 2),
+                rationale: "Cosmetic only".into(),
+                concession_approver: None, // missing!
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .is_err());
+    let uai = engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &NcrId::new("NCR-UAI"),
+            DispositionDecision {
+                disposition: Disposition::UseAsIs,
+                decided_by: "eng".into(),
+                decided_at: d(2026, 4, 2),
+                rationale: "Non-functional cosmetic mark approved".into(),
+                concession_approver: Some("chief-eng".into()),
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(uai.journal_entry.unwrap().lines[0].account.as_str(), accounts::INVENTORY_RAW);
+
+    // 2. Rework requires rework_routing_id, debits 1310 WIP
+    engine.open_ncr(&store, &inspector, mk_ncr("NCR-RWK")).unwrap();
+    let rwk = engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &NcrId::new("NCR-RWK"),
+            DispositionDecision {
+                disposition: Disposition::Rework,
+                decided_by: "mrb".into(),
+                decided_at: d(2026, 4, 2),
+                rationale: "Re-turn OD to print".into(),
+                concession_approver: None,
+                rework_routing_id: Some("RTG-RWK-SHAFT".into()),
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(rwk.journal_entry.unwrap().lines[0].account.as_str(), accounts::INVENTORY_WIP);
+
+    // 3. ReturnToVendor requires vendor_rma_ref, debits 2110 GR/IR Clearing
+    engine.open_ncr(&store, &inspector, mk_ncr("NCR-RTV")).unwrap();
+    let rtv = engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &NcrId::new("NCR-RTV"),
+            DispositionDecision {
+                disposition: Disposition::ReturnToVendor,
+                decided_by: "buyer".into(),
+                decided_at: d(2026, 4, 2),
+                rationale: "Wrong alloy cert".into(),
+                concession_approver: None,
+                rework_routing_id: None,
+                vendor_rma_ref: Some("RMA-99812".into()),
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(rtv.journal_entry.unwrap().lines[0].account.as_str(), accounts::GR_IR_CLEARING);
+
+    // 4. Verify all InspectionStage variants serialize cleanly
+    for stage in [
+        InspectionStage::Incoming,
+        InspectionStage::InProcess,
+        InspectionStage::FinalFat,
+        InspectionStage::Atex,
+    ] {
+        let s = serde_json::to_string(&stage).unwrap();
+        let back: InspectionStage = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, stage);
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_characteristic_tolerance_boundary_exact(
+        nom_hundredths in -5000i64..=5000,
+        low_span in 0i64..=500,
+        high_span in 0i64..=500,
+        offset in -1000i64..=1000,
+    ) {
+        let nom = Decimal::new(nom_hundredths, 2);
+        let lo = Decimal::new(-low_span, 2);
+        let hi = Decimal::new(high_span, 2);
+        let ch = Characteristic::bilateral("C1", "Test", nom, lo, hi, Unit::Mm);
+        ch.validate().unwrap();
+
+        let val = nom + Decimal::new(offset, 2);
+        let eval = ch.evaluate(Qty::new(val, Unit::Mm)).unwrap();
+        let expected_pass = val >= (nom + lo) && val <= (nom + hi);
+        proptest::prop_assert_eq!(eval.passed, expected_pass);
+        proptest::prop_assert_eq!(eval.deviation, Decimal::new(offset, 2));
+    }
+}

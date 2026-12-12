@@ -1,0 +1,1142 @@
+//! RFQ, Purchase Order lifecycle, partial Goods Receipts, and balanced GR/IR journal entries.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use bomcad_erp_core::{
+    accounts, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope,
+    EventFilter, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine, LotId, Money,
+    PartId, Permission, PlantId, Unit, VendorId, WbsId,
+};
+
+// ============================================================================
+// RFQ & Multi-Vendor Quote Comparison
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RfqStatus {
+    Open,
+    Awarded,
+    Closed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RfqLine {
+    pub line_no: u32,
+    pub part_id: PartId,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity: Decimal,
+    pub unit: Unit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_kg_per_unit: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorQuoteLine {
+    pub rfq_line_no: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_price: Decimal,
+    pub lead_days: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub pack_size: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub moq: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorQuote {
+    pub quote_id: String,
+    pub vendor_id: VendorId,
+    pub currency: Currency,
+    pub valid_until: NaiveDate,
+    pub quoted_at: DateTime<Utc>,
+    pub lines: Vec<VendorQuoteLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rfq {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub requested_by: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needed_by: Option<NaiveDate>,
+    pub status: RfqStatus,
+    pub lines: Vec<RfqLine>,
+    pub quotes: Vec<VendorQuote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awarded_quote_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedLineEval {
+    pub rfq_line_no: u32,
+    pub part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub requested_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub order_qty: Decimal,
+    pub unit_price: Money,
+    pub extended_cost: Money,
+    pub comparison_cost: Money,
+    pub lead_days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RankedQuote {
+    pub quote_id: String,
+    pub vendor_id: VendorId,
+    pub quote_currency: Currency,
+    pub total_quote_currency: Money,
+    pub total_comparison_currency: Money,
+    pub max_lead_days: u32,
+    pub lines: Vec<QuotedLineEval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RfqComparison {
+    pub rfq_id: String,
+    pub comparison_currency: Currency,
+    pub as_of: NaiveDate,
+    pub ranked_quotes: Vec<RankedQuote>,
+    pub expired_quote_ids: Vec<String>,
+    pub incomplete_quote_ids: Vec<String>,
+}
+
+impl Rfq {
+    pub fn create(
+        id: impl Into<String>,
+        company: CompanyCode,
+        plant: PlantId,
+        needed_by: Option<NaiveDate>,
+        lines: Vec<RfqLine>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<Self> {
+        Authorizer::check(actor, Permission::WriteDraft, &company, Some(&plant))?;
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(ErpError::Validation("RFQ id cannot be empty".into()));
+        }
+        if lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "RFQ '{id}' must contain at least one line"
+            )));
+        }
+        let mut seen = BTreeMap::new();
+        for l in &lines {
+            if l.quantity <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "RFQ '{id}' line {} quantity must be positive",
+                    l.line_no
+                )));
+            }
+            if seen.insert(l.line_no, ()).is_some() {
+                return Err(ErpError::Validation(format!(
+                    "RFQ '{id}' duplicate line_no {}",
+                    l.line_no
+                )));
+            }
+        }
+        let rfq = Self {
+            id: id.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            requested_by: actor.id.clone(),
+            created_at: Utc::now(),
+            needed_by,
+            status: RfqStatus::Open,
+            lines,
+            quotes: Vec::new(),
+            awarded_quote_id: None,
+        };
+        let env = EventEnvelope::new(
+            company,
+            Some(plant),
+            &actor.id,
+            writer_id,
+            "rfq",
+            &id,
+            "rfq.created",
+            serde_json::to_value(&rfq)?,
+        );
+        store.append(&[env])?;
+        Ok(rfq)
+    }
+
+    pub fn add_quote(&mut self, quote: VendorQuote) -> ErpResult<()> {
+        if self.status != RfqStatus::Open {
+            return Err(ErpError::Validation(format!(
+                "cannot add quote to RFQ '{}' in status {:?}",
+                self.id, self.status
+            )));
+        }
+        if self.quotes.iter().any(|q| q.quote_id == quote.quote_id) {
+            return Err(ErpError::Validation(format!(
+                "duplicate quote_id '{}' on RFQ '{}'",
+                quote.quote_id, self.id
+            )));
+        }
+        for ql in &quote.lines {
+            if ql.unit_price < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "quote '{}' line {} has negative unit_price",
+                    quote.quote_id, ql.rfq_line_no
+                )));
+            }
+            if ql.pack_size <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "quote '{}' line {} pack_size must be positive",
+                    quote.quote_id, ql.rfq_line_no
+                )));
+            }
+            if ql.moq < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "quote '{}' line {} moq cannot be negative",
+                    quote.quote_id, ql.rfq_line_no
+                )));
+            }
+        }
+        self.quotes.push(quote);
+        Ok(())
+    }
+
+    /// Compares all valid, complete vendor quotes on this RFQ, ranked lowest total cost first.
+    pub fn compare_quotes(
+        &self,
+        comparison_currency: Currency,
+        fx_table: Option<&FxTable>,
+        as_of: NaiveDate,
+    ) -> ErpResult<RfqComparison> {
+        let mut ranked_quotes = Vec::new();
+        let mut expired_quote_ids = Vec::new();
+        let mut incomplete_quote_ids = Vec::new();
+
+        for quote in &self.quotes {
+            if quote.valid_until < as_of {
+                expired_quote_ids.push(quote.quote_id.clone());
+                continue;
+            }
+            let qline_map: BTreeMap<u32, &VendorQuoteLine> =
+                quote.lines.iter().map(|l| (l.rfq_line_no, l)).collect();
+
+            if !self
+                .lines
+                .iter()
+                .all(|rl| qline_map.contains_key(&rl.line_no))
+            {
+                incomplete_quote_ids.push(quote.quote_id.clone());
+                continue;
+            }
+
+            let mut eval_lines = Vec::with_capacity(self.lines.len());
+            let mut total_quote = Money::zero(quote.currency);
+            let mut total_comp = Money::zero(comparison_currency);
+            let mut max_lead_days = 0u32;
+
+            for rl in &self.lines {
+                let ql = qline_map[&rl.line_no];
+                let floor = rl.quantity.max(ql.moq);
+                let order_qty = ((floor / ql.pack_size).ceil() * ql.pack_size).normalize();
+                let unit_price = Money::new(ql.unit_price, quote.currency);
+                let extended = Money::new(order_qty * ql.unit_price, quote.currency).rounded();
+                let comp = if quote.currency == comparison_currency {
+                    extended
+                } else {
+                    let fx = fx_table.ok_or_else(|| ErpError::MissingFxRate {
+                        from: quote.currency,
+                        to: comparison_currency,
+                        as_of: as_of.to_string(),
+                    })?;
+                    fx.convert(extended, comparison_currency, as_of)?
+                };
+                total_quote = total_quote.checked_add(extended)?;
+                total_comp = total_comp.checked_add(comp)?;
+                max_lead_days = max_lead_days.max(ql.lead_days);
+                eval_lines.push(QuotedLineEval {
+                    rfq_line_no: rl.line_no,
+                    part_id: rl.part_id.clone(),
+                    requested_qty: rl.quantity,
+                    order_qty,
+                    unit_price,
+                    extended_cost: extended,
+                    comparison_cost: comp,
+                    lead_days: ql.lead_days,
+                });
+            }
+
+            ranked_quotes.push(RankedQuote {
+                quote_id: quote.quote_id.clone(),
+                vendor_id: quote.vendor_id.clone(),
+                quote_currency: quote.currency,
+                total_quote_currency: total_quote.rounded(),
+                total_comparison_currency: total_comp.rounded(),
+                max_lead_days,
+                lines: eval_lines,
+            });
+        }
+
+        ranked_quotes.sort_by(|a, b| {
+            a.total_comparison_currency
+                .amount
+                .cmp(&b.total_comparison_currency.amount)
+                .then_with(|| a.max_lead_days.cmp(&b.max_lead_days))
+                .then_with(|| a.quote_id.cmp(&b.quote_id))
+        });
+
+        Ok(RfqComparison {
+            rfq_id: self.id.clone(),
+            comparison_currency,
+            as_of,
+            ranked_quotes,
+            expired_quote_ids,
+            incomplete_quote_ids,
+        })
+    }
+}
+
+/// Converts a selected RFQ vendor quote into a drafted [`PurchaseOrder`], persisting events.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_rfq_to_po(
+    rfq: &mut Rfq,
+    quote_id: &str,
+    po_id: impl Into<String>,
+    functional_currency: Currency,
+    fx_rate_to_functional: Decimal,
+    as_of: NaiveDate,
+    actor: &Actor,
+    store: &dyn EventStore,
+    writer_id: &str,
+) -> ErpResult<PurchaseOrder> {
+    Authorizer::check(actor, Permission::WriteDraft, &rfq.company, Some(&rfq.plant))?;
+    if rfq.status != RfqStatus::Open {
+        return Err(ErpError::Validation(format!(
+            "RFQ '{}' cannot be converted from status {:?}",
+            rfq.id, rfq.status
+        )));
+    }
+    let quote = rfq
+        .quotes
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "quote '{}' not found on RFQ '{}'",
+                quote_id, rfq.id
+            ))
+        })?
+        .clone();
+
+    if quote.valid_until < as_of {
+        return Err(ErpError::Validation(format!(
+            "quote '{}' expired on {} (as_of {})",
+            quote.quote_id, quote.valid_until, as_of
+        )));
+    }
+
+    let qline_map: BTreeMap<u32, &VendorQuoteLine> =
+        quote.lines.iter().map(|l| (l.rfq_line_no, l)).collect();
+
+    let mut po_lines = Vec::with_capacity(rfq.lines.len());
+    for rl in &rfq.lines {
+        let ql = qline_map.get(&rl.line_no).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "quote '{}' is missing RFQ line {}",
+                quote.quote_id, rl.line_no
+            ))
+        })?;
+        let floor = rl.quantity.max(ql.moq);
+        let order_qty = ((floor / ql.pack_size).ceil() * ql.pack_size).normalize();
+        let expected_delivery = Some(as_of + chrono::Duration::days(i64::from(ql.lead_days)));
+        po_lines.push(PoLine {
+            line_no: rl.line_no,
+            part_id: rl.part_id.clone(),
+            description: rl.description.clone(),
+            ordered_qty: order_qty,
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: rl.unit,
+            unit_price: ql.unit_price,
+            weight_kg_per_unit: rl.weight_kg_per_unit,
+            wbs_id: rl.wbs_id.clone(),
+            expected_delivery,
+        });
+    }
+
+    let po = PurchaseOrder::draft(
+        po_id,
+        rfq.company.clone(),
+        rfq.plant.clone(),
+        quote.vendor_id.clone(),
+        quote.currency,
+        functional_currency,
+        fx_rate_to_functional,
+        Some(rfq.id.clone()),
+        po_lines,
+        actor,
+        store,
+        writer_id,
+    )?;
+
+    rfq.status = RfqStatus::Awarded;
+    rfq.awarded_quote_id = Some(quote.quote_id);
+    Ok(po)
+}
+
+// ============================================================================
+// Purchase Order Lifecycle & Partial Goods Receipts
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoStatus {
+    Draft,
+    Approved,
+    PartiallyReceived,
+    Received,
+    Invoiced,
+    Closed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoLine {
+    pub line_no: u32,
+    pub part_id: PartId,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ordered_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub received_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub invoiced_qty: Decimal,
+    pub unit: Unit,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_price: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_kg_per_unit: Option<Decimal>,
+    /// Optional ETO Work Breakdown Structure element; routes receipt inventory to Q-Stock (1330).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_delivery: Option<NaiveDate>,
+}
+
+impl PoLine {
+    pub fn open_qty(&self) -> Decimal {
+        (self.ordered_qty - self.received_qty).max(Decimal::ZERO)
+    }
+
+    pub fn uninvoiced_received_qty(&self) -> Decimal {
+        (self.received_qty - self.invoiced_qty).max(Decimal::ZERO)
+    }
+
+    pub fn extended_ordered(&self, currency: Currency) -> Money {
+        Money::new(self.ordered_qty * self.unit_price, currency).rounded()
+    }
+
+    pub fn extended_received(&self, currency: Currency) -> Money {
+        Money::new(self.received_qty * self.unit_price, currency).rounded()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoodsReceiptLineInput {
+    pub po_line_no: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity_received: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoodsReceiptRequest {
+    pub gr_id: String,
+    pub receipt_date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_note: Option<String>,
+    /// Optional override FX rate on receipt date; defaults to PO FX rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rate_to_functional: Option<Decimal>,
+    pub lines: Vec<GoodsReceiptLineInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoodsReceiptLine {
+    pub po_line_no: u32,
+    pub part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity_received: Decimal,
+    pub unit: Unit,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_price: Decimal,
+    pub extended_value: Money,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoodsReceipt {
+    pub gr_id: String,
+    pub po_id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub vendor_id: VendorId,
+    pub receipt_date: NaiveDate,
+    pub currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_note: Option<String>,
+    pub journal_entry_id: String,
+    pub received_by: String,
+    pub lines: Vec<GoodsReceiptLine>,
+}
+
+impl GoodsReceipt {
+    pub fn total_value(&self) -> ErpResult<Money> {
+        let mut total = Money::zero(self.currency);
+        for l in &self.lines {
+            total = total.checked_add(l.extended_value)?;
+        }
+        Ok(total.rounded())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurchaseOrder {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub vendor_id: VendorId,
+    pub currency: Currency,
+    pub functional_currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fx_rate_to_functional: Decimal,
+    pub status: PoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfq_id: Option<String>,
+    pub created_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<DateTime<Utc>>,
+    pub lines: Vec<PoLine>,
+    pub receipts: Vec<GoodsReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoApprovedPayload {
+    approved_by: String,
+    approved_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoReceivedPayload {
+    receipt: GoodsReceipt,
+    new_status: PoStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PoInvoiceMatchedPayload {
+    pub invoice_id: String,
+    pub line_invoiced_qtys: Vec<(u32, Decimal)>,
+    pub new_status: PoStatus,
+    pub journal_entry_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoClosedPayload {
+    closed_by: String,
+    closed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PoCancelledPayload {
+    cancelled_by: String,
+    reason: String,
+}
+
+impl PurchaseOrder {
+    /// Creates a new Purchase Order in `Draft` status and persists `po.drafted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft(
+        id: impl Into<String>,
+        company: CompanyCode,
+        plant: PlantId,
+        vendor_id: VendorId,
+        currency: Currency,
+        functional_currency: Currency,
+        fx_rate_to_functional: Decimal,
+        rfq_id: Option<String>,
+        lines: Vec<PoLine>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<Self> {
+        Authorizer::check(actor, Permission::WriteDraft, &company, Some(&plant))?;
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(ErpError::Validation("PO id cannot be empty".into()));
+        }
+        if fx_rate_to_functional <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "PO '{id}' fx_rate_to_functional must be positive, got {fx_rate_to_functional}"
+            )));
+        }
+        if currency == functional_currency && fx_rate_to_functional != Decimal::ONE {
+            return Err(ErpError::Validation(format!(
+                "PO '{id}' fx_rate_to_functional must be 1 when currency == functional_currency"
+            )));
+        }
+        if lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PO '{id}' must contain at least one line"
+            )));
+        }
+        let mut seen = BTreeMap::new();
+        for l in &lines {
+            if l.ordered_qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PO '{id}' line {} ordered_qty must be positive",
+                    l.line_no
+                )));
+            }
+            if l.unit_price < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PO '{id}' line {} unit_price cannot be negative",
+                    l.line_no
+                )));
+            }
+            if !l.received_qty.is_zero() || !l.invoiced_qty.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "PO '{id}' draft line {} must start with zero received and invoiced qty",
+                    l.line_no
+                )));
+            }
+            if seen.insert(l.line_no, ()).is_some() {
+                return Err(ErpError::Validation(format!(
+                    "PO '{id}' duplicate line_no {}",
+                    l.line_no
+                )));
+            }
+        }
+
+        let po = Self {
+            id: id.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            vendor_id,
+            currency,
+            functional_currency,
+            fx_rate_to_functional,
+            status: PoStatus::Draft,
+            rfq_id,
+            created_by: actor.id.clone(),
+            approved_by: None,
+            created_at: Utc::now(),
+            approved_at: None,
+            lines,
+            receipts: Vec::new(),
+            cancel_reason: None,
+        };
+
+        let env = EventEnvelope::new(
+            company,
+            Some(plant),
+            &actor.id,
+            writer_id,
+            "po",
+            &id,
+            "po.drafted",
+            serde_json::to_value(&po)?,
+        );
+        store.append(&[env])?;
+        Ok(po)
+    }
+
+    /// Approves a `Draft` PO after checking `Permission::ApprovePo`.
+    pub fn approve(
+        &mut self,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
+        if self.status != PoStatus::Draft {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot be approved from status {:?}",
+                self.id, self.status
+            )));
+        }
+        let now = Utc::now();
+        let payload = PoApprovedPayload {
+            approved_by: actor.id.clone(),
+            approved_at: now,
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.approved",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        self.status = PoStatus::Approved;
+        self.approved_by = Some(actor.id.clone());
+        self.approved_at = Some(now);
+        Ok(appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("po.approved event was not appended".into()))?)
+    }
+
+    /// Cancels a PO that has not received any goods.
+    pub fn cancel(
+        &mut self,
+        reason: impl Into<String>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
+        if !matches!(self.status, PoStatus::Draft | PoStatus::Approved) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot be cancelled from status {:?}",
+                self.id, self.status
+            )));
+        }
+        if self.lines.iter().any(|l| l.received_qty > Decimal::ZERO) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' already has goods receipts and cannot be cancelled",
+                self.id
+            )));
+        }
+        let reason = reason.into();
+        let payload = PoCancelledPayload {
+            cancelled_by: actor.id.clone(),
+            reason: reason.clone(),
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.cancelled",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        self.status = PoStatus::Cancelled;
+        self.cancel_reason = Some(reason);
+        Ok(appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("po.cancelled event was not appended".into()))?)
+    }
+
+    /// Posts a partial or full Goods Receipt against an approved/partially-received PO and emits
+    /// a balanced `DR Inventory Raw (1300) [or Q-Stock (1330) if WBS] / CR GR-IR Clearing (2110)` journal entry.
+    pub fn receive_goods(
+        &mut self,
+        req: GoodsReceiptRequest,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<(GoodsReceipt, JournalEntry)> {
+        Authorizer::check(actor, Permission::PostStock, &self.company, Some(&self.plant))?;
+        if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' cannot receive goods in status {:?}",
+                self.id, self.status
+            )));
+        }
+        if req.gr_id.trim().is_empty() {
+            return Err(ErpError::Validation("goods receipt id cannot be empty".into()));
+        }
+        if self.receipts.iter().any(|r| r.gr_id == req.gr_id) {
+            return Err(ErpError::Validation(format!(
+                "duplicate goods receipt id '{}' on PO '{}'",
+                req.gr_id, self.id
+            )));
+        }
+        if req.lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "goods receipt '{}' must contain at least one line",
+                req.gr_id
+            )));
+        }
+
+        let fx_rate = req.fx_rate_to_functional.unwrap_or(self.fx_rate_to_functional);
+        if fx_rate <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "goods receipt '{}' fx_rate must be positive",
+                req.gr_id
+            )));
+        }
+
+        // Validate cumulative line quantities before mutating state.
+        let mut pending_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+        for inp in &req.lines {
+            if inp.quantity_received <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "goods receipt '{}' line {} quantity must be positive",
+                    req.gr_id, inp.po_line_no
+                )));
+            }
+            let po_line = self
+                .lines
+                .iter()
+                .find(|l| l.line_no == inp.po_line_no)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "PO '{}' line {} not found",
+                        self.id, inp.po_line_no
+                    ))
+                })?;
+            let accum = pending_by_line.entry(inp.po_line_no).or_insert(Decimal::ZERO);
+            *accum += inp.quantity_received;
+            if *accum > po_line.open_qty() {
+                return Err(ErpError::Validation(format!(
+                    "goods receipt '{}' line {} qty ({}) exceeds open PO quantity ({})",
+                    req.gr_id,
+                    inp.po_line_no,
+                    accum,
+                    po_line.open_qty()
+                )));
+            }
+        }
+
+        let journal_id = format!("JE-GR-{}", req.gr_id);
+        let mut gr_lines = Vec::with_capacity(req.lines.len());
+        let mut j_lines = Vec::with_capacity(req.lines.len() * 2);
+
+        for inp in &req.lines {
+            let po_line = self
+                .lines
+                .iter()
+                .find(|l| l.line_no == inp.po_line_no)
+                .expect("validated above");
+            let ext = Money::new(inp.quantity_received * po_line.unit_price, self.currency).rounded();
+            let inv_account = if po_line.wbs_id.is_some() {
+                accounts::INVENTORY_Q_STOCK
+            } else {
+                accounts::INVENTORY_RAW
+            };
+
+            let memo = format!(
+                "GR {} for PO {} line {} ({})",
+                req.gr_id, self.id, po_line.line_no, po_line.part_id
+            );
+
+            // Emit balanced DR/CR pair per receipt line so both tx & functional currencies balance exactly.
+            if ext.is_positive() {
+                let dr = JournalLine::debit(inv_account, ext.amount, self.currency, memo.clone())
+                    .with_functional(self.functional_currency, fx_rate)
+                    .with_wbs(po_line.wbs_id.clone())
+                    .with_part(Some(po_line.part_id.clone()), inp.lot_id.clone());
+                let cr = JournalLine::credit(
+                    accounts::GR_IR_CLEARING,
+                    ext.amount,
+                    self.currency,
+                    memo,
+                )
+                .with_functional(self.functional_currency, fx_rate)
+                .with_wbs(po_line.wbs_id.clone())
+                .with_part(Some(po_line.part_id.clone()), inp.lot_id.clone());
+                j_lines.push(dr);
+                j_lines.push(cr);
+            }
+
+            gr_lines.push(GoodsReceiptLine {
+                po_line_no: po_line.line_no,
+                part_id: po_line.part_id.clone(),
+                quantity_received: inp.quantity_received,
+                unit: po_line.unit,
+                unit_price: po_line.unit_price,
+                extended_value: ext,
+                lot_id: inp.lot_id.clone(),
+                wbs_id: po_line.wbs_id.clone(),
+                storage_location: inp.storage_location.clone(),
+            });
+        }
+
+        // If all received lines were $0 samples, emit an explicit zero-value balanced line so
+        // JournalEntry::validate_balanced() still has valid structure.
+        if j_lines.is_empty() {
+            let first = &gr_lines[0];
+            let inv_account = if first.wbs_id.is_some() {
+                accounts::INVENTORY_Q_STOCK
+            } else {
+                accounts::INVENTORY_RAW
+            };
+            let memo = format!("Zero-cost GR {} for PO {}", req.gr_id, self.id);
+            j_lines.push(
+                JournalLine::debit(inv_account, Decimal::ZERO, self.currency, memo.clone())
+                    .with_functional(self.functional_currency, fx_rate)
+                    .with_wbs(first.wbs_id.clone())
+                    .with_part(Some(first.part_id.clone()), first.lot_id.clone()),
+            );
+            j_lines.push(
+                JournalLine::credit(accounts::GR_IR_CLEARING, Decimal::ZERO, self.currency, memo)
+                    .with_functional(self.functional_currency, fx_rate)
+                    .with_wbs(first.wbs_id.clone())
+                    .with_part(Some(first.part_id.clone()), first.lot_id.clone()),
+            );
+        }
+
+        let receipt = GoodsReceipt {
+            gr_id: req.gr_id.clone(),
+            po_id: self.id.clone(),
+            company: self.company.clone(),
+            plant: self.plant.clone(),
+            vendor_id: self.vendor_id.clone(),
+            receipt_date: req.receipt_date,
+            currency: self.currency,
+            delivery_note: req.delivery_note,
+            journal_entry_id: journal_id.clone(),
+            received_by: actor.id.clone(),
+            lines: gr_lines,
+        };
+
+        let mut next_lines = self.lines.clone();
+        for (line_no, add_qty) in &pending_by_line {
+            if let Some(l) = next_lines.iter_mut().find(|l| l.line_no == *line_no) {
+                l.received_qty += *add_qty;
+            }
+        }
+        let all_received = next_lines.iter().all(|l| l.open_qty().is_zero());
+        let new_status = if all_received {
+            PoStatus::Received
+        } else {
+            PoStatus::PartiallyReceived
+        };
+
+        let payload = PoReceivedPayload {
+            receipt: receipt.clone(),
+            new_status,
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.received",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        let source_event_id = appended.first().map(|e| e.id);
+
+        let journal = JournalEntry {
+            id: journal_id,
+            company: self.company.clone(),
+            posting_date: req.receipt_date,
+            document_date: req.receipt_date,
+            period: FiscalPeriod::from_date(req.receipt_date),
+            reference: format!("GR:{}", receipt.gr_id),
+            source_event_id,
+            reverses_entry_id: None,
+            lines: j_lines,
+            posted_by: actor.id.clone(),
+        };
+        journal.validate_balanced()?;
+
+        self.lines = next_lines;
+        self.status = new_status;
+        self.receipts.push(receipt.clone());
+
+        Ok((receipt, journal))
+    }
+
+    /// Applies an invoice match update and persists `po.invoice_matched`.
+    pub(crate) fn record_invoice_match(
+        &mut self,
+        invoice_id: &str,
+        line_qtys: &[(u32, Decimal)],
+        journal_entry_id: &str,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        let mut next_lines = self.lines.clone();
+        for (line_no, qty) in line_qtys {
+            if let Some(l) = next_lines.iter_mut().find(|l| l.line_no == *line_no) {
+                l.invoiced_qty += *qty;
+            }
+        }
+        let all_received = next_lines.iter().all(|l| l.open_qty().is_zero());
+        let all_invoiced = next_lines.iter().all(|l| l.invoiced_qty >= l.received_qty);
+        let new_status = if all_received && all_invoiced {
+            PoStatus::Invoiced
+        } else {
+            self.status
+        };
+
+        let payload = PoInvoiceMatchedPayload {
+            invoice_id: invoice_id.to_string(),
+            line_invoiced_qtys: line_qtys.to_vec(),
+            new_status,
+            journal_entry_id: journal_entry_id.to_string(),
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.invoice_matched",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        self.lines = next_lines;
+        self.status = new_status;
+        Ok(appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("po.invoice_matched event was not appended".into()))?)
+    }
+
+    /// Closes an `Invoiced` Purchase Order and emits `po.closed`.
+    pub fn close(
+        &mut self,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<EventEnvelope> {
+        Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
+        if self.status != PoStatus::Invoiced {
+            return Err(ErpError::Validation(format!(
+                "PO '{}' must be Invoiced before closing, current status: {:?}",
+                self.id, self.status
+            )));
+        }
+        let payload = PoClosedPayload {
+            closed_by: actor.id.clone(),
+            closed_at: Utc::now(),
+        };
+        let env = EventEnvelope::new(
+            self.company.clone(),
+            Some(self.plant.clone()),
+            &actor.id,
+            writer_id,
+            "po",
+            &self.id,
+            "po.closed",
+            serde_json::to_value(&payload)?,
+        );
+        let appended = store.append(&[env])?;
+        self.status = PoStatus::Closed;
+        Ok(appended
+            .into_iter()
+            .next()
+            .ok_or_else(|| ErpError::Storage("po.closed event was not appended".into()))?)
+    }
+
+    pub fn total_ordered(&self) -> ErpResult<Money> {
+        let mut total = Money::zero(self.currency);
+        for l in &self.lines {
+            total = total.checked_add(l.extended_ordered(self.currency))?;
+        }
+        Ok(total.rounded())
+    }
+
+    pub fn total_received(&self) -> ErpResult<Money> {
+        let mut total = Money::zero(self.currency);
+        for l in &self.lines {
+            total = total.checked_add(l.extended_received(self.currency))?;
+        }
+        Ok(total.rounded())
+    }
+
+    /// Reconstructs a [`PurchaseOrder`] deterministically from `EventStore` history.
+    pub fn replay_from_store(store: &dyn EventStore, po_id: &str) -> ErpResult<Self> {
+        let events = store.query(&EventFilter {
+            aggregate_type: Some("po".to_string()),
+            aggregate_id: Some(po_id.to_string()),
+            ..Default::default()
+        })?;
+        let mut po_opt: Option<Self> = None;
+        for ev in events {
+            match ev.event_type.as_str() {
+                "po.drafted" => {
+                    let drafted: Self = serde_json::from_value(ev.payload)?;
+                    po_opt = Some(drafted);
+                }
+                "po.approved" => {
+                    let p: PoApprovedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(po) = po_opt.as_mut() {
+                        po.status = PoStatus::Approved;
+                        po.approved_by = Some(p.approved_by);
+                        po.approved_at = Some(p.approved_at);
+                    }
+                }
+                "po.received" => {
+                    let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(po) = po_opt.as_mut() {
+                        for gl in &p.receipt.lines {
+                            if let Some(l) =
+                                po.lines.iter_mut().find(|l| l.line_no == gl.po_line_no)
+                            {
+                                l.received_qty += gl.quantity_received;
+                            }
+                        }
+                        po.status = p.new_status;
+                        po.receipts.push(p.receipt);
+                    }
+                }
+                "po.invoice_matched" => {
+                    let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(po) = po_opt.as_mut() {
+                        for (line_no, qty) in p.line_invoiced_qtys {
+                            if let Some(l) = po.lines.iter_mut().find(|l| l.line_no == line_no) {
+                                l.invoiced_qty += qty;
+                            }
+                        }
+                        po.status = p.new_status;
+                    }
+                }
+                "po.closed" => {
+                    let _p: PoClosedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(po) = po_opt.as_mut() {
+                        po.status = PoStatus::Closed;
+                    }
+                }
+                "po.cancelled" => {
+                    let p: PoCancelledPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(po) = po_opt.as_mut() {
+                        po.status = PoStatus::Cancelled;
+                        po.cancel_reason = Some(p.reason);
+                    }
+                }
+                _ => {}
+            }
+        }
+        po_opt.ok_or_else(|| ErpError::NotFound(format!("PO '{po_id}' not found in event store")))
+    }
+}

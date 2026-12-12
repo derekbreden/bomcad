@@ -1,0 +1,19 @@
+[package]
+name = "bomcad-ops"
+description = "Shop-floor operations: routings, work centers, calendars, production orders, kitting, backflushing, scrap/rework, and actual vs. planned labor/machine time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+bomcad-erp-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

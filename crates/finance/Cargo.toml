@@ -1,0 +1,20 @@
+[package]
+name = "bomcad-finance"
+description = "Universal Journal FI/CO engine: GL, AP/AR, multi-currency FX, Standard Cost rollups, P&L, Balance Sheet, Cash Flow, WBS Margin, and Multi-Entity Consolidation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+bomcad-erp-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

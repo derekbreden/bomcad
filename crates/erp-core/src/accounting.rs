@@ -1,0 +1,460 @@
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::calendar::FiscalPeriod;
+use crate::error::{ErpError, ErpResult};
+use crate::event::EventId;
+use crate::money::Currency;
+use crate::org::{CompanyCode, CostCenter, LotId, PartId, WbsId};
+use crate::uom::Unit;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountType {
+    Asset,
+    Liability,
+    Equity,
+    Revenue,
+    Expense,
+    ContraAsset,
+    Clearing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccountCode(pub String);
+
+impl AccountCode {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for AccountCode {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+/// Standard industrial chart-of-accounts codes shared across ledger, procure, ops, sales, and finance.
+pub mod accounts {
+    pub const CASH: &str = "1100";
+    pub const ACCOUNTS_RECEIVABLE: &str = "1200";
+    pub const INTERCOMPANY_RECEIVABLE: &str = "1250";
+    pub const INVENTORY_RAW: &str = "1300";
+    pub const INVENTORY_WIP: &str = "1310";
+    pub const INVENTORY_FG: &str = "1320";
+    pub const INVENTORY_Q_STOCK: &str = "1330";
+    pub const INVENTORY_QUARANTINE: &str = "1340";
+    pub const INTERCOMPANY_IN_TRANSIT: &str = "1390";
+    pub const INPUT_VAT_RECEIVABLE: &str = "1410";
+
+    pub const ACCOUNTS_PAYABLE: &str = "2100";
+    pub const GR_IR_CLEARING: &str = "2110";
+    pub const TAX_PAYABLE: &str = "2200";
+    pub const WITHHOLDING_TAX_PAYABLE: &str = "2220";
+    pub const INTERCOMPANY_PAYABLE: &str = "2300";
+    pub const DEFERRED_REVENUE: &str = "2400";
+
+    pub const COMMON_STOCK: &str = "3000";
+    pub const RETAINED_EARNINGS: &str = "3100";
+    pub const CTA_FX_TRANSLATION: &str = "3200";
+
+    pub const PRODUCT_REVENUE: &str = "4000";
+    pub const INTERCOMPANY_REVENUE: &str = "4050";
+    pub const ETO_PROJECT_REVENUE: &str = "4100";
+    pub const SPARE_PARTS_REVENUE: &str = "4200";
+
+    pub const COGS: &str = "5000";
+    pub const INTERCOMPANY_COGS: &str = "5050";
+    pub const PURCHASE_PRICE_VARIANCE: &str = "5100";
+    pub const MFG_USAGE_VARIANCE: &str = "5110";
+    pub const SCRAP_CYCLE_VARIANCE: &str = "5120";
+    pub const DIRECT_LABOR_APPLIED: &str = "5200";
+    pub const MACHINE_OVERHEAD_APPLIED: &str = "5210";
+    pub const PAYROLL_EXPENSE: &str = "5300";
+    pub const FX_REALIZED_GAIN_LOSS: &str = "6100";
+    pub const FX_UNREALIZED_GAIN_LOSS: &str = "6110";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalLine {
+    pub account: AccountCode,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub debit: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub credit: Decimal,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub functional_debit: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub functional_credit: Decimal,
+    pub functional_currency: Currency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<CostCenter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_company: Option<CompanyCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<PartId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    pub memo: String,
+}
+
+impl JournalLine {
+    pub fn debit(
+        account: impl Into<AccountCode>,
+        amount: Decimal,
+        currency: Currency,
+        memo: impl Into<String>,
+    ) -> Self {
+        Self {
+            account: account.into(),
+            debit: amount,
+            credit: Decimal::ZERO,
+            currency,
+            functional_debit: amount,
+            functional_credit: Decimal::ZERO,
+            functional_currency: currency,
+            cost_center: None,
+            wbs: None,
+            partner_company: None,
+            part_id: None,
+            lot_id: None,
+            memo: memo.into(),
+        }
+    }
+
+    pub fn credit(
+        account: impl Into<AccountCode>,
+        amount: Decimal,
+        currency: Currency,
+        memo: impl Into<String>,
+    ) -> Self {
+        Self {
+            account: account.into(),
+            debit: Decimal::ZERO,
+            credit: amount,
+            currency,
+            functional_debit: Decimal::ZERO,
+            functional_credit: amount,
+            functional_currency: currency,
+            cost_center: None,
+            wbs: None,
+            partner_company: None,
+            part_id: None,
+            lot_id: None,
+            memo: memo.into(),
+        }
+    }
+
+    pub fn with_functional(mut self, functional_currency: Currency, fx_rate: Decimal) -> Self {
+        let dp = functional_currency.minor_units();
+        self.functional_currency = functional_currency;
+        self.functional_debit = (self.debit * fx_rate).round_dp(dp);
+        self.functional_credit = (self.credit * fx_rate).round_dp(dp);
+        self
+    }
+
+    pub fn with_wbs(mut self, wbs: Option<WbsId>) -> Self {
+        self.wbs = wbs;
+        self
+    }
+
+    pub fn with_partner(mut self, partner: Option<CompanyCode>) -> Self {
+        self.partner_company = partner;
+        self
+    }
+
+    pub fn with_part(mut self, part: Option<PartId>, lot: Option<LotId>) -> Self {
+        self.part_id = part;
+        self.lot_id = lot;
+        self
+    }
+}
+
+/// Canonical Universal Journal Entry (`ACDOCA` equivalent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub id: String,
+    pub company: CompanyCode,
+    pub posting_date: NaiveDate,
+    pub document_date: NaiveDate,
+    pub period: FiscalPeriod,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_event_id: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverses_entry_id: Option<String>,
+    pub lines: Vec<JournalLine>,
+    pub posted_by: String,
+}
+
+impl JournalEntry {
+    pub fn validate_balanced(&self) -> ErpResult<()> {
+        if self.lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "journal entry '{}' has no lines",
+                self.id
+            )));
+        }
+        for line in &self.lines {
+            if line.debit < Decimal::ZERO
+                || line.credit < Decimal::ZERO
+                || line.functional_debit < Decimal::ZERO
+                || line.functional_credit < Decimal::ZERO
+            {
+                return Err(ErpError::Validation(format!(
+                    "journal entry '{}' contains negative debit/credit; use opposite side or reversal",
+                    self.id
+                )));
+            }
+        }
+        // Check balance per transaction currency and in functional currency.
+        let mut by_tx_ccy: std::collections::BTreeMap<Currency, (Decimal, Decimal)> =
+            std::collections::BTreeMap::new();
+        let mut by_fn_ccy: std::collections::BTreeMap<Currency, (Decimal, Decimal)> =
+            std::collections::BTreeMap::new();
+        for l in &self.lines {
+            let e = by_tx_ccy.entry(l.currency).or_default();
+            e.0 += l.debit;
+            e.1 += l.credit;
+            let f = by_fn_ccy.entry(l.functional_currency).or_default();
+            f.0 += l.functional_debit;
+            f.1 += l.functional_credit;
+        }
+        for (ccy, (d, c)) in by_tx_ccy {
+            if d != c {
+                return Err(ErpError::UnbalancedJournal {
+                    entry_id: self.id.clone(),
+                    debits: d.to_string(),
+                    credits: c.to_string(),
+                    currency: ccy.to_string(),
+                });
+            }
+        }
+        for (ccy, (d, c)) in by_fn_ccy {
+            if d != c {
+                return Err(ErpError::UnbalancedJournal {
+                    entry_id: self.id.clone(),
+                    debits: d.to_string(),
+                    credits: c.to_string(),
+                    currency: format!("{ccy} (functional)"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reversal(&self, reversal_id: impl Into<String>, posting_date: NaiveDate, actor: impl Into<String>) -> Self {
+        let reversed_lines = self
+            .lines
+            .iter()
+            .map(|l| JournalLine {
+                account: l.account.clone(),
+                debit: l.credit,
+                credit: l.debit,
+                currency: l.currency,
+                functional_debit: l.functional_credit,
+                functional_credit: l.functional_debit,
+                functional_currency: l.functional_currency,
+                cost_center: l.cost_center.clone(),
+                wbs: l.wbs.clone(),
+                partner_company: l.partner_company.clone(),
+                part_id: l.part_id.clone(),
+                lot_id: l.lot_id.clone(),
+                memo: format!("REVERSAL: {}", l.memo),
+            })
+            .collect();
+        Self {
+            id: reversal_id.into(),
+            company: self.company.clone(),
+            posting_date,
+            document_date: posting_date,
+            period: FiscalPeriod::from_date(posting_date),
+            reference: format!("REV:{}", self.reference),
+            source_event_id: None,
+            reverses_entry_id: Some(self.id.clone()),
+            lines: reversed_lines,
+            posted_by: actor.into(),
+        }
+    }
+}
+
+// ============================================================================
+// Canonical TaxInvoice & Pluggable CompliancePack / EInvoiceTransport Contract
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceKind {
+    Standard,
+    CreditNote,
+    Intercompany,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyTaxInfo {
+    pub legal_name: String,
+    /// US EIN, German USt-IdNr (e.g. DE123456789), or Mexican RFC (e.g. VTM200101AB1).
+    pub tax_id: String,
+    pub country_iso2: String,
+    pub postal_code: String,
+    pub state: String,
+    pub city: String,
+    pub street: String,
+    /// SAT `RegimenFiscal` (e.g. "601") or jurisdiction tax regime code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_regime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Peppol / Leitweg-ID / EAS endpoint identifier for EN 16931 / XRechnung.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electronic_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electronic_scheme: Option<String>,
+    /// US sales tax exemption certificate ID, if exempt (e.g. resale/manufacturing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exemption_certificate: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxInvoiceLine {
+    pub line_no: u32,
+    pub part_id: PartId,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity: Decimal,
+    pub unit: Unit,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_price: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub line_total: Decimal,
+    /// SAT `ClaveProdServ` (8-digit UNSPSC, e.g. "26121600") or commodity code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commodity_code: Option<String>,
+    /// Tax category code (e.g. EN 16931 "S"/"AE"/"E"/"Z", SAT ObjetoImp "02").
+    pub tax_category: String,
+    /// Tax rate as decimal fraction (e.g. 0.19 for 19% DE USt, 0.16 for 16% MX IVA).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tax_rate: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tax_amount: Decimal,
+    /// Optional withholding tax rate (e.g. MX retención IVA/ISR).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub withholding_rate: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub withholding_amount: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxInvoice {
+    pub invoice_id: String,
+    pub company: CompanyCode,
+    pub series: String,
+    pub folio: String,
+    pub kind: InvoiceKind,
+    pub issue_datetime: DateTime<Utc>,
+    pub due_date: NaiveDate,
+    pub currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fx_rate_to_functional: Decimal,
+    pub seller: PartyTaxInfo,
+    pub buyer: PartyTaxInfo,
+    pub payment_terms: String,
+    /// SAT `MetodoPago` ("PUE"/"PPD") or payment method label.
+    pub payment_method: String,
+    /// SAT `FormaPago` ("03" Transferencia) or UNTDID 4461 code ("30"/"58").
+    pub payment_form: String,
+    /// SAT `UsoCFDI` (e.g. "G01", "G03") or buyer reference / Leitweg-ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_reference: Option<String>,
+    /// SAT `Exportacion` ("01" No aplica, "02" Definitiva).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_code: Option<String>,
+    pub lines: Vec<TaxInvoiceLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub subtotal: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tax_total: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub withholding_total: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub grand_total: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_po: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_so: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_company: Option<CompanyCode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxBreakdownLine {
+    pub jurisdiction: String,
+    pub tax_type: String,
+    pub category: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub taxable_base: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub rate: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    pub reverse_charge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxCalculationResult {
+    pub jurisdiction: String,
+    pub breakdown: Vec<TaxBreakdownLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_tax: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_withholding: Decimal,
+    pub exempt_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub validator: String,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplianceArtifact {
+    pub format: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub content: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiscal_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digital_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ValidationReport>,
+}
+
+/// Jurisdiction-specific tax calculation, e-invoice serialization, and real schema validation.
+pub trait CompliancePack: Send + Sync {
+    fn jurisdiction_code(&self) -> &str;
+    fn calculate_tax(&self, invoice: &mut TaxInvoice) -> ErpResult<TaxCalculationResult>;
+    fn generate_einvoice(&self, invoice: &TaxInvoice) -> ErpResult<ComplianceArtifact>;
+    fn validate_artifact(&self, artifact: &ComplianceArtifact) -> ErpResult<ValidationReport>;
+}
+
+/// Pluggable transport for stamping / delivering e-invoices (SAT PAC timbrado, Peppol Access Point, etc.).
+pub trait EInvoiceTransport: Send + Sync {
+    fn name(&self) -> &str;
+    fn submit(&self, artifact: ComplianceArtifact) -> ErpResult<ComplianceArtifact>;
+}

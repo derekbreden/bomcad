@@ -1,0 +1,20 @@
+[package]
+name = "bomcad-ledger"
+description = "Double-entry stock and inventory valuation kernel (MATDOC + ACDOCA): lots, serials, Q-stock, quarantine, FIFO, moving average, standard cost."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+bomcad-erp-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
