@@ -11,6 +11,7 @@ enum ViewTitles {
         case "check": view.name == nil ? "Checks" : "Check"
         case "change": view.name == nil ? "Changes" : "Change"
         case "guide": view.name == nil ? "Guides" : "Guide"
+        case "erp": "Enterprise ERP"
         default: Place.title(of: view.view)
         }
     }

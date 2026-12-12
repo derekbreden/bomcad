@@ -402,7 +402,8 @@ fn mcp_speaks_json_rpc_on_stdio() {
         names,
         [
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
-            "pick", "reference", "view_3d", "open_model_file", "viewer_bytes"
+            "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
+            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm"
         ]
     );
     let reply = &lines[2]["result"];
@@ -549,6 +550,87 @@ fn check_exit_codes() {
     assert_eq!(check(&d).0, 0);
 }
 
+/// Pins cutting into a plate by 6, 4 and 2 mm³, one pin clear of it.
+fn write_pins(path: &Path) {
+    let scene = Scene {
+        digest: String::new(),
+        format: Format::Payload,
+        units: Units::Millimetre,
+        up: Up::Z,
+        solids: vec![
+            cube("plate", 4.0, [0.0; 3]),
+            cube("pin_1", 2.0, [2.0, 0.0, 0.0]),
+            cube("pin_2", 2.0, [-1.5, 0.0, 0.0]),
+            cube("pin_3", 2.0, [0.0, 2.5, 0.0]),
+            cube("pin_4", 2.0, [0.0, 0.0, 30.0]),
+        ],
+        meta: Value::Null,
+    };
+    fs::write(path, bomcad_io::write_payload(&scene).unwrap()).unwrap();
+}
+
+#[test]
+fn globs_answer_whether_anything_collides_and_every_pair_that_does() {
+    let d = dir();
+    write_pins(&d.0.join("pins.mesh"));
+    fs::write(d.0.join("bomcad.toml"), "scene = \"pins.mesh\"\n").unwrap();
+    let lines = |args: &[&str]| {
+        let out = bomcad(&d.0, &[&["--no-daemon"], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        text_of(&out)
+    };
+    let said = lines(&["overlap", "*", "*"]);
+    assert_eq!(
+        said,
+        "3 of the 10 pairs of \"*\" and \"*\" cut in, worst first (3 pairs with touching boxes measured):\n  plate ∩ pin_2  6 mm³\n  plate ∩ pin_1  4 mm³\n  plate ∩ pin_3  2 mm³\n"
+    );
+    let reply = json_of(&bomcad(&d.0, &["--no-daemon", "--json", "measure", "overlap", "pin_*", "plate"]));
+    assert_eq!(reply["result"]["data"]["overlaps"].as_array().unwrap().len(), 3, "{reply}");
+    assert!(lines(&["overlap", "pin_4", "*"]).starts_with("no pair cuts in: of the 4 pairs of \"pin_4\" and \"*\""));
+    let missing = bomcad(&d.0, &["--no-daemon", "overlap", "bolt_*", "*"]);
+    assert_eq!(String::from_utf8_lossy(&missing.stderr), "error: no solid matches \"bolt_*\"; use bomcad where to list names\n");
+    let least = lines(&["gap", "pin_4", "*"]);
+    assert!(least.starts_with("least clearance among the 4 pairs of \"pin_4\" and \"*\" (1 measured; the others' boxes lie farther apart):\npin_4 to plate: clearance 27 mm"), "{least}");
+
+    let reference = lines(&["reference", "rules"]);
+    assert!(reference.starts_with("## The rules file\n") && reference.contains("```toml\nscene = ") && reference.contains("| `steps` | move |"), "{reference}");
+    rules(&d, "[[rule]]\nname = \"nothing cuts in\"\noverlap = [\"*\", \"*\"]\nmax = 0.001\n");
+    let text = text_of(&bomcad(&d.0, &["--no-daemon", "check"]));
+    assert!(
+        text.starts_with("FAIL     nothing cuts in   plate ∩ pin_2 6.000 mm³, plate ∩ pin_1 4.000 mm³, plate ∩ pin_3 2.000 mm³ (max 0.001): 3 of the 3 pairs whose boxes touch cut in, of 10 pairs named"),
+        "{text}"
+    );
+}
+
+#[test]
+fn touching_solids_and_rays_are_said_in_words() {
+    let here = repo();
+    let scene = bracket();
+    let scene = scene.to_str().unwrap();
+    let lines = |args: &[&str]| {
+        let out = bomcad(&here, &[&["--no-daemon", "-s", scene], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        text_of(&out)
+    };
+    let touch = lines(&["gap", "cover", "bracket"]);
+    assert!(touch.starts_with("cover and bracket touch, sharing no volume: at "), "{touch}");
+    assert!(touch.ends_with(" 56.8, where cover's surface faces down (-Z)\n"), "{touch}");
+    let cut = lines(&["gap", "base_plate", "limit_switch"]);
+    assert!(cut.starts_with("base_plate and limit_switch cut into each other: they share 40 mm³"), "{cut}");
+    for said in [&touch, &cut] {
+        assert!(!said.contains("none"), "{said}");
+    }
+    let inside = lines(&["ray", "35", "40", "59.7", "0", "0", "-1"]);
+    assert_eq!(inside, "starts inside cover and leaves it at 35 40 56.8, 2.9 mm along the ray · outward normal 0 0 -1, facing down (-Z)\n");
+    assert_eq!(lines(&["ray", "--origin", "35", "40", "59.7", "--direction", "0", "0", "-1"]), inside);
+    assert_eq!(lines(&["section", "carriage", "0", "0", "1", "10"]), lines(&["section", "carriage", "--normal", "0", "0", "1", "--offset", "10"]));
+    let above = lines(&["ray", "35", "40", "100", "0", "0", "-1"]);
+    assert!(above.starts_with("hits cover at 35 40 59.8, 40.2 mm along the ray · outward normal 0 0 1, facing up (+Z)"), "{above}");
+    for said in [&touch, &cut, &inside, &above] {
+        assert!(!said.contains("-0 ") && !said.contains("-0.0"), "{said}");
+    }
+}
+
 #[test]
 fn render_lists_bodies_through_the_service() {
     let scene = bracket();
@@ -576,8 +658,8 @@ fn open_prints_what_a_project_holds() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], format!("Pump mount (pump-mount) · {}", pump.display()));
     assert_eq!(lines[1], "places: parts, build, checks, changes, guides");
-    assert_eq!(lines[2], "parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1");
-    assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 16 · read in "), "{text}");
+    assert_eq!(lines[2], "parts: 8 (assembly 1, bought 3, made 3, tool 1) · with a model 5 · with a print 1");
+    assert!(lines[3].starts_with("fits 2 · rules 3 · changes 1 · guides 1 · files 17 · read in "), "{text}");
     assert_eq!(lines[4], "catalog: parts.json");
     assert!(lines[5].starts_with("checks: "), "{text}");
     assert_eq!(lines[6], "problems in its files: none");
@@ -735,7 +817,7 @@ fn every_tool_answers_as_a_command_in_lines() {
     let json = json_of(&bomcad(&pump, &["--no-daemon", "--json", "print", "PM-0003", "plate=1"]));
     assert_eq!((json["result"]["seconds"].as_f64(), json["result"]["stale"].as_bool()), (Some(2211.0), Some(false)), "{json}");
     let primer = lines(&["--no-daemon", "reference"]);
-    assert!(primer.starts_with("bomcad answers questions") && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, rules, links, picks, requests."), "{primer}");
+    assert!(primer.starts_with("bomcad answers questions") && primer.contains("Topics, each printed in full by `bomcad reference TOPIC`: project, costs, rules, links, picks, requests."), "{primer}");
     assert!(lines(&["--no-daemon", "reference", "links"]).starts_with("# Links, version 1"));
     let wrong = bomcad(&pump, &["--no-daemon", "print", "PM-0003", "plat=2"]);
     assert_eq!(wrong.status.code(), Some(1));
@@ -821,6 +903,21 @@ fn the_second_agent_s_requests_answer_in_one_command() {
     let bom = lines(&["bom", "quantity=2"]);
     assert!(bom.contains("To buy:\n     2  PM-0004  Pump · DP-12-30\n     4  PM-0005  Screw, M4 × 10, socket head · ISO 4762 M4x10\n"), "{bom}");
     assert!(bom.contains("Tools:\n     -  PM-0007  Drill jig\n"), "{bom}");
+    assert!(bom.contains("  18 g  PM-0008  PETG filament\n") && bom.contains("\n     2  PM-0003  Bracket\n"), "a part made here is listed with what it is made from: {bom}");
+    assert!(bom.contains("#build/PM-0001?") && bom.contains("&quantity=2"), "the link opens the same build: {bom}");
+    let plan = lines(&["bom", "plan=1", "quantity=2"]);
+    for line in [
+        "Materials for 2 × PM-0001 Pump mount\n",
+        "Materials cost: 105.23 USD\n",
+        "Labor: 44 min · 29.33 USD at 40.00 USD an hour\n",
+        "  PM-0005 Screw, M4 × 10, socket head: 3 available (estimate), needs 4, 1 short, buy 1 × 50 · 4.20 USD · Fastener Depot",
+        "To buy: 26.20 USD for 2 lines from 2 sellers\n",
+        "Stock on hand covers 1 build; limited by Cover · PETG filament · Screw, M4 × 10, socket head; 1 balance unknown, counted as 0\n",
+    ] {
+        assert!(plan.contains(line), "{line} in {plan}");
+    }
+    let wrong = run(&["bom", "plan=PM-0001"]);
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("plan is yes or no: write plan=1 or plan=0"), "{}", String::from_utf8_lossy(&wrong.stderr));
     let part = lines(&["part", "PM-0001"]);
     assert!(part.contains("  Contains:\n    1 × Base plate https://"), "one component a line: {part}");
 
@@ -838,4 +935,87 @@ fn the_second_agent_s_requests_answer_in_one_command() {
     let picture = d.0.join("speed.png");
     let drawn = lines(&["picture", "print", "PM-0003", "color=speed", "width=320", "height=240", "--out", picture.to_str().unwrap()]);
     assert!(drawn.contains("Colours: speed, from "), "{drawn}");
+}
+
+#[test]
+fn erp_cli_configure_serve_help_and_hsm_reconciliation() {
+    let here = repo();
+
+    // 1. `bomcad serve --help` exposes --workspace and --port cleanly
+    let serve_help = bomcad(&here, &["serve", "--help"]);
+    assert!(serve_help.status.success());
+    let help_txt = text_of(&serve_help);
+    assert!(help_txt.contains("--workspace") && help_txt.contains("--port"), "{help_txt}");
+
+    // 2. `bomcad --json erp families` lists VT-MCR and HSM-CFG
+    let fams = json_of(&bomcad(&here, &["--json", "erp", "families"]));
+    assert_eq!(fams["ok"], true);
+    let fam_ids: Vec<&str> = fams["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["family_id"].as_str().unwrap())
+        .collect();
+    assert!(fam_ids.contains(&"VT-MCR") && fam_ids.contains(&"HSM-CFG"), "{fams}");
+
+    // 3. `bomcad --json erp configure VT-MCR ... --mesh-out` writes real .mesh and verifies fit
+    let d = dir();
+    let mesh_out = d.0.join("vt_cli.mesh");
+    let valid_out = bomcad(
+        &here,
+        &[
+            "--json",
+            "erp",
+            "configure",
+            "VT-MCR",
+            "drum_diameter_mm=600",
+            "motor_frame=IEC132",
+            "bracket_profile=Standard",
+            "travel_length_m=100",
+            "voltage=400V",
+            "slip_ring_poles=8",
+            "atex_zone=Zone1",
+            "--mesh-out",
+            mesh_out.to_str().unwrap(),
+        ],
+    );
+    assert!(valid_out.status.success(), "{}", String::from_utf8_lossy(&valid_out.stderr));
+    let valid = json_of(&valid_out);
+    assert_eq!(valid["ok"], true);
+    assert_eq!(valid["result"]["status"], "verified");
+    assert_eq!(valid["result"]["selling_price"]["amount"], "12366.40");
+    assert!(mesh_out.is_file());
+
+    // 4. Clashing VT-MCR configuration caught by real bomcad-fit via CLI
+    let clash_out = bomcad(
+        &here,
+        &[
+            "--json",
+            "erp",
+            "configure",
+            "VT-MCR",
+            "drum_diameter_mm=400",
+            "motor_frame=IEC132",
+            "bracket_profile=Compact",
+            "travel_length_m=50",
+            "voltage=400V",
+            "slip_ring_poles=8",
+            "atex_zone=None",
+        ],
+    );
+    assert!(clash_out.status.success());
+    let clash = json_of(&clash_out);
+    assert_eq!(clash["result"]["status"], "blocked_by_geometry");
+    assert!(!clash["result"]["geometry_violations"].as_array().unwrap().is_empty());
+
+    // 5. Read-only `homesodamachine` reconciliation via CLI when present on disk
+    let hsm = Path::new("/Users/derekbredensteiner/Developer/homesodamachine");
+    if hsm.join("hardware/ledger/materials.json").is_file() {
+        let rec_out = bomcad(&here, &["--json", "erp", "reconcile-hsm", hsm.to_str().unwrap()]);
+        assert!(rec_out.status.success(), "{}", String::from_utf8_lossy(&rec_out.stderr));
+        let rec = json_of(&rec_out);
+        assert_eq!(rec["ok"], true);
+        assert_eq!(rec["result"]["purchase_spend_delta"]["amount"], "0.00");
+        assert!(rec["result"]["parts_total"].as_u64().unwrap() > 100);
+    }
 }

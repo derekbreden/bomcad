@@ -7,6 +7,7 @@
 
 mod answers;
 mod compare;
+mod erp;
 mod pick;
 pub mod picture;
 mod place;
@@ -27,7 +28,8 @@ bomcad answers questions about a hardware project on this Mac, and makes links t
 - To show the person something, hand them the `link` from a reply (or make one with `link`) instead of describing the view in words. A link never opens anything by itself: the person opens it when they choose, as often as they like, and it shows the files as they are then. `picture` lets you see a view as the app draws it.
 - After you change a model file, `compare` says what changed since the version the app last read (solids changed, added or removed; volume added and removed; how far surfaces moved) and hands back the link to the compare view; `picture` draws it.
 - The person points back by pasting a pick: lines such as `face: plane · n x=0.000 y=0.000 z=1.000 · thru x=… y=… z=…` or `click: x=… y=… z=…`, often after `file:` and `solid:` lines. Pass the whole text to `pick`: it names the solid, the face, where it lies and, when the file records it, what made that face.
-- A project is described by `bomcad.toml` (name, id, the default `scene`, `[scenes]`, `[[fit]]`s), the catalog `parts.json` (parts with id, name, kind, models, bom, prints, documents) and `bomcad.rules.toml` (gap, overlap and move rules). Nothing has to exist for bomcad to read a folder. `reference` returns each format in full, so you can write these files.
+- A project is described by `bomcad.toml` (name, id, the default `scene`, `[scenes]`, `[[fit]]`s, and `[costs]`: the currency and what an hour of work costs), the catalog `parts.json` (parts with id, name, kind, models, bom, prints, documents, and for costs: the `unit` a part is counted in, where it is bought and at what price under `buy`, and `labor_minutes`), `stock.json` (each part's balance on hand, on order and reserved) and `bomcad.rules.toml` (gap, overlap and move rules). Nothing has to exist for bomcad to read a folder. `reference` returns each format in full, so you can write these files.
+- `bom` with `plan: true` answers what a build costs, what stock covers and what to buy.
 - No tool changes a file or what the app shows.";
 
 /// Every tool as an agent is offered it, in the order an agent should meet them: what the
@@ -78,6 +80,7 @@ impl ToolSet for Tools {
     fn tools(&self) -> Vec<bomcad_mcp::Tool> {
         let mut all = schema::tools();
         all.extend(schema::app_tools());
+        all.extend(schema::erp_tools());
         all
     }
 
@@ -107,6 +110,12 @@ impl ToolSet for Tools {
             "view_3d" => viewer::view_3d(self, arguments),
             "open_model_file" => viewer::open_model_file(arguments),
             "viewer_bytes" => viewer::viewer_bytes(self, arguments),
+            "erp_overview" => erp::overview(self, arguments),
+            "erp_configure" => erp::configure(self, arguments),
+            "erp_what_if" => erp::what_if(self, arguments),
+            "erp_atp" => erp::atp(self, arguments),
+            "erp_pick_spare" => erp::pick_spare(self, arguments),
+            "erp_reconcile_hsm" => erp::reconcile_hsm(self, arguments),
             other => Err(ToolResult::error(format!("no tool named {other}"), "Call tools/list for the tools.")),
         };
         answer.unwrap_or_else(|refused| refused)

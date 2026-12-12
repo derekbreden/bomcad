@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BOMCAD ERP Workbench</title>
+  <script type="module" src="/viewer/bomcad-viewer.js"></script>
+  <link id="erp-stylesheet" rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="erp-shell">
+    <!-- Top Precision Header -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="nav-toggle" class="icon-btn mobile-only" type="button" aria-label="Toggle navigation" title="Toggle navigation">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
+          </svg>
+        </button>
+        <a href="#overview" class="brand" aria-label="BOMCAD ERP Workbench">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none">
+              <path d="M10 1.8L17.2 5.9V14.1L10 18.2L2.8 14.1V5.9L10 1.8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+              <path d="M10 1.8V10M10 10L17.2 5.9M10 10L2.8 5.9M10 10V18.2" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" opacity="0.72"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>BOMCAD</strong>
+            <span class="brand-sub">ERP Workbench</span>
+          </span>
+        </a>
+        <div id="workspace-pill" class="workspace-pill" title="Connected BOMCAD workspace">
+          <span class="status-dot dot-muted" id="health-dot"></span>
+          <span id="workspace-name" class="mono">Connecting…</span>
+          <span id="workspace-mode" class="pill-tag">LIVE</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <label class="control-group" title="Filter active legal entity across views">
+          <span class="control-label">Entity</span>
+          <select id="entity-select" class="top-select" aria-label="Active legal entity">
+            <option value="">All Entities</option>
+          </select>
+        </label>
+
+        <label class="control-group" title="Sets X-Bomcad-Role header on live API requests to test RBAC enforcement">
+          <span class="control-label">RBAC Role</span>
+          <select id="role-select" class="top-select" aria-label="Active RBAC role">
+            <option value="admin">Admin</option>
+            <option value="engineer">Engineer</option>
+            <option value="planner">Planner</option>
+            <option value="buyer">Buyer</option>
+            <option value="accountant">Accountant</option>
+            <option value="sales">Sales</option>
+            <option value="agent">Agent</option>
+          </select>
+        </label>
+
+        <button id="refresh-btn" class="btn btn-subtle btn-sm" type="button" title="Reload current view from live server (R)">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light/dark theme" title="Toggle light/dark theme">
+          <span id="theme-icon" aria-hidden="true">☀</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Live SSE Event Stream Ticker -->
+    <div class="ticker-bar" role="status" aria-live="polite">
+      <div class="ticker-status">
+        <span id="sse-dot" class="status-dot dot-warn"></span>
+        <span class="ticker-label">SSE STREAM</span>
+        <span id="sse-state" class="mono ticker-state">connecting</span>
+        <span id="sse-count" class="badge badge-neutral mono">0 live</span>
+      </div>
+      <div id="sse-feed" class="ticker-feed">
+        <span class="ticker-placeholder">Listening to <code>/api/stream</code> for live append-only domain events…</span>
+      </div>
+      <button id="sse-inspect-btn" class="ticker-action" type="button" title="Inspect recent live SSE events">
+        Event Log
+      </button>
+    </div>
+
+    <!-- Main Workbench Body -->
+    <div class="workbench-body">
+      <nav id="sidebar" class="sidebar" aria-label="ERP Modules">
+        <div class="nav-group">
+          <div class="nav-heading">Command</div>
+          <a class="nav-item" href="#overview" data-route="overview">
+            <span class="nav-idx">01</span>
+            <span class="nav-label">Executive Overview</span>
+          </a>
+          <a class="nav-item" href="#configurator" data-route="configurator">
+            <span class="nav-idx">02</span>
+            <span class="nav-label">3D Variant CPQ</span>
+          </a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-heading">Operations &amp; Supply</div>
+          <a class="nav-item" href="#mrp" data-route="mrp">
+            <span class="nav-idx">03</span>
+            <span class="nav-label">MRP (MD04) &amp; What-If</span>
+          </a>
+          <a class="nav-item" href="#ledger" data-route="ledger">
+            <span class="nav-idx">04</span>
+            <span class="nav-label">Stock Ledger &amp; HSM</span>
+          </a>
+          <a class="nav-item" href="#eto-ecm" data-route="eto-ecm">
+            <span class="nav-idx">06</span>
+            <span class="nav-label">ETO Projects &amp; 3D ECO</span>
+          </a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-heading">Finance &amp; Compliance</div>
+          <a class="nav-item" href="#finance" data-route="finance">
+            <span class="nav-idx">05</span>
+            <span class="nav-label">Journal &amp; Financials</span>
+          </a>
+          <a class="nav-item" href="#compliance" data-route="compliance">
+            <span class="nav-idx">08</span>
+            <span class="nav-label">Statutory Compliance</span>
+          </a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-heading">Federation &amp; Lifecycle</div>
+          <a class="nav-item" href="#sap-atp" data-route="sap-atp">
+            <span class="nav-idx">07</span>
+            <span class="nav-label">SAP Audit &amp; Multi-ATP</span>
+          </a>
+          <a class="nav-item" href="#field" data-route="field">
+            <span class="nav-idx">09</span>
+            <span class="nav-label">3D Field Digital Twin</span>
+          </a>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-meta">
+            <span class="muted">Actor header</span>
+            <code id="actor-badge" class="mono">workbench-admin</code>
+          </div>
+          <div class="sidebar-meta">
+            <span class="muted">Events indexed</span>
+            <span id="health-events" class="mono">—</span>
+          </div>
+          <div class="sidebar-meta">
+            <span class="muted">Server version</span>
+            <span id="health-version" class="mono">—</span>
+          </div>
+        </div>
+      </nav>
+
+      <main id="main-stage" class="main-stage" tabindex="-1">
+        <div class="loading-shell">
+          <div class="spinner"></div>
+          <div>Booting BOMCAD ERP Workbench…</div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Global Slide-Over Drawer for XML / JSON / Event Inspection -->
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+    <aside id="inspector-drawer" class="drawer" aria-label="Detail Inspector" hidden>
+      <div class="drawer-header">
+        <div>
+          <h3 id="drawer-title" class="drawer-title">Inspector</h3>
+          <div id="drawer-subtitle" class="drawer-subtitle mono"></div>
+        </div>
+        <div class="drawer-actions">
+          <button id="drawer-copy" class="btn btn-subtle btn-sm" type="button">Copy</button>
+          <button id="drawer-close" class="icon-btn" type="button" aria-label="Close inspector">✕</button>
+        </div>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+
+    <!-- Toast Container -->
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  </div>
+
+  <script type="module">
+    async function ensureStylesheet() {
+      const link = document.getElementById("erp-stylesheet");
+      if (!link) return;
+      for (const href of ["./styles.css", "/assets/styles.css"]) {
+        try {
+          const res = await fetch(href);
+          const ct = (res.headers.get("content-type") || "").toLowerCase();
+          if (res.ok && (ct.includes("text/css") || href === "./styles.css" && !ct.includes("text/html"))) {
+            if (link.getAttribute("href") !== href) link.setAttribute("href", href);
+            return;
+          }
+        } catch {
+          // Try next mount path.
+        }
+      }
+    }
+
+    async function bootWorkbench() {
+      await ensureStylesheet();
+      for (const modUrl of ["./app.js", "/assets/app.js"]) {
+        try {
+          const res = await fetch(modUrl);
+          const ct = (res.headers.get("content-type") || "").toLowerCase();
+          if (res.ok && ct.includes("javascript")) {
+            await import(modUrl);
+            return;
+          }
+        } catch {
+          // Try next mount path.
+        }
+      }
+      await import("./app.js");
+    }
+
+    bootWorkbench().catch((err) => {
+      const stage = document.getElementById("main-stage");
+      if (stage) {
+        stage.innerHTML = `<div class="banner banner-error"><strong>Workbench bootstrap failed</strong><div>${String(err?.message || err)}</div></div>`;
+      }
+    });
+  </script>
+</body>
+</html>

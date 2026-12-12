@@ -60,28 +60,27 @@ private struct CatalogSidebar: View {
                 .padding(.top, 6)
                 .padding(.bottom, 12)
 
-            if !model.places.isEmpty {
-                VStack(spacing: 1) {
-                    let active = Place.holding(tab.current, among: model.places)
-                    ForEach(model.places.filter { $0 == .parts || $0 == .build }) { place in
-                        DestinationRow(place: place, count: model.count(for: place), selected: place == active) { intent in
-                            let current = tab.current
-                            if place == .build, Place.parts.views.contains(current.view),
-                               let item = model.parts.value?.lazy.flatMap(\.items).first(where: { $0.name == current.name }),
-                               item.marks?.assembly == true {
-                                model.open(ViewSpec(view: "build", name: item.name), intent)
-                            } else {
-                                model.open(place.overview, intent)
-                            }
+            VStack(spacing: 1) {
+                let primary = model.places.filter { $0 == .parts || $0 == .build } + [.erp]
+                let active = Place.holding(tab.current, among: model.places + [.erp])
+                ForEach(primary) { place in
+                    DestinationRow(place: place, count: model.count(for: place), selected: place == active) { intent in
+                        let current = tab.current
+                        if place == .build, Place.parts.views.contains(current.view),
+                           let item = model.parts.value?.lazy.flatMap(\.items).first(where: { $0.name == current.name }),
+                           item.marks?.assembly == true {
+                            model.open(ViewSpec(view: "build", name: item.name), intent)
+                        } else {
+                            model.open(place.overview, intent)
                         }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
-                Divider().padding(.horizontal, 16)
             }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+            Divider().padding(.horizontal, 16)
             let browsingCatalog = tab.current.view == "parts" && tab.current.name == nil
-            if !browsingCatalog, !model.places.isEmpty, model.place != .cost, model.place != .build {
+            if !browsingCatalog, !model.places.isEmpty, model.place != .cost, model.place != .build, model.place != .erp {
                 HStack(spacing: 10) {
                     SearchField(text: $model.query, prompt: "Search \(model.place.title.lowercased())")
                     if model.place == .parts {
@@ -102,14 +101,14 @@ private struct CatalogSidebar: View {
                     case .checks: ChecksPlace(model: model)
                     case .changes: ChangesPlace(model: model)
                     case .guides: GuidesPlace(model: model)
-                    case .cost, .build: SummaryPlace(model: model, place: model.place)
+                    case .cost, .build, .erp: SummaryPlace(model: model, place: model.place)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider().padding(.horizontal, 16)
             VStack(spacing: 11) {
-                let tools = model.places.filter { $0 != .parts && $0 != .build && $0 != .cost }
+                let tools = model.places.filter { $0 != .parts && $0 != .build && $0 != .cost && $0 != .erp }
                 if !tools.isEmpty {
                     let active = Place.holding(tab.current, among: tools)
                     Menu {

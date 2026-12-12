@@ -1,0 +1,44 @@
+[package]
+name = "bomcad-volttrack-sim"
+description = "VoltTrack Motion Systems 3-plant (US/DE/MX S/4+B1) 12-month fiscal-year digital twin and chaos simulator."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "volttrack-sim"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+bomcad-scene.workspace = true
+bomcad-io.workspace = true
+bomcad-fit.workspace = true
+bomcad-compare.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-finance.workspace = true
+bomcad-procure.workspace = true
+bomcad-ops.workspace = true
+bomcad-mrp.workspace = true
+bomcad-quality.workspace = true
+bomcad-compliance.workspace = true
+bomcad-ecm.workspace = true
+bomcad-configurator.workspace = true
+bomcad-eto.workspace = true
+bomcad-sales.workspace = true
+bomcad-field.workspace = true
+bomcad-sap-bridge.workspace = true
+
+[dev-dependencies]
+bomcad-project.workspace = true
+tempfile.workspace = true

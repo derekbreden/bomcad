@@ -159,13 +159,15 @@ pub(crate) fn tools() -> Vec<Tool> {
              quantity, id, name, kind and maker number, grouped as to make, to buy and tools (with every tool of the \
              catalog); a part used in several sub-assemblies is one line with its total and where it is used. `name` \
              is the assembly (default: the project's products); `quantity` multiplies for that many units; `tree: true` \
-             keeps the nesting instead. Example: {\"project\": \"/path/to/pump-mount\", \"quantity\": 10}.",
+             keeps the nesting instead. With `plan: true` it answers what a build costs, what stock covers and what to buy: \
+             line costs, labor, stock and shortages, the order to place and how many builds the stock on hand makes. \
+             Example: {\"project\": \"/path/to/pump-mount\", \"quantity\": 10}.",
             object(
                 vec![
                     ("project", project()),
                     ("name", text("The assembly: a part id, name or alias. Default: the project's products. Example: \"PM-0001\".")),
                     ("quantity", count("How many of the assembly to build. Default 1.")),
-                    ("plan", json!({ "type": "boolean", "description": "Open Materials for one assembly. Include quantities, project ledger costs, labor and stock when available. Defaults to the cost root. Overrides tree." })),
+                    ("plan", json!({ "type": "boolean", "description": "true or false (default false). true answers the build plan of one assembly: costs, labor, stock, shortages, what to buy and how many builds the stock covers. `name` picks the assembly; without it, the project's first product. Overrides tree." })),
                     ("tree", json!({ "type": "boolean", "description": "Keep the nesting of sub-assemblies instead of rolling them up. Default false." })),
                 ],
                 &["project"],
@@ -201,11 +203,12 @@ pub(crate) fn tools() -> Vec<Tool> {
              where (solids matching `pattern`: bounds, size, colour, faces; no pattern lists every solid); \
              around (solids whose clearance to `solid` is at most `within` mm, default 25, nearest first); \
              features (named construction features matching `pattern`); \
-             gap (shortest surface distance and solid clearance between `a` and `b`, with the closest points); \
+             gap (shortest surface distance and solid clearance between `a` and `b`, with the closest points, or where they touch); \
              overlap (the volume `a` and `b` share, in mm³); \
+             gap and overlap take globs (`*`, `?`) as rules files do: overlap with a: \"*\", b: \"*\" lists every pair that cuts in, worst first; gap the least clearance among the pairs and which; \
              move (try moving `solid` by `by` without changing anything: what it would cut into, optionally only `against`); \
              section (cut `solid` with the plane normal·p = offset: the segments); \
-             ray (the first surface hit from `origin` along `direction`, optionally only on `solid`, within `max_distance`). \
+             ray (the first surface hit from `origin` along `direction`, with its outward normal and whether the ray starts inside and leaves there, optionally only on `solid`, within `max_distance`). \
              A solid is named by its name ignoring case (an exact name beats a partial one), by #index (#3 is the fourth), \
              or as body::feature. The model is `model`, else the project's default scene; pass `scene` for one file. \
              Returns the link to a view of what was measured. Example: {\"project\": \"/path/to/pump-mount\", \"question\": \"gap\", \"a\": \"pump\", \"b\": \"cover\"}.",
@@ -219,8 +222,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                     ("question", json!({ "enum": ["info", "where", "around", "features", "gap", "overlap", "move", "section", "ray"], "description": "What to measure; the tool's description says what each takes." })),
                     ("pattern", json!({ "type": "string", "description": "where and features: part of a name, an exact name, #index, or body::feature. Empty or left out lists all." })),
                     ("solid", text("around, move and section: the solid measured. ray: test only this solid. Example: \"pump\" or \"#2\".")),
-                    ("a", text("gap and overlap: the first solid. Example: \"pump\".")),
-                    ("b", text("gap and overlap: the second solid. Example: \"cover\".")),
+                    ("a", text("gap and overlap: the first solid, or a glob of solids. Example: \"pump\" or \"*\".")),
+                    ("b", text("gap and overlap: the second solid, or a glob of solids. Example: \"cover\" or \"screw_*\".")),
                     ("within", json!({ "type": "number", "minimum": 0, "description": "around: the farthest clearance listed, mm. Default 25." })),
                     ("by", point("move: the translation [x, y, z] in mm. Example: [20, 0, 0].")),
                     ("against", text("move: test only against this solid.")),
@@ -344,10 +347,12 @@ pub(crate) fn tools() -> Vec<Tool> {
         Tool::new(
             "reference",
             "The full text of a format, to read or write a project's files: project (bomcad.toml, parts.json, \
-             prints.json, fits, checks, changes, guides), rules (bomcad.rules.toml), links (every view and option), \
+             prints.json, fits, checks, changes, guides), costs (prices, labor and stock: the [costs] of bomcad.toml, \
+             unit, buy and labor_minutes in parts.json, and stock.json, each with a whole example), rules \
+             (bomcad.rules.toml), links (every view and option), \
              picks (the pick grammar) or requests (every request the engine answers, for `bomcad request`). \
              Example: {\"topic\": \"project\"}.",
-            object(vec![("topic", json!({ "enum": ["project", "rules", "links", "picks", "requests"], "description": "Which format." }))], &["topic"]),
+            object(vec![("topic", json!({ "enum": ["project", "costs", "rules", "links", "picks", "requests"], "description": "Which format." }))], &["topic"]),
         )
         .title("Format reference")
         .annotations(reads),
@@ -457,5 +462,123 @@ pub(crate) fn app_tools() -> Vec<Tool> {
         .meta(json!({
             "ui": { "visibility": ["app"] }
         })),
+    ]
+}
+
+/// Horizon 4 ERP Agent Operator tools offered over MCP alongside [`tools`] and [`app_tools`].
+pub(crate) fn erp_tools() -> Vec<Tool> {
+    let reads = Annotations::reads();
+    let workspace = || {
+        text("Absolute path to the BOMCAD Enterprise Workspace directory (containing server.sqlite or ledger/events/ and state/erp_state.json). Example: \"/path/to/volttrack-workspace\".")
+    };
+    vec![
+        Tool::new(
+            "erp_overview",
+            "Executive KPIs replayed LIVE from an Enterprise Workspace's EventStore and state/erp_state.json: companies, \
+             plants, event counts, StockLedger valuation and exact 0.00 GL reconciliation, multi-entity consolidated revenue, \
+             net income and intercompany eliminations, MRP exceptions, ETO Earned Value, ECOs, SAP anomalies, and statutory \
+             compliance validation pass rates. Example: {\"workspace\": \"/path/to/volttrack-workspace\"}.",
+            object(vec![("workspace", workspace())], &["workspace"]),
+        )
+        .title("ERP executive overview")
+        .annotations(reads),
+        Tool::new(
+            "erp_configure",
+            "Run the live 3D geometry-coupled CPQ configurator (`VT-MCR` VoltTrack Motorized Cable Reel or `HSM-CFG` \
+             Kitchen Soda Dispenser): solves declarative constraint rules, explodes Super-BOM and Super-Routing, builds a \
+             watertight parametric 3D assembly, and proves physical clearances via real `bomcad-fit` — returning status \
+             (`verified`, `blocked_by_geometry`, or `invalid_constraints`), exact clearances, interference volumes, cost, \
+             price, margin, and lead time. Example: {\"family_id\": \"VT-MCR\", \"selections\": {\"drum_diameter_mm\": 600, \"motor_frame\": \"IEC132\", \"bracket_profile\": \"Standard\", \"travel_length_m\": 100, \"voltage\": \"400V\", \"slip_ring_poles\": 8, \"atex_zone\": \"Zone1\"}}.",
+            object(
+                vec![
+                    ("family_id", json!({ "enum": ["VT-MCR", "HSM-CFG"], "description": "Product family code: VT-MCR (VoltTrack Motorized Cable Reel) or HSM-CFG (Kitchen Soda Dispenser)." })),
+                    ("selections", json!({ "type": "object", "additionalProperties": true, "description": "Map of characteristic names to selected values (strings, integers, decimals, or booleans)." })),
+                ],
+                &["family_id", "selections"],
+            ),
+        )
+        .title("Configure 3D CPQ quote")
+        .annotations(reads),
+        Tool::new(
+            "erp_what_if",
+            "Run a live, isolated branchable MRP + Finite-Capacity APS What-If simulation (`InMemoryEventStore::fork_from`) \
+             without mutating the workspace: inject a rush sales order, supplier lead-time spike, and/or work-center outage \
+             and receive the exact `MrpDiff` (new shortages, delayed root orders, spend delta, and work-center capacity \
+             bottlenecks). Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"scenario_name\": \"Rush 8 Reels\", \"rush_part_id\": \"VT-MCR-600\", \"rush_qty\": 8, \"rush_due_date\": \"2026-06-12\", \"lead_time_delta_days\": 14, \"outage_work_center\": \"WC-CNC-01\"}.",
+            object(
+                vec![
+                    ("workspace", workspace()),
+                    ("scenario_name", text("Descriptive label for the what-if branch. Example: \"Rush Order + CNC Outage\".")),
+                    ("rush_part_id", text("Optional part ID for an injected rush sales order. Example: \"VT-MCR-600\".")),
+                    ("rush_qty", positive("Optional quantity for the injected rush order.")),
+                    ("rush_due_date", text("Optional due date (YYYY-MM-DD) for the injected rush order.")),
+                    ("rush_plant", text("Optional plant code for the rush order (e.g. \"US-01\").")),
+                    ("lead_time_part_id", text("Optional specific part ID to apply the supplier lead-time spike to (defaults to buy parts).")),
+                    ("lead_time_delta_days", json!({ "type": "integer", "minimum": 0, "description": "Additional supplier lead-time working days to simulate." })),
+                    ("outage_work_center", text("Optional work center ID to take down or derate (e.g. \"WC-CNC-01\").")),
+                    ("outage_start_date", text("Optional outage start date (YYYY-MM-DD).")),
+                    ("outage_end_date", text("Optional outage end date (YYYY-MM-DD).")),
+                    ("outage_capacity_minutes", json!({ "type": "integer", "minimum": 0, "description": "Remaining daily capacity minutes during the outage (0 = full outage)." })),
+                ],
+                &["workspace"],
+            ),
+        )
+        .title("Run MRP what-if simulation")
+        .annotations(reads),
+        Tool::new(
+            "erp_atp",
+            "Run live Multi-Plant Available-to-Promise and Finite-Capacity Capable-to-Promise (`evaluate_atp_ctp`) across \
+             all plants, live StockLedger unrestricted balances, scheduled receipts, and intercompany STO transfer lanes \
+             (e.g. US-01 / DE-01 rescuing a stocked-out MX-01 order). Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"requesting_plant\": \"MX-01\", \"part_id\": \"VT-MCR-600\", \"quantity\": 5, \"requested_date\": \"2026-06-15\"}.",
+            object(
+                vec![
+                    ("workspace", workspace()),
+                    ("requesting_plant", text("Plant code requesting fulfillment (e.g. \"MX-01\", \"US-01\", \"DE-01\").")),
+                    ("requesting_company", text("Optional legal entity company code override (inferred from requesting_plant when omitted).")),
+                    ("part_id", text("Part ID to promise. Example: \"VT-MCR-600\".")),
+                    ("quantity", positive("Requested order quantity.")),
+                    ("requested_date", text("Customer requested delivery date in ISO YYYY-MM-DD format.")),
+                    ("request_date", text("Optional planning/order date in ISO YYYY-MM-DD format.")),
+                    ("allow_split", json!({ "type": "boolean", "description": "Allow splitting fulfillment across multiple plants/legs (default true)." })),
+                    ("allow_ctp", json!({ "type": "boolean", "description": "Allow finite-capacity manufacturing CTP when stock is insufficient (default true)." })),
+                ],
+                &["workspace", "requesting_plant", "part_id", "quantity", "requested_date"],
+            ),
+        )
+        .title("Check multi-plant ATP/CTP")
+        .annotations(reads),
+        Tool::new(
+            "erp_pick_spare",
+            "Resolve a 3D solid pick on a shipped serialized field digital twin (`InstalledAsset`) through multi-hop ECO \
+             supersession chains and required retrofit adapter kits, returning a priced spare-parts quote (`4200` Spare \
+             Parts Revenue) without mutating the workspace. Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"serial_no\": \"SN-VT-2016-0042\", \"picked_solid\": \"slip_ring_brush_01@face:3\"}.",
+            object(
+                vec![
+                    ("workspace", workspace()),
+                    ("serial_no", text("Shipped asset serial number (e.g. \"SN-VT-2016-0042\").")),
+                    ("picked_solid", text("3D solid name or viewer pick selector (e.g. \"slip_ring_brush_01@face:3\").")),
+                    ("as_of", text("Optional effective date (YYYY-MM-DD) for ECO supersession and warranty checks.")),
+                ],
+                &["workspace", "serial_no", "picked_solid"],
+            ),
+        )
+        .title("Resolve 3D pick spare part")
+        .annotations(reads),
+        Tool::new(
+            "erp_reconcile_hsm",
+            "Run live strictly read-only reconciliation of a `homesodamachine` hardware ledger (`materials.json`, \
+             `stock.json`, `purchases.export.json`, `labor.md`, `machine-time.md`, `fitted.json`) into an isolated \
+             temporary event store, proving acyclic BOM integrity and exact-cent spend reconciliation. \
+             Example: {\"path\": \"/Users/derekbredensteiner/Developer/homesodamachine\"}.",
+            object(
+                vec![(
+                    "path",
+                    text("Optional absolute path to the homesodamachine repository (defaults to /Users/derekbredensteiner/Developer/homesodamachine)."),
+                )],
+                &[],
+            ),
+        )
+        .title("Reconcile homesodamachine ledger")
+        .annotations(reads),
     ]
 }

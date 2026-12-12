@@ -120,7 +120,8 @@ fn every_tool_is_described_read_only_and_closed() {
         names,
         [
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
-            "pick", "reference", "view_3d", "open_model_file", "viewer_bytes"
+            "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
+            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm"
         ]
     );
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
@@ -172,7 +173,7 @@ fn project_says_what_the_folder_holds() {
     assert_eq!(project["name"], "Pump mount");
     assert_eq!(project["id"], "pump-mount");
     assert_eq!(project["root"], root);
-    assert_eq!(project["counts"]["parts"], 7);
+    assert_eq!(project["counts"]["parts"], 8);
     assert_eq!(project["counts"]["fits"], 2);
     assert_eq!(project["scene"], "cad/pump-mount.mesh");
     assert_eq!(project["problems"], json!([]));
@@ -447,6 +448,12 @@ fn measure_answers_every_question_with_a_link() {
     let overlap = kit.ok("measure", json!({"scene": scene, "question": "overlap", "a": "base_plate", "b": "limit_switch"}));
     assert!(overlap["data"].to_string().contains("40"), "{overlap}");
     assert!(link_of(&overlap).contains("#3d/bracket.mesh?") && link_of(&overlap).contains("highlight=base_plate,limit_switch"), "{overlap}");
+    let colliding = kit.ok("measure", json!({"scene": scene, "question": "overlap", "a": "*", "b": "*"}));
+    assert_eq!((colliding["data"]["pairs_named"].as_u64(), colliding["data"]["pairs_measured"].as_u64()), (Some(45), Some(13)), "{colliding}");
+    let found = colliding["data"]["overlaps"].as_array().unwrap();
+    assert_eq!((found.len(), found[0]["a"]["name"].as_str(), found[0]["b"]["name"].as_str()), (1, Some("base_plate"), Some("limit_switch")), "{colliding}");
+    assert!(link_of(&colliding).contains("highlight=base_plate,limit_switch"), "{colliding}");
+    assert!(kit.refused("measure", json!({"scene": scene, "question": "overlap", "a": "bolt*", "b": "*"})).contains("no solid matches \"bolt*\""));
 }
 
 #[test]
@@ -536,7 +543,14 @@ fn reference_holds_each_format() {
     let kit = kit();
     let text = |topic: &str| kit.call("reference", json!({"topic": topic}))["content"][0]["text"].as_str().unwrap().to_owned();
     assert!(text("project").contains("## `bomcad.toml`"));
-    assert!(text("rules").starts_with("## check"));
+    let rules = text("rules");
+    assert!(rules.starts_with("## The rules file") && rules.contains("```toml") && rules.contains("\n## check\n"), "{rules}");
+    let costs = text("costs");
+    assert!(costs.starts_with("## Costs, labor and stock"), "{costs}");
+    for key in ["[costs]", "labor_rate", "\"buy\"", "\"labor_minutes\"", "\"on_hand\"", "cost_root", "A ledger kept as Markdown tables"] {
+        assert!(costs.contains(key), "{key}");
+    }
+    assert!(!costs.contains("## Names"));
     assert!(text("links").contains("# Links, version 1"));
     assert!(text("picks").contains("# Pick grammar"));
 }
@@ -691,4 +705,321 @@ fn mcp_app_viewer_resources_and_tools_work() {
     // Custom file viewer echoes opaque host file handle.
     let opened = kit.ok("open_model_file", json!({"file": {"name": "bracket.stl", "resourceUri": "antigravity-file://123/bracket.stl"}}));
     assert_eq!(opened["file"]["name"], "bracket.stl");
+}
+
+#[test]
+fn erp_mcp_operator_tools_run_live_engines_end_to_end() {
+    use bomcad_erp_core::{
+        Actor, BusinessCalendar, CompanyCode, CompanyProfile, Currency, CustomerId, ErpOrigin,
+        Money, PartId, PlantId, PlantProfile, Qty, Revision, SerialNo, SqliteWalServerStore,
+        StorageLocation, Unit,
+    };
+    use bomcad_field::{
+        AsBuiltComponent, AssetStatus, InstalledAsset, Interchangeability, SiteLocation,
+        SupersessionMap, SupersessionRule,
+    };
+    use bomcad_ledger::{
+        InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
+        ValuationMethod,
+    };
+    use bomcad_mrp::{
+        BomEdge, DemandSource, IndependentDemand, LotSizingRule, MakeOrBuy, MrpInput, MrpPart,
+    };
+    use bomcad_sales::TransferLane;
+    use bomcad_server::ErpStateSnapshot;
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    let kit = kit();
+    let d = |y: i32, m: u32, day: u32| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+    // 1. `erp_configure`: live valid quote & live 3D clash-blocked quote via real bomcad-fit!
+    let verified = kit.ok(
+        "erp_configure",
+        json!({
+            "family_id": "VT-MCR",
+            "selections": {
+                "drum_diameter_mm": 600,
+                "motor_frame": "IEC132",
+                "bracket_profile": "Standard",
+                "travel_length_m": 100,
+                "voltage": "400V",
+                "slip_ring_poles": 8,
+                "atex_zone": "Zone1"
+            }
+        }),
+    );
+    assert_eq!(verified["status"], "verified");
+    assert_eq!(verified["selling_price"]["amount"], "12366.40");
+    assert_eq!(verified["fit_results"].as_array().unwrap().len(), 6);
+
+    let blocked = kit.ok(
+        "erp_configure",
+        json!({
+            "family_id": "VT-MCR",
+            "selections": {
+                "drum_diameter_mm": 400,
+                "motor_frame": "IEC132",
+                "bracket_profile": "Compact",
+                "travel_length_m": 50,
+                "voltage": "400V",
+                "slip_ring_poles": 8,
+                "atex_zone": "None"
+            }
+        }),
+    );
+    assert_eq!(blocked["status"], "blocked_by_geometry");
+    assert!(!blocked["geometry_violations"].as_array().unwrap().is_empty());
+
+    // 2. Build a real Enterprise Workspace in a tempdir for overview, what-if, ATP, and pick-spare
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("state")).unwrap();
+    let store = SqliteWalServerStore::open(ws.path().join("server.sqlite")).unwrap();
+    let admin = Actor::system_admin("mcp-test");
+
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_writer("mcp-test")
+        .with_company_currency("US01", Currency::USD)
+        .with_company_currency("MX01", Currency::MXN);
+    policy.register_part(PartValuationConfig::new(
+        "VT-MCR-600",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::FinishedGoods,
+        Currency::USD,
+    ));
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "FG",
+            "VT-MCR-600",
+            Qty::new(Decimal::from(10), Unit::Ea),
+            Decimal::from(4500),
+            d(2026, 2, 10),
+            "PO-US-1",
+        ),
+    )
+    .unwrap();
+
+    let mut init_stock = BTreeMap::new();
+    init_stock.insert(PartId::new("VT-MCR-600"), Decimal::from(2));
+    init_stock.insert(PartId::new("VT-MTR-IEC132"), Decimal::from(2));
+    let mrp_input = MrpInput {
+        planning_date: d(2026, 6, 1),
+        calendar: BusinessCalendar::standard_mon_fri("US-01-STD"),
+        parts: vec![
+            MrpPart {
+                part_id: PartId::new("VT-MCR-600"),
+                plant: PlantId::new("US-01"),
+                lead_days: 5,
+                safety_stock: Decimal::from(1),
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: Decimal::from(4500),
+            },
+            MrpPart {
+                part_id: PartId::new("VT-MTR-IEC132"),
+                plant: PlantId::new("US-01"),
+                lead_days: 10,
+                safety_stock: Decimal::from(2),
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: Decimal::from(950),
+            },
+        ],
+        bom_edges: vec![BomEdge::new("VT-MCR-600", "VT-MTR-IEC132", Decimal::ONE)],
+        initial_stock: init_stock,
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-1".into(),
+            part_id: PartId::new("VT-MCR-600"),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 25),
+            qty: Decimal::from(3),
+        }],
+    };
+
+    let mut supersessions = SupersessionMap::new();
+    supersessions
+        .add_rule(SupersessionRule::new(
+            "VT-SEAL-V1",
+            "VT-SEAL-V2",
+            d(2020, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::new("VT-KIT-01")),
+            "ECO-2020-05",
+            "Adapter kit needed",
+        ))
+        .unwrap();
+    let mut spare_prices = BTreeMap::new();
+    spare_prices.insert("VT-SEAL-V2".into(), Money::new(Decimal::from(310), Currency::USD));
+    spare_prices.insert("VT-KIT-01".into(), Money::new(Decimal::from(75), Currency::USD));
+
+    let snapshot = ErpStateSnapshot {
+        schema_version: 1,
+        workspace_name: "MCP ERP Test".into(),
+        fiscal_year: 2026,
+        companies: vec![
+            CompanyProfile {
+                code: CompanyCode::new("US01"),
+                legal_name: "VoltTrack US".into(),
+                country_iso2: "US".into(),
+                functional_currency: Currency::USD,
+                tax_id: "47-1234567".into(),
+                fiscal_year_start_month: 1,
+                erp_origin: ErpOrigin::Native,
+            },
+            CompanyProfile {
+                code: CompanyCode::new("MX01"),
+                legal_name: "VoltTrack MX".into(),
+                country_iso2: "MX".into(),
+                functional_currency: Currency::MXN,
+                tax_id: "VTM200101AB1".into(),
+                fiscal_year_start_month: 1,
+                erp_origin: ErpOrigin::SapBusinessOne,
+            },
+        ],
+        plants: vec![
+            PlantProfile {
+                id: PlantId::new("US-01"),
+                company: CompanyCode::new("US01"),
+                name: "Omaha".into(),
+                city: "Omaha".into(),
+                country_iso2: "US".into(),
+                calendar_id: "US-01-STD".into(),
+                default_storage_location: StorageLocation::new("FG"),
+            },
+            PlantProfile {
+                id: PlantId::new("MX-01"),
+                company: CompanyCode::new("MX01"),
+                name: "Monterrey".into(),
+                city: "Monterrey".into(),
+                country_iso2: "MX".into(),
+                calendar_id: "MX-01-STD".into(),
+                default_storage_location: StorageLocation::new("FG"),
+            },
+        ],
+        mrp_input: Some(mrp_input),
+        transfer_lanes: vec![TransferLane {
+            from_plant: PlantId::new("US-01"),
+            from_company: CompanyCode::new("US01"),
+            to_plant: PlantId::new("MX-01"),
+            to_company: CompanyCode::new("MX01"),
+            transit_working_days: 3,
+            customs_days: 1,
+            transfer_cost_per_unit: Decimal::from(140),
+            currency: Currency::USD,
+            priority: 1,
+        }],
+        field_assets: vec![InstalledAsset {
+            asset_id: "A-1".into(),
+            serial_no: SerialNo::new("SN-MCP-01"),
+            part_id: PartId::new("VT-MCR-600"),
+            revision: Revision::new("A"),
+            description: "Reel".into(),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            customer_id: CustomerId::new("C-1"),
+            sales_order_id: None,
+            wbs_id: None,
+            site_location: SiteLocation {
+                site_name: "Site".into(),
+                street: "1 St".into(),
+                city: "Omaha".into(),
+                state: "NE".into(),
+                country_iso2: "US".into(),
+                postal_code: "68102".into(),
+                coordinates: None,
+                operating_environment: None,
+            },
+            ship_date: d(2016, 1, 1),
+            warranty_end: d(2018, 1, 1),
+            status: AssetStatus::InService,
+            git_commit: "deadbeef".into(),
+            assembly_3d_path: "cad/reel.mesh".into(),
+            as_built_bom: vec![AsBuiltComponent::new(
+                "reel/seal_01",
+                vec!["seal_01".into()],
+                "VT-SEAL-V1",
+                "A",
+                "Seal V1",
+                Qty::new(Decimal::ONE, Unit::Ea),
+            )],
+            certificates: vec![],
+            service_history: vec![],
+        }],
+        supersessions,
+        spare_prices,
+        ..ErpStateSnapshot::default()
+    };
+    std::fs::write(
+        ws.path().join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let ws_str = ws.path().display().to_string();
+
+    // 3. `erp_overview`
+    let ov = kit.ok("erp_overview", json!({ "workspace": ws_str }));
+    assert_eq!(ov["workspace_name"], "MCP ERP Test");
+    assert_eq!(ov["all_stock_reconciled"], true);
+    assert!(ov["total_events"].as_u64().unwrap() >= 2);
+
+    // 4. `erp_what_if`
+    let wif = kit.ok(
+        "erp_what_if",
+        json!({
+            "workspace": ws_str,
+            "scenario_name": "MCP Rush",
+            "rush_part_id": "VT-MCR-600",
+            "rush_qty": 6,
+            "rush_due_date": "2026-06-12",
+            "lead_time_delta_days": 10
+        }),
+    );
+    let delta: Decimal = wif["diff"]["delta_spend"].as_str().unwrap().parse().unwrap();
+    assert!(delta > Decimal::ZERO, "expected positive spend delta: {wif}");
+
+    // 5. `erp_atp`
+    let atp = kit.ok(
+        "erp_atp",
+        json!({
+            "workspace": ws_str,
+            "requesting_plant": "MX-01",
+            "part_id": "VT-MCR-600",
+            "quantity": 4,
+            "requested_date": "2026-06-15"
+        }),
+    );
+    assert_eq!(atp["fulfillment_path"], "intercompany_sto");
+    assert_eq!(atp["source_plant"], "US-01");
+    assert_eq!(atp["shortage_qty"], "0");
+
+    // 6. `erp_pick_spare`
+    let spare = kit.ok(
+        "erp_pick_spare",
+        json!({
+            "workspace": ws_str,
+            "serial_no": "SN-MCP-01",
+            "picked_solid": "seal_01@face:1",
+            "as_of": "2026-06-15"
+        }),
+    );
+    assert_eq!(spare["as_built_part"], "VT-SEAL-V1");
+    assert_eq!(spare["resolved_part"], "VT-SEAL-V2");
+    assert_eq!(spare["required_adapter_kits"][0]["resolved_kit_part"], "VT-KIT-01");
+
+    // 7. `erp_reconcile_hsm` when homesodamachine exists on disk
+    let hsm_path = Path::new("/Users/derekbredensteiner/Developer/homesodamachine");
+    if hsm_path.join("hardware/ledger/materials.json").is_file() {
+        let hsm = kit.ok("erp_reconcile_hsm", json!({ "path": hsm_path.display().to_string() }));
+        assert_eq!(hsm["is_clean"], true);
+        assert_eq!(hsm["purchase_spend_delta"]["amount"], "0.00");
+        assert!(hsm["parts_total"].as_u64().unwrap() > 100);
+    }
 }

@@ -242,7 +242,11 @@ struct SummaryPlace: View {
 
     var body: some View {
         let view = ViewSpec(view: place.rawValue)
-        let title = place == .cost ? "What a unit costs" : "What stock covers"
+        let title = switch place {
+        case .cost: "What a unit costs"
+        case .erp: "Enterprise ERP workbench"
+        default: "What stock covers"
+        }
         List(selection: model.selection(in: place) { _ in view }) {
             Label(title, systemImage: place.systemImage)
                 .tag(place.rawValue)

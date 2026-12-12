@@ -1,0 +1,649 @@
+import Design
+import Engine
+import Foundation
+import Testing
+
+@testable import Places
+
+// MARK: - Strict Typed Decoding Fixtures
+
+private let overviewFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "workspace_name": "VoltTrack Motion Systems",
+    "mode": "enterprise_server",
+    "fiscal_year": 2026,
+    "event_count": 428,
+    "companies": [
+      {
+        "code": "US01",
+        "legal_name": "VoltTrack Motion Systems Inc.",
+        "country_iso2": "US",
+        "functional_currency": "USD",
+        "erp_origin": "sap_s4hana",
+        "stock_value": "7600.00",
+        "gl_inventory_value": "7600.00",
+        "gl_variance": "0.00",
+        "is_reconciled": true,
+        "event_count": 210,
+        "active_positions": 14
+      },
+      {
+        "code": "DE01",
+        "legal_name": "VoltTrack Antriebstechnik GmbH",
+        "country_iso2": "DE",
+        "functional_currency": "EUR",
+        "erp_origin": "sap_s4hana",
+        "stock_value": "3000.00",
+        "gl_inventory_value": "3000.00",
+        "gl_variance": "0.00",
+        "is_reconciled": true,
+        "event_count": 118,
+        "active_positions": 8
+      }
+    ],
+    "plants": [
+      {"id": "US-01", "company": "US01", "name": "Chicago Main Plant", "city": "Chicago", "country_iso2": "US"},
+      {"id": "DE-01", "company": "DE01", "name": "Stuttgart Drives", "city": "Stuttgart", "country_iso2": "DE"}
+    ],
+    "stock_valuation_by_currency": {"USD": "7600.00", "EUR": "3000.00"},
+    "all_ledgers_reconciled": true,
+    "consolidation": {
+      "reporting_currency": "USD",
+      "from": "2026-01-01",
+      "to": "2026-12-31",
+      "is_balanced": true,
+      "balance_difference": "0.00",
+      "total_revenue": "125000.00",
+      "net_income": "31200.00",
+      "total_assets": "210000.00",
+      "total_liabilities": "84000.00",
+      "total_equity": "126000.00",
+      "cta_total": "142.50",
+      "eliminations_count": 2,
+      "unmatched_intercompany_count": 0,
+      "entities": [
+        {
+          "company": "US01",
+          "functional_currency": "USD",
+          "average_fx_rate": "1",
+          "closing_fx_rate": "1",
+          "translated_net_income": "20000.00",
+          "translated_assets": "140000.00",
+          "translated_liabilities": "50000.00",
+          "cta_adjustment": "0.00"
+        }
+      ]
+    },
+    "mrp": {
+      "planning_date": "2026-04-01",
+      "planned_orders_count": 6,
+      "exceptions_count": 2,
+      "expedite_count": 1,
+      "defer_count": 0,
+      "shortage_count": 1,
+      "past_due_count": 0,
+      "total_planned_spend": "14200.00",
+      "overloaded_work_centers": 1
+    },
+    "sap": {
+      "source": "live_csv",
+      "total_anomalies": 3,
+      "critical_count": 1,
+      "error_count": 1,
+      "warning_count": 1,
+      "rescue_plan_count": 1,
+      "total_rescued_qty": "5",
+      "by_category": {"blind_regional_atp_gap": 1, "gr_ir_and_inventory_gl_break": 1}
+    },
+    "compliance": {
+      "total": 3,
+      "passed": 3,
+      "failed": 0,
+      "by_jurisdiction": {
+        "US": {"total": 1, "passed": 1},
+        "DE": {"total": 1, "passed": 1},
+        "MX": {"total": 1, "passed": 1}
+      }
+    },
+    "ecm": {
+      "total_ecos": 2,
+      "blast_reports": 2,
+      "total_financial_impact": "4850.00"
+    },
+    "homesodamachine": {
+      "hsm_root": "/Users/derekbredensteiner/Developer/homesodamachine",
+      "is_clean": true,
+      "as_of": "2026-12-11",
+      "parts_total": 182,
+      "bom_assemblies": 14,
+      "bom_edges": 220,
+      "bom_max_depth": 4,
+      "bom_is_acyclic": true,
+      "vendors_total": 24,
+      "orders_total": 96,
+      "purchase_lines_total": 340,
+      "purchase_spend_computed": "4210.55",
+      "purchase_spend_declared": "4210.55",
+      "purchase_spend_delta": "0.00",
+      "currency": "USD",
+      "stock_resources_total": 160,
+      "labor_total_minutes": "1420.0",
+      "machine_time_declared_minutes": "3600.0",
+      "fitted_checks_total": 31,
+      "events_ingested": 612,
+      "discrepancies": []
+    }
+  }
+}
+"""#
+
+private let ledgerFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "mode": "enterprise_server",
+    "event_count": 428,
+    "all_reconciled": true,
+    "companies": [
+      {
+        "company": "US01",
+        "legal_name": "VoltTrack Motion Systems Inc.",
+        "currency": "USD",
+        "journal_entry_count": 4,
+        "reconciliation": {
+          "company": "US01",
+          "subledger_stock_value": "7600.00",
+          "subledger_wip_value": "0.00",
+          "subledger_total_value": "7600.00",
+          "gl_raw_1300": "4200.00",
+          "gl_wip_1310": "0.00",
+          "gl_fg_1320": "0.00",
+          "gl_q_stock_1330": "3400.00",
+          "gl_quarantine_1340": "0.00",
+          "gl_in_transit_1390": "0.00",
+          "gl_inventory_total": "7600.00",
+          "difference": "0.00",
+          "is_reconciled": true
+        },
+        "bucket_totals": {
+          "unrestricted_qty": "10",
+          "reserved_qty": "0",
+          "available_qty": "14",
+          "q_stock_qty": "4",
+          "quarantine_qty": "0",
+          "in_transit_qty": "0",
+          "blocked_qty": "0"
+        },
+        "parts": [
+          {
+            "part_id": "VT-DRUM-600",
+            "unit": "EA",
+            "unrestricted": "10",
+            "reserved": "0",
+            "available": "10",
+            "q_stock": "0",
+            "quarantine": "0",
+            "in_transit": "0",
+            "blocked": "0",
+            "total_on_hand": "10",
+            "fifo_layer_value": "4200.00",
+            "total_value": "4200.00"
+          }
+        ],
+        "positions": [
+          {
+            "part_id": "VT-DRUM-600",
+            "plant": "US-01",
+            "storage_location": "RAW",
+            "bucket": "unrestricted",
+            "wbs_id": null,
+            "lot_id": null,
+            "serial_no": null,
+            "on_hand": "10",
+            "reserved": "0",
+            "available": "10",
+            "unit": "EA",
+            "valuation_method": "fifo",
+            "total_value": "4200.00",
+            "average_unit_cost": "420.00",
+            "currency": "USD",
+            "fifo_layers_count": 1
+          }
+        ]
+      }
+    ]
+  }
+}
+"""#
+
+private let mrpFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "has_mrp_data": true,
+    "planning_date": "2026-04-01",
+    "total_planned_spend": "12600.00",
+    "planned_orders": [
+      {
+        "id": "PLO-0001",
+        "part_id": "VT-REEL-600",
+        "plant": "US-01",
+        "kind": "make",
+        "source_plant": null,
+        "llc": 0,
+        "start_date": "2026-04-09",
+        "due_date": "2026-04-14",
+        "qty": "5",
+        "estimated_cost": "11000.00"
+      }
+    ],
+    "exceptions": [
+      {
+        "part_id": "VT-DRUM-600",
+        "kind": "expedite",
+        "reference_id": "PO-LATE-01",
+        "date": "2026-04-24",
+        "recommended_date": "2026-04-09",
+        "qty": "5",
+        "message": "Expedite PO-LATE-01 from 2026-04-24 to 2026-04-09"
+      }
+    ],
+    "md04_lists": [
+      {
+        "part_id": "VT-REEL-600",
+        "plant": "US-01",
+        "llc": 0,
+        "safety_stock": "1",
+        "rows": [
+          {"date": "2026-04-01", "kind": "stock", "reference_id": "STOCK", "change_qty": "0", "available_qty": "0", "exception_kinds": []},
+          {"date": "2026-04-14", "kind": "sales_order", "reference_id": "SO-2026-010", "change_qty": "-4", "available_qty": "-4", "exception_kinds": ["shortage"]},
+          {"date": "2026-04-14", "kind": "planned_make", "reference_id": "PLO-0001", "change_qty": "5", "available_qty": "1", "exception_kinds": []}
+        ]
+      }
+    ],
+    "work_center_loads": [
+      {
+        "work_center_id": "WC-ASM-01",
+        "name": "Motorized Reel Assembly Bay",
+        "plant": "US-01",
+        "peak_finite_load_pct": "100.0",
+        "peak_unconstrained_load_pct": "137.5",
+        "avg_finite_utilization_pct": "84.2",
+        "overloaded_days": 1,
+        "daily_buckets": [
+          {
+            "date": "2026-04-09",
+            "capacity_minutes": 480,
+            "finite_loaded_minutes": "480.0",
+            "unconstrained_loaded_minutes": "660.0",
+            "finite_load_pct": "100.0",
+            "overloaded": true
+          }
+        ]
+      }
+    ],
+    "aps_exceptions": [],
+    "order_ctps": [
+      {
+        "order_id": "PLO-0001",
+        "is_firm_work_order": false,
+        "part_id": "VT-REEL-600",
+        "requested_due_date": "2026-04-14",
+        "finite_start_date": "2026-04-09",
+        "ctp_date": "2026-04-14",
+        "on_time": true,
+        "delay_days": 0,
+        "bottleneck_work_center": "WC-ASM-01"
+      }
+    ]
+  }
+}
+"""#
+
+private let auditFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "sap": {
+      "source": "live_csv",
+      "summary": {
+        "total_anomalies": 2,
+        "critical_count": 1,
+        "error_count": 1,
+        "warning_count": 0,
+        "rescue_plan_count": 1,
+        "total_rescued_qty": "5",
+        "by_category": {
+          "gr_ir_and_inventory_gl_break": 1,
+          "blind_regional_atp_gap": 1
+        }
+      },
+      "anomalies": [
+        {
+          "code": "ACDOCA-UNBAL",
+          "severity": "critical",
+          "category": "gr_ir_and_inventory_gl_break",
+          "entities": ["US01"],
+          "record_id": "5000001001",
+          "description": "Unbalanced ACDOCA journal document 5000001001 (net 1500.00 USD).",
+          "remediation": "Post balancing offset or reverse broken S/4 document.",
+          "has_rescue_plan": false,
+          "rescue_plan": null
+        },
+        {
+          "code": "B1-ATP-GAP",
+          "severity": "error",
+          "category": "blind_regional_atp_gap",
+          "entities": ["MX01", "US01"],
+          "record_id": "B1-SO-9001",
+          "description": "Regional B1 sales order B1-SO-9001 short 5 EA while US-01 holds 15 EA.",
+          "remediation": "Execute intercompany STO transfer from US-01 to MX-01.",
+          "has_rescue_plan": true,
+          "rescue_plan": {
+            "b1_entity": "MX01",
+            "b1_plant": "MX-01",
+            "b1_doc_num": "B1-SO-9001",
+            "customer_code": "C-MTY-01",
+            "canonical_part_id": "VT-DRUM-600",
+            "b1_item_code": "MX-DRUM-600",
+            "demanded_qty": "5",
+            "local_available_qty": "0",
+            "shortfall_qty": "5",
+            "rescued_qty": "5",
+            "remaining_gap_qty": "0",
+            "unit": "EA",
+            "legs": [
+              {
+                "from_company": "US01",
+                "from_plant": "US-01",
+                "from_storage_location": "RAW",
+                "to_company": "MX01",
+                "to_plant": "MX-01",
+                "to_warehouse": "WH-MX",
+                "canonical_part_id": "VT-DRUM-600",
+                "b1_item_code": "MX-DRUM-600",
+                "transfer_qty": "5",
+                "unit": "EA",
+                "estimated_lead_days": 5
+              }
+            ]
+          }
+        }
+      ],
+      "rescue_plans": []
+    },
+    "compliance": {
+      "total_count": 3,
+      "passed_count": 3,
+      "failed_count": 0,
+      "artifacts": [
+        {
+          "id": "de-xrechnung-001.xml",
+          "jurisdiction": "DE",
+          "format": "XRechnung 3.0 (UBL 2.1)",
+          "filename": "de-xrechnung-001.xml",
+          "path": "/tmp/volttrack/compliance/de-xrechnung-001.xml",
+          "company": "DE01",
+          "invoice_id": "INV-DE-2026-001",
+          "fiscal_uuid": null,
+          "valid": true,
+          "validator": "xmllint-xsd+schematron:UBL-Invoice-2.1.xsd",
+          "errors": [],
+          "warnings": [],
+          "summary": "Validated clean by xmllint"
+        },
+        {
+          "id": "mx-cfdi-001.xml",
+          "jurisdiction": "MX",
+          "format": "SAT CFDI 4.0 XML",
+          "filename": "mx-cfdi-001.xml",
+          "path": "/tmp/volttrack/compliance/mx-cfdi-001.xml",
+          "company": "MX01",
+          "invoice_id": "INV-MX-2026-001",
+          "fiscal_uuid": "A1B2C3D4-E5F6-4789-ABCD-0123456789AB",
+          "valid": true,
+          "validator": "xmllint-xsd:cfdv40.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256",
+          "errors": [],
+          "warnings": [],
+          "summary": "Validated clean by SAT XSD + OpenSSL RSA-SHA256"
+        },
+        {
+          "id": "us-sales-tax-001.json",
+          "jurisdiction": "US",
+          "format": "US Sales Tax Invoice JSON",
+          "filename": "us-sales-tax-001.json",
+          "path": "/tmp/volttrack/compliance/us-sales-tax-001.json",
+          "company": "US01",
+          "invoice_id": "INV-US-2026-001",
+          "fiscal_uuid": null,
+          "valid": true,
+          "validator": "us-sales-tax-v1",
+          "errors": [],
+          "warnings": [],
+          "summary": "Validated clean by us-sales-tax-v1"
+        }
+      ]
+    }
+  }
+}
+"""#
+
+private let configureClashFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "quote_id": "01950000-0000-7000-8000-000000000001",
+    "family_id": "VT-MCR",
+    "family_name": "VoltTrack Motorized Cable Reel",
+    "status": "blocked_by_geometry",
+    "selections": {
+      "drum_diameter_mm": 400,
+      "motor_frame": "IEC132",
+      "bracket_profile": "Compact"
+    },
+    "propagated": [],
+    "defaulted": ["atex_zone"],
+    "min_clearance_mm": -14.5,
+    "max_interference_mm3": 12450.25,
+    "fit_results": [
+      {
+        "spec_id": "VT-FIT-MOTOR-BASE",
+        "name": "Drive Motor to Structural Frame Base Clearance",
+        "side_a": ["drive_motor"],
+        "side_b": ["frame_base"],
+        "passed": false,
+        "fit_state": "cuts",
+        "gap_mm": -14.5,
+        "interference_mm3": 12450.25,
+        "target_min_gap_mm": 5.0,
+        "target_max_gap_mm": null,
+        "summary": "drive_motor cuts into frame_base by 14.50 mm",
+        "reasons": ["Interference detected"]
+      }
+    ],
+    "violations": [
+      {
+        "spec_id": "VT-FIT-MOTOR-BASE",
+        "name": "Drive Motor to Structural Frame Base Clearance",
+        "side_a": ["drive_motor"],
+        "side_b": ["frame_base"],
+        "gap_mm": -14.5,
+        "interference_mm3": 12450.25,
+        "fit_state": "cuts",
+        "summary": "drive_motor cuts into frame_base by 14.50 mm",
+        "recommendation": "Switch bracket_profile from Compact to Standard/Heavy."
+      }
+    ],
+    "constraint_violations": [],
+    "bom": [
+      {
+        "item_no": 10,
+        "part_id": "VT-FRAME-BASE-01",
+        "description": "Heavy Structural Steel Skid Frame Baseplate",
+        "category": "Structural",
+        "qty": "1",
+        "unit": "EA",
+        "unit_cost": "285.00",
+        "extended_cost": "285.00",
+        "currency": "USD",
+        "lead_time_days": 5,
+        "solid_name": "frame_base"
+      }
+    ],
+    "routing": [
+      {
+        "seq": 10,
+        "work_center_id": "WC-WELD-01",
+        "description": "Weld base frame and pedestal",
+        "setup_minutes": "45",
+        "run_minutes": "90",
+        "queue_minutes": "30"
+      }
+    ],
+    "currency": "USD",
+    "material_cost": "1820.00",
+    "labor_cost": "340.00",
+    "machine_cost": "210.00",
+    "conversion_cost": "550.00",
+    "unit_cost": "2370.00",
+    "selling_price": "4150.00",
+    "gross_margin": "1780.00",
+    "margin_pct": "42.9",
+    "price_breakdown": [],
+    "shop_lead_days": 4,
+    "procurement_lead_days": 10,
+    "lead_days": 14,
+    "mesh_path": "/tmp/cache/cpq/vt-mcr-deadbeef1234.mesh",
+    "mesh_digest": "deadbeef1234",
+    "solid_names": ["frame_base", "mounting_bracket", "reel_drum", "drive_motor", "slip_ring_housing", "cable_pack"]
+  }
+}
+"""#
+
+private func scriptedRequests(_ replies: [String: String]) -> Requests {
+    Requests { op, _ in
+        Data((replies[op] ?? #"{"ok":false,"error":{"code":"not_found","message":"no fixture"}}"#).utf8)
+    }
+}
+
+// MARK: - Decoding & State Transition Tests
+
+@MainActor
+@Test func erpWorkbenchDecodesAllLiveEnginePayloadsAndTransitionsCleanly() async throws {
+    let model = ErpWorkbenchModel(
+        workspacePath: "/tmp/volttrack",
+        requests: scriptedRequests([
+            "erp.overview": overviewFixture,
+            "erp.ledger": ledgerFixture,
+            "erp.mrp": mrpFixture,
+            "erp.audit": auditFixture,
+            "erp.configure": configureClashFixture,
+        ])
+    )
+
+    // 1. Overview & Entities + homesodamachine reconciliation
+    await model.loadCurrentSection()
+    let ov = try #require(model.overview.value)
+    #expect(ov.workspaceName == "VoltTrack Motion Systems")
+    #expect(ov.modeDisplayName == "Enterprise Server")
+    #expect(ov.allLedgersReconciled)
+    #expect(ov.consolidation?.isBalanced == true)
+    #expect(ov.consolidation?.balanceDifference == "0.00")
+    #expect(ov.homesodamachine?.isClean == true)
+    #expect(ov.homesodamachine?.purchaseSpendDelta == "0.00")
+    #expect(ov.compliance.passed == 3)
+
+    // 2. Ledger & MRP (MD04)
+    model.section = .ledgerMrp
+    await model.loadCurrentSection()
+    let ledger = try #require(model.ledger.value)
+    #expect(ledger.allReconciled)
+    #expect(model.activeCompanyLedger?.company == "US01")
+    #expect(model.activeCompanyLedger?.reconciliation.difference == "0.00")
+    #expect(model.activeCompanyLedger?.reconciliation.glQStock1330 == "3400.00")
+
+    let mrp = try #require(model.mrp.value)
+    #expect(mrp.hasMrpData)
+    #expect(model.activeMd04List?.partId == "VT-REEL-600")
+    #expect(model.activeMd04List?.rows.count == 3)
+    #expect(mrp.workCenterLoads.first?.overloadedDays == 1)
+
+    // 3. SAP Shadow Audit & Statutory Compliance filtering
+    model.section = .auditCompliance
+    await model.loadCurrentSection()
+    let audit = try #require(model.audit.value)
+    #expect(audit.sap.anomalies.count == 2)
+    #expect(model.filteredSapAnomalies.count == 2)
+    model.auditSeverityFilter = "critical"
+    #expect(model.filteredSapAnomalies.map(\.code) == ["ACDOCA-UNBAL"])
+    model.auditSeverityFilter = "error"
+    #expect(model.filteredSapAnomalies.first?.rescuePlan?.legs.first?.fromPlant == "US-01")
+    #expect(audit.compliance.passedCount == 3)
+    #expect(audit.compliance.artifacts.contains { $0.jurisdiction == "MX" && $0.fiscalUuid != nil })
+
+    // 4. CPQ clash decoding + stage ViewSpec generation
+    model.selections = ["drum_diameter_mm": .number(400), "motor_frame": .string("IEC132"), "bracket_profile": .string("Compact")]
+    await model.runConfigure()
+    let cfg = try #require(model.configuration?.value)
+    #expect(cfg.status == .blockedByGeometry)
+    #expect(cfg.minClearanceMm == -14.5)
+    #expect(cfg.violations.count == 1)
+    let stageView = try #require(ErpWorkbenchModel.stageViewSpec(for: cfg))
+    #expect(stageView.view == "3d")
+    #expect(stageView.options["file"] == .string("/tmp/cache/cpq/vt-mcr-deadbeef1234.mesh"))
+}
+
+// MARK: - Live Rust FFI Round-Trip Test (Zero Mocks)
+
+@MainActor
+@Test func erpWorkbenchRunsLiveRustFfiCpqVerifiedAndClashBlocking() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appending(path: "bomcad-swift-erp-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let engine = try Engine(cacheDirectory: tmp)
+    let exampleDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: "../../../examples/pump-mount")
+        .standardizedFileURL.path
+
+    let model = ErpWorkbenchModel(workspacePath: exampleDir, requests: .engine(engine))
+
+    // Live erp.overview through C ABI against examples/pump-mount
+    await model.loadOverview()
+    let ov = try #require(model.overview.value)
+    #expect(ov.mode == "project_cad")
+
+    // Live erp.families + erp.configure through C ABI (VT-MCR Verified preset)
+    await model.loadFamiliesIfNeeded()
+    let families = try #require(model.families.value)
+    #expect(families.map(\.familyId) == ["VT-MCR", "HSM-CFG"])
+
+    let verified = try #require(model.configuration?.value)
+    #expect(verified.status == .verified)
+    #expect((verified.minClearanceMm ?? -1) > 0)
+    let verifiedMesh = try #require(verified.meshPath)
+    #expect(FileManager.default.fileExists(atPath: verifiedMesh))
+
+    // Switch to VT-MCR 3D Clash preset -> live bomcad-fit blocks quote!
+    let clashPreset = try #require(families[0].presets.first { $0.id == "vt-clash" })
+    await model.applyPreset(clashPreset)
+    let blocked = try #require(model.configuration?.value)
+    #expect(blocked.status == .blockedByGeometry)
+    #expect(!blocked.violations.isEmpty)
+    let clashMesh = try #require(blocked.meshPath)
+    #expect(FileManager.default.fileExists(atPath: clashMesh))
+
+    // Switch family to HSM-CFG and prove Verified vs 280mm Clash live!
+    await model.selectFamily("HSM-CFG")
+    #expect(model.configuration?.value?.status == .verified)
+    let hsmClash = try #require(families[1].presets.first { $0.id == "hsm-clash" })
+    await model.applyPreset(hsmClash)
+    #expect(model.configuration?.value?.status == .blockedByGeometry)
+}

@@ -19,6 +19,7 @@ use std::{
 };
 
 mod agents;
+mod erp;
 mod remote;
 
 #[cfg(target_os = "macos")]
@@ -51,6 +52,7 @@ pub struct BCEngine {
     gate: Arc<Gate>,
     agents: agents::Agents,
     remote: remote::Remote,
+    erp: erp::Erp,
 }
 
 pub struct BCView {
@@ -106,7 +108,8 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
                 let open_projects = Arc::new(bomcad_remote::OpenProjects::new());
                 let agents = agents::Agents::new(open_projects.clone());
                 let remote = remote::Remote::new(&service, stage.clone(), gate.clone(), open_projects);
-                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote }))
+                let erp = erp::Erp::new(cache_dir);
+                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote, erp }))
             }
             Err(_) => std::ptr::null_mut(),
         }
@@ -137,6 +140,9 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
             return reply_text(reply);
         }
         if let Some(reply) = engine.remote.answer(request) {
+            return reply_text(reply);
+        }
+        if let Some(reply) = engine.erp.answer(request) {
             return reply_text(reply);
         }
         let reply = engine.service.call(request);

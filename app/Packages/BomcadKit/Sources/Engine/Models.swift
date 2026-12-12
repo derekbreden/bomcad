@@ -100,6 +100,8 @@ public struct ViewSpec: Codable, Hashable, Sendable {
     public func showsSameThing(as other: ViewSpec) -> Bool {
         guard view == other.view, name == other.name else { return false }
         switch view {
+        case "3d":
+            return options["file"] == other.options["file"]
         case "fit":
             return options["moving"] == other.options["moving"] && options["fixed"] == other.options["fixed"]
         case "print":

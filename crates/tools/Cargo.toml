@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 bomcad-service.workspace = true
 bomcad-mcp.workspace = true
@@ -20,6 +21,15 @@ bomcad-render.workspace = true
 bomcad-stage-print.workspace = true
 bomcad-stage-fit.workspace = true
 bomcad-stage-compare.workspace = true
+bomcad-server.workspace = true
+bomcad-field.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
 
 [dev-dependencies]
 png = "0.18.1"
+tempfile.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-mrp.workspace = true
+bomcad-sales.workspace = true

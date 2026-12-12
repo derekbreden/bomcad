@@ -1,0 +1,48 @@
+[package]
+name = "bomcad-server"
+description = "Multi-user Horizon 4 BOMCAD ERP HTTP/SSE server (bomcad serve) with RBAC, live 3D CPQ, MRP what-if, and browser workbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "bomcad-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+futures-util = "0.3"
+tempfile.workspace = true
+bomcad-scene.workspace = true
+bomcad-io.workspace = true
+bomcad-fit.workspace = true
+bomcad-compare.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-finance.workspace = true
+bomcad-procure.workspace = true
+bomcad-ops.workspace = true
+bomcad-mrp.workspace = true
+bomcad-quality.workspace = true
+bomcad-compliance.workspace = true
+bomcad-ecm.workspace = true
+bomcad-configurator.workspace = true
+bomcad-eto.workspace = true
+bomcad-sales.workspace = true
+bomcad-field.workspace = true
+bomcad-sap-bridge.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

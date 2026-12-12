@@ -22,6 +22,7 @@ public struct PlaceView: View {
             case ("guide", let name?): GuidePage(tab: tab, name: name)
             case ("parts", _): CatalogPage(tab: tab)
             case ("cost", _), ("build", _): MaterialsPage(tab: tab)
+            case ("erp", _): ErpWorkbenchView(tab: tab)
             default:
                 EmptyState("Nothing to show", systemImage: "questionmark.square.dashed", message: "This tab's view, “\(view.view)”, is not one this app shows.")
             }

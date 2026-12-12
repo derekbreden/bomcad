@@ -27,7 +27,7 @@ private struct Shown: Hashable {
     init(_ view: ViewSpec) {
         self.view = view.view
         name = view.name
-        options = view.options.filter { ["compare", "was", "moving", "fixed", "plate", "component", "solid"].contains($0.key) }
+        options = view.options.filter { ["compare", "was", "moving", "fixed", "plate", "component", "solid", "file"].contains($0.key) }
     }
 
     var spec: ViewSpec { ViewSpec(view: view, name: name, options: options) }
@@ -101,7 +101,19 @@ private struct Inspector: View {
     }
 
     private func read(_ shown: Shown) async throws -> ShownDetails {
-        if !record && (shown.view == "parts" || shown.name == nil && shown.view != "check") {
+        if let file = shown.options["file"]?.string {
+            let rows: [PartDetails.Row] = [
+                PartDetails.Row(label: "Source", value: "3D Variant CPQ"),
+                PartDetails.Row(label: "Scene file", value: (file as NSString).lastPathComponent, code: true),
+            ]
+            return ShownDetails(
+                title: shown.name ?? (file as NSString).lastPathComponent,
+                subtitle: "Configured 3D Scene",
+                picture: nil,
+                sections: [PartDetails.Section(title: "Configured Variant", rows: rows)]
+            )
+        }
+        if !record && (shown.view == "parts" || shown.view == "erp" || shown.name == nil && shown.view != "check") {
             return ShownDetails(title: tab.project.name, subtitle: nil, picture: nil, sections: projectSections(tab.project))
         }
         let project = JSONValue.string(tab.project.project)

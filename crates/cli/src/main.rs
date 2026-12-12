@@ -4,6 +4,7 @@
 //! or `{"ok":false,"error":"..."}` with exit status 1. A project command (`project`, `parts`,
 //! `link`, `checks`) prints lines for a person, or with `--json` the engine's reply unchanged.
 mod daemon;
+mod erp;
 mod mcp;
 mod places;
 mod project;
@@ -86,9 +87,12 @@ enum Action {
         #[arg(default_value = "")]
         pattern: String,
     },
-    /// Surface distance, closest points and solid clearance between two solids, in mm.
+    /// Surface distance, closest points and solid clearance between two solids, in mm. With a
+    /// glob (`*`, `?`) on a side: the least clearance among every pair named, and which pair.
     Gap { a: String, b: String },
-    /// Intersection volume of two solids in mm³, containment included.
+    /// Intersection volume of two solids in mm³, containment included. With a glob (`*`, `?`) on
+    /// a side, as rules files write them: every pair named that cuts in, worst first.
+    /// `bomcad overlap '*' '*'` answers whether anything collides.
     Overlap { a: String, b: String },
     /// Test a translation of a part against the scene, changing nothing: `bomcad move pump -1 0 0`.
     Move {
@@ -106,20 +110,30 @@ enum Action {
         #[arg(long, default_value_t = 1e-6)]
         min_volume: f64,
     },
-    /// Triangle segments where normal·point = offset.
+    /// Triangle segments where normal·point = offset: `bomcad section carriage 0 0 1 10`.
     Section {
         part: String,
-        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        /// The plane's normal then its offset in mm: NX NY NZ OFFSET.
+        #[arg(num_args = 4, allow_negative_numbers = true, value_names = ["NX", "NY", "NZ", "OFFSET"], required_unless_present_all = ["normal", "offset"], conflicts_with_all = ["normal", "offset"])]
+        plane: Vec<f64>,
+        /// The plane's normal, as --normal X Y Z.
+        #[arg(long, num_args = 3, allow_hyphen_values = true, value_names = ["X", "Y", "Z"], requires = "offset")]
         normal: Vec<f64>,
         /// Plane offset in mm along the normal.
-        #[arg(long, allow_hyphen_values = true)]
-        offset: f64,
+        #[arg(long, allow_hyphen_values = true, requires = "normal")]
+        offset: Option<f64>,
     },
-    /// The nearest surface hit along a ray; the direction need not be unit length.
+    /// The nearest surface hit along a ray, with the surface's outward normal; the direction need
+    /// not be unit length: `bomcad ray 35 40 100 0 0 -1`.
     Ray {
-        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        /// Origin then direction: X Y Z DX DY DZ.
+        #[arg(num_args = 6, allow_negative_numbers = true, value_names = ["X", "Y", "Z", "DX", "DY", "DZ"], required_unless_present_all = ["origin", "direction"], conflicts_with_all = ["origin", "direction"])]
+        at: Vec<f64>,
+        /// Where the ray starts, as --origin X Y Z.
+        #[arg(long, num_args = 3, allow_hyphen_values = true, value_names = ["X", "Y", "Z"], requires = "direction")]
         origin: Vec<f64>,
-        #[arg(long, num_args = 3, allow_hyphen_values = true, required = true, value_names = ["X", "Y", "Z"])]
+        /// The ray's direction, as --direction X Y Z.
+        #[arg(long, num_args = 3, allow_hyphen_values = true, value_names = ["X", "Y", "Z"], requires = "origin")]
         direction: Vec<f64>,
         /// Test only this solid or feature.
         #[arg(long)]
@@ -153,6 +167,10 @@ enum Action {
     Pick(bomcad_pick::cli::PickArgs),
     /// Serve the agent tools over MCP (newline-delimited JSON-RPC on stdin and stdout), in this process.
     Mcp,
+    /// Launch the Horizon 4 BOMCAD ERP HTTP + SSE server and browser workbench for a workspace.
+    Serve(erp::ServeArgs),
+    /// Run live Horizon 4 ERP operations from the command line (reconcile-hsm, configure, compliance, graduate).
+    Erp(erp::ErpArgs),
     /// The resident daemon's state, if one is running.
     Status,
     /// Stop the resident daemon.
@@ -475,6 +493,12 @@ fn run() -> Result<i32> {
             mcp::serve(args.cache_mb)?;
             return Ok(0);
         }
+        Action::Serve(serve_args) => {
+            return erp::run_serve(serve_args, &context.start);
+        }
+        Action::Erp(erp_args) => {
+            return erp::run_erp(&context, erp_args, started);
+        }
         Action::Endpoint => {
             let response = json!({"ok": true, "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0, "result": {
                 "build_id": daemon::build_id(), "socket": socket, "executable": executable,
@@ -689,24 +713,35 @@ fn run() -> Result<i32> {
         })?,
         Action::Section {
             part,
+            plane,
             normal,
             offset,
-        } => serde_json::to_value(Query::Section {
-            part,
-            normal: triple(normal)?,
-            offset,
-        })?,
+        } => {
+            let (normal, offset) = match plane.split_last() {
+                Some((&offset, normal)) => (normal.to_vec(), offset),
+                None => (normal, offset.unwrap_or_default()),
+            };
+            serde_json::to_value(Query::Section {
+                part,
+                normal: triple(normal)?,
+                offset,
+            })?
+        }
         Action::Ray {
+            at,
             origin,
             direction,
             part,
             max_distance,
-        } => serde_json::to_value(Query::Ray {
-            part,
-            origin: triple(origin)?,
-            direction: triple(direction)?,
-            max_distance,
-        })?,
+        } => {
+            let (origin, direction) = if at.is_empty() { (origin, direction) } else { (at[..3].to_vec(), at[3..].to_vec()) };
+            serde_json::to_value(Query::Ray {
+                part,
+                origin: triple(origin)?,
+                direction: triple(direction)?,
+                max_distance,
+            })?
+        }
     };
     let spec = context.spec()?;
     let op = query["op"].as_str().unwrap_or("").to_owned();
@@ -799,7 +834,7 @@ mod tests {
         assert!(help.contains("Start with `bomcad reference`"), "{help}");
         let primer = primer();
         assert!(primer.starts_with(bomcad_tools::INSTRUCTIONS), "the primer is what an agent reads on connecting");
-        assert!(primer.contains("project, rules, links, picks, requests"), "{primer}");
+        assert!(primer.contains("project, costs, rules, links, picks, requests"), "{primer}");
         let mut text = help;
         for sub in command.get_subcommands_mut() {
             text += &sub.render_long_help().to_string();

@@ -6,6 +6,7 @@ members = [
     "crates/remote",
     "crates/erp-core", "crates/ledger", "crates/finance", "crates/procure", "crates/ops", "crates/mrp", "crates/quality", "crates/compliance",
     "crates/ecm", "crates/configurator", "crates/eto", "crates/sales", "crates/field", "crates/sap-bridge",
+    "crates/volttrack-sim", "crates/server",
 ]
 resolver = "2"
 
@@ -72,6 +73,8 @@ bomcad-eto = { path = "crates/eto" }
 bomcad-sales = { path = "crates/sales" }
 bomcad-field = { path = "crates/field" }
 bomcad-sap-bridge = { path = "crates/sap-bridge" }
+bomcad-volttrack-sim = { path = "crates/volttrack-sim" }
+bomcad-server = { path = "crates/server" }
 
 [profile.release]
 debug = 0

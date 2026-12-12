@@ -1,6 +1,7 @@
 import AppKit
 import Engine
 import Part3D
+import Places
 import Remote
 import Stage
 import SwiftUI
@@ -9,6 +10,7 @@ import UniformTypeIdentifiers
 extension NSToolbarItem.Identifier {
     static let navigation = Self("navigation")
     static let mode = Self("mode")
+    static let browserWorkbench = Self("browserWorkbench")
     static let share = Self("share")
 }
 
@@ -200,6 +202,20 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         resolving?.cancel()
         guard let tab else { return }
         let view = tab.current
+        if view.view == "erp" {
+            self.resolved = nil
+            readableTitle = "Enterprise ERP"
+            self.modes = []
+            updateChrome()
+            return
+        }
+        if view.options["file"]?.string != nil {
+            self.resolved = nil
+            readableTitle = view.name ?? "3D Variant"
+            self.modes = ["3d"]
+            updateChrome()
+            return
+        }
         let project = tab.project.project
         let engine = session.engine
         resolving = Task { [weak self] in
@@ -448,6 +464,29 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     @objc func revealProject(_ sender: Any?) {
         NSWorkspace.shared.activateFileViewerSelecting([session.root])
     }
+
+    @objc func openBrowserWorkbench(_ sender: Any?) {
+        let workspace = session.root.path(percentEncoded: false)
+        Task {
+            let outcome = await ErpBrowserLauncher.openWorkbench(workspace: workspace)
+            if case .needsManualLaunch(let url, let command) = outcome {
+                let alert = NSAlert()
+                alert.messageText = "Open Browser ERP Workbench"
+                alert.informativeText = "Start the local BOMCAD server in Terminal:\n\n\(command)\n\nOr open \(url.absoluteString) directly if it is already running."
+                alert.addButton(withTitle: "Copy Command & Open URL")
+                alert.addButton(withTitle: "Copy Command")
+                alert.addButton(withTitle: "Cancel")
+                let choice = alert.runModal()
+                if choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(command, forType: .string)
+                }
+                if choice == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Menus
@@ -465,7 +504,7 @@ extension ProjectWindowController: NSMenuItemValidation {
         case #selector(goToPlace(_:)):
             guard let place = item.representedObject as? String, let tab else { return false }
             item.state = Place.view(of: place) == tab.current.view ? .on : .off
-            return tab.project.places.contains(place)
+            return place == "erp" || tab.project.places.contains(place)
         case #selector(copy(_:)), #selector(copyPick(_:)): return tab?.pick != nil
         case #selector(compareWithPrevious(_:)): return tab.map { PreviousVersions.of($0).held() } ?? false
         case #selector(copyLink(_:)), #selector(copyPicture(_:)), #selector(savePicture(_:)), #selector(openQuickly(_:)):
@@ -484,7 +523,8 @@ extension ProjectWindowController: NSMenuItemValidation {
 extension ProjectWindowController: NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [
-            .flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator, .navigation, .mode, .flexibleSpace, .share,
+            .flexibleSpace, .toggleSidebar, .sidebarTrackingSeparator, .navigation, .mode, .flexibleSpace,
+            .browserWorkbench, .share,
             .inspectorTrackingSeparator, .flexibleSpace, .toggleInspector,
         ]
     }
@@ -531,6 +571,15 @@ extension ProjectWindowController: NSToolbarDelegate {
             setModes(shown, selected: tab?.current.view)
             updateChrome()
             return group
+        case .browserWorkbench:
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            item.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Open Browser Workbench")
+            item.label = "Browser Workbench"
+            item.paletteLabel = "Open Browser Workbench"
+            item.toolTip = "Launch or open bomcad serve ERP workbench in your browser"
+            item.target = self
+            item.action = #selector(openBrowserWorkbench(_:))
+            return item
         case .share:
             let item = NSMenuToolbarItem(itemIdentifier: identifier)
             item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")
@@ -556,7 +605,7 @@ extension ProjectWindowController: NSToolbarDelegate {
 enum Place {
     /// Places in the order the Go menu shows them, as `project.open` names them. A `cost` view
     /// opens Materials, so it is not a place of its own.
-    static let all = ["parts", "checks", "changes", "guides", "build"]
+    static let all = ["parts", "checks", "changes", "guides", "build", "erp"]
 
     /// The link view that shows a place.
     static func view(of place: String) -> String {
@@ -578,6 +627,7 @@ enum Place {
         case "change", "changes": "Changes"
         case "guide", "guides": "Guides"
         case "cost", "build": "Materials"
+        case "erp": "Enterprise ERP"
         default: viewOrPlace.capitalized
         }
     }
@@ -589,6 +639,7 @@ enum Place {
         case "changes": "clock.arrow.circlepath"
         case "guides": "book"
         case "build": "list.bullet.rectangle"
+        case "erp": "building.2"
         default: "circle"
         }
     }

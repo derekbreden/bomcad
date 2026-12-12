@@ -18,19 +18,25 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `project` | What the folder holds: name, id, places, counts, the default scene, every problem with its file and line, and where the checks stand as the engine knows them. |
 | `parts` | The parts in the sidebar's sections, kept to those that hold `query`, each with its link. |
 | `part` | One part's details (identity, model, contains and used in, print, fits, documents), with a link per view. |
-| `bom` | Quantities to make and buy for an assembly. Use `quantity` for the build size and `tree` for a nested list. With `plan: true`, get a Materials link and the project's cost, labor and stock estimates when available. |
+| `bom` | Quantities to make and buy for an assembly, with the link to Materials for that build. Use `quantity` for the build size and `tree` for a nested list. With `plan: true` it answers what a build costs, what stock covers and what to buy: line costs, labor, stock and shortages, the order lines by seller and how many builds the stock on hand makes (`build.plan` in [`API.md`](../service/API.md)). |
 | `link` | The link to any view: `3d`, `print`, `fit`, `check`, `change`, `guide` or `parts`, with the camera and how each solid is drawn. |
 | `picture` | A PNG of a `3d`, `print` or `fit` view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours, two versions compared), with its link in the caption. |
-| `measure` | `info`, `where`, `around`, `features`, `gap`, `overlap`, `move`, `section` and `ray` on a model ([`COMMANDS.md`](../cli/COMMANDS.md)). |
+| `measure` | `info`, `where`, `around`, `features`, `gap`, `overlap`, `move`, `section` and `ray` on a model ([`COMMANDS.md`](../cli/COMMANDS.md)). `gap` and `overlap` take globs as rules files do: `overlap` of `*` and `*` lists every pair that cuts in, worst first. |
 | `compare` | What changed in a model since an earlier version the engine keeps (by default the one before its last change): solids that changed shape, were added or removed, or were only re-meshed, whether the shape changed at all (`shape_changed`), volume added and removed to the precision the meshes allow, how far surfaces moved beyond what tessellation explains, the size before and after, in numbers and words, with the link to the compare view; `picture: true` draws that view instead (Difference unless `mode` says Wipe or Flip). |
 | `fit` | Check a declared fit against its target, or pass `model` with two solid names in `a` and `b` to measure a pair in that assembly. The reply links to the same pair in Fit. |
 | `print` | Layers, time, filament and evidence about whether the slice matches the model. Choose an assembly's `component` by ID or use `solid` to prefer a matching component. A recorded preview has no filament weight. |
 | `checks` | Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; `measure: true` measures now and waits. |
 | `pick` | What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it. |
-| `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `rules`, `links`, `picks`, `requests` ([`API.md`](../service/API.md)). |
+| `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `costs` (its costs, labor and stock section), `rules`, `links`, `picks`, `requests` ([`API.md`](../service/API.md)). |
 | `view_3d` | Opens or updates the interactive 3D MCP App side panel (`ui://bomcad/viewer.html`) for a project model or scene file, with pick mode and a link to Bomcad for Mac. |
 | `open_model_file` | Host-invoked custom file viewer (`ui://bomcad/file-viewer.html`) for `.mesh`, `.glb`, and `.stl` files in MCP App hosts (Antigravity, Codex). |
 | `viewer_bytes` | App-only helper (`visibility: ["app"]`) that streams base64 geometry bytes to the interactive 3D viewer iframe without storing large payloads in the chat transcript. |
+| `erp_overview` | Executive KPIs replayed live from an Enterprise Workspace's `EventStore` and `state/erp_state.json`: stock valuation & 0.00 GL reconciliation, multi-entity consolidated financials, MRP exceptions, ETO earned value, ECOs, SAP anomalies, and statutory compliance pass rate. |
+| `erp_configure` | Live 3D geometry-coupled CPQ configurator (`VT-MCR` or `HSM-CFG`): runs declarative constraint solving, Super-BOM / Super-Routing explosion, parametric 3D assembly generation, and real `bomcad-fit` clearance verification. |
+| `erp_what_if` | Live isolated branchable MRP + finite-capacity APS what-if simulation (`InMemoryEventStore::fork_from`) returning exact `MrpDiff` shortages, delayed root orders, spend delta, and work-center capacity bottlenecks. |
+| `erp_atp` | Live multi-plant Available-to-Promise / Capable-to-Promise (`evaluate_atp_ctp`) across all plants, live StockLedger unrestricted stock, scheduled receipts, and intercompany STO transfer lanes. |
+| `erp_pick_spare` | Read-only 3D-solid-pick spare-parts resolver walking multi-hop ECO supersession chains and required retrofit adapter kits on a shipped `InstalledAsset` to build a priced spare-parts quote (`4200`). |
+| `erp_reconcile_hsm` | Live strictly read-only reconciliation of a `homesodamachine` hardware ledger into an isolated temporary event store verifying acyclic BOM integrity and exact-cent spend reconciliation. |
 
 A failed call is a tool error whose first line says what happened and whose second says what to
 do, with the nearest names when a name found nothing. An argument a tool does not take, or of

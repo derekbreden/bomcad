@@ -175,7 +175,11 @@ private struct TabStageHost<Overlay: View>: View {
     private func show(_ view: ViewSpec, keepCamera: Bool) {
         guard let model else { return }
         shown = view
-        model.show(project: tab.project.project, view: view, keepCamera: keepCamera)
+        if let filePath = view.options["file"]?.string {
+            model.show(file: URL(fileURLWithPath: filePath))
+        } else {
+            model.show(project: tab.project.project, view: view, keepCamera: keepCamera)
+        }
     }
 
     /// Writes the stage as it stands into the tab, without a step to go back to.
