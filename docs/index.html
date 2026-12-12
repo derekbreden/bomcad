@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad · CAD review for Mac</title>
-<meta name="description" content="Review 3D assemblies on your Mac, check clearances, and preview sliced prints. Share a precise face, edge or view with your coding agent.">
-<meta property="og:title" content="bomcad · CAD review for Mac">
-<meta property="og:description" content="Build your product with your agent. Review assemblies, measure gaps and preview prints with your coding agent.">
+<title>bomcad · Build hardware with your coding agent</title>
+<meta name="description" content="A Mac app for you and tools for your coding agent. Share a 3D view, check a design change, preview a print and plan what to make or buy.">
+<meta property="og:title" content="bomcad · Build hardware with your coding agent">
+<meta property="og:description" content="Point to a part on your Mac. Your coding agent can work on the design and send you a link to see exactly what changed.">
 <meta property="og:image" content="https://bomcad.com/images/hero-3d-1600.webp">
 <meta property="og:image:alt" content="The pump mount assembly open in bomcad on Mac">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
@@ -19,6 +19,7 @@
   <div class="bar">
     <a class="brand" href="./"><img src="brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
     <nav aria-label="Site">
+      <a href="#why">Why bomcad?</a>
       <a href="reference/">Reference</a>
       <a href="support/">Support</a>
       <a href="https://github.com/derekbreden/bomcad">GitHub</a>
@@ -29,38 +30,77 @@
 <main id="content">
   <section class="hero" aria-labelledby="top">
     <div class="wrap">
-      <h1 id="top">Build your product with your agent.</h1>
-      <p class="lead">Pick two parts to measure the gap, preview a print, or see what you need to make and buy. Share the exact view with your agent.</p>
-      <div class="actions">
-        <a class="button" href="#site" id="try-model">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
-            <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/>
-          </svg>
-          Try the 3D model
-        </a>
-        <a class="more" href="#get">Build from source</a>
+      <div>
+        <h1 id="top">Build your product <span>with your agent.</span></h1>
+        <p class="lead">A Mac app for you and tools for your coding agent. Share the same 3D models, print files and parts list from the first prototype to the next batch.</p>
+        <div class="actions">
+          <a class="button" href="#site" id="try-model">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/>
+            </svg>
+            Try the 3D model
+          </a>
+          <a class="more" href="#get">Build from source</a>
+        </div>
       </div>
       <a class="shot" href="images/hero-3d-1600.webp" title="View the assembly at full size">
         <img src="images/hero-3d-1600.webp" srcset="images/hero-3d-960.webp 960w, images/hero-3d-1600.webp 1600w"
-             sizes="(max-width: 76rem) 94vw, 71rem" width="1600" height="1000" fetchpriority="high"
+             sizes="(max-width: 48rem) 92vw, (max-width: 79rem) 48vw, 38rem" width="1600" height="1000" fetchpriority="high"
              alt="The pump mount in bomcad, with the 3D assembly beside the project’s parts list.">
       </a>
     </div>
   </section>
 
-  <section class="wrap split" id="look" aria-labelledby="look-title">
-    <h2 class="visually-hidden" id="look-title">Review a project</h2>
-    <div id="folder">
-      <h3 id="folder-title">Open a project folder.</h3>
-      <p>Press <kbd>⌘O</kbd> to open your models, sliced prints and PDF guides together. Cut a section or turn on X-ray to see inside. As files change, the model updates and your camera stays put.</p>
-      <p>Choose <a href="images/materials-1600.webp">Materials</a> and set a build quantity to see what you need. A project ledger adds costs, labor and stock on hand.</p>
-      <p><a class="more" href="reference/formats/">Supported file formats</a></p>
-    </div>
-    <div id="agent">
-      <h3 id="agent-title">Share the exact view.</h3>
-      <p>Select a face or edge and choose <strong>Ask your agent…</strong>. Edit the question and paste it into your agent’s chat with the selection and a <a href="reference/links/">view link</a>. A connected agent can measure the gap and link you back to the result.</p>
-      <p><a class="more" href="#connect">Connect an agent</a></p>
-    </div>
+  <section class="wrap why" id="why" aria-labelledby="look-title">
+    <header id="look">
+      <h2 id="look-title">Why use bomcad?</h2>
+      <p class="lead">You can feel when a part fits. Your agent can carry that decision through the whole project.</p>
+    </header>
+    <table aria-labelledby="look-title">
+      <thead>
+        <tr>
+          <th scope="col" id="folder">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <path fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M6 3L26 17 17 18 22 28 17.5 30 12.5 20 7 26Z"/>
+            </svg>
+            If you do this
+          </th>
+          <th scope="col" id="agent">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <path stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M4 7L13 16 4 25M17 25H28"/>
+            </svg>
+            and your agent does this
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Try a connector in three openings. “This one fits.”</td>
+          <td>Uses that size for all ten sockets and shows you the <a href="#check">clearances</a>.</td>
+        </tr>
+        <tr>
+          <td>Point to a bracket. “It flexes when the pump runs.”</td>
+          <td>Thickens the foot from 3 to 4 mm and sends you a link to compare the designs.</td>
+        </tr>
+        <tr>
+          <td>Approve the design. “Can I reuse this print file?”</td>
+          <td>Checks the slice against the model and flags any parts to <a href="#make">re-slice</a>.</td>
+        </tr>
+        <tr>
+          <td>Choose a clearer label for a port. “Call it Drain.”</td>
+          <td>Updates the label on the part, in the parts list and in the install guide.</td>
+        </tr>
+        <tr>
+          <td>Plan ten more builds. “What do I need to order?”</td>
+          <td>Checks the <a href="images/materials-1600.webp">bill of materials</a> against your stock and lists what’s missing.</td>
+        </tr>
+        <tr>
+          <td>Show a customer how it all fits together.</td>
+          <td>Puts the <a href="#site">same 3D model</a> on your site for customers to explore.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="handoff">Pick a face or edge on your Mac and choose <strong>Ask your agent…</strong>. Paste the question into your chat. Your agent gets the exact spot you meant and can send back a <a href="reference/links/">link to the result</a>. <a class="more" href="#connect">Connect your agent</a></p>
   </section>
 
   <section id="site" aria-labelledby="site-title">
@@ -101,10 +141,10 @@
       <a class="shot" href="images/print-1600.webp" title="View the print at full size">
         <img src="images/print-960.webp" srcset="images/print-960.webp 960w, images/print-1600.webp 1600w"
              sizes="(max-width: 48rem) 92vw, (max-width: 76rem) 44vw, 33rem" width="1600" height="1000" loading="lazy"
-             alt="The bracket on layer 45 of 166, with playback and layer controls.">
+             alt="The bracket on layer 45 of 156, with playback and layer controls.">
       </a>
       <h2>Walk through the print.</h2>
-      <p>Play the sliced bracket or jump to a layer. Inspect toolpaths by speed, height or filament, then check the time and material estimates. <strong>Print</strong> opens the file in your chosen slicer or printer app.</p>
+      <p>Play the sliced bracket or jump to a layer. Inspect toolpaths by speed, height or filament, then check the time and material estimates. If you change the bracket, <strong>Re-slice</strong> rebuilds the plate with its saved Bambu Studio settings.</p>
       <p><a class="more" href="reference/print/">How print playback works</a></p>
     </section>
   </div>
@@ -118,6 +158,7 @@
       <div>
         <p>You’ll need an Apple silicon Mac with macOS 26 or later, Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.js. Run these commands in Terminal.</p>
         <p>In bomcad, choose <strong>File › Open the Sample</strong>. With the sample open, <a href="open/#fit/pump-on-bracket?project=pump-mount">inspect the pump’s fit in the app</a>.</p>
+        <p>Press <kbd>⌘O</kbd> to open your own folder of <a href="reference/formats/">models, sliced prints and PDF guides</a>. As files change, your view updates and the camera stays put.</p>
       </div>
       <div class="commands">
         <div><span>Terminal</span><button id="copy-commands" type="button" hidden>Copy commands</button></div>
@@ -132,6 +173,7 @@ open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre>
       <h3>Connect your coding agent</h3>
       <div>
         <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>. Copy the setup line for your agent app. The built-in MCP server gives it read-only access to the project folders you’ve opened.</p>
+        <p>Your coding agent uses its own access to edit design files, guides and web pages. It can use bomcad to check the fit, compare models and show you the result.</p>
         <p><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
       </div>
     </div>

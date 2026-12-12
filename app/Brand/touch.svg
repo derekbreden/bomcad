@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="teal" x1=".36" y1="0" x2=".64" y2="1">
-      <stop offset="0" stop-color="#00C0AA"/>
-      <stop offset="1" stop-color="#003F44"/>
+    <linearGradient id="porcelain" x1=".36" y1="0" x2=".64" y2="1">
+      <stop offset="0" stop-color="#FFFFFD"/>
+      <stop offset="1" stop-color="#CFE2E7"/>
     </linearGradient>
   </defs>
-  <rect width="1024" height="1024" fill="url(#teal)"/>
-  <image width="1024" height="1024" href="AppIcon.icon/Assets/clevis.svg"/>
-  <image width="1024" height="1024" href="AppIcon.icon/Assets/bushing.svg"/>
+  <rect width="1024" height="1024" fill="url(#porcelain)"/>
+  <image width="1024" height="1024" href="AppIcon.icon/Assets/part.svg"/>
+  <image width="1024" height="1024" href="AppIcon.icon/Assets/tools.svg"/>
 </svg>

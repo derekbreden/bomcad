@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="brass" x1=".05" y1=".2" x2=".8" y2=".9">
+      <stop stop-color="#ffc075"/>
+      <stop offset=".38" stop-color="#ffdb9a"/>
+      <stop offset=".75" stop-color="#ffb15d"/>
+      <stop offset="1" stop-color="#ee8030"/>
+    </linearGradient>
+    <linearGradient id="bore" x1=".35" y1="0" x2=".7" y2="1">
+      <stop stop-color="#031c26"/>
+      <stop offset=".5" stop-color="#073644"/>
+      <stop offset="1" stop-color="#217179"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".5" y1="0" x2=".5" y2="1">
+      <stop stop-color="#bb5e1a"/>
+      <stop offset=".53" stop-color="#e48e43"/>
+      <stop offset=".96" stop-color="#ffeaba"/>
+    </linearGradient>
+    <linearGradient id="teal" x1=".2" y1="0" x2=".64" y2="1">
+      <stop stop-color="#14cbb5"/>
+      <stop offset=".52" stop-color="#009d93"/>
+      <stop offset="1" stop-color="#006968"/>
+    </linearGradient>
+    <linearGradient id="ocean" x1=".7" y1="0" x2=".38" y2="1">
+      <stop stop-color="#116272"/>
+      <stop offset=".51" stop-color="#074458"/>
+      <stop offset="1" stop-color="#052432"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#032732" stop-opacity=".2"/>
+      <stop offset=".045" stop-color="#b5fff5" stop-opacity=".16"/>
+      <stop offset=".12" stop-color="#b5fff5" stop-opacity="0"/>
+      <stop offset=".43" stop-color="#b5fff5" stop-opacity="0"/>
+      <stop offset=".49" stop-color="#dffff9" stop-opacity=".22"/>
+      <stop offset=".51" stop-color="#dffff9" stop-opacity=".11"/>
+      <stop offset=".56" stop-color="#dffff9" stop-opacity="0"/>
+      <stop offset=".9" stop-color="#dffff9" stop-opacity="0"/>
+      <stop offset=".965" stop-color="#dffff9" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#032732" stop-opacity=".13"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(112 112) scale(8)">
+    <path fill="url(#brass)" d="M44 3.5Q50 .5 56 3.5L91 20.5Q96 23 96 29V38L50 60 4 38V29Q4 23 9 20.5Z"/>
+    <ellipse fill="url(#rim)" cx="50" cy="23.5" rx="15.75" ry="8.4"/>
+    <ellipse fill="url(#bore)" cx="50" cy="23.5" rx="14.5" ry="7.2"/>
+    <path fill="url(#teal)" d="M5 24.5L46 44.25Q49 45.75 51 45.46V97.92L50 98Q47 98 44 96.5L9 79.5Q4 77 4 71V29Q4 26.3 5 24.5"/>
+    <path fill="url(#ocean)" d="M95 24.5L54 44.25Q52 45.5 50 45.5V98Q53 98 56 96.5L91 79.5Q96 77 96 71V29Q96 26.3 95 24.5"/>
+    <path fill="url(#edge)" d="M5 24.5L46 44.25Q50 46.5 54 44.25L95 24.5Q96 26.3 96 29V71Q96 77 91 79.5L56 96.5Q50 99.5 44 96.5L9 79.5Q4 77 4 71V29Q4 26.3 5 24.5Z"/>
+    <path fill="none" stroke="#fff4d5" stroke-opacity=".72" stroke-width=".6" d="M5.2 24.3L46 44Q50 46.3 54 44L94.8 24.3"/>
+  </g>
+</svg>

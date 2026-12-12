@@ -3,8 +3,8 @@
     {
       "value": {
         "linear-gradient": [
-          "srgb:0.00000,0.75294,0.66667,1.00000",
-          "srgb:0.00000,0.24706,0.26667,1.00000"
+          "srgb:1.00000,1.00000,0.99100,1.00000",
+          "srgb:0.81000,0.88500,0.90600,1.00000"
         ],
         "orientation": {
           "start": {
@@ -22,8 +22,8 @@
       "appearance": "dark",
       "value": {
         "linear-gradient": [
-          "srgb:0.00392,0.52549,0.47451,1.00000",
-          "srgb:0.00000,0.14510,0.18039,1.00000"
+          "srgb:0.15800,0.22500,0.27400,1.00000",
+          "srgb:0.03700,0.07700,0.11200,1.00000"
         ],
         "orientation": {
           "start": {
@@ -40,11 +40,11 @@
   ],
   "groups": [
     {
-      "name": "Bushing",
+      "name": "Pointer and prompt",
       "layers": [
         {
-          "name": "bushing",
-          "image-name": "bushing.svg",
+          "name": "tools",
+          "image-name": "tools.svg",
           "glass": false
         }
       ],
@@ -52,7 +52,7 @@
       "specular": true,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.32
+        "opacity": 0.21
       },
       "translucency": {
         "enabled": false,
@@ -60,11 +60,11 @@
       }
     },
     {
-      "name": "Clevis",
+      "name": "Part",
       "layers": [
         {
-          "name": "clevis",
-          "image-name": "clevis.svg",
+          "name": "part",
+          "image-name": "part.svg",
           "glass": true
         }
       ],
@@ -72,7 +72,7 @@
       "specular": true,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.62
+        "opacity": 0.34
       },
       "translucency": {
         "enabled": true,
