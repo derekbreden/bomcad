@@ -7,6 +7,7 @@ members = [
     "crates/erp-core", "crates/ledger", "crates/finance", "crates/procure", "crates/ops", "crates/mrp", "crates/quality", "crates/compliance",
     "crates/ecm", "crates/configurator", "crates/eto", "crates/sales", "crates/field", "crates/sap-bridge",
     "crates/volttrack-sim", "crates/server",
+    "crates/compliance-global", "crates/docs-pdf",
 ]
 resolver = "2"
 
@@ -37,6 +38,9 @@ csv = "1"
 regex = "1"
 rayon = "1"
 base64 = "0.22"
+flate2 = "1"
+qrcode = "0.14"
+jsonschema = "0.28"
 proptest = "1"
 tempfile = "3"
 bomcad-scene = { path = "crates/scene" }
@@ -72,6 +76,8 @@ bomcad-sales = { path = "crates/sales" }
 bomcad-field = { path = "crates/field" }
 bomcad-sap-bridge = { path = "crates/sap-bridge" }
 bomcad-server = { path = "crates/server" }
+bomcad-compliance-global = { path = "crates/compliance-global" }
+bomcad-docs-pdf = { path = "crates/docs-pdf" }
 
 [profile.release]
 debug = 0

@@ -1,0 +1,1757 @@
+//! France statutory tax, Factur-X EN 16931 CII e-invoicing, and DGFiP FEC audit compliance pack
+//! (`jurisdiction_code = "FR"`).
+//!
+//! Features:
+//! - French TVA calculation: 20% standard (`S`), 10% intermediate (`S`), 5.5% reduced (`S`),
+//!   2.1% super-reduced (`S`), exempt (`E`), EU intra-community B2B reverse charge (`0%`, `AE`),
+//!   and non-EU exports (`0%`, `G`)
+//! - Official French identifier validation: SIREN (9-digit Luhn), SIRET (14-digit Luhn), and
+//!   French TVA intracommunautaire (`FRxx` + 9-digit SIREN with official modulo-97 key verification)
+//! - Genuine **Factur-X 1.07 / ZUGFeRD 2.3 EN 16931** UN/CEFACT D16B Cross-Industry Invoice XML
+//!   (`rsm:CrossIndustryInvoice`) validated offline via `xmllint --nonet` against vendored official
+//!   `CrossIndustryInvoice_100pD16B.xsd` AND strict FNFE-MPE `Factur-X_EN16931.xsd` plus
+//!   exact-`Decimal` EN 16931 arithmetic rules
+//! - Genuine **DGFiP FEC (*Fichier des Écritures Comptables*)** generator and validator covering
+//!   all 18 mandatory Article A.47 A-1 du LPF columns, `YYYYMMDD` dates, comma decimal separator,
+//!   sequential `EcritureNum`, balanced debits == credits per entry, and `<SIREN>FEC<YYYYMMDD>.txt`
+//!   filename verification.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as FmtWrite;
+
+use bomcad_erp_core::{
+    CompanyCode, ComplianceArtifact, CompliancePack, Currency, ErpError, ErpResult, InvoiceKind,
+    JournalEntry, TaxBreakdownLine, TaxCalculationResult, TaxInvoice, ValidationReport,
+};
+use chrono::NaiveDate;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use regex::Regex;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::de_eu::{is_eu_member_state, validate_eu_vat_id};
+use crate::xml_util::{escape_xml, format_tax_fixed, round_tax, schemas_dir, validate_xsd};
+
+pub const CII_RSM_NS: &str = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100";
+pub const CII_RAM_NS: &str =
+    "urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100";
+pub const CII_QDT_NS: &str = "urn:un:unece:uncefact:data:standard:QualifiedDataType:100";
+pub const CII_UDT_NS: &str = "urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100";
+
+pub const FACTURX_EN16931_GUIDELINE_URN: &str = "urn:cen.eu:en16931:2017";
+pub const FACTURX_EXTENDED_GUIDELINE_URN: &str =
+    "urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended";
+pub const FACTURX_BUSINESS_PROCESS_URN: &str = "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
+
+pub const FR_REVERSE_CHARGE_NOTE: &str = "Autoliquidation de la TVA - Exoneration TVA art. 262 ter I du CGI / Art. 138 et 196 Directive 2006/112/CE";
+pub const FR_EXPORT_NOTE: &str =
+    "Exoneration de TVA - Exportation hors Union Europeenne (Art. 262 I du CGI)";
+pub const FR_LATE_PAYMENT_NOTE: &str = "En cas de retard de paiement, penalite de 3 fois le taux d'interet legal et indemnite forfaitaire de recouvrement de 40 EUR (Art. L.441-10 du Code de commerce). Pas d'escompte pour paiement anticipe.";
+
+/// The 18 mandatory DGFiP FEC columns per Article A.47 A-1 du Livre des Procédures Fiscales.
+pub const FEC_HEADERS: [&str; 18] = [
+    "JournalCode",
+    "JournalLib",
+    "EcritureNum",
+    "EcritureDate",
+    "CompteNum",
+    "CompteLib",
+    "CompAuxNum",
+    "CompAuxLib",
+    "PieceRef",
+    "PieceDate",
+    "EcritureLib",
+    "Debit",
+    "Credit",
+    "EcritureLet",
+    "DateLet",
+    "ValidDate",
+    "Montantdevise",
+    "Idevise",
+];
+
+/// Factur-X 1.07 / ZUGFeRD 2.3 CII profile identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FacturXProfile {
+    /// EN 16931 (COMFORT): `urn:cen.eu:en16931:2017`
+    En16931,
+    /// EXTENDED: `urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended`
+    Extended,
+}
+
+impl FacturXProfile {
+    pub fn guideline_urn(self) -> &'static str {
+        match self {
+            Self::En16931 => FACTURX_EN16931_GUIDELINE_URN,
+            Self::Extended => FACTURX_EXTENDED_GUIDELINE_URN,
+        }
+    }
+
+    pub fn format_label(self) -> &'static str {
+        match self {
+            Self::En16931 => "factur-x-en16931-cii-xml",
+            Self::Extended => "factur-x-extended-cii-xml",
+        }
+    }
+}
+
+/// French seller legal, banking, and contact configuration for Factur-X CII & Chorus Pro.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrSellerConfig {
+    /// 9-digit SIREN or 14-digit SIRET (when `None`, SIREN is extracted from seller `FRxx` VAT ID).
+    pub siret: Option<String>,
+    pub iban: String,
+    pub bic: String,
+    pub account_name: String,
+    pub contact_name: String,
+    pub contact_phone: String,
+    pub contact_email: String,
+    pub profile: FacturXProfile,
+}
+
+impl Default for FrSellerConfig {
+    fn default() -> Self {
+        Self {
+            siret: Some("73282932000074".into()),
+            iban: "FR7630006000011234567890189".into(),
+            bic: "AGRIFRPPXXX".into(),
+            account_name: "BOMCAD Precision France SAS".into(),
+            contact_name: "Service Facturation".into(),
+            contact_phone: "+33 1 42 68 50 00".into(),
+            contact_email: "facturation@bomcad-fr.example".into(),
+            profile: FacturXProfile::En16931,
+        }
+    }
+}
+
+/// France statutory TVA, Factur-X EN 16931 CII, and DGFiP FEC compliance pack (`jurisdiction_code = "FR"`).
+#[derive(Debug, Clone)]
+pub struct FrFacturXPack {
+    pub config: FrSellerConfig,
+}
+
+impl Default for FrFacturXPack {
+    fn default() -> Self {
+        Self {
+            config: FrSellerConfig::default(),
+        }
+    }
+}
+
+impl FrFacturXPack {
+    pub fn new(config: FrSellerConfig) -> Self {
+        Self { config }
+    }
+
+    /// Generates a Factur-X CII XML with an explicit profile (`En16931` or `Extended`) and runs
+    /// full offline `xmllint --nonet` XSD + exact-`Decimal` semantic validation.
+    pub fn generate_einvoice_with_profile(
+        &self,
+        invoice: &TaxInvoice,
+        profile: FacturXProfile,
+    ) -> ErpResult<ComplianceArtifact> {
+        let mut calculated = invoice.clone();
+        let _calc = self.calculate_tax(&mut calculated)?;
+
+        let xml = self.render_cii_xml(&calculated, profile)?;
+        let kind_suffix = match calculated.kind {
+            InvoiceKind::CreditNote => "avoir-facturx",
+            InvoiceKind::Standard | InvoiceKind::Intercompany => "facturx",
+        };
+        let mut artifact = ComplianceArtifact {
+            format: profile.format_label().into(),
+            filename: format!("{}-{kind_suffix}.xml", calculated.invoice_id),
+            mime_type: "application/xml".into(),
+            content: xml.into_bytes(),
+            fiscal_uuid: None,
+            digital_signature: None,
+            validation: None,
+        };
+        let report = self.validate_artifact(&artifact)?;
+        artifact.validation = Some(report);
+        Ok(artifact)
+    }
+
+    /// Exports a DGFiP Article A.47 A-1 du LPF **FEC (*Fichier des Écritures Comptables*)** file
+    /// (`<SIREN>FEC<YYYYMMDD>.txt`) with all 18 mandatory pipe-delimited columns, `YYYYMMDD` dates,
+    /// comma decimal separator, sequential `EcritureNum`, and built-in FEC validation.
+    pub fn generate_fec_export(&self, req: &FecExportRequest) -> ErpResult<FecExportBundle> {
+        generate_fec_export(req)
+    }
+
+    fn render_cii_xml(
+        &self,
+        invoice: &TaxInvoice,
+        profile: FacturXProfile,
+    ) -> ErpResult<String> {
+        let (_seller_vat_norm, seller_siren_from_vat) = validate_fr_vat_id(&invoice.seller.tax_id)?;
+        let seller_siren = if let Some(siret_or_siren) = &self.config.siret {
+            let digits = strip_ws(siret_or_siren);
+            if digits.len() == 14 {
+                validate_siret(&digits)?;
+                digits[..9].to_string()
+            } else {
+                validate_siren(&digits)?
+            }
+        } else {
+            seller_siren_from_vat
+        };
+
+        let is_credit_note = invoice.kind == InvoiceKind::CreditNote;
+        let type_code = if is_credit_note { "381" } else { "380" };
+        let ccy = invoice.currency.as_str();
+        let issue_yyyymmdd = invoice.issue_datetime.date_naive().format("%Y%m%d");
+        let due_yyyymmdd = invoice.due_date.format("%Y%m%d");
+
+        // Group TVA subtotals by (category_code, rate_percent).
+        let mut subtotals: BTreeMap<(String, Decimal), (Decimal, Decimal)> = BTreeMap::new();
+        for line in &invoice.lines {
+            let pct = round_tax(line.tax_rate * Decimal::from(100), 2);
+            let entry = subtotals
+                .entry((line.tax_category.clone(), pct))
+                .or_insert((Decimal::ZERO, Decimal::ZERO));
+            entry.0 += round_tax(line.line_total, 2);
+            entry.1 += round_tax(line.tax_amount, 2);
+        }
+        // Recompute subtotal tax amount at subtotal level per EN 16931 BR-CO-17
+        for ((_cat, pct), (base, tax_amt)) in &mut subtotals {
+            *base = round_tax(*base, 2);
+            *tax_amt = round_tax(*base * (*pct / Decimal::from(100)), 2);
+        }
+
+        let has_ae = subtotals.keys().any(|(c, _)| c == "AE");
+        let has_g = subtotals.keys().any(|(c, _)| c == "G");
+
+        let buyer_ref = invoice
+            .buyer_reference
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| invoice.reference_po.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&invoice.invoice_id);
+
+        let seller_email = invoice
+            .seller
+            .email
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.config.contact_email);
+        let seller_endpoint = invoice
+            .seller
+            .electronic_address
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(seller_email);
+        let seller_scheme = invoice
+            .seller
+            .electronic_scheme
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("EM");
+
+        let buyer_endpoint = invoice
+            .buyer
+            .electronic_address
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(invoice.buyer.email.as_deref())
+            .unwrap_or("comptabilite@client.example");
+        let buyer_scheme = invoice
+            .buyer
+            .electronic_scheme
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("EM");
+
+        let buyer_fr_siren = if invoice.buyer.country_iso2.trim().eq_ignore_ascii_case("FR") {
+            validate_fr_vat_id(&invoice.buyer.tax_id)
+                .ok()
+                .map(|(_, siren)| siren)
+        } else {
+            None
+        };
+
+        let payment_means_code = match invoice.payment_form.trim() {
+            "30" | "58" | "59" | "42" | "48" => invoice.payment_form.trim(),
+            _ => "58", // SEPA credit transfer
+        };
+
+        let mut xml = String::with_capacity(4096);
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        let _ = writeln!(
+            xml,
+            "<rsm:CrossIndustryInvoice xmlns:rsm=\"{CII_RSM_NS}\"\n  xmlns:qdt=\"{CII_QDT_NS}\"\n  xmlns:ram=\"{CII_RAM_NS}\"\n  xmlns:udt=\"{CII_UDT_NS}\">"
+        );
+
+        // 1. ExchangedDocumentContext
+        xml.push_str("  <rsm:ExchangedDocumentContext>\n");
+        xml.push_str("    <ram:BusinessProcessSpecifiedDocumentContextParameter>\n");
+        let _ = writeln!(
+            xml,
+            "      <ram:ID>{}</ram:ID>",
+            escape_xml(FACTURX_BUSINESS_PROCESS_URN)
+        );
+        xml.push_str("    </ram:BusinessProcessSpecifiedDocumentContextParameter>\n");
+        xml.push_str("    <ram:GuidelineSpecifiedDocumentContextParameter>\n");
+        let _ = writeln!(
+            xml,
+            "      <ram:ID>{}</ram:ID>",
+            escape_xml(profile.guideline_urn())
+        );
+        xml.push_str("    </ram:GuidelineSpecifiedDocumentContextParameter>\n");
+        xml.push_str("  </rsm:ExchangedDocumentContext>\n");
+
+        // 2. ExchangedDocument
+        xml.push_str("  <rsm:ExchangedDocument>\n");
+        let _ = writeln!(xml, "    <ram:ID>{}</ram:ID>", escape_xml(&invoice.invoice_id));
+        let _ = writeln!(xml, "    <ram:TypeCode>{type_code}</ram:TypeCode>");
+        xml.push_str("    <ram:IssueDateTime>\n");
+        let _ = writeln!(
+            xml,
+            "      <udt:DateTimeString format=\"102\">{issue_yyyymmdd}</udt:DateTimeString>"
+        );
+        xml.push_str("    </ram:IssueDateTime>\n");
+        xml.push_str("    <ram:IncludedNote>\n");
+        let _ = writeln!(
+            xml,
+            "      <ram:Content>{}</ram:Content>",
+            escape_xml(FR_LATE_PAYMENT_NOTE)
+        );
+        xml.push_str("      <ram:SubjectCode>PMD</ram:SubjectCode>\n");
+        xml.push_str("    </ram:IncludedNote>\n");
+        if has_ae {
+            xml.push_str("    <ram:IncludedNote>\n");
+            let _ = writeln!(
+                xml,
+                "      <ram:Content>{}</ram:Content>",
+                escape_xml(FR_REVERSE_CHARGE_NOTE)
+            );
+            xml.push_str("      <ram:SubjectCode>REG</ram:SubjectCode>\n");
+            xml.push_str("    </ram:IncludedNote>\n");
+        } else if has_g {
+            xml.push_str("    <ram:IncludedNote>\n");
+            let _ = writeln!(
+                xml,
+                "      <ram:Content>{}</ram:Content>",
+                escape_xml(FR_EXPORT_NOTE)
+            );
+            xml.push_str("      <ram:SubjectCode>REG</ram:SubjectCode>\n");
+            xml.push_str("    </ram:IncludedNote>\n");
+        }
+        xml.push_str("  </rsm:ExchangedDocument>\n");
+
+        // 3. SupplyChainTradeTransaction
+        xml.push_str("  <rsm:SupplyChainTradeTransaction>\n");
+
+        // 3a. IncludedSupplyChainTradeLineItem (must appear BEFORE header agreement/delivery/settlement)
+        for line in &invoice.lines {
+            let pct = round_tax(line.tax_rate * Decimal::from(100), 2);
+            let unit_code = line.unit.un_cefact_code();
+            xml.push_str("    <ram:IncludedSupplyChainTradeLineItem>\n");
+            xml.push_str("      <ram:AssociatedDocumentLineDocument>\n");
+            let _ = writeln!(xml, "        <ram:LineID>{}</ram:LineID>", line.line_no);
+            xml.push_str("      </ram:AssociatedDocumentLineDocument>\n");
+            xml.push_str("      <ram:SpecifiedTradeProduct>\n");
+            let _ = writeln!(
+                xml,
+                "        <ram:SellerAssignedID>{}</ram:SellerAssignedID>",
+                escape_xml(line.part_id.as_str())
+            );
+            let _ = writeln!(
+                xml,
+                "        <ram:Name>{}</ram:Name>",
+                escape_xml(&line.description)
+            );
+            let _ = writeln!(
+                xml,
+                "        <ram:Description>{}</ram:Description>",
+                escape_xml(&line.description)
+            );
+            xml.push_str("      </ram:SpecifiedTradeProduct>\n");
+            xml.push_str("      <ram:SpecifiedLineTradeAgreement>\n");
+            xml.push_str("        <ram:NetPriceProductTradePrice>\n");
+            let _ = writeln!(
+                xml,
+                "          <ram:ChargeAmount>{}</ram:ChargeAmount>",
+                format_tax_fixed(line.unit_price, 2)
+            );
+            let _ = writeln!(
+                xml,
+                "          <ram:BasisQuantity unitCode=\"{}\">1</ram:BasisQuantity>",
+                escape_xml(unit_code)
+            );
+            xml.push_str("        </ram:NetPriceProductTradePrice>\n");
+            xml.push_str("      </ram:SpecifiedLineTradeAgreement>\n");
+            xml.push_str("      <ram:SpecifiedLineTradeDelivery>\n");
+            let _ = writeln!(
+                xml,
+                "        <ram:BilledQuantity unitCode=\"{}\">{}</ram:BilledQuantity>",
+                escape_xml(unit_code),
+                line.quantity.normalize()
+            );
+            xml.push_str("      </ram:SpecifiedLineTradeDelivery>\n");
+            xml.push_str("      <ram:SpecifiedLineTradeSettlement>\n");
+            xml.push_str("        <ram:ApplicableTradeTax>\n");
+            xml.push_str("          <ram:TypeCode>VAT</ram:TypeCode>\n");
+            let _ = writeln!(
+                xml,
+                "          <ram:CategoryCode>{}</ram:CategoryCode>",
+                escape_xml(&line.tax_category)
+            );
+            let _ = writeln!(
+                xml,
+                "          <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>",
+                format_tax_fixed(pct, 2)
+            );
+            xml.push_str("        </ram:ApplicableTradeTax>\n");
+            xml.push_str("        <ram:SpecifiedTradeSettlementLineMonetarySummation>\n");
+            let _ = writeln!(
+                xml,
+                "          <ram:LineTotalAmount>{}</ram:LineTotalAmount>",
+                format_tax_fixed(line.line_total, 2)
+            );
+            xml.push_str("        </ram:SpecifiedTradeSettlementLineMonetarySummation>\n");
+            xml.push_str("      </ram:SpecifiedLineTradeSettlement>\n");
+            xml.push_str("    </ram:IncludedSupplyChainTradeLineItem>\n");
+        }
+
+        // 3b. ApplicableHeaderTradeAgreement
+        xml.push_str("    <ram:ApplicableHeaderTradeAgreement>\n");
+        let _ = writeln!(
+            xml,
+            "      <ram:BuyerReference>{}</ram:BuyerReference>",
+            escape_xml(buyer_ref)
+        );
+
+        // SellerTradeParty
+        xml.push_str("      <ram:SellerTradeParty>\n");
+        let _ = writeln!(
+            xml,
+            "        <ram:Name>{}</ram:Name>",
+            escape_xml(&invoice.seller.legal_name)
+        );
+        xml.push_str("        <ram:SpecifiedLegalOrganization>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:ID schemeID=\"0002\">{}</ram:ID>",
+            escape_xml(&seller_siren)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:TradingBusinessName>{}</ram:TradingBusinessName>",
+            escape_xml(&invoice.seller.legal_name)
+        );
+        xml.push_str("        </ram:SpecifiedLegalOrganization>\n");
+        xml.push_str("        <ram:DefinedTradeContact>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:PersonName>{}</ram:PersonName>",
+            escape_xml(&self.config.contact_name)
+        );
+        xml.push_str("          <ram:TelephoneUniversalCommunication>\n");
+        let _ = writeln!(
+            xml,
+            "            <ram:CompleteNumber>{}</ram:CompleteNumber>",
+            escape_xml(&self.config.contact_phone)
+        );
+        xml.push_str("          </ram:TelephoneUniversalCommunication>\n");
+        xml.push_str("          <ram:EmailURIUniversalCommunication>\n");
+        let _ = writeln!(
+            xml,
+            "            <ram:URIID>{}</ram:URIID>",
+            escape_xml(seller_email)
+        );
+        xml.push_str("          </ram:EmailURIUniversalCommunication>\n");
+        xml.push_str("        </ram:DefinedTradeContact>\n");
+        xml.push_str("        <ram:PostalTradeAddress>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:PostcodeCode>{}</ram:PostcodeCode>",
+            escape_xml(&invoice.seller.postal_code)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:LineOne>{}</ram:LineOne>",
+            escape_xml(&invoice.seller.street)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:CityName>{}</ram:CityName>",
+            escape_xml(&invoice.seller.city)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:CountryID>{}</ram:CountryID>",
+            escape_xml(&invoice.seller.country_iso2.trim().to_ascii_uppercase())
+        );
+        xml.push_str("        </ram:PostalTradeAddress>\n");
+        xml.push_str("        <ram:URIUniversalCommunication>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:URIID schemeID=\"{}\">{}</ram:URIID>",
+            escape_xml(seller_scheme),
+            escape_xml(seller_endpoint)
+        );
+        xml.push_str("        </ram:URIUniversalCommunication>\n");
+        xml.push_str("        <ram:SpecifiedTaxRegistration>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:ID schemeID=\"VA\">{}</ram:ID>",
+            escape_xml(&strip_ws(&invoice.seller.tax_id).to_ascii_uppercase())
+        );
+        xml.push_str("        </ram:SpecifiedTaxRegistration>\n");
+        xml.push_str("      </ram:SellerTradeParty>\n");
+
+        // BuyerTradeParty
+        xml.push_str("      <ram:BuyerTradeParty>\n");
+        let _ = writeln!(
+            xml,
+            "        <ram:Name>{}</ram:Name>",
+            escape_xml(&invoice.buyer.legal_name)
+        );
+        if let Some(buyer_siren) = buyer_fr_siren {
+            xml.push_str("        <ram:SpecifiedLegalOrganization>\n");
+            let _ = writeln!(
+                xml,
+                "          <ram:ID schemeID=\"0002\">{}</ram:ID>",
+                escape_xml(&buyer_siren)
+            );
+            xml.push_str("        </ram:SpecifiedLegalOrganization>\n");
+        }
+        xml.push_str("        <ram:PostalTradeAddress>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:PostcodeCode>{}</ram:PostcodeCode>",
+            escape_xml(&invoice.buyer.postal_code)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:LineOne>{}</ram:LineOne>",
+            escape_xml(&invoice.buyer.street)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:CityName>{}</ram:CityName>",
+            escape_xml(&invoice.buyer.city)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:CountryID>{}</ram:CountryID>",
+            escape_xml(&invoice.buyer.country_iso2.trim().to_ascii_uppercase())
+        );
+        xml.push_str("        </ram:PostalTradeAddress>\n");
+        xml.push_str("        <ram:URIUniversalCommunication>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:URIID schemeID=\"{}\">{}</ram:URIID>",
+            escape_xml(buyer_scheme),
+            escape_xml(buyer_endpoint)
+        );
+        xml.push_str("        </ram:URIUniversalCommunication>\n");
+        if !invoice.buyer.tax_id.trim().is_empty() {
+            xml.push_str("        <ram:SpecifiedTaxRegistration>\n");
+            let _ = writeln!(
+                xml,
+                "          <ram:ID schemeID=\"VA\">{}</ram:ID>",
+                escape_xml(&strip_ws(&invoice.buyer.tax_id).to_ascii_uppercase())
+            );
+            xml.push_str("        </ram:SpecifiedTaxRegistration>\n");
+        }
+        xml.push_str("      </ram:BuyerTradeParty>\n");
+
+        if let Some(po) = invoice.reference_po.as_deref().filter(|s| !s.trim().is_empty()) {
+            xml.push_str("      <ram:BuyerOrderReferencedDocument>\n");
+            let _ = writeln!(
+                xml,
+                "        <ram:IssuerAssignedID>{}</ram:IssuerAssignedID>",
+                escape_xml(po)
+            );
+            xml.push_str("      </ram:BuyerOrderReferencedDocument>\n");
+        }
+        xml.push_str("    </ram:ApplicableHeaderTradeAgreement>\n");
+
+        // 3c. ApplicableHeaderTradeDelivery
+        xml.push_str("    <ram:ApplicableHeaderTradeDelivery>\n");
+        xml.push_str("      <ram:ActualDeliverySupplyChainEvent>\n");
+        xml.push_str("        <ram:OccurrenceDateTime>\n");
+        let _ = writeln!(
+            xml,
+            "          <udt:DateTimeString format=\"102\">{issue_yyyymmdd}</udt:DateTimeString>"
+        );
+        xml.push_str("        </ram:OccurrenceDateTime>\n");
+        xml.push_str("      </ram:ActualDeliverySupplyChainEvent>\n");
+        xml.push_str("    </ram:ApplicableHeaderTradeDelivery>\n");
+
+        // 3d. ApplicableHeaderTradeSettlement
+        xml.push_str("    <ram:ApplicableHeaderTradeSettlement>\n");
+        let _ = writeln!(
+            xml,
+            "      <ram:PaymentReference>{}</ram:PaymentReference>",
+            escape_xml(&invoice.invoice_id)
+        );
+        let _ = writeln!(
+            xml,
+            "      <ram:InvoiceCurrencyCode>{}</ram:InvoiceCurrencyCode>",
+            escape_xml(ccy)
+        );
+        xml.push_str("      <ram:SpecifiedTradeSettlementPaymentMeans>\n");
+        let _ = writeln!(
+            xml,
+            "        <ram:TypeCode>{}</ram:TypeCode>",
+            escape_xml(payment_means_code)
+        );
+        xml.push_str("        <ram:PayeePartyCreditorFinancialAccount>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:IBANID>{}</ram:IBANID>",
+            escape_xml(&self.config.iban)
+        );
+        let _ = writeln!(
+            xml,
+            "          <ram:AccountName>{}</ram:AccountName>",
+            escape_xml(&self.config.account_name)
+        );
+        xml.push_str("        </ram:PayeePartyCreditorFinancialAccount>\n");
+        xml.push_str("        <ram:PayeeSpecifiedCreditorFinancialInstitution>\n");
+        let _ = writeln!(
+            xml,
+            "          <ram:BICID>{}</ram:BICID>",
+            escape_xml(&self.config.bic)
+        );
+        xml.push_str("        </ram:PayeeSpecifiedCreditorFinancialInstitution>\n");
+        xml.push_str("      </ram:SpecifiedTradeSettlementPaymentMeans>\n");
+
+        // Header ApplicableTradeTax blocks (exact Factur-X EN 16931 sequence order!)
+        for ((cat, pct), (base, tax_amt)) in &subtotals {
+            xml.push_str("      <ram:ApplicableTradeTax>\n");
+            let _ = writeln!(
+                xml,
+                "        <ram:CalculatedAmount>{}</ram:CalculatedAmount>",
+                format_tax_fixed(*tax_amt, 2)
+            );
+            xml.push_str("        <ram:TypeCode>VAT</ram:TypeCode>\n");
+            match cat.as_str() {
+                "AE" => {
+                    let _ = writeln!(
+                        xml,
+                        "        <ram:ExemptionReason>{}</ram:ExemptionReason>",
+                        escape_xml(FR_REVERSE_CHARGE_NOTE)
+                    );
+                }
+                "G" => {
+                    let _ = writeln!(
+                        xml,
+                        "        <ram:ExemptionReason>{}</ram:ExemptionReason>",
+                        escape_xml(FR_EXPORT_NOTE)
+                    );
+                }
+                "E" => {
+                    xml.push_str("        <ram:ExemptionReason>Operation exoneree de TVA conformement au CGI</ram:ExemptionReason>\n");
+                }
+                _ => {}
+            }
+            let _ = writeln!(
+                xml,
+                "        <ram:BasisAmount>{}</ram:BasisAmount>",
+                format_tax_fixed(*base, 2)
+            );
+            let _ = writeln!(
+                xml,
+                "        <ram:CategoryCode>{}</ram:CategoryCode>",
+                escape_xml(cat)
+            );
+            match cat.as_str() {
+                "AE" => {
+                    xml.push_str("        <ram:ExemptionReasonCode>VATEX-EU-AE</ram:ExemptionReasonCode>\n");
+                }
+                "G" => {
+                    xml.push_str("        <ram:ExemptionReasonCode>VATEX-EU-G</ram:ExemptionReasonCode>\n");
+                }
+                "E" => {
+                    xml.push_str("        <ram:ExemptionReasonCode>VATEX-EU-O</ram:ExemptionReasonCode>\n");
+                }
+                _ => {}
+            }
+            let _ = writeln!(
+                xml,
+                "        <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>",
+                format_tax_fixed(*pct, 2)
+            );
+            xml.push_str("      </ram:ApplicableTradeTax>\n");
+        }
+
+        // PaymentTerms
+        xml.push_str("      <ram:SpecifiedTradePaymentTerms>\n");
+        if !invoice.payment_terms.trim().is_empty() {
+            let _ = writeln!(
+                xml,
+                "        <ram:Description>{}</ram:Description>",
+                escape_xml(&invoice.payment_terms)
+            );
+        }
+        xml.push_str("        <ram:DueDateDateTime>\n");
+        let _ = writeln!(
+            xml,
+            "          <udt:DateTimeString format=\"102\">{due_yyyymmdd}</udt:DateTimeString>"
+        );
+        xml.push_str("        </ram:DueDateDateTime>\n");
+        xml.push_str("      </ram:SpecifiedTradePaymentTerms>\n");
+
+        // Header MonetarySummation
+        xml.push_str("      <ram:SpecifiedTradeSettlementHeaderMonetarySummation>\n");
+        let _ = writeln!(
+            xml,
+            "        <ram:LineTotalAmount>{}</ram:LineTotalAmount>",
+            format_tax_fixed(invoice.subtotal, 2)
+        );
+        let _ = writeln!(
+            xml,
+            "        <ram:TaxBasisTotalAmount>{}</ram:TaxBasisTotalAmount>",
+            format_tax_fixed(invoice.subtotal, 2)
+        );
+        let _ = writeln!(
+            xml,
+            "        <ram:TaxTotalAmount currencyID=\"{}\">{}</ram:TaxTotalAmount>",
+            escape_xml(ccy),
+            format_tax_fixed(invoice.tax_total, 2)
+        );
+        let _ = writeln!(
+            xml,
+            "        <ram:GrandTotalAmount>{}</ram:GrandTotalAmount>",
+            format_tax_fixed(invoice.grand_total, 2)
+        );
+        let _ = writeln!(
+            xml,
+            "        <ram:DuePayableAmount>{}</ram:DuePayableAmount>",
+            format_tax_fixed(invoice.grand_total, 2)
+        );
+        xml.push_str("      </ram:SpecifiedTradeSettlementHeaderMonetarySummation>\n");
+        xml.push_str("    </ram:ApplicableHeaderTradeSettlement>\n");
+        xml.push_str("  </rsm:SupplyChainTradeTransaction>\n");
+        xml.push_str("</rsm:CrossIndustryInvoice>\n");
+
+        Ok(xml)
+    }
+}
+
+impl CompliancePack for FrFacturXPack {
+    fn jurisdiction_code(&self) -> &str {
+        "FR"
+    }
+
+    fn calculate_tax(&self, invoice: &mut TaxInvoice) -> ErpResult<TaxCalculationResult> {
+        if invoice.lines.is_empty() {
+            return Err(ErpError::Validation(
+                "FR Factur-X invoice must contain at least one line".into(),
+            ));
+        }
+
+        let seller_country = invoice.seller.country_iso2.trim().to_ascii_uppercase();
+        if seller_country != "FR" {
+            return Err(ErpError::Validation(format!(
+                "FrFacturXPack requires seller country 'FR', got '{seller_country}'"
+            )));
+        }
+        validate_fr_vat_id(&invoice.seller.tax_id)?;
+
+        let buyer_country = invoice.buyer.country_iso2.trim().to_ascii_uppercase();
+        let buyer_is_fr = buyer_country == "FR";
+        let buyer_is_eu_other = !buyer_is_fr && is_eu_member_state(&buyer_country);
+
+        let mut subtotal = Decimal::ZERO;
+        let mut tax_total = Decimal::ZERO;
+        let mut grouped: BTreeMap<(String, Decimal), (Decimal, Decimal, bool)> = BTreeMap::new();
+        let mut exempt_reason: Option<String> = None;
+
+        if buyer_is_eu_other {
+            if invoice.buyer.tax_id.trim().is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "EU intra-community B2B reverse charge from FR to {buyer_country} requires buyer EU VAT ID"
+                )));
+            }
+            validate_eu_vat_id(&invoice.buyer.tax_id, &buyer_country)?;
+            exempt_reason = Some(FR_REVERSE_CHARGE_NOTE.into());
+
+            for line in &mut invoice.lines {
+                line.line_total = round_tax(line.quantity * line.unit_price, 2);
+                line.tax_category = "AE".into();
+                line.tax_rate = Decimal::ZERO;
+                line.tax_amount = Decimal::ZERO;
+                line.withholding_rate = Decimal::ZERO;
+                line.withholding_amount = Decimal::ZERO;
+                subtotal += line.line_total;
+
+                let e = grouped
+                    .entry(("AE".into(), Decimal::ZERO))
+                    .or_insert((Decimal::ZERO, Decimal::ZERO, true));
+                e.0 += line.line_total;
+            }
+        } else if !buyer_is_fr {
+            exempt_reason = Some(FR_EXPORT_NOTE.into());
+            for line in &mut invoice.lines {
+                line.line_total = round_tax(line.quantity * line.unit_price, 2);
+                line.tax_category = "G".into();
+                line.tax_rate = Decimal::ZERO;
+                line.tax_amount = Decimal::ZERO;
+                line.withholding_rate = Decimal::ZERO;
+                line.withholding_amount = Decimal::ZERO;
+                subtotal += line.line_total;
+
+                let e = grouped
+                    .entry(("G".into(), Decimal::ZERO))
+                    .or_insert((Decimal::ZERO, Decimal::ZERO, false));
+                e.0 += line.line_total;
+            }
+        } else {
+            // French domestic TVA: 20% standard, 10% intermediate, 5.5% reduced, 2.1% super-reduced, or E exempt.
+            if !invoice.buyer.tax_id.trim().is_empty() {
+                validate_fr_vat_id(&invoice.buyer.tax_id)?;
+            }
+
+            let rate_20 = Decimal::new(20, 2);
+            let rate_10 = Decimal::new(10, 2);
+            let rate_5_5 = Decimal::new(55, 3);
+            let rate_2_1 = Decimal::new(21, 3);
+
+            for line in &mut invoice.lines {
+                line.line_total = round_tax(line.quantity * line.unit_price, 2);
+                line.withholding_rate = Decimal::ZERO;
+                line.withholding_amount = Decimal::ZERO;
+
+                let cat_upper = line.tax_category.trim().to_ascii_uppercase();
+                let (cat, rate) = if cat_upper == "E" || cat_upper == "EXEMPT" {
+                    ("E".to_string(), Decimal::ZERO)
+                } else if cat_upper == "INTERMEDIATE"
+                    || cat_upper == "S10"
+                    || cat_upper == "FR_10"
+                    || line.tax_rate == rate_10
+                {
+                    ("S".to_string(), rate_10)
+                } else if cat_upper == "REDUCED"
+                    || cat_upper == "S5.5"
+                    || cat_upper == "S55"
+                    || cat_upper == "FR_5.5"
+                    || line.tax_rate == rate_5_5
+                {
+                    ("S".to_string(), rate_5_5)
+                } else if cat_upper == "SUPER_REDUCED"
+                    || cat_upper == "S2.1"
+                    || cat_upper == "FR_2.1"
+                    || line.tax_rate == rate_2_1
+                {
+                    ("S".to_string(), rate_2_1)
+                } else {
+                    ("S".to_string(), rate_20)
+                };
+
+                line.tax_category = cat.clone();
+                line.tax_rate = rate;
+                line.tax_amount = round_tax(line.line_total * rate, 2);
+                subtotal += line.line_total;
+
+                let e = grouped
+                    .entry((cat, rate))
+                    .or_insert((Decimal::ZERO, Decimal::ZERO, false));
+                e.0 += line.line_total;
+            }
+
+            for ((_cat, rate), (base, amt, _rc)) in &mut grouped {
+                *base = round_tax(*base, 2);
+                *amt = round_tax(*base * *rate, 2);
+                tax_total += *amt;
+            }
+        }
+
+        subtotal = round_tax(subtotal, 2);
+        tax_total = round_tax(tax_total, 2);
+        invoice.subtotal = subtotal;
+        invoice.tax_total = tax_total;
+        invoice.withholding_total = Decimal::ZERO;
+        invoice.grand_total = round_tax(subtotal + tax_total, 2);
+
+        let breakdown = grouped
+            .into_iter()
+            .map(|((cat, rate), (base, amt, rc))| TaxBreakdownLine {
+                jurisdiction: if buyer_is_fr {
+                    "FR".into()
+                } else {
+                    format!("FR->{buyer_country}")
+                },
+                tax_type: "TVA".into(),
+                category: cat,
+                taxable_base: round_tax(base, 2),
+                rate,
+                amount: round_tax(amt, 2),
+                reverse_charge: rc,
+            })
+            .collect();
+
+        Ok(TaxCalculationResult {
+            jurisdiction: if buyer_is_fr {
+                "FR".into()
+            } else if buyer_is_eu_other {
+                format!("FR-EU-RC-{buyer_country}")
+            } else {
+                format!("FR-EXPORT-{buyer_country}")
+            },
+            breakdown,
+            total_tax: tax_total,
+            total_withholding: Decimal::ZERO,
+            exempt_reason,
+        })
+    }
+
+    fn generate_einvoice(&self, invoice: &TaxInvoice) -> ErpResult<ComplianceArtifact> {
+        self.generate_einvoice_with_profile(invoice, self.config.profile)
+    }
+
+    fn validate_artifact(&self, artifact: &ComplianceArtifact) -> ErpResult<ValidationReport> {
+        if artifact.format == "fr-fec-txt"
+            || artifact.filename.to_ascii_uppercase().contains("FEC")
+        {
+            let content = std::str::from_utf8(&artifact.content)
+                .map_err(|e| ErpError::Validation(format!("FEC file is not valid UTF-8: {e}")))?;
+            return Ok(validate_fec_export(&artifact.filename, content));
+        }
+
+        let fr_dir = schemas_dir().join("fr");
+        let catalog = fr_dir.join("catalog.xml");
+        let xml_str = std::str::from_utf8(&artifact.content).map_err(|e| {
+            ErpError::Validation(format!("Factur-X CII XML is not valid UTF-8: {e}"))
+        })?;
+
+        let mut errors = Vec::new();
+        let warnings = Vec::new();
+
+        // 1. Official UN/CEFACT D16B CrossIndustryInvoice XSD validation via xmllint --nonet
+        let cii_xsd = fr_dir.join("cii").join("CrossIndustryInvoice_100pD16B.xsd");
+        let cii_outcome = validate_xsd(&artifact.content, &cii_xsd, &catalog)?;
+        if !cii_outcome.valid {
+            for e in cii_outcome.errors {
+                errors.push(format!("[CII-D16B-XSD] {e}"));
+            }
+        }
+
+        // 2. Official FNFE-MPE Factur-X EN 16931 profile XSD validation via xmllint --nonet
+        let fx_xsd = fr_dir.join("facturx-en16931").join("Factur-X_EN16931.xsd");
+        let fx_outcome = validate_xsd(&artifact.content, &fx_xsd, &catalog)?;
+        if !fx_outcome.valid {
+            for e in fx_outcome.errors {
+                errors.push(format!("[Factur-X-EN16931-XSD] {e}"));
+            }
+        }
+
+        // 3. Exact-Decimal EN 16931 CII semantic & arithmetic checks
+        if let Err(e) = validate_cii_en16931_semantics(xml_str, &mut errors) {
+            errors.push(format!("[Factur-X-Parse] {e}"));
+        }
+
+        Ok(ValidationReport {
+            valid: errors.is_empty(),
+            validator:
+                "xmllint-xsd:CrossIndustryInvoice_100pD16B.xsd+Factur-X_EN16931.xsd+rust-decimal-rules"
+                    .into(),
+            errors,
+            warnings,
+        })
+    }
+}
+
+// ============================================================================
+// French SIREN / SIRET / TVA Intracommunautaire Validation
+// ============================================================================
+
+fn strip_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace() && *c != '-').collect()
+}
+
+fn luhn_check(digits: &str) -> bool {
+    let mut sum = 0u32;
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        let Some(mut d) = ch.to_digit(10) else {
+            return false;
+        };
+        if idx % 2 == 1 {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    sum % 10 == 0
+}
+
+/// Validates a 9-digit French SIREN number (format + Luhn checksum).
+pub fn validate_siren(siren: &str) -> ErpResult<String> {
+    let norm = strip_ws(siren);
+    if norm.len() != 9 || !norm.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ErpError::Validation(format!(
+            "invalid French SIREN '{siren}': must be exactly 9 numeric digits"
+        )));
+    }
+    if norm == "000000000" || !luhn_check(&norm) {
+        return Err(ErpError::Validation(format!(
+            "invalid French SIREN '{siren}': failed Luhn checksum"
+        )));
+    }
+    Ok(norm)
+}
+
+/// Validates a 14-digit French SIRET number (valid 9-digit SIREN prefix + 5-digit NIC + Luhn checksum).
+pub fn validate_siret(siret: &str) -> ErpResult<String> {
+    let norm = strip_ws(siret);
+    if norm.len() != 14 || !norm.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ErpError::Validation(format!(
+            "invalid French SIRET '{siret}': must be exactly 14 numeric digits"
+        )));
+    }
+    validate_siren(&norm[..9])?;
+    // Special historical La Poste exception (SIREN 356000000): sum of digits mod 5 == 0
+    let valid_checksum = if norm.starts_with("356000000") {
+        let digit_sum: u32 = norm.chars().filter_map(|c| c.to_digit(10)).sum();
+        digit_sum % 5 == 0
+    } else {
+        luhn_check(&norm)
+    };
+    if !valid_checksum {
+        return Err(ErpError::Validation(format!(
+            "invalid French SIRET '{siret}': failed Luhn checksum"
+        )));
+    }
+    Ok(norm)
+}
+
+/// Computes the official 2-digit French TVA intracommunautaire key for a valid 9-digit SIREN:
+/// `key = (12 + 3 * (siren % 97)) % 97`.
+pub fn compute_fr_vat_id_from_siren(siren: &str) -> ErpResult<String> {
+    let s = validate_siren(siren)?;
+    let num: u64 = s
+        .parse()
+        .map_err(|_| ErpError::Validation(format!("non-numeric SIREN '{siren}'")))?;
+    let key = (12 + 3 * (num % 97)) % 97;
+    Ok(format!("FR{key:02}{s}"))
+}
+
+/// Validates a French TVA intracommunautaire number (`FR` + 2-char key + 9-digit SIREN),
+/// returning `(normalized_vat_id, siren)`.
+pub fn validate_fr_vat_id(vat_id: &str) -> ErpResult<(String, String)> {
+    let norm = strip_ws(vat_id).to_ascii_uppercase();
+    let re = Regex::new(r"^FR([A-HJ-NP-Z0-9]{2})(\d{9})$").expect("valid FR VAT regex");
+    let Some(caps) = re.captures(&norm) else {
+        return Err(ErpError::Validation(format!(
+            "invalid French TVA intracommunautaire '{vat_id}': expected FRxx followed by 9-digit SIREN"
+        )));
+    };
+    let key_str = &caps[1];
+    let siren_str = &caps[2];
+    let siren = validate_siren(siren_str)?;
+
+    if key_str.chars().all(|c| c.is_ascii_digit()) {
+        let expected_vat = compute_fr_vat_id_from_siren(&siren)?;
+        if norm != expected_vat {
+            return Err(ErpError::Validation(format!(
+                "invalid French TVA intracommunautaire '{vat_id}': check key does not match SIREN {siren} (expected {expected_vat})"
+            )));
+        }
+    }
+    Ok((norm, siren))
+}
+
+// ============================================================================
+// Exact-Decimal Factur-X EN 16931 CII Semantic Validator
+// ============================================================================
+
+#[derive(Default)]
+struct ParsedCiiHeaderTax {
+    calculated_amount: Option<Decimal>,
+    basis_amount: Option<Decimal>,
+    category_code: String,
+    rate_percent: Option<Decimal>,
+}
+
+fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut path: Vec<String> = Vec::new();
+    let mut buf = Vec::new();
+
+    let mut guideline_id = String::new();
+    let mut doc_id = String::new();
+    let mut invoice_currency = String::new();
+    let mut seller_country = String::new();
+    let mut seller_vat = String::new();
+    let mut buyer_vat = String::new();
+
+    let mut line_totals: Vec<Decimal> = Vec::new();
+    let mut header_taxes: Vec<ParsedCiiHeaderTax> = Vec::new();
+    let mut current_tax: Option<ParsedCiiHeaderTax> = None;
+
+    let mut sum_line_total: Option<Decimal> = None;
+    let mut sum_tax_basis: Option<Decimal> = None;
+    let mut sum_tax_total: Option<Decimal> = None;
+    let mut sum_grand_total: Option<Decimal> = None;
+    let mut sum_due_payable: Option<Decimal> = None;
+    let mut sum_prepaid: Option<Decimal> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                path.push(local);
+                if path.join("/")
+                    == "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax"
+                {
+                    current_tax = Some(ParsedCiiHeaderTax::default());
+                }
+            }
+            Ok(Event::Text(t)) => {
+                let text = t.unescape().map_err(|e| e.to_string())?.trim().to_string();
+                if text.is_empty() {
+                    buf.clear();
+                    continue;
+                }
+                let joined = path.join("/");
+                match joined.as_str() {
+                    "CrossIndustryInvoice/ExchangedDocumentContext/GuidelineSpecifiedDocumentContextParameter/ID" => {
+                        guideline_id = text;
+                    }
+                    "CrossIndustryInvoice/ExchangedDocument/ID" => {
+                        doc_id = text;
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/PostalTradeAddress/CountryID" => {
+                        seller_country = text;
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/SpecifiedTaxRegistration/ID" => {
+                        seller_vat = text;
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/BuyerTradeParty/SpecifiedTaxRegistration/ID" => {
+                        buyer_vat = text;
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/InvoiceCurrencyCode" => {
+                        invoice_currency = text;
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/SpecifiedTradeSettlementLineMonetarySummation/LineTotalAmount" => {
+                        if let Ok(d) = text.parse::<Decimal>() {
+                            line_totals.push(d);
+                        } else {
+                            errors.push(format!("[CII-Math] non-numeric line LineTotalAmount '{text}'"));
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CalculatedAmount" => {
+                        if let Some(tax) = current_tax.as_mut() {
+                            tax.calculated_amount = text.parse::<Decimal>().ok();
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/BasisAmount" => {
+                        if let Some(tax) = current_tax.as_mut() {
+                            tax.basis_amount = text.parse::<Decimal>().ok();
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CategoryCode" => {
+                        if let Some(tax) = current_tax.as_mut() {
+                            tax.category_code = text;
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
+                        if let Some(tax) = current_tax.as_mut() {
+                            tax.rate_percent = text.parse::<Decimal>().ok();
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/LineTotalAmount" => {
+                        sum_line_total = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxBasisTotalAmount" => {
+                        sum_tax_basis = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
+                        sum_tax_total = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/GrandTotalAmount" => {
+                        sum_grand_total = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TotalPrepaidAmount" => {
+                        sum_prepaid = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/DuePayableAmount" => {
+                        sum_due_payable = text.parse::<Decimal>().ok();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => {
+                if path.join("/")
+                    == "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax"
+                {
+                    if let Some(tax) = current_tax.take() {
+                        header_taxes.push(tax);
+                    }
+                }
+                path.pop();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XML parse error at {}: {e}", reader.error_position())),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !guideline_id.starts_with("urn:cen.eu:en16931:2017") {
+        errors.push(format!(
+            "[Factur-X] invalid GuidelineSpecifiedDocumentContextParameter/ID '{guideline_id}'"
+        ));
+    }
+    if doc_id.is_empty() {
+        errors.push("[Factur-X] missing ExchangedDocument/ID".into());
+    }
+    if invoice_currency.len() != 3 {
+        errors.push(format!(
+            "[Factur-X] invalid InvoiceCurrencyCode '{invoice_currency}'"
+        ));
+    }
+    if seller_country != "FR" {
+        errors.push(format!(
+            "[Factur-X] expected Seller CountryID 'FR', got '{seller_country}'"
+        ));
+    }
+    if let Err(e) = validate_fr_vat_id(&seller_vat) {
+        errors.push(format!("[Factur-X] invalid Seller FR VAT ID: {e}"));
+    }
+    if line_totals.is_empty() {
+        errors.push("[Factur-X] invoice must have at least one IncludedSupplyChainTradeLineItem".into());
+    }
+
+    let lines_sum: Decimal = line_totals.iter().copied().sum();
+    if let Some(lta) = sum_line_total {
+        if round_tax(lta, 2) != round_tax(lines_sum, 2) {
+            errors.push(format!(
+                "[BR-CO-10] Header LineTotalAmount ({lta}) != sum(Line LineTotalAmount) ({lines_sum})"
+            ));
+        }
+    } else {
+        errors.push("[Factur-X] missing Header LineTotalAmount".into());
+    }
+
+    let mut tax_basis_sum = Decimal::ZERO;
+    let mut tax_calc_sum = Decimal::ZERO;
+    for (idx, tax) in header_taxes.iter().enumerate() {
+        let basis = tax.basis_amount.unwrap_or(Decimal::ZERO);
+        let calc = tax.calculated_amount.unwrap_or(Decimal::ZERO);
+        let rate_pct = tax.rate_percent.unwrap_or(Decimal::ZERO);
+        tax_basis_sum += basis;
+        tax_calc_sum += calc;
+
+        let expected_calc = round_tax(basis * (rate_pct / Decimal::from(100)), 2);
+        if round_tax(calc, 2) != expected_calc {
+            errors.push(format!(
+                "[BR-CO-17] ApplicableTradeTax[{idx}] CalculatedAmount ({calc}) != BasisAmount ({basis}) * Rate ({rate_pct}%) = {expected_calc}"
+            ));
+        }
+        if tax.category_code == "AE" {
+            if !rate_pct.is_zero() {
+                errors.push("[BR-AE-05] Reverse-charge category AE must have RateApplicablePercent = 0".into());
+            }
+            if buyer_vat.is_empty() {
+                errors.push("[BR-AE-02] Reverse-charge category AE requires Buyer VAT ID".into());
+            }
+        }
+        if tax.category_code == "G" && !rate_pct.is_zero() {
+            errors.push("[BR-G-05] Export category G must have RateApplicablePercent = 0".into());
+        }
+    }
+
+    if let Some(tbt) = sum_tax_basis {
+        if round_tax(tbt, 2) != round_tax(tax_basis_sum, 2) {
+            errors.push(format!(
+                "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != sum(ApplicableTradeTax/BasisAmount) ({tax_basis_sum})"
+            ));
+        }
+        if let Some(tt) = sum_tax_total {
+            if round_tax(tt, 2) != round_tax(tax_calc_sum, 2) {
+                errors.push(format!(
+                    "[BR-CO-14] TaxTotalAmount ({tt}) != sum(ApplicableTradeTax/CalculatedAmount) ({tax_calc_sum})"
+                ));
+            }
+            if let Some(gt) = sum_grand_total {
+                let expected_gt = round_tax(tbt + tt, 2);
+                if round_tax(gt, 2) != expected_gt {
+                    errors.push(format!(
+                        "[BR-CO-15] GrandTotalAmount ({gt}) != TaxBasisTotalAmount ({tbt}) + TaxTotalAmount ({tt}) = {expected_gt}"
+                    ));
+                }
+                if let Some(due) = sum_due_payable {
+                    let prepaid = sum_prepaid.unwrap_or(Decimal::ZERO);
+                    let expected_due = round_tax(gt - prepaid, 2);
+                    if round_tax(due, 2) != expected_due {
+                        errors.push(format!(
+                            "[BR-CO-16] DuePayableAmount ({due}) != GrandTotalAmount ({gt}) - TotalPrepaidAmount ({prepaid}) = {expected_due}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// French DGFiP FEC (Fichier des Écritures Comptables - Art. A.47 A-1 du LPF)
+// ============================================================================
+
+/// Journal classification & account label lookup metadata for a French FEC export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FecJournalMetadata {
+    /// 2-4 char journal code (e.g., `"VE"` Ventes, `"AC"` Achats, `"BQ"` Banque, `"OD"` Opérations Diverses).
+    pub journal_code: String,
+    pub journal_lib: String,
+    /// Optional auxiliary account (tier) code & label for `411xxx`/`401xxx` lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp_aux_num: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp_aux_lib: Option<String>,
+    /// Optional lettrage (reconciliation code) and reconciliation date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecriture_let: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_let: Option<NaiveDate>,
+    /// Explicit entry validation date (`ValidDate`). Defaults to `posting_date`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_date: Option<NaiveDate>,
+}
+
+/// Request to generate a DGFiP-compliant 18-column French FEC file (`<SIREN>FEC<YYYYMMDD>.txt`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FecExportRequest {
+    pub company: CompanyCode,
+    /// Valid 9-digit French SIREN of the legal entity.
+    pub siren: String,
+    /// Fiscal year closing date (`YYYYMMDD` stamped into `<SIREN>FEC<YYYYMMDD>.txt`).
+    pub closing_date: NaiveDate,
+    /// Account code -> French PCG account label (`CompteLib`) mapping.
+    pub account_labels: BTreeMap<String, String>,
+    /// Optional per-entry journal metadata keyed by `JournalEntry::id`.
+    #[serde(default)]
+    pub entry_metadata: BTreeMap<String, FecJournalMetadata>,
+    pub journal_entries: Vec<JournalEntry>,
+}
+
+/// Generated DGFiP FEC file bundle with filename, pipe-delimited UTF-8 payload, and validation report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FecExportBundle {
+    pub filename: String,
+    pub content: String,
+    pub entry_count: usize,
+    pub line_count: usize,
+    pub validation: ValidationReport,
+}
+
+fn format_fec_amount(amount: Decimal) -> String {
+    format_tax_fixed(amount, 2).replace('.', ",")
+}
+
+fn sanitize_fec_field(s: &str) -> String {
+    s.replace(['|', '\r', '\n', '\t'], " ").trim().to_string()
+}
+
+fn default_account_label(account: &str) -> String {
+    match account {
+        "1100" | "512000" => "Banque".into(),
+        "1200" | "411000" => "Clients".into(),
+        "2100" | "401000" => "Fournisseurs".into(),
+        "2200" | "445710" => "TVA collectee".into(),
+        "1410" | "445660" => "TVA deductible".into(),
+        "4000" | "701000" => "Ventes de produits finis".into(),
+        "5000" | "601000" => "Achats stockes matieres premieres".into(),
+        other => format!("Compte {other}"),
+    }
+}
+
+fn default_journal_for_entry(je: &JournalEntry) -> (&'static str, &'static str) {
+    let id_upper = je.id.to_ascii_uppercase();
+    let ref_upper = je.reference.to_ascii_uppercase();
+    if id_upper.starts_with("VE") || ref_upper.contains("INV") || ref_upper.contains("FAC") {
+        ("VE", "Journal des ventes")
+    } else if id_upper.starts_with("AC") || ref_upper.contains("PO") || ref_upper.contains("ACH") {
+        ("AC", "Journal des achats")
+    } else if id_upper.starts_with("BQ") || ref_upper.contains("PAY") || ref_upper.contains("VIR") {
+        ("BQ", "Journal de banque")
+    } else {
+        ("OD", "Journal des operations diverses")
+    }
+}
+
+/// Generates a DGFiP Article A.47 A-1 du LPF compliant 18-column FEC export (`<SIREN>FEC<YYYYMMDD>.txt`)
+/// and runs [`validate_fec_export`] on the produced output.
+pub fn generate_fec_export(req: &FecExportRequest) -> ErpResult<FecExportBundle> {
+    let siren = validate_siren(&req.siren)?;
+    if req.journal_entries.is_empty() {
+        return Err(ErpError::Validation(
+            "FEC export requires at least one balanced journal entry".into(),
+        ));
+    }
+
+    for je in &req.journal_entries {
+        je.validate_balanced()?;
+    }
+
+    let filename = format!("{siren}FEC{}.txt", req.closing_date.format("%Y%m%d"));
+    let mut entries_sorted = req.journal_entries.clone();
+    entries_sorted.sort_by(|a, b| a.posting_date.cmp(&b.posting_date).then(a.id.cmp(&b.id)));
+
+    let mut out = String::with_capacity(entries_sorted.len() * 256);
+    out.push_str(&FEC_HEADERS.join("|"));
+    out.push('\n');
+
+    let mut line_count = 0usize;
+    for (seq_idx, je) in entries_sorted.iter().enumerate() {
+        let meta = req.entry_metadata.get(&je.id);
+        let (default_jcode, default_jlib) = default_journal_for_entry(je);
+        let journal_code = meta
+            .map(|m| sanitize_fec_field(&m.journal_code))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_jcode.to_string());
+        let journal_lib = meta
+            .map(|m| sanitize_fec_field(&m.journal_lib))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_jlib.to_string());
+
+        let ecriture_num = format!("{:06}", seq_idx + 1);
+        let ecriture_date = je.posting_date.format("%Y%m%d").to_string();
+        let piece_date = je.document_date.format("%Y%m%d").to_string();
+        let valid_date = meta
+            .and_then(|m| m.valid_date)
+            .unwrap_or(je.posting_date)
+            .format("%Y%m%d")
+            .to_string();
+        let piece_ref = sanitize_fec_field(if je.reference.trim().is_empty() {
+            &je.id
+        } else {
+            &je.reference
+        });
+
+        for line in &je.lines {
+            let compte_num = sanitize_fec_field(line.account.as_str());
+            let compte_lib = req
+                .account_labels
+                .get(&compte_num)
+                .map(|s| sanitize_fec_field(s))
+                .unwrap_or_else(|| default_account_label(&compte_num));
+
+            let is_aux = compte_num.starts_with("411")
+                || compte_num.starts_with("401")
+                || compte_num == "1200"
+                || compte_num == "2100";
+            let (comp_aux_num, comp_aux_lib) = if is_aux {
+                let aux_num = meta
+                    .and_then(|m| m.comp_aux_num.as_deref())
+                    .map(sanitize_fec_field)
+                    .or_else(|| {
+                        line.partner_company
+                            .as_ref()
+                            .map(|c| sanitize_fec_field(c.as_str()))
+                    })
+                    .unwrap_or_default();
+                let aux_lib = meta
+                    .and_then(|m| m.comp_aux_lib.as_deref())
+                    .map(sanitize_fec_field)
+                    .unwrap_or_else(|| aux_num.clone());
+                (aux_num, aux_lib)
+            } else {
+                (String::new(), String::new())
+            };
+
+            let ecriture_lib = sanitize_fec_field(if line.memo.trim().is_empty() {
+                &piece_ref
+            } else {
+                &line.memo
+            });
+
+            // FEC amounts are reported in functional currency (EUR for France), with foreign currency in Montantdevise/Idevise
+            let debit = format_fec_amount(line.functional_debit);
+            let credit = format_fec_amount(line.functional_credit);
+
+            let (ecriture_let, date_let) = if is_aux {
+                let let_code = meta
+                    .and_then(|m| m.ecriture_let.as_deref())
+                    .map(sanitize_fec_field)
+                    .unwrap_or_default();
+                let let_date = if !let_code.is_empty() {
+                    meta.and_then(|m| m.date_let)
+                        .unwrap_or(je.posting_date)
+                        .format("%Y%m%d")
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                (let_code, let_date)
+            } else {
+                (String::new(), String::new())
+            };
+
+            let (montant_devise, idevise) = if line.currency != line.functional_currency {
+                let tx_amt = if line.debit > Decimal::ZERO {
+                    line.debit
+                } else {
+                    line.credit
+                };
+                (format_fec_amount(tx_amt), line.currency.as_str().to_string())
+            } else {
+                (String::new(), String::new())
+            };
+
+            let cols = [
+                journal_code.as_str(),
+                journal_lib.as_str(),
+                ecriture_num.as_str(),
+                ecriture_date.as_str(),
+                compte_num.as_str(),
+                compte_lib.as_str(),
+                comp_aux_num.as_str(),
+                comp_aux_lib.as_str(),
+                piece_ref.as_str(),
+                piece_date.as_str(),
+                ecriture_lib.as_str(),
+                debit.as_str(),
+                credit.as_str(),
+                ecriture_let.as_str(),
+                date_let.as_str(),
+                valid_date.as_str(),
+                montant_devise.as_str(),
+                idevise.as_str(),
+            ];
+            out.push_str(&cols.join("|"));
+            out.push('\n');
+            line_count += 1;
+        }
+    }
+
+    let validation = validate_fec_export(&filename, &out);
+    Ok(FecExportBundle {
+        filename,
+        content: out,
+        entry_count: entries_sorted.len(),
+        line_count,
+        validation,
+    })
+}
+
+fn parse_fec_decimal(raw: &str) -> Result<Decimal, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty amount".into());
+    }
+    if trimmed.contains('.') {
+        return Err(format!(
+            "FEC amount '{raw}' uses '.' instead of mandatory French comma decimal separator ','"
+        ));
+    }
+    let normalized = trimmed.replace(',', ".");
+    let val = normalized
+        .parse::<Decimal>()
+        .map_err(|_| format!("invalid FEC decimal '{raw}'"))?;
+    if val < Decimal::ZERO {
+        return Err(format!("FEC amount '{raw}' cannot be negative"));
+    }
+    Ok(val)
+}
+
+fn parse_fec_date(raw: &str, field: &str) -> Result<NaiveDate, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 8 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "FEC {field} '{raw}' must be formatted as YYYYMMDD"
+        ));
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y%m%d")
+        .map_err(|_| format!("FEC {field} '{raw}' is not a valid calendar date"))
+}
+
+/// Validates a French DGFiP FEC file (`<SIREN>FEC<YYYYMMDD>.txt`) against Article A.47 A-1 du LPF:
+/// - Filename convention `<SIREN>FEC<YYYYMMDD>.txt` with valid Luhn SIREN and closing date
+/// - Exact 18 mandatory header columns in official order
+/// - Exact 18 pipe-delimited fields per line
+/// - Valid `YYYYMMDD` dates (`EcritureDate`, `PieceDate`, `ValidDate`, optional `DateLet`)
+/// - Comma decimal amounts (`Debit`, `Credit`, optional `Montantdevise`), no negative values
+/// - Contiguous sequential `EcritureNum` groups with exact `sum(Debit) == sum(Credit)` per entry
+pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
+    let mut errors = Vec::new();
+
+    // 1. Filename convention: <SIREN>FEC<YYYYMMDD>.txt
+    let base_name = std::path::Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(filename);
+    let fname_re = Regex::new(r"^(\d{9})FEC(\d{8})\.txt$").expect("valid FEC filename regex");
+    if let Some(caps) = fname_re.captures(base_name) {
+        if let Err(e) = validate_siren(&caps[1]) {
+            errors.push(format!("[FEC-Filename] {e}"));
+        }
+        if let Err(e) = parse_fec_date(&caps[2], "closing date") {
+            errors.push(format!("[FEC-Filename] {e}"));
+        }
+    } else {
+        errors.push(format!(
+            "[FEC-Filename] '{base_name}' does not match mandatory DGFiP pattern <SIREN>FEC<YYYYMMDD>.txt"
+        ));
+    }
+
+    let mut lines = content.lines();
+    let Some(header_line) = lines.next() else {
+        errors.push("[FEC-Header] file is empty".into());
+        return ValidationReport {
+            valid: false,
+            validator: "dgfip-fec-a47-a1-lpf".into(),
+            errors,
+            warnings: Vec::new(),
+        };
+    };
+
+    let expected_header = FEC_HEADERS.join("|");
+    if header_line.trim_end_matches('\r') != expected_header {
+        errors.push(format!(
+            "[FEC-Header] expected 18 DGFiP columns '{expected_header}', got '{header_line}'"
+        ));
+    }
+
+    let mut entry_balances: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    let mut seen_closed_entries: BTreeSet<String> = BTreeSet::new();
+    let mut active_entry: Option<String> = None;
+    let mut data_rows = 0usize;
+
+    for (idx, raw_line) in lines.enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        data_rows += 1;
+        let row_no = idx + 2;
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.len() != 18 {
+            errors.push(format!(
+                "[FEC-Row {row_no}] expected 18 columns, got {}",
+                cols.len()
+            ));
+            continue;
+        }
+
+        // Mandatory non-empty fields
+        for (col_idx, col_name) in [
+            (0, "JournalCode"),
+            (1, "JournalLib"),
+            (2, "EcritureNum"),
+            (4, "CompteNum"),
+            (5, "CompteLib"),
+            (8, "PieceRef"),
+            (10, "EcritureLib"),
+        ] {
+            if cols[col_idx].trim().is_empty() {
+                errors.push(format!(
+                    "[FEC-Row {row_no}] mandatory column {col_name} is empty"
+                ));
+            }
+        }
+
+        // Dates
+        let ec_date = parse_fec_date(cols[3], "EcritureDate");
+        if let Err(e) = &ec_date {
+            errors.push(format!("[FEC-Row {row_no}] {e}"));
+        }
+        if let Err(e) = parse_fec_date(cols[9], "PieceDate") {
+            errors.push(format!("[FEC-Row {row_no}] {e}"));
+        }
+        let val_date = parse_fec_date(cols[15], "ValidDate");
+        if let Err(e) = &val_date {
+            errors.push(format!("[FEC-Row {row_no}] {e}"));
+        }
+        if let (Ok(ed), Ok(vd)) = (ec_date, val_date) {
+            if vd < ed {
+                errors.push(format!(
+                    "[FEC-Row {row_no}] ValidDate ({vd}) precedes EcritureDate ({ed})"
+                ));
+            }
+        }
+        if !cols[14].trim().is_empty() {
+            if let Err(e) = parse_fec_date(cols[14], "DateLet") {
+                errors.push(format!("[FEC-Row {row_no}] {e}"));
+            }
+        }
+
+        // Sequential / contiguous EcritureNum check
+        let ec_num = cols[2].trim().to_string();
+        if active_entry.as_deref() != Some(ec_num.as_str()) {
+            if let Some(prev) = active_entry.replace(ec_num.clone()) {
+                seen_closed_entries.insert(prev);
+            }
+            if seen_closed_entries.contains(&ec_num) {
+                errors.push(format!(
+                    "[FEC-Row {row_no}] non-contiguous EcritureNum '{ec_num}' re-opened after closing"
+                ));
+            }
+        }
+
+        // Amounts
+        match (parse_fec_decimal(cols[11]), parse_fec_decimal(cols[12])) {
+            (Ok(debit), Ok(credit)) => {
+                if debit > Decimal::ZERO && credit > Decimal::ZERO {
+                    errors.push(format!(
+                        "[FEC-Row {row_no}] line has both non-zero Debit ({debit}) and Credit ({credit})"
+                    ));
+                }
+                let entry = entry_balances
+                    .entry(ec_num)
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                entry.0 += debit;
+                entry.1 += credit;
+            }
+            (d, c) => {
+                if let Err(e) = d {
+                    errors.push(format!("[FEC-Row {row_no}] Debit: {e}"));
+                }
+                if let Err(e) = c {
+                    errors.push(format!("[FEC-Row {row_no}] Credit: {e}"));
+                }
+            }
+        }
+
+        // Foreign currency pair check
+        let has_mdev = !cols[16].trim().is_empty();
+        let has_idev = !cols[17].trim().is_empty();
+        if has_mdev != has_idev {
+            errors.push(format!(
+                "[FEC-Row {row_no}] Montantdevise and Idevise must both be populated or both empty"
+            ));
+        } else if has_mdev {
+            if let Err(e) = parse_fec_decimal(cols[16]) {
+                errors.push(format!("[FEC-Row {row_no}] Montantdevise: {e}"));
+            }
+            if Currency::new(cols[17]).is_err() {
+                errors.push(format!(
+                    "[FEC-Row {row_no}] invalid ISO-4217 Idevise '{}'",
+                    cols[17]
+                ));
+            }
+        }
+    }
+
+    if data_rows == 0 {
+        errors.push("[FEC] file contains header only and zero accounting rows".into());
+    }
+
+    for (ec_num, (debits, credits)) in &entry_balances {
+        if round_tax(*debits, 2) != round_tax(*credits, 2) {
+            errors.push(format!(
+                "[FEC-Balance] EcritureNum '{ec_num}' unbalanced: sum(Debit)={debits} != sum(Credit)={credits}"
+            ));
+        }
+    }
+
+    ValidationReport {
+        valid: errors.is_empty(),
+        validator: "dgfip-fec-a47-a1-lpf".into(),
+        errors,
+        warnings: Vec::new(),
+    }
+}

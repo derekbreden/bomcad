@@ -8,8 +8,14 @@
   <uri name="https://www.sat.gob.mx/sitio_internet/cfd/tipoDatos/tdCFDI/tdCFDI.xsd" uri="tdCFDI.xsd"/>
   <uri name="http://www.sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/TimbreFiscalDigitalv11.xsd" uri="TimbreFiscalDigitalv11.xsd"/>
   <uri name="https://www.sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/TimbreFiscalDigitalv11.xsd" uri="TimbreFiscalDigitalv11.xsd"/>
+  <uri name="http://www.sat.gob.mx/sitio_internet/cfd/Pagos/Pagos20.xsd" uri="Pagos20.xsd"/>
+  <uri name="https://www.sat.gob.mx/sitio_internet/cfd/Pagos/Pagos20.xsd" uri="Pagos20.xsd"/>
+  <uri name="http://www.sat.gob.mx/sitio_internet/cfd/catalogos/Pagos/catPagos.xsd" uri="catPagos.xsd"/>
+  <uri name="https://www.sat.gob.mx/sitio_internet/cfd/catalogos/Pagos/catPagos.xsd" uri="catPagos.xsd"/>
   <system systemId="http://www.sat.gob.mx/sitio_internet/cfd/4/cfdv40.xsd" uri="cfdv40.xsd"/>
   <system systemId="http://www.sat.gob.mx/sitio_internet/cfd/catalogos/catCFDI.xsd" uri="catCFDI.xsd"/>
   <system systemId="http://www.sat.gob.mx/sitio_internet/cfd/tipoDatos/tdCFDI/tdCFDI.xsd" uri="tdCFDI.xsd"/>
   <system systemId="http://www.sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/TimbreFiscalDigitalv11.xsd" uri="TimbreFiscalDigitalv11.xsd"/>
+  <system systemId="http://www.sat.gob.mx/sitio_internet/cfd/Pagos/Pagos20.xsd" uri="Pagos20.xsd"/>
+  <system systemId="http://www.sat.gob.mx/sitio_internet/cfd/catalogos/Pagos/catPagos.xsd" uri="catPagos.xsd"/>
 </catalog>

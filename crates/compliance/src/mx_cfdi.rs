@@ -16,24 +16,26 @@
 //!   offline via `xmllint` against vendored official `cfdv40.xsd` + `catCFDI.xsd` + `tdCFDI.xsd` +
 //!   `TimbreFiscalDigitalv11.xsd`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bomcad_erp_core::{
     ComplianceArtifact, CompliancePack, Currency, EInvoiceTransport, ErpError, ErpResult,
-    InvoiceKind, TaxBreakdownLine, TaxCalculationResult, TaxInvoice, ValidationReport,
+    InvoiceKind, PartyTaxInfo, TaxBreakdownLine, TaxCalculationResult, TaxInvoice,
+    ValidationReport,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
@@ -43,9 +45,14 @@ use crate::xml_util::{
 
 pub const CFDI_NAMESPACE: &str = "http://www.sat.gob.mx/cfd/4";
 pub const TFD_NAMESPACE: &str = "http://www.sat.gob.mx/TimbreFiscalDigital";
+pub const PAGOS20_NAMESPACE: &str = "http://www.sat.gob.mx/Pagos20";
+pub const CANCELACION_NAMESPACE: &str = "http://cancelacfd.sat.gob.mx";
+pub const XMLDSIG_NAMESPACE: &str = "http://www.w3.org/2000/09/xmldsig#";
 pub const CFDI_SCHEMA_LOCATION: &str =
     "http://www.sat.gob.mx/cfd/4 http://www.sat.gob.mx/sitio_internet/cfd/4/cfdv40.xsd";
 pub const TFD_SCHEMA_LOCATION: &str = "http://www.sat.gob.mx/TimbreFiscalDigital http://www.sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/TimbreFiscalDigitalv11.xsd";
+pub const PAGOS20_SCHEMA_LOCATION: &str =
+    "http://www.sat.gob.mx/Pagos20 http://www.sat.gob.mx/sitio_internet/cfd/Pagos/Pagos20.xsd";
 
 pub const FOREIGN_GENERIC_RFC: &str = "XEXX010101000";
 pub const PUBLIC_GENERIC_RFC: &str = "XAXX010101000";
@@ -598,6 +605,62 @@ impl MxCfdiPack {
         let parsed = parse_cfdi_xml(xml)?;
         Ok(build_cadena_original_from_parsed(&parsed))
     }
+
+    /// Generates a signed SAT CFDI 4.0 Complemento de Pago 2.0 (`TipoDeComprobante="P"`) XML
+    /// settling one or more PPD invoices, validated offline against official `cfdv40.xsd` and
+    /// `Pagos20.xsd` plus OpenSSL RSA-SHA256 CSD signature verification.
+    pub fn generate_pagos20_cfdi(
+        &self,
+        req: &CfdiPaymentSupplementRequest,
+    ) -> ErpResult<ComplianceArtifact> {
+        let csd = self.active_csd()?;
+        let cfdi_data = build_pagos20_cfdi_struct(req, &csd)?;
+        let cadena = build_cadena_original_from_parsed(&cfdi_data);
+        let sello = csd.sign_sha256_base64(&cadena)?;
+
+        let mut signed = cfdi_data;
+        signed.sello = sello.clone();
+        let xml = render_cfdi_xml(&signed);
+
+        let mut artifact = ComplianceArtifact {
+            format: "mx-cfdi-4.0-pagos-2.0-xml".into(),
+            filename: format!("{}-pagos20.xml", req.receipt_id),
+            mime_type: "application/xml".into(),
+            content: xml.into_bytes(),
+            fiscal_uuid: None,
+            digital_signature: Some(sello),
+            validation: None,
+        };
+        let report = self.validate_artifact(&artifact)?;
+        artifact.validation = Some(report);
+        Ok(artifact)
+    }
+
+    /// Generates a signed SAT CFDI 4.0 `CancelaCFD` (`<Cancelacion>`) XML request carrying a real
+    /// OpenSSL RSA-SHA256 XMLDSig `<ds:Signature>` supporting all 4 official SAT Motivos
+    /// (`01`, `02`, `03`, `04`).
+    pub fn generate_cancellation(
+        &self,
+        req: &CfdiCancellationRequest,
+    ) -> ErpResult<ComplianceArtifact> {
+        validate_cancellation_request(req)?;
+        let csd = self.active_csd()?;
+        let (xml, sig_value) = build_signed_cancellation_xml(req, &csd)?;
+
+        let first_uuid = req.folios[0].uuid.trim().to_ascii_uppercase();
+        let mut artifact = ComplianceArtifact {
+            format: "mx-cfdi-cancelacion-xml".into(),
+            filename: format!("cancelacion-{first_uuid}.xml"),
+            mime_type: "application/xml".into(),
+            content: xml.into_bytes(),
+            fiscal_uuid: Some(first_uuid),
+            digital_signature: Some(sig_value),
+            validation: None,
+        };
+        let report = self.validate_artifact(&artifact)?;
+        artifact.validation = Some(report);
+        Ok(artifact)
+    }
 }
 
 impl CompliancePack for MxCfdiPack {
@@ -788,22 +851,29 @@ impl CompliancePack for MxCfdiPack {
     }
 
     fn validate_artifact(&self, artifact: &ComplianceArtifact) -> ErpResult<ValidationReport> {
-        let mx_dir = schemas_dir().join("mx");
-        let catalog = mx_dir.join("catalog.xml");
         let xml_str = std::str::from_utf8(&artifact.content)
             .map_err(|e| ErpError::Validation(format!("CFDI 4.0 XML is not valid UTF-8: {e}")))?;
 
+        if artifact.format == "mx-cfdi-cancelacion-xml" || xml_str.contains("<Cancelacion") {
+            return verify_cancellation_xml(xml_str);
+        }
+
+        let mx_dir = schemas_dir().join("mx");
+        let catalog = mx_dir.join("catalog.xml");
+
         let has_tfd = xml_str.contains("TimbreFiscalDigital");
-        let xsd_path = if has_tfd {
-            mx_dir.join("cfdv40-tfd11.xsd")
-        } else {
-            mx_dir.join("cfdv40.xsd")
+        let has_pagos = xml_str.contains("pago20:Pagos") || xml_str.contains(PAGOS20_NAMESPACE);
+        let xsd_path = match (has_pagos, has_tfd) {
+            (true, true) => mx_dir.join("cfdv40-pagos20-tfd11.xsd"),
+            (true, false) => mx_dir.join("cfdv40-pagos20.xsd"),
+            (false, true) => mx_dir.join("cfdv40-tfd11.xsd"),
+            (false, false) => mx_dir.join("cfdv40.xsd"),
         };
 
         let mut errors = Vec::new();
         let warnings = Vec::new();
 
-        // 1. Official SAT CFDI 4.0 (+ TFD 1.1 if stamped) XSD validation via xmllint --nonet
+        // 1. Official SAT CFDI 4.0 (+ Pagos 2.0 + TFD 1.1 if present) XSD validation via xmllint --nonet
         let xsd_outcome = validate_xsd(&artifact.content, &xsd_path, &catalog)?;
         if !xsd_outcome.valid {
             for e in xsd_outcome.errors {
@@ -811,7 +881,22 @@ impl CompliancePack for MxCfdiPack {
             }
         }
 
-        // 2. If stamped, also validate the extracted <tfd:TimbreFiscalDigital> directly against TimbreFiscalDigitalv11.xsd
+        // 2. If Pagos 2.0 is present, also validate extracted <pago20:Pagos> directly against Pagos20.xsd
+        if has_pagos {
+            if let Some(pagos_xml) = extract_pagos20_element_xml(xml_str) {
+                let pagos_xsd = mx_dir.join("Pagos20.xsd");
+                let pagos_outcome = validate_xsd(pagos_xml.as_bytes(), &pagos_xsd, &catalog)?;
+                if !pagos_outcome.valid {
+                    for e in pagos_outcome.errors {
+                        errors.push(format!("[SAT-PAGOS20-XSD] {e}"));
+                    }
+                }
+            } else {
+                errors.push("[SAT-PAGOS20] failed to extract <pago20:Pagos> element".into());
+            }
+        }
+
+        // 3. If stamped, also validate the extracted <tfd:TimbreFiscalDigital> directly against TimbreFiscalDigitalv11.xsd
         if has_tfd {
             if let Some(tfd_xml) = extract_tfd_element_xml(xml_str) {
                 let tfd_xsd = mx_dir.join("TimbreFiscalDigitalv11.xsd");
@@ -824,7 +909,7 @@ impl CompliancePack for MxCfdiPack {
             }
         }
 
-        // 3. Parse CFDI attributes, verify arithmetic, SAT catalogs, and RSA-SHA256 CSD signature!
+        // 4. Parse CFDI attributes, verify arithmetic, SAT catalogs, Pagos 2.0 math, and RSA-SHA256 CSD signature!
         match parse_cfdi_xml(xml_str) {
             Err(e) => errors.push(format!("[CFDI-Parse] {e}")),
             Ok(parsed) => {
@@ -865,6 +950,11 @@ impl CompliancePack for MxCfdiPack {
                     }
                 }
 
+                // Pagos 2.0 semantic and exact-Decimal arithmetic verification
+                if has_pagos || parsed.tipo_de_comprobante == "P" {
+                    validate_pagos20_semantics(&parsed, &mut errors);
+                }
+
                 // Verify CSD RSA-SHA256 signature against reconstructed cadena original.
                 let cadena = build_cadena_original_from_parsed(&parsed);
                 match verify_csd_signature(&cadena, &parsed.sello, &parsed.certificado) {
@@ -878,10 +968,15 @@ impl CompliancePack for MxCfdiPack {
             }
         }
 
-        let validator_name = if has_tfd {
-            "xmllint-xsd:cfdv40.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
-        } else {
-            "xmllint-xsd:cfdv40.xsd+openssl-rsa-sha256"
+        let validator_name = match (has_pagos, has_tfd) {
+            (true, true) => {
+                "xmllint-xsd:cfdv40.xsd+Pagos20.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
+            }
+            (true, false) => "xmllint-xsd:cfdv40.xsd+Pagos20.xsd+openssl-rsa-sha256",
+            (false, true) => {
+                "xmllint-xsd:cfdv40.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
+            }
+            (false, false) => "xmllint-xsd:cfdv40.xsd+openssl-rsa-sha256",
         };
 
         Ok(ValidationReport {
@@ -911,6 +1006,7 @@ impl CompliancePack for MxCfdiPack {
 pub struct MockPacTransport {
     pub rfc_prov_certif: String,
     pub custom_pac_csd: Option<CsdCredentials>,
+    cancelled_uuids: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for MockPacTransport {
@@ -918,6 +1014,7 @@ impl Default for MockPacTransport {
         Self {
             rfc_prov_certif: DEFAULT_PAC_RFC.into(),
             custom_pac_csd: None,
+            cancelled_uuids: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 }
@@ -931,6 +1028,7 @@ impl MockPacTransport {
         Self {
             rfc_prov_certif: rfc_prov_certif.into(),
             custom_pac_csd: Some(csd),
+            cancelled_uuids: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -950,6 +1048,68 @@ impl MockPacTransport {
         let pac_csd = self.active_pac_csd()?;
         verify_csd_signature(&tfd_cadena, &tfd.sello_sat, &pac_csd.cert_der_b64)
     }
+
+    /// Processes a signed SAT `CancelaCFD` (`<Cancelacion>`) artifact, verifies its XMLDSig
+    /// signature and Motivo rules (rejecting Motivo `"01"` without `FolioSustitucion`), records
+    /// cancelled UUIDs, and returns a PAC-signed dated [`AcuseCancelacion`] (`EstatusUUID="201"`
+    /// on first cancellation, `"202"` if already cancelled).
+    pub fn cancel_cfdi(
+        &self,
+        cancellation_artifact: &ComplianceArtifact,
+    ) -> ErpResult<AcuseCancelacion> {
+        let xml_str = std::str::from_utf8(&cancellation_artifact.content).map_err(|e| {
+            ErpError::Validation(format!("Cancelacion XML is not valid UTF-8: {e}"))
+        })?;
+
+        let report = verify_cancellation_xml(xml_str)?;
+        if !report.valid {
+            return Err(ErpError::Validation(format!(
+                "PAC rejected CFDI cancellation request: {}",
+                report.errors.join("; ")
+            )));
+        }
+
+        let parsed = parse_cancellation_xml(xml_str)?;
+        let mut guard = self
+            .cancelled_uuids
+            .lock()
+            .map_err(|_| ErpError::Storage("PAC cancelled_uuids mutex poisoned".into()))?;
+
+        let mut folios_ack = Vec::with_capacity(parsed.folios.len());
+        for f in &parsed.folios {
+            let uuid_norm = f.uuid.trim().to_ascii_uppercase();
+            let estatus = if guard.insert(uuid_norm.clone()) {
+                "201".to_string() // Solicitud de cancelación recibida / cancelado
+            } else {
+                "202".to_string() // UUID previamente cancelado
+            };
+            folios_ack.push(AcuseCancelacionFolio {
+                uuid: uuid_norm,
+                estatus_uuid: estatus,
+                motivo: f.motivo.clone(),
+                folio_sustitucion: f.folio_sustitucion.clone(),
+            });
+        }
+        drop(guard);
+
+        let pac_csd = self.active_pac_csd()?;
+        let fecha = Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let (acuse_xml, sig_value) =
+            build_signed_acuse_xml(&parsed.rfc_emisor, &fecha, &folios_ack, &pac_csd)?;
+
+        Ok(AcuseCancelacion {
+            rfc_emisor: parsed.rfc_emisor,
+            fecha,
+            folios: folios_ack,
+            xml: acuse_xml,
+            digital_signature: sig_value,
+        })
+    }
+
+    /// Cryptographically verifies the PAC's XMLDSig signature on an [`AcuseCancelacion`].
+    pub fn verify_acuse_signature(&self, acuse: &AcuseCancelacion) -> ErpResult<bool> {
+        verify_enveloped_xmldsig(&acuse.xml, "</Acuse>")
+    }
 }
 
 impl EInvoiceTransport for MockPacTransport {
@@ -967,6 +1127,8 @@ impl EInvoiceTransport for MockPacTransport {
             ));
         }
 
+        let has_pagos = xml_str.contains("pago20:Pagos") || xml_str.contains(PAGOS20_NAMESPACE);
+
         // 1. Parse and verify CSD RSA-SHA256 signature.
         let parsed = parse_cfdi_xml(xml_str)?;
         let cadena = build_cadena_original_from_parsed(&parsed);
@@ -977,15 +1139,31 @@ impl EInvoiceTransport for MockPacTransport {
             ));
         }
 
-        // 2. Validate pre-stamp CFDI against official cfdv40.xsd.
+        // 2. Validate pre-stamp CFDI against official cfdv40.xsd (+ Pagos20.xsd if present).
         let mx_dir = schemas_dir().join("mx");
         let catalog = mx_dir.join("catalog.xml");
-        let pre_check = validate_xsd(&artifact.content, &mx_dir.join("cfdv40.xsd"), &catalog)?;
+        let pre_xsd = if has_pagos {
+            mx_dir.join("cfdv40-pagos20.xsd")
+        } else {
+            mx_dir.join("cfdv40.xsd")
+        };
+        let pre_check = validate_xsd(&artifact.content, &pre_xsd, &catalog)?;
         if !pre_check.valid {
             return Err(ErpError::Validation(format!(
                 "PAC rejected CFDI 4.0 pre-stamp XSD failure: {}",
                 pre_check.errors.join("; ")
             )));
+        }
+
+        if has_pagos {
+            let mut sem_errors = Vec::new();
+            validate_pagos20_semantics(&parsed, &mut sem_errors);
+            if !sem_errors.is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "PAC rejected CFDI 4.0 Pagos 2.0 semantic failure: {}",
+                    sem_errors.join("; ")
+                )));
+            }
         }
 
         // 3. Mint TimbreFiscalDigital 1.1 with real RSA-SHA256 SelloSAT.
@@ -1006,8 +1184,8 @@ impl EInvoiceTransport for MockPacTransport {
         let tfd_cadena = build_tfd_cadena_original(&tfd_attrs);
         let sello_sat = pac_csd.sign_sha256_base64(&tfd_cadena)?;
 
-        let tfd_block = format!(
-            "  <cfdi:Complemento>\n    <tfd:TimbreFiscalDigital xmlns:tfd=\"{TFD_NAMESPACE}\" xsi:schemaLocation=\"{TFD_SCHEMA_LOCATION}\" Version=\"1.1\" UUID=\"{}\" FechaTimbrado=\"{}\" RfcProvCertif=\"{}\" SelloCFD=\"{}\" NoCertificadoSAT=\"{}\" SelloSAT=\"{}\"/>\n  </cfdi:Complemento>\n",
+        let tfd_elem = format!(
+            "    <tfd:TimbreFiscalDigital xmlns:tfd=\"{TFD_NAMESPACE}\" xsi:schemaLocation=\"{TFD_SCHEMA_LOCATION}\" Version=\"1.1\" UUID=\"{}\" FechaTimbrado=\"{}\" RfcProvCertif=\"{}\" SelloCFD=\"{}\" NoCertificadoSAT=\"{}\" SelloSAT=\"{}\"/>\n",
             escape_xml(&tfd_attrs.uuid),
             escape_xml(&tfd_attrs.fecha_timbrado),
             escape_xml(&tfd_attrs.rfc_prov_certif),
@@ -1016,15 +1194,26 @@ impl EInvoiceTransport for MockPacTransport {
             escape_xml(&sello_sat),
         );
 
-        let closing_tag = "</cfdi:Comprobante>";
-        let insert_pos = xml_str.rfind(closing_tag).ok_or_else(|| {
-            ErpError::Validation("malformed CFDI 4.0 XML: missing </cfdi:Comprobante>".into())
-        })?;
-
-        let mut stamped_xml = String::with_capacity(xml_str.len() + tfd_block.len() + 128);
-        stamped_xml.push_str(&xml_str[..insert_pos]);
-        stamped_xml.push_str(&tfd_block);
-        stamped_xml.push_str(&xml_str[insert_pos..]);
+        // cfdv40.xsd allows at most ONE <cfdi:Complemento> element (with unbounded xs:any children),
+        // so if <cfdi:Complemento> already exists (e.g. for <pago20:Pagos>), insert TFD inside it!
+        let mut stamped_xml = if let Some(comp_end) = xml_str.rfind("</cfdi:Complemento>") {
+            let mut out = String::with_capacity(xml_str.len() + tfd_elem.len() + 128);
+            out.push_str(&xml_str[..comp_end]);
+            out.push_str(&tfd_elem);
+            out.push_str(&xml_str[comp_end..]);
+            out
+        } else {
+            let tfd_block = format!("  <cfdi:Complemento>\n{tfd_elem}  </cfdi:Complemento>\n");
+            let closing_tag = "</cfdi:Comprobante>";
+            let insert_pos = xml_str.rfind(closing_tag).ok_or_else(|| {
+                ErpError::Validation("malformed CFDI 4.0 XML: missing </cfdi:Comprobante>".into())
+            })?;
+            let mut out = String::with_capacity(xml_str.len() + tfd_block.len() + 128);
+            out.push_str(&xml_str[..insert_pos]);
+            out.push_str(&tfd_block);
+            out.push_str(&xml_str[insert_pos..]);
+            out
+        };
 
         // Also enrich root xsi:schemaLocation with TFD 1.1 schema location.
         stamped_xml = stamped_xml.replacen(
@@ -1033,13 +1222,17 @@ impl EInvoiceTransport for MockPacTransport {
             1,
         );
 
-        // 4. Validate stamped CFDI 4.0 + TFD 1.1 against official SAT XSDs via xmllint.
+        // 4. Validate stamped CFDI 4.0 (+ Pagos 2.0) + TFD 1.1 against official SAT XSDs via xmllint.
         let stamped_bytes = stamped_xml.into_bytes();
-        let combined_check =
-            validate_xsd(&stamped_bytes, &mx_dir.join("cfdv40-tfd11.xsd"), &catalog)?;
+        let post_xsd = if has_pagos {
+            mx_dir.join("cfdv40-pagos20-tfd11.xsd")
+        } else {
+            mx_dir.join("cfdv40-tfd11.xsd")
+        };
+        let combined_check = validate_xsd(&stamped_bytes, &post_xsd, &catalog)?;
         if !combined_check.valid {
             return Err(ErpError::Validation(format!(
-                "stamped CFDI 4.0 failed cfdv40.xsd + TimbreFiscalDigitalv11.xsd validation: {}",
+                "stamped CFDI 4.0 failed SAT XSD validation: {}",
                 combined_check.errors.join("; ")
             )));
         }
@@ -1060,12 +1253,30 @@ impl EInvoiceTransport for MockPacTransport {
             )));
         }
 
+        if has_pagos {
+            let pagos_only = extract_pagos20_element_xml(stamped_str).ok_or_else(|| {
+                ErpError::Storage("internal error: stamped XML missing pago20:Pagos".into())
+            })?;
+            let pagos_check =
+                validate_xsd(pagos_only.as_bytes(), &mx_dir.join("Pagos20.xsd"), &catalog)?;
+            if !pagos_check.valid {
+                return Err(ErpError::Validation(format!(
+                    "stamped Pagos 2.0 failed Pagos20.xsd validation: {}",
+                    pagos_check.errors.join("; ")
+                )));
+            }
+        }
+
         artifact.content = stamped_bytes;
         artifact.fiscal_uuid = Some(fiscal_uuid);
         artifact.validation = Some(ValidationReport {
             valid: true,
-            validator: "xmllint-xsd:cfdv40.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
-                .into(),
+            validator: if has_pagos {
+                "xmllint-xsd:cfdv40.xsd+Pagos20.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
+            } else {
+                "xmllint-xsd:cfdv40.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
+            }
+            .into(),
             errors: Vec::new(),
             warnings: Vec::new(),
         });
@@ -1157,6 +1368,64 @@ struct CfdiParsedData {
     top_traslados: Vec<CfdiTopTraslado>,
     total_impuestos_retenidos: Option<String>,
     total_impuestos_trasladados: Option<String>,
+
+    pagos: Option<CfdiPagos20Data>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiPagos20Data {
+    version: String,
+    totales: CfdiPagos20Totales,
+    pagos: Vec<CfdiPagos20Pago>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiPagos20Totales {
+    total_retenciones_iva: Option<String>,
+    total_retenciones_isr: Option<String>,
+    total_retenciones_ieps: Option<String>,
+    total_traslados_base_iva16: Option<String>,
+    total_traslados_impuesto_iva16: Option<String>,
+    total_traslados_base_iva8: Option<String>,
+    total_traslados_impuesto_iva8: Option<String>,
+    total_traslados_base_iva0: Option<String>,
+    total_traslados_impuesto_iva0: Option<String>,
+    total_traslados_base_iva_exento: Option<String>,
+    monto_total_pagos: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiPagos20Pago {
+    fecha_pago: String,
+    forma_de_pago_p: String,
+    moneda_p: String,
+    tipo_cambio_p: Option<String>,
+    monto: String,
+    num_operacion: Option<String>,
+    rfc_emisor_cta_ord: Option<String>,
+    nom_banco_ord_ext: Option<String>,
+    cta_ordenante: Option<String>,
+    rfc_emisor_cta_ben: Option<String>,
+    cta_beneficiario: Option<String>,
+    doctos_relacionados: Vec<CfdiPagos20DoctoRelacionado>,
+    retenciones_p: Vec<CfdiTopRetencion>,
+    traslados_p: Vec<CfdiTopTraslado>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CfdiPagos20DoctoRelacionado {
+    id_documento: String,
+    serie: Option<String>,
+    folio: Option<String>,
+    moneda_dr: String,
+    equivalencia_dr: Option<String>,
+    num_parcialidad: String,
+    imp_saldo_ant: String,
+    imp_pagado: String,
+    imp_saldo_insoluto: String,
+    objeto_imp_dr: String,
+    retenciones_dr: Vec<CfdiConceptoTax>,
+    traslados_dr: Vec<CfdiConceptoTax>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1451,6 +1720,7 @@ fn build_cfdi_struct(
         top_traslados,
         total_impuestos_retenidos,
         total_impuestos_trasladados,
+        pagos: None,
     })
 }
 
@@ -1551,6 +1821,77 @@ fn build_cadena_original_from_parsed(c: &CfdiParsedData) -> String {
     }
     push_opt_pipe(&mut s, c.total_impuestos_trasladados.as_deref());
 
+    // Complemento de Pago 2.0 (SAT Annex 20 Pagos20.xslt sequence)
+    if let Some(pagos) = &c.pagos {
+        push_pipe(&mut s, &pagos.version);
+        let t = &pagos.totales;
+        push_opt_pipe(&mut s, t.total_retenciones_iva.as_deref());
+        push_opt_pipe(&mut s, t.total_retenciones_isr.as_deref());
+        push_opt_pipe(&mut s, t.total_retenciones_ieps.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_base_iva16.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_impuesto_iva16.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_base_iva8.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_impuesto_iva8.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_base_iva0.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_impuesto_iva0.as_deref());
+        push_opt_pipe(&mut s, t.total_traslados_base_iva_exento.as_deref());
+        push_pipe(&mut s, &t.monto_total_pagos);
+
+        for p in &pagos.pagos {
+            push_pipe(&mut s, &p.fecha_pago);
+            push_pipe(&mut s, &p.forma_de_pago_p);
+            push_pipe(&mut s, &p.moneda_p);
+            push_opt_pipe(&mut s, p.tipo_cambio_p.as_deref());
+            push_pipe(&mut s, &p.monto);
+            push_opt_pipe(&mut s, p.num_operacion.as_deref());
+            push_opt_pipe(&mut s, p.rfc_emisor_cta_ord.as_deref());
+            push_opt_pipe(&mut s, p.nom_banco_ord_ext.as_deref());
+            push_opt_pipe(&mut s, p.cta_ordenante.as_deref());
+            push_opt_pipe(&mut s, p.rfc_emisor_cta_ben.as_deref());
+            push_opt_pipe(&mut s, p.cta_beneficiario.as_deref());
+
+            for dr in &p.doctos_relacionados {
+                push_pipe(&mut s, &dr.id_documento);
+                push_opt_pipe(&mut s, dr.serie.as_deref());
+                push_opt_pipe(&mut s, dr.folio.as_deref());
+                push_pipe(&mut s, &dr.moneda_dr);
+                push_opt_pipe(&mut s, dr.equivalencia_dr.as_deref());
+                push_pipe(&mut s, &dr.num_parcialidad);
+                push_pipe(&mut s, &dr.imp_saldo_ant);
+                push_pipe(&mut s, &dr.imp_pagado);
+                push_pipe(&mut s, &dr.imp_saldo_insoluto);
+                push_pipe(&mut s, &dr.objeto_imp_dr);
+
+                for r in &dr.retenciones_dr {
+                    push_pipe(&mut s, &r.base);
+                    push_pipe(&mut s, &r.impuesto);
+                    push_pipe(&mut s, &r.tipo_factor);
+                    push_opt_pipe(&mut s, r.tasa_o_cuota.as_deref());
+                    push_opt_pipe(&mut s, r.importe.as_deref());
+                }
+                for tr in &dr.traslados_dr {
+                    push_pipe(&mut s, &tr.base);
+                    push_pipe(&mut s, &tr.impuesto);
+                    push_pipe(&mut s, &tr.tipo_factor);
+                    push_opt_pipe(&mut s, tr.tasa_o_cuota.as_deref());
+                    push_opt_pipe(&mut s, tr.importe.as_deref());
+                }
+            }
+
+            for r in &p.retenciones_p {
+                push_pipe(&mut s, &r.impuesto);
+                push_pipe(&mut s, &r.importe);
+            }
+            for tr in &p.traslados_p {
+                push_pipe(&mut s, &tr.base);
+                push_pipe(&mut s, &tr.impuesto);
+                push_pipe(&mut s, &tr.tipo_factor);
+                push_opt_pipe(&mut s, tr.tasa_o_cuota.as_deref());
+                push_opt_pipe(&mut s, tr.importe.as_deref());
+            }
+        }
+    }
+
     s.push_str("||");
     s
 }
@@ -1570,10 +1911,17 @@ fn build_tfd_cadena_original(tfd: &TfdAttrs) -> String {
 fn render_cfdi_xml(c: &CfdiParsedData) -> String {
     let mut xml = String::with_capacity(4096);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let _ = write!(
-        xml,
-        "<cfdi:Comprobante xmlns:cfdi=\"{CFDI_NAMESPACE}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CFDI_SCHEMA_LOCATION}\""
-    );
+    if c.pagos.is_some() {
+        let _ = write!(
+            xml,
+            "<cfdi:Comprobante xmlns:cfdi=\"{CFDI_NAMESPACE}\" xmlns:pago20=\"{PAGOS20_NAMESPACE}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CFDI_SCHEMA_LOCATION} {PAGOS20_SCHEMA_LOCATION}\""
+        );
+    } else {
+        let _ = write!(
+            xml,
+            "<cfdi:Comprobante xmlns:cfdi=\"{CFDI_NAMESPACE}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"{CFDI_SCHEMA_LOCATION}\""
+        );
+    }
     let _ = write!(xml, " Version=\"{}\"", escape_xml(&c.version));
     if let Some(v) = &c.serie {
         let _ = write!(xml, " Serie=\"{}\"", escape_xml(v));
@@ -1775,8 +2123,220 @@ fn render_cfdi_xml(c: &CfdiParsedData) -> String {
         xml.push_str("  </cfdi:Impuestos>\n");
     }
 
+    // Optional Complemento de Pago 2.0
+    if let Some(pagos) = &c.pagos {
+        xml.push_str("  <cfdi:Complemento>\n");
+        render_pagos20_element(&mut xml, pagos, false);
+        xml.push_str("  </cfdi:Complemento>\n");
+    }
+
     xml.push_str("</cfdi:Comprobante>\n");
     xml
+}
+
+fn render_pagos20_element(xml: &mut String, pagos: &CfdiPagos20Data, standalone: bool) {
+    if standalone {
+        let _ = writeln!(
+            xml,
+            "<pago20:Pagos xmlns:pago20=\"{PAGOS20_NAMESPACE}\" Version=\"{}\">",
+            escape_xml(&pagos.version)
+        );
+    } else {
+        let _ = writeln!(
+            xml,
+            "    <pago20:Pagos Version=\"{}\">",
+            escape_xml(&pagos.version)
+        );
+    }
+
+    // Totales
+    let t = &pagos.totales;
+    xml.push_str("      <pago20:Totales");
+    if let Some(v) = &t.total_retenciones_iva {
+        let _ = write!(xml, " TotalRetencionesIVA=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_retenciones_isr {
+        let _ = write!(xml, " TotalRetencionesISR=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_retenciones_ieps {
+        let _ = write!(xml, " TotalRetencionesIEPS=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_base_iva16 {
+        let _ = write!(xml, " TotalTrasladosBaseIVA16=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_impuesto_iva16 {
+        let _ = write!(xml, " TotalTrasladosImpuestoIVA16=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_base_iva8 {
+        let _ = write!(xml, " TotalTrasladosBaseIVA8=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_impuesto_iva8 {
+        let _ = write!(xml, " TotalTrasladosImpuestoIVA8=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_base_iva0 {
+        let _ = write!(xml, " TotalTrasladosBaseIVA0=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_impuesto_iva0 {
+        let _ = write!(xml, " TotalTrasladosImpuestoIVA0=\"{}\"", escape_xml(v));
+    }
+    if let Some(v) = &t.total_traslados_base_iva_exento {
+        let _ = write!(xml, " TotalTrasladosBaseIVAExento=\"{}\"", escape_xml(v));
+    }
+    let _ = writeln!(
+        xml,
+        " MontoTotalPagos=\"{}\"/>",
+        escape_xml(&t.monto_total_pagos)
+    );
+
+    // Pago nodes
+    for p in &pagos.pagos {
+        let _ = write!(
+            xml,
+            "      <pago20:Pago FechaPago=\"{}\" FormaDePagoP=\"{}\" MonedaP=\"{}\"",
+            escape_xml(&p.fecha_pago),
+            escape_xml(&p.forma_de_pago_p),
+            escape_xml(&p.moneda_p)
+        );
+        if let Some(v) = &p.tipo_cambio_p {
+            let _ = write!(xml, " TipoCambioP=\"{}\"", escape_xml(v));
+        }
+        let _ = write!(xml, " Monto=\"{}\"", escape_xml(&p.monto));
+        if let Some(v) = &p.num_operacion {
+            let _ = write!(xml, " NumOperacion=\"{}\"", escape_xml(v));
+        }
+        if let Some(v) = &p.rfc_emisor_cta_ord {
+            let _ = write!(xml, " RfcEmisorCtaOrd=\"{}\"", escape_xml(v));
+        }
+        if let Some(v) = &p.nom_banco_ord_ext {
+            let _ = write!(xml, " NomBancoOrdExt=\"{}\"", escape_xml(v));
+        }
+        if let Some(v) = &p.cta_ordenante {
+            let _ = write!(xml, " CtaOrdenante=\"{}\"", escape_xml(v));
+        }
+        if let Some(v) = &p.rfc_emisor_cta_ben {
+            let _ = write!(xml, " RfcEmisorCtaBen=\"{}\"", escape_xml(v));
+        }
+        if let Some(v) = &p.cta_beneficiario {
+            let _ = write!(xml, " CtaBeneficiario=\"{}\"", escape_xml(v));
+        }
+        xml.push_str(">\n");
+
+        for dr in &p.doctos_relacionados {
+            let _ = write!(
+                xml,
+                "        <pago20:DoctoRelacionado IdDocumento=\"{}\"",
+                escape_xml(&dr.id_documento)
+            );
+            if let Some(v) = &dr.serie {
+                let _ = write!(xml, " Serie=\"{}\"", escape_xml(v));
+            }
+            if let Some(v) = &dr.folio {
+                let _ = write!(xml, " Folio=\"{}\"", escape_xml(v));
+            }
+            let _ = write!(xml, " MonedaDR=\"{}\"", escape_xml(&dr.moneda_dr));
+            if let Some(v) = &dr.equivalencia_dr {
+                let _ = write!(xml, " EquivalenciaDR=\"{}\"", escape_xml(v));
+            }
+            let _ = write!(
+                xml,
+                " NumParcialidad=\"{}\" ImpSaldoAnt=\"{}\" ImpPagado=\"{}\" ImpSaldoInsoluto=\"{}\" ObjetoImpDR=\"{}\"",
+                escape_xml(&dr.num_parcialidad),
+                escape_xml(&dr.imp_saldo_ant),
+                escape_xml(&dr.imp_pagado),
+                escape_xml(&dr.imp_saldo_insoluto),
+                escape_xml(&dr.objeto_imp_dr)
+            );
+
+            if dr.retenciones_dr.is_empty() && dr.traslados_dr.is_empty() {
+                xml.push_str("/>\n");
+            } else {
+                xml.push_str(">\n          <pago20:ImpuestosDR>\n");
+                // Pagos20.xsd order: RetencionesDR FIRST, TrasladosDR SECOND
+                if !dr.retenciones_dr.is_empty() {
+                    xml.push_str("            <pago20:RetencionesDR>\n");
+                    for r in &dr.retenciones_dr {
+                        let _ = writeln!(
+                            xml,
+                            "              <pago20:RetencionDR BaseDR=\"{}\" ImpuestoDR=\"{}\" TipoFactorDR=\"{}\" TasaOCuotaDR=\"{}\" ImporteDR=\"{}\"/>",
+                            escape_xml(&r.base),
+                            escape_xml(&r.impuesto),
+                            escape_xml(&r.tipo_factor),
+                            escape_xml(r.tasa_o_cuota.as_deref().unwrap_or("0.000000")),
+                            escape_xml(r.importe.as_deref().unwrap_or("0.00"))
+                        );
+                    }
+                    xml.push_str("            </pago20:RetencionesDR>\n");
+                }
+                if !dr.traslados_dr.is_empty() {
+                    xml.push_str("            <pago20:TrasladosDR>\n");
+                    for tr in &dr.traslados_dr {
+                        let _ = write!(
+                            xml,
+                            "              <pago20:TrasladoDR BaseDR=\"{}\" ImpuestoDR=\"{}\" TipoFactorDR=\"{}\"",
+                            escape_xml(&tr.base),
+                            escape_xml(&tr.impuesto),
+                            escape_xml(&tr.tipo_factor)
+                        );
+                        if let Some(tc) = &tr.tasa_o_cuota {
+                            let _ = write!(xml, " TasaOCuotaDR=\"{}\"", escape_xml(tc));
+                        }
+                        if let Some(im) = &tr.importe {
+                            let _ = write!(xml, " ImporteDR=\"{}\"", escape_xml(im));
+                        }
+                        xml.push_str("/>\n");
+                    }
+                    xml.push_str("            </pago20:TrasladosDR>\n");
+                }
+                xml.push_str("          </pago20:ImpuestosDR>\n        </pago20:DoctoRelacionado>\n");
+            }
+        }
+
+        if !p.retenciones_p.is_empty() || !p.traslados_p.is_empty() {
+            xml.push_str("        <pago20:ImpuestosP>\n");
+            // Pagos20.xsd order: RetencionesP FIRST, TrasladosP SECOND
+            if !p.retenciones_p.is_empty() {
+                xml.push_str("          <pago20:RetencionesP>\n");
+                for r in &p.retenciones_p {
+                    let _ = writeln!(
+                        xml,
+                        "            <pago20:RetencionP ImpuestoP=\"{}\" ImporteP=\"{}\"/>",
+                        escape_xml(&r.impuesto),
+                        escape_xml(&r.importe)
+                    );
+                }
+                xml.push_str("          </pago20:RetencionesP>\n");
+            }
+            if !p.traslados_p.is_empty() {
+                xml.push_str("          <pago20:TrasladosP>\n");
+                for tr in &p.traslados_p {
+                    let _ = write!(
+                        xml,
+                        "            <pago20:TrasladoP BaseP=\"{}\" ImpuestoP=\"{}\" TipoFactorP=\"{}\"",
+                        escape_xml(&tr.base),
+                        escape_xml(&tr.impuesto),
+                        escape_xml(&tr.tipo_factor)
+                    );
+                    if let Some(tc) = &tr.tasa_o_cuota {
+                        let _ = write!(xml, " TasaOCuotaP=\"{}\"", escape_xml(tc));
+                    }
+                    if let Some(im) = &tr.importe {
+                        let _ = write!(xml, " ImporteP=\"{}\"", escape_xml(im));
+                    }
+                    xml.push_str("/>\n");
+                }
+                xml.push_str("          </pago20:TrasladosP>\n");
+            }
+            xml.push_str("        </pago20:ImpuestosP>\n");
+        }
+
+        xml.push_str("      </pago20:Pago>\n");
+    }
+
+    if standalone {
+        xml.push_str("</pago20:Pagos>\n");
+    } else {
+        xml.push_str("    </pago20:Pagos>\n");
+    }
 }
 
 fn collect_attrs(e: &quick_xml::events::BytesStart<'_>) -> BTreeMap<String, String> {
@@ -1797,6 +2357,8 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
     let mut data = CfdiParsedData::default();
     let mut path: Vec<String> = Vec::new();
     let mut current_concepto: Option<CfdiConceptoData> = None;
+    let mut current_pago: Option<CfdiPagos20Pago> = None;
+    let mut current_dr: Option<CfdiPagos20DoctoRelacionado> = None;
     let mut buf = Vec::new();
 
     loop {
@@ -1804,17 +2366,39 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 let attrs = collect_attrs(&e);
-                path.push(local.clone());
-                apply_cfdi_element(&path, &attrs, &mut data, &mut current_concepto);
+                path.push(local);
+                apply_cfdi_element(
+                    &path,
+                    &attrs,
+                    &mut data,
+                    &mut current_concepto,
+                    &mut current_pago,
+                    &mut current_dr,
+                );
             }
             Ok(Event::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 let attrs = collect_attrs(&e);
                 path.push(local.clone());
-                apply_cfdi_element(&path, &attrs, &mut data, &mut current_concepto);
+                apply_cfdi_element(
+                    &path,
+                    &attrs,
+                    &mut data,
+                    &mut current_concepto,
+                    &mut current_pago,
+                    &mut current_dr,
+                );
                 if local == "Concepto" {
                     if let Some(con) = current_concepto.take() {
                         data.conceptos.push(con);
+                    }
+                } else if local == "DoctoRelacionado" {
+                    if let (Some(dr), Some(pago)) = (current_dr.take(), current_pago.as_mut()) {
+                        pago.doctos_relacionados.push(dr);
+                    }
+                } else if local == "Pago" {
+                    if let (Some(pago), Some(pagos)) = (current_pago.take(), data.pagos.as_mut()) {
+                        pagos.pagos.push(pago);
                     }
                 }
                 path.pop();
@@ -1824,6 +2408,14 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
                 if local == "Concepto" {
                     if let Some(con) = current_concepto.take() {
                         data.conceptos.push(con);
+                    }
+                } else if local == "DoctoRelacionado" {
+                    if let (Some(dr), Some(pago)) = (current_dr.take(), current_pago.as_mut()) {
+                        pago.doctos_relacionados.push(dr);
+                    }
+                } else if local == "Pago" {
+                    if let (Some(pago), Some(pagos)) = (current_pago.take(), data.pagos.as_mut()) {
+                        pagos.pagos.push(pago);
                     }
                 }
                 path.pop();
@@ -1853,6 +2445,8 @@ fn apply_cfdi_element(
     attrs: &BTreeMap<String, String>,
     data: &mut CfdiParsedData,
     current_concepto: &mut Option<CfdiConceptoData>,
+    current_pago: &mut Option<CfdiPagos20Pago>,
+    current_dr: &mut Option<CfdiPagos20DoctoRelacionado>,
 ) {
     let joined = path.join("/");
     match joined.as_str() {
@@ -1955,6 +2549,115 @@ fn apply_cfdi_element(
                 importe: attrs.get("Importe").cloned(),
             });
         }
+        "Comprobante/Complemento/Pagos" => {
+            data.pagos = Some(CfdiPagos20Data {
+                version: attrs.get("Version").cloned().unwrap_or_default(),
+                totales: CfdiPagos20Totales::default(),
+                pagos: Vec::new(),
+            });
+        }
+        "Comprobante/Complemento/Pagos/Totales" => {
+            if let Some(pagos) = data.pagos.as_mut() {
+                pagos.totales = CfdiPagos20Totales {
+                    total_retenciones_iva: attrs.get("TotalRetencionesIVA").cloned(),
+                    total_retenciones_isr: attrs.get("TotalRetencionesISR").cloned(),
+                    total_retenciones_ieps: attrs.get("TotalRetencionesIEPS").cloned(),
+                    total_traslados_base_iva16: attrs.get("TotalTrasladosBaseIVA16").cloned(),
+                    total_traslados_impuesto_iva16: attrs
+                        .get("TotalTrasladosImpuestoIVA16")
+                        .cloned(),
+                    total_traslados_base_iva8: attrs.get("TotalTrasladosBaseIVA8").cloned(),
+                    total_traslados_impuesto_iva8: attrs
+                        .get("TotalTrasladosImpuestoIVA8")
+                        .cloned(),
+                    total_traslados_base_iva0: attrs.get("TotalTrasladosBaseIVA0").cloned(),
+                    total_traslados_impuesto_iva0: attrs
+                        .get("TotalTrasladosImpuestoIVA0")
+                        .cloned(),
+                    total_traslados_base_iva_exento: attrs
+                        .get("TotalTrasladosBaseIVAExento")
+                        .cloned(),
+                    monto_total_pagos: attrs.get("MontoTotalPagos").cloned().unwrap_or_default(),
+                };
+            }
+        }
+        "Comprobante/Complemento/Pagos/Pago" => {
+            *current_pago = Some(CfdiPagos20Pago {
+                fecha_pago: attrs.get("FechaPago").cloned().unwrap_or_default(),
+                forma_de_pago_p: attrs.get("FormaDePagoP").cloned().unwrap_or_default(),
+                moneda_p: attrs.get("MonedaP").cloned().unwrap_or_default(),
+                tipo_cambio_p: attrs.get("TipoCambioP").cloned(),
+                monto: attrs.get("Monto").cloned().unwrap_or_default(),
+                num_operacion: attrs.get("NumOperacion").cloned(),
+                rfc_emisor_cta_ord: attrs.get("RfcEmisorCtaOrd").cloned(),
+                nom_banco_ord_ext: attrs.get("NomBancoOrdExt").cloned(),
+                cta_ordenante: attrs.get("CtaOrdenante").cloned(),
+                rfc_emisor_cta_ben: attrs.get("RfcEmisorCtaBen").cloned(),
+                cta_beneficiario: attrs.get("CtaBeneficiario").cloned(),
+                doctos_relacionados: Vec::new(),
+                retenciones_p: Vec::new(),
+                traslados_p: Vec::new(),
+            });
+        }
+        "Comprobante/Complemento/Pagos/Pago/DoctoRelacionado" => {
+            *current_dr = Some(CfdiPagos20DoctoRelacionado {
+                id_documento: attrs.get("IdDocumento").cloned().unwrap_or_default(),
+                serie: attrs.get("Serie").cloned(),
+                folio: attrs.get("Folio").cloned(),
+                moneda_dr: attrs.get("MonedaDR").cloned().unwrap_or_default(),
+                equivalencia_dr: attrs.get("EquivalenciaDR").cloned(),
+                num_parcialidad: attrs.get("NumParcialidad").cloned().unwrap_or_default(),
+                imp_saldo_ant: attrs.get("ImpSaldoAnt").cloned().unwrap_or_default(),
+                imp_pagado: attrs.get("ImpPagado").cloned().unwrap_or_default(),
+                imp_saldo_insoluto: attrs.get("ImpSaldoInsoluto").cloned().unwrap_or_default(),
+                objeto_imp_dr: attrs.get("ObjetoImpDR").cloned().unwrap_or_default(),
+                retenciones_dr: Vec::new(),
+                traslados_dr: Vec::new(),
+            });
+        }
+        "Comprobante/Complemento/Pagos/Pago/DoctoRelacionado/ImpuestosDR/RetencionesDR/RetencionDR" =>
+        {
+            if let Some(dr) = current_dr.as_mut() {
+                dr.retenciones_dr.push(CfdiConceptoTax {
+                    base: attrs.get("BaseDR").cloned().unwrap_or_default(),
+                    impuesto: attrs.get("ImpuestoDR").cloned().unwrap_or_default(),
+                    tipo_factor: attrs.get("TipoFactorDR").cloned().unwrap_or_default(),
+                    tasa_o_cuota: attrs.get("TasaOCuotaDR").cloned(),
+                    importe: attrs.get("ImporteDR").cloned(),
+                });
+            }
+        }
+        "Comprobante/Complemento/Pagos/Pago/DoctoRelacionado/ImpuestosDR/TrasladosDR/TrasladoDR" =>
+        {
+            if let Some(dr) = current_dr.as_mut() {
+                dr.traslados_dr.push(CfdiConceptoTax {
+                    base: attrs.get("BaseDR").cloned().unwrap_or_default(),
+                    impuesto: attrs.get("ImpuestoDR").cloned().unwrap_or_default(),
+                    tipo_factor: attrs.get("TipoFactorDR").cloned().unwrap_or_default(),
+                    tasa_o_cuota: attrs.get("TasaOCuotaDR").cloned(),
+                    importe: attrs.get("ImporteDR").cloned(),
+                });
+            }
+        }
+        "Comprobante/Complemento/Pagos/Pago/ImpuestosP/RetencionesP/RetencionP" => {
+            if let Some(pago) = current_pago.as_mut() {
+                pago.retenciones_p.push(CfdiTopRetencion {
+                    impuesto: attrs.get("ImpuestoP").cloned().unwrap_or_default(),
+                    importe: attrs.get("ImporteP").cloned().unwrap_or_default(),
+                });
+            }
+        }
+        "Comprobante/Complemento/Pagos/Pago/ImpuestosP/TrasladosP/TrasladoP" => {
+            if let Some(pago) = current_pago.as_mut() {
+                pago.traslados_p.push(CfdiTopTraslado {
+                    base: attrs.get("BaseP").cloned().unwrap_or_default(),
+                    impuesto: attrs.get("ImpuestoP").cloned().unwrap_or_default(),
+                    tipo_factor: attrs.get("TipoFactorP").cloned().unwrap_or_default(),
+                    tasa_o_cuota: attrs.get("TasaOCuotaP").cloned(),
+                    importe: attrs.get("ImporteP").cloned(),
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -2008,4 +2711,1185 @@ fn extract_tfd_element_xml(xml: &str) -> Option<String> {
         escape_xml(&attrs.no_certificado_sat),
         escape_xml(&attrs.sello_sat),
     ))
+}
+
+
+fn extract_pagos20_element_xml(xml: &str) -> Option<String> {
+    let start = xml.find("<pago20:Pagos")?;
+    let end_tag = "</pago20:Pagos>";
+    let end = xml[start..].find(end_tag)? + start + end_tag.len();
+    let raw = &xml[start..end];
+    let with_ns = if raw.contains("xmlns:pago20=") {
+        raw.to_string()
+    } else {
+        raw.replacen(
+            "<pago20:Pagos",
+            &format!("<pago20:Pagos xmlns:pago20=\"{PAGOS20_NAMESPACE}\""),
+            1,
+        )
+    };
+    Some(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{with_ns}\n"))
+}
+
+// ============================================================================
+// Complemento de Pago 2.0 (PPD Payment Receipts)
+// ============================================================================
+
+/// Tax line attached to a related PPD invoice (`pago20:DoctoRelacionado/pago20:ImpuestosDR`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pagos20RelatedDocTax {
+    /// SAT `c_Impuesto`: `"001"` ISR, `"002"` IVA, `"003"` IEPS.
+    pub impuesto: String,
+    /// SAT `c_TipoFactor`: `"Tasa"`, `"Cuota"`, or `"Exento"`.
+    pub tipo_factor: String,
+    /// Tax rate as decimal fraction (e.g., `0.16` for 16% IVA, `0.08` border, `0.00` zero rate).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tasa_o_cuota: Decimal,
+    /// `true` for retention (`RetencionDR`), `false` for transferred tax (`TrasladoDR`).
+    pub is_withholding: bool,
+    /// Optional explicit taxable base (`BaseDR`) in the related document's currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_override: Option<Decimal>,
+    /// Optional explicit tax amount (`ImporteDR`) in the related document's currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importe_override: Option<Decimal>,
+}
+
+/// Related PPD invoice settled (partially or in full) in a `pago20:Pago` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pagos20RelatedDocument {
+    /// Fiscal UUID (`Folio Fiscal`) of the original stamped PPD CFDI 4.0 invoice.
+    pub id_documento: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serie: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folio: Option<String>,
+    /// Currency of the original PPD invoice (`MonedaDR`).
+    pub moneda_dr: Currency,
+    /// Units of `MonedaDR` per 1 unit of `MonedaP` (`EquivalenciaDR`). Defaults to `1` if same currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equivalencia_dr: Option<Decimal>,
+    /// Installment number (`1..=999`).
+    pub num_parcialidad: u16,
+    /// Unpaid balance prior to this installment (`ImpSaldoAnt`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub imp_saldo_ant: Decimal,
+    /// Amount applied in this installment (`ImpPagado`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub imp_pagado: Decimal,
+    /// SAT `c_ObjetoImp` (`"01"` no objeto, `"02"` sí objeto de impuesto).
+    pub objeto_imp_dr: String,
+    /// Applicable taxes on this related document. When empty and `objeto_imp_dr == "02"`, defaults
+    /// to standard 16% Mexican IVA (`002`, `Tasa`, `0.16`).
+    #[serde(default)]
+    pub taxes: Vec<Pagos20RelatedDocTax>,
+}
+
+/// A single payment entry (`pago20:Pago`) inside a CFDI 4.0 Complemento de Pago 2.0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pagos20PaymentEntry {
+    pub fecha_pago: DateTime<Utc>,
+    /// SAT `c_FormaPago` (e.g., `"03"` SPEI/transfer, `"02"` cheque, `"01"` cash). Cannot be `"99"`.
+    pub forma_de_pago_p: String,
+    pub moneda_p: Currency,
+    /// Exchange rate in MXN per 1 unit of `moneda_p`. Defaults to `1` for `MXN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tipo_cambio_p: Option<Decimal>,
+    /// Payment total in `moneda_p`.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub monto: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_operacion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfc_emisor_cta_ord: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nom_banco_ord_ext: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cta_ordenante: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfc_emisor_cta_ben: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cta_beneficiario: Option<String>,
+    pub doctos_relacionados: Vec<Pagos20RelatedDocument>,
+}
+
+/// Request to emit a SAT CFDI 4.0 Complemento de Pago 2.0 (`TipoDeComprobante="P"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CfdiPaymentSupplementRequest {
+    pub receipt_id: String,
+    pub series: String,
+    pub folio: String,
+    pub issue_datetime: DateTime<Utc>,
+    pub seller: PartyTaxInfo,
+    pub buyer: PartyTaxInfo,
+    pub payments: Vec<Pagos20PaymentEntry>,
+}
+
+fn validate_sat_uuid(uuid_str: &str) -> ErpResult<String> {
+    let norm = uuid_str.trim().to_ascii_uppercase();
+    let re = Regex::new(
+        r"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$",
+    )
+    .expect("valid SAT UUID regex");
+    if re.is_match(&norm) {
+        Ok(norm)
+    } else {
+        Err(ErpError::Validation(format!(
+            "invalid SAT fiscal UUID '{uuid_str}'"
+        )))
+    }
+}
+
+fn build_pagos20_cfdi_struct(
+    req: &CfdiPaymentSupplementRequest,
+    csd: &CsdCredentials,
+) -> ErpResult<CfdiParsedData> {
+    if req.payments.is_empty() {
+        return Err(ErpError::Validation(
+            "CFDI Pagos 2.0 requires at least one pago20:Pago entry".into(),
+        ));
+    }
+
+    // Validate seller & buyer per CFDI 4.0 rules
+    sat_catalogs::validate_rfc(&req.seller.tax_id)?;
+    validate_mx_postal_code(&req.seller.postal_code)?;
+    let emisor_regimen = req.seller.tax_regime.as_deref().unwrap_or("601");
+    sat_catalogs::validate_regimen_fiscal(emisor_regimen)?;
+
+    let is_foreign_buyer = !req.buyer.country_iso2.trim().eq_ignore_ascii_case("MX");
+    let (
+        receptor_rfc,
+        receptor_domicilio_fiscal,
+        receptor_residencia_fiscal,
+        receptor_num_reg_id_trib,
+        receptor_regimen,
+    ) = if is_foreign_buyer {
+        let sat_pais = sat_catalogs::iso2_to_sat_pais(&req.buyer.country_iso2)?;
+        let buyer_id = req.buyer.tax_id.trim();
+        let num_reg = if buyer_id.is_empty() || buyer_id.eq_ignore_ascii_case(FOREIGN_GENERIC_RFC) {
+            None
+        } else {
+            Some(buyer_id.to_string())
+        };
+        let reg = req
+            .buyer
+            .tax_regime
+            .as_deref()
+            .filter(|r| sat_catalogs::REGIMEN_FISCAL.contains(r))
+            .unwrap_or("616");
+        (
+            FOREIGN_GENERIC_RFC.to_string(),
+            req.seller.postal_code.trim().to_string(),
+            Some(sat_pais.to_string()),
+            num_reg,
+            reg.to_string(),
+        )
+    } else {
+        sat_catalogs::validate_rfc(&req.buyer.tax_id)?;
+        validate_mx_postal_code(&req.buyer.postal_code)?;
+        let reg = req.buyer.tax_regime.as_deref().unwrap_or("601");
+        sat_catalogs::validate_regimen_fiscal(reg)?;
+        (
+            req.buyer.tax_id.trim().to_ascii_uppercase(),
+            req.buyer.postal_code.trim().to_string(),
+            None,
+            None,
+            reg.to_string(),
+        )
+    };
+
+    // Accumulators for pago20:Totales (all expressed in MXN, 2 decimals per t_ImporteMXN)
+    let mut monto_total_pagos_mxn = Decimal::ZERO;
+    let mut tot_ret_iva = Decimal::ZERO;
+    let mut tot_ret_isr = Decimal::ZERO;
+    let mut tot_ret_ieps = Decimal::ZERO;
+    let mut tot_base_iva16 = Decimal::ZERO;
+    let mut tot_imp_iva16 = Decimal::ZERO;
+    let mut tot_base_iva8 = Decimal::ZERO;
+    let mut tot_imp_iva8 = Decimal::ZERO;
+    let mut tot_base_iva0 = Decimal::ZERO;
+    let mut tot_imp_iva0 = Decimal::ZERO;
+    let mut tot_base_iva_exento = Decimal::ZERO;
+    let mut has_iva16 = false;
+    let mut has_iva8 = false;
+    let mut has_iva0 = false;
+    let mut has_iva_exento = false;
+
+    let rate_16 = Decimal::new(16, 2);
+    let rate_08 = Decimal::new(8, 2);
+
+    let mut parsed_pagos = Vec::with_capacity(req.payments.len());
+
+    for payment in &req.payments {
+        let forma = payment.forma_de_pago_p.trim();
+        sat_catalogs::validate_forma_pago(forma)?;
+        if forma == "99" {
+            return Err(ErpError::Validation(
+                "Pagos 2.0 FormaDePagoP cannot be '99' (Por definir)".into(),
+            ));
+        }
+        if payment.monto <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "Pagos 2.0 Pago/@Monto must be greater than zero".into(),
+            ));
+        }
+        if payment.doctos_relacionados.is_empty() {
+            return Err(ErpError::Validation(
+                "Pagos 2.0 Pago must reference at least one DoctoRelacionado".into(),
+            ));
+        }
+
+        let (tc_p, tc_p_str) = if payment.moneda_p == Currency::MXN {
+            (Decimal::ONE, Some("1".to_string()))
+        } else {
+            let tc = payment.tipo_cambio_p.ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "Pagos 2.0 requires TipoCambioP when MonedaP is '{}'",
+                    payment.moneda_p
+                ))
+            })?;
+            if tc <= Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "Pagos 2.0 TipoCambioP must be positive".into(),
+                ));
+            }
+            (tc, Some(format_tax_fixed(tc, 4)))
+        };
+
+        let monto_rounded = round_tax(payment.monto, 2);
+        monto_total_pagos_mxn += round_tax(monto_rounded * tc_p, 2);
+
+        let mut agg_ret_p: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut agg_tras_p: BTreeMap<(String, String, Option<String>), (Decimal, Decimal)> =
+            BTreeMap::new();
+        let mut sum_paid_in_moneda_p = Decimal::ZERO;
+        let mut parsed_drs = Vec::with_capacity(payment.doctos_relacionados.len());
+
+        for dr in &payment.doctos_relacionados {
+            let id_doc = validate_sat_uuid(&dr.id_documento)?;
+            if dr.num_parcialidad == 0 || dr.num_parcialidad > 999 {
+                return Err(ErpError::Validation(format!(
+                    "Pagos 2.0 NumParcialidad must be 1..=999, got {}",
+                    dr.num_parcialidad
+                )));
+            }
+            let saldo_ant = round_tax(dr.imp_saldo_ant, 2);
+            let pagado = round_tax(dr.imp_pagado, 2);
+            if saldo_ant <= Decimal::ZERO || pagado <= Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "Pagos 2.0 ImpSaldoAnt and ImpPagado must be positive".into(),
+                ));
+            }
+            if pagado > saldo_ant {
+                return Err(ErpError::Validation(format!(
+                    "Pagos 2.0 ImpPagado ({pagado}) exceeds ImpSaldoAnt ({saldo_ant}) for {id_doc}"
+                )));
+            }
+            let saldo_insoluto = round_tax(saldo_ant - pagado, 2);
+
+            let (equiv_dr, equiv_dr_str) = if dr.moneda_dr == payment.moneda_p {
+                (Decimal::ONE, Some("1".to_string()))
+            } else {
+                let eq = dr.equivalencia_dr.ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "Pagos 2.0 requires EquivalenciaDR when MonedaDR ({}) != MonedaP ({})",
+                        dr.moneda_dr, payment.moneda_p
+                    ))
+                })?;
+                if eq <= Decimal::ZERO {
+                    return Err(ErpError::Validation(
+                        "Pagos 2.0 EquivalenciaDR must be positive".into(),
+                    ));
+                }
+                (eq, Some(format_tax_fixed(eq, 6)))
+            };
+
+            sum_paid_in_moneda_p += round_tax(pagado / equiv_dr, 2);
+
+            let objeto_imp_dr = dr.objeto_imp_dr.trim().to_string();
+            sat_catalogs::validate_objeto_imp(&objeto_imp_dr)?;
+
+            let mut retenciones_dr = Vec::new();
+            let mut traslados_dr = Vec::new();
+
+            if objeto_imp_dr == "02" {
+                let default_taxes = [Pagos20RelatedDocTax {
+                    impuesto: "002".into(),
+                    tipo_factor: "Tasa".into(),
+                    tasa_o_cuota: rate_16,
+                    is_withholding: false,
+                    base_override: None,
+                    importe_override: None,
+                }];
+                let active_taxes: &[Pagos20RelatedDocTax] = if dr.taxes.is_empty() {
+                    &default_taxes
+                } else {
+                    &dr.taxes
+                };
+
+                let mut net_factor = Decimal::ONE;
+                for tax in active_taxes {
+                    if tax.tipo_factor != "Exento" {
+                        if tax.is_withholding {
+                            net_factor -= tax.tasa_o_cuota;
+                        } else {
+                            net_factor += tax.tasa_o_cuota;
+                        }
+                    }
+                }
+                if net_factor <= Decimal::ZERO {
+                    return Err(ErpError::Validation(
+                        "Pagos 2.0 net tax factor must be positive".into(),
+                    ));
+                }
+                let derived_base = round_tax(pagado / net_factor, 2);
+
+                for tax in active_taxes {
+                    sat_catalogs::validate_impuesto(&tax.impuesto)?;
+                    let base_dr = round_tax(tax.base_override.unwrap_or(derived_base), 2);
+                    if base_dr <= Decimal::ZERO {
+                        return Err(ErpError::Validation(
+                            "Pagos 2.0 BaseDR must be greater than zero".into(),
+                        ));
+                    }
+                    let base_p = round_tax(base_dr / equiv_dr, 2);
+
+                    if tax.is_withholding {
+                        let imp_dr = round_tax(
+                            tax.importe_override
+                                .unwrap_or_else(|| round_tax(base_dr * tax.tasa_o_cuota, 2)),
+                            2,
+                        );
+                        let tasa_str = format_tax_fixed(tax.tasa_o_cuota, 6);
+                        retenciones_dr.push(CfdiConceptoTax {
+                            base: format_tax_fixed(base_dr, 2),
+                            impuesto: tax.impuesto.clone(),
+                            tipo_factor: tax.tipo_factor.clone(),
+                            tasa_o_cuota: Some(tasa_str),
+                            importe: Some(format_tax_fixed(imp_dr, 2)),
+                        });
+                        let imp_p = round_tax(imp_dr / equiv_dr, 2);
+                        *agg_ret_p.entry(tax.impuesto.clone()).or_insert(Decimal::ZERO) += imp_p;
+                    } else if tax.tipo_factor == "Exento" {
+                        traslados_dr.push(CfdiConceptoTax {
+                            base: format_tax_fixed(base_dr, 2),
+                            impuesto: tax.impuesto.clone(),
+                            tipo_factor: "Exento".into(),
+                            tasa_o_cuota: None,
+                            importe: None,
+                        });
+                        let entry = agg_tras_p
+                            .entry((tax.impuesto.clone(), "Exento".into(), None))
+                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                        entry.0 += base_p;
+                    } else {
+                        let imp_dr = round_tax(
+                            tax.importe_override
+                                .unwrap_or_else(|| round_tax(base_dr * tax.tasa_o_cuota, 2)),
+                            2,
+                        );
+                        let tasa_str = format_tax_fixed(tax.tasa_o_cuota, 6);
+                        traslados_dr.push(CfdiConceptoTax {
+                            base: format_tax_fixed(base_dr, 2),
+                            impuesto: tax.impuesto.clone(),
+                            tipo_factor: tax.tipo_factor.clone(),
+                            tasa_o_cuota: Some(tasa_str.clone()),
+                            importe: Some(format_tax_fixed(imp_dr, 2)),
+                        });
+                        let imp_p = round_tax(imp_dr / equiv_dr, 2);
+                        let entry = agg_tras_p
+                            .entry((
+                                tax.impuesto.clone(),
+                                tax.tipo_factor.clone(),
+                                Some(tasa_str),
+                            ))
+                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                        entry.0 += base_p;
+                        entry.1 += imp_p;
+                    }
+                }
+            }
+
+            parsed_drs.push(CfdiPagos20DoctoRelacionado {
+                id_documento: id_doc,
+                serie: dr.serie.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string),
+                folio: dr.folio.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string),
+                moneda_dr: dr.moneda_dr.as_str().to_string(),
+                equivalencia_dr: equiv_dr_str,
+                num_parcialidad: dr.num_parcialidad.to_string(),
+                imp_saldo_ant: format_tax_fixed(saldo_ant, 2),
+                imp_pagado: format_tax_fixed(pagado, 2),
+                imp_saldo_insoluto: format_tax_fixed(saldo_insoluto, 2),
+                objeto_imp_dr,
+                retenciones_dr,
+                traslados_dr,
+            });
+        }
+
+        if (monto_rounded - sum_paid_in_moneda_p).abs() > Decimal::new(1, 2) {
+            return Err(ErpError::Validation(format!(
+                "Pagos 2.0 Pago/@Monto ({monto_rounded}) does not match sum of related document ImpPagado ({sum_paid_in_moneda_p})"
+            )));
+        }
+
+        let mut retenciones_p = Vec::new();
+        for (imp, amt) in agg_ret_p {
+            let amt_r = round_tax(amt, 2);
+            retenciones_p.push(CfdiTopRetencion {
+                impuesto: imp.clone(),
+                importe: format_tax_fixed(amt_r, 2),
+            });
+            let amt_mxn = round_tax(amt_r * tc_p, 2);
+            match imp.as_str() {
+                "001" => tot_ret_isr += amt_mxn,
+                "002" => tot_ret_iva += amt_mxn,
+                "003" => tot_ret_ieps += amt_mxn,
+                _ => {}
+            }
+        }
+
+        let mut traslados_p = Vec::new();
+        for ((imp, factor, tasa_opt), (base, amt)) in agg_tras_p {
+            let base_r = round_tax(base, 2);
+            let amt_r = round_tax(amt, 2);
+            let base_mxn = round_tax(base_r * tc_p, 2);
+            let amt_mxn = round_tax(amt_r * tc_p, 2);
+
+            if factor == "Exento" {
+                traslados_p.push(CfdiTopTraslado {
+                    base: format_tax_fixed(base_r, 2),
+                    impuesto: imp.clone(),
+                    tipo_factor: factor,
+                    tasa_o_cuota: None,
+                    importe: None,
+                });
+                if imp == "002" {
+                    has_iva_exento = true;
+                    tot_base_iva_exento += base_mxn;
+                }
+            } else {
+                traslados_p.push(CfdiTopTraslado {
+                    base: format_tax_fixed(base_r, 2),
+                    impuesto: imp.clone(),
+                    tipo_factor: factor,
+                    tasa_o_cuota: tasa_opt.clone(),
+                    importe: Some(format_tax_fixed(amt_r, 2)),
+                });
+                if imp == "002" {
+                    let parsed_rate = tasa_opt
+                        .as_deref()
+                        .and_then(|s| s.parse::<Decimal>().ok())
+                        .unwrap_or(Decimal::ZERO);
+                    if parsed_rate == rate_16 {
+                        has_iva16 = true;
+                        tot_base_iva16 += base_mxn;
+                        tot_imp_iva16 += amt_mxn;
+                    } else if parsed_rate == rate_08 {
+                        has_iva8 = true;
+                        tot_base_iva8 += base_mxn;
+                        tot_imp_iva8 += amt_mxn;
+                    } else if parsed_rate.is_zero() {
+                        has_iva0 = true;
+                        tot_base_iva0 += base_mxn;
+                        tot_imp_iva0 += amt_mxn;
+                    }
+                }
+            }
+        }
+
+        parsed_pagos.push(CfdiPagos20Pago {
+            fecha_pago: payment.fecha_pago.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            forma_de_pago_p: forma.to_string(),
+            moneda_p: payment.moneda_p.as_str().to_string(),
+            tipo_cambio_p: tc_p_str,
+            monto: format_tax_fixed(monto_rounded, 2),
+            num_operacion: payment.num_operacion.clone(),
+            rfc_emisor_cta_ord: payment.rfc_emisor_cta_ord.clone(),
+            nom_banco_ord_ext: payment.nom_banco_ord_ext.clone(),
+            cta_ordenante: payment.cta_ordenante.clone(),
+            rfc_emisor_cta_ben: payment.rfc_emisor_cta_ben.clone(),
+            cta_beneficiario: payment.cta_beneficiario.clone(),
+            doctos_relacionados: parsed_drs,
+            retenciones_p,
+            traslados_p,
+        });
+    }
+
+    let totales = CfdiPagos20Totales {
+        total_retenciones_iva: (tot_ret_iva > Decimal::ZERO)
+            .then(|| format_tax_fixed(tot_ret_iva, 2)),
+        total_retenciones_isr: (tot_ret_isr > Decimal::ZERO)
+            .then(|| format_tax_fixed(tot_ret_isr, 2)),
+        total_retenciones_ieps: (tot_ret_ieps > Decimal::ZERO)
+            .then(|| format_tax_fixed(tot_ret_ieps, 2)),
+        total_traslados_base_iva16: has_iva16.then(|| format_tax_fixed(tot_base_iva16, 2)),
+        total_traslados_impuesto_iva16: has_iva16.then(|| format_tax_fixed(tot_imp_iva16, 2)),
+        total_traslados_base_iva8: has_iva8.then(|| format_tax_fixed(tot_base_iva8, 2)),
+        total_traslados_impuesto_iva8: has_iva8.then(|| format_tax_fixed(tot_imp_iva8, 2)),
+        total_traslados_base_iva0: has_iva0.then(|| format_tax_fixed(tot_base_iva0, 2)),
+        total_traslados_impuesto_iva0: has_iva0.then(|| format_tax_fixed(tot_imp_iva0, 2)),
+        total_traslados_base_iva_exento: has_iva_exento
+            .then(|| format_tax_fixed(tot_base_iva_exento, 2)),
+        monto_total_pagos: format_tax_fixed(monto_total_pagos_mxn, 2),
+    };
+
+    // Mandatory single Concepto for SAT CFDI 4.0 TipoDeComprobante="P"
+    let pago_concepto = CfdiConceptoData {
+        clave_prod_serv: "84111506".into(),
+        no_identificacion: None,
+        cantidad: "1".into(),
+        clave_unidad: "ACT".into(),
+        unidad: None,
+        descripcion: "Pago".into(),
+        valor_unitario: "0".into(),
+        importe: "0".into(),
+        descuento: None,
+        objeto_imp: "01".into(),
+        traslados: Vec::new(),
+        retenciones: Vec::new(),
+    };
+
+    Ok(CfdiParsedData {
+        version: "4.0".into(),
+        serie: if req.series.trim().is_empty() {
+            None
+        } else {
+            Some(req.series.trim().to_string())
+        },
+        folio: if req.folio.trim().is_empty() {
+            None
+        } else {
+            Some(req.folio.trim().to_string())
+        },
+        fecha: req.issue_datetime.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        sello: String::new(),
+        forma_pago: None,
+        no_certificado: csd.no_certificado.clone(),
+        certificado: csd.cert_der_b64.clone(),
+        condiciones_de_pago: None,
+        subtotal: "0".into(),
+        descuento: None,
+        moneda: "XXX".into(),
+        tipo_cambio: None,
+        total: "0".into(),
+        tipo_de_comprobante: "P".into(),
+        exportacion: "01".into(),
+        metodo_pago: None,
+        lugar_expedicion: req.seller.postal_code.trim().to_string(),
+        confirmacion: None,
+
+        emisor_rfc: req.seller.tax_id.trim().to_ascii_uppercase(),
+        emisor_nombre: req.seller.legal_name.trim().to_string(),
+        emisor_regimen: emisor_regimen.to_string(),
+        emisor_fac_atr: None,
+
+        receptor_rfc,
+        receptor_nombre: req.buyer.legal_name.trim().to_string(),
+        receptor_domicilio_fiscal,
+        receptor_residencia_fiscal,
+        receptor_num_reg_id_trib,
+        receptor_regimen,
+        receptor_uso_cfdi: "CP01".into(),
+
+        conceptos: vec![pago_concepto],
+        top_retenciones: Vec::new(),
+        top_traslados: Vec::new(),
+        total_impuestos_retenidos: None,
+        total_impuestos_trasladados: None,
+        pagos: Some(CfdiPagos20Data {
+            version: "2.0".into(),
+            totales,
+            pagos: parsed_pagos,
+        }),
+    })
+}
+
+fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>) {
+    if parsed.tipo_de_comprobante != "P" {
+        errors.push(format!(
+            "[Pagos20] TipoDeComprobante must be 'P', got '{}'",
+            parsed.tipo_de_comprobante
+        ));
+    }
+    if parsed.subtotal != "0" || parsed.total != "0" {
+        errors.push(format!(
+            "[Pagos20] SubTotal ('{}') and Total ('{}') must both be '0'",
+            parsed.subtotal, parsed.total
+        ));
+    }
+    if parsed.moneda != "XXX" {
+        errors.push(format!(
+            "[Pagos20] Moneda must be 'XXX', got '{}'",
+            parsed.moneda
+        ));
+    }
+    if parsed.receptor_uso_cfdi != "CP01" {
+        errors.push(format!(
+            "[Pagos20] Receptor/@UsoCFDI must be 'CP01', got '{}'",
+            parsed.receptor_uso_cfdi
+        ));
+    }
+    if parsed.conceptos.len() != 1 {
+        errors.push(format!(
+            "[Pagos20] must contain exactly 1 Concepto, found {}",
+            parsed.conceptos.len()
+        ));
+    } else {
+        let c = &parsed.conceptos[0];
+        if c.clave_prod_serv != "84111506"
+            || c.clave_unidad != "ACT"
+            || c.objeto_imp != "01"
+            || c.descripcion != "Pago"
+        {
+            errors.push(format!(
+                "[Pagos20] mandatory Concepto mismatch: ClaveProdServ='{}', ClaveUnidad='{}', ObjetoImp='{}', Descripcion='{}'",
+                c.clave_prod_serv, c.clave_unidad, c.objeto_imp, c.descripcion
+            ));
+        }
+    }
+
+    let Some(pagos) = &parsed.pagos else {
+        errors.push("[Pagos20] missing <pago20:Pagos> complemento".into());
+        return;
+    };
+    if pagos.version != "2.0" {
+        errors.push(format!(
+            "[Pagos20] Pagos/@Version must be '2.0', got '{}'",
+            pagos.version
+        ));
+    }
+    if pagos.pagos.is_empty() {
+        errors.push("[Pagos20] must contain at least one <pago20:Pago>".into());
+        return;
+    }
+
+    let mut sum_monto_mxn = Decimal::ZERO;
+    for (idx, p) in pagos.pagos.iter().enumerate() {
+        if p.forma_de_pago_p == "99" {
+            errors.push(format!("[Pagos20] Pago[{idx}] FormaDePagoP cannot be '99'"));
+        }
+        let Ok(monto) = p.monto.parse::<Decimal>() else {
+            errors.push(format!("[Pagos20] Pago[{idx}] invalid Monto '{}'", p.monto));
+            continue;
+        };
+        let tc = p
+            .tipo_cambio_p
+            .as_deref()
+            .and_then(|s| s.parse::<Decimal>().ok())
+            .unwrap_or(Decimal::ONE);
+        sum_monto_mxn += round_tax(monto * tc, 2);
+
+        let mut dr_sum_in_moneda_p = Decimal::ZERO;
+        for (d_idx, dr) in p.doctos_relacionados.iter().enumerate() {
+            let ant = dr.imp_saldo_ant.parse::<Decimal>();
+            let pag = dr.imp_pagado.parse::<Decimal>();
+            let ins = dr.imp_saldo_insoluto.parse::<Decimal>();
+            let eq = dr
+                .equivalencia_dr
+                .as_deref()
+                .and_then(|s| s.parse::<Decimal>().ok())
+                .unwrap_or(Decimal::ONE);
+            match (ant, pag, ins) {
+                (Ok(a), Ok(pg), Ok(i)) => {
+                    let expected_ins = round_tax(a - pg, 2);
+                    if round_tax(i, 2) != expected_ins {
+                        errors.push(format!(
+                            "[Pagos20-Math] Pago[{idx}].DR[{d_idx}] ImpSaldoInsoluto ({i}) != ImpSaldoAnt ({a}) - ImpPagado ({pg}) = {expected_ins}"
+                        ));
+                    }
+                    if eq > Decimal::ZERO {
+                        dr_sum_in_moneda_p += round_tax(pg / eq, 2);
+                    }
+                }
+                _ => {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}].DR[{d_idx}] non-numeric balance/payment fields"
+                    ));
+                }
+            }
+        }
+        if (round_tax(monto, 2) - round_tax(dr_sum_in_moneda_p, 2)).abs() > Decimal::new(1, 2) {
+            errors.push(format!(
+                "[Pagos20-Math] Pago[{idx}] Monto ({monto}) != sum(DoctoRelacionado.ImpPagado) ({dr_sum_in_moneda_p})"
+            ));
+        }
+    }
+
+    if let Ok(tot_pagos) = pagos.totales.monto_total_pagos.parse::<Decimal>() {
+        if round_tax(tot_pagos, 2) != round_tax(sum_monto_mxn, 2) {
+            errors.push(format!(
+                "[Pagos20-Math] Totales/@MontoTotalPagos ({tot_pagos}) != sum(Pago.Monto * TipoCambioP) ({sum_monto_mxn})"
+            ));
+        }
+    } else {
+        errors.push(format!(
+            "[Pagos20-Math] invalid Totales/@MontoTotalPagos '{}'",
+            pagos.totales.monto_total_pagos
+        ));
+    }
+}
+
+// ============================================================================
+// CFDI 4.0 Cancellation (CancelaCFD + XMLDSig + AcuseCancelacion)
+// ============================================================================
+
+/// Official SAT CFDI 4.0 cancellation reason codes (`c_MotivoCancelacion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CfdiCancellationMotivo {
+    /// `"01"` — Comprobante emitido con errores con relación (requires `FolioSustitucion`).
+    ErrorsWithRelation,
+    /// `"02"` — Comprobante emitido con errores sin relación.
+    ErrorsWithoutRelation,
+    /// `"03"` — No se llevó a cabo la operación.
+    OperationNotCarriedOut,
+    /// `"04"` — Operación nominativa relacionada en la factura global.
+    GlobalInvoiceNominative,
+}
+
+impl CfdiCancellationMotivo {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ErrorsWithRelation => "01",
+            Self::ErrorsWithoutRelation => "02",
+            Self::OperationNotCarriedOut => "03",
+            Self::GlobalInvoiceNominative => "04",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ErrorsWithRelation => "Comprobante emitido con errores con relación",
+            Self::ErrorsWithoutRelation => "Comprobante emitido con errores sin relación",
+            Self::OperationNotCarriedOut => "No se llevó a cabo la operación",
+            Self::GlobalInvoiceNominative => {
+                "Operación nominativa relacionada en la factura global"
+            }
+        }
+    }
+
+    pub fn from_code(code: &str) -> ErpResult<Self> {
+        match code.trim() {
+            "01" => Ok(Self::ErrorsWithRelation),
+            "02" => Ok(Self::ErrorsWithoutRelation),
+            "03" => Ok(Self::OperationNotCarriedOut),
+            "04" => Ok(Self::GlobalInvoiceNominative),
+            other => Err(ErpError::Validation(format!(
+                "invalid SAT CFDI cancellation Motivo '{other}': expected 01, 02, 03, or 04"
+            ))),
+        }
+    }
+}
+
+/// Single CFDI fiscal UUID entry inside a [`CfdiCancellationRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CfdiCancellationFolio {
+    pub uuid: String,
+    pub motivo: CfdiCancellationMotivo,
+    /// Mandatory substitution CFDI UUID when `motivo == ErrorsWithRelation` (`"01"`); forbidden for
+    /// Motivos `"02"`, `"03"`, and `"04"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folio_sustitucion: Option<String>,
+}
+
+/// Request to generate a signed SAT `CancelaCFD` (`<Cancelacion>`) XML payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CfdiCancellationRequest {
+    pub rfc_emisor: String,
+    pub fecha: DateTime<Utc>,
+    pub folios: Vec<CfdiCancellationFolio>,
+}
+
+/// Per-UUID status entry returned inside a SAT/PAC [`AcuseCancelacion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcuseCancelacionFolio {
+    pub uuid: String,
+    /// SAT `EstatusUUID`: `"201"` (cancelled), `"202"` (already cancelled), etc.
+    pub estatus_uuid: String,
+    pub motivo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folio_sustitucion: Option<String>,
+}
+
+/// Dated PAC-signed cancellation acknowledgement (`<Acuse>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcuseCancelacion {
+    pub rfc_emisor: String,
+    pub fecha: String,
+    pub folios: Vec<AcuseCancelacionFolio>,
+    pub xml: String,
+    pub digital_signature: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCancelFolio {
+    uuid: String,
+    motivo: String,
+    folio_sustitucion: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCancelacion {
+    rfc_emisor: String,
+    fecha: String,
+    folios: Vec<ParsedCancelFolio>,
+}
+
+fn validate_cancellation_request(req: &CfdiCancellationRequest) -> ErpResult<()> {
+    sat_catalogs::validate_rfc(&req.rfc_emisor)?;
+    if req.folios.is_empty() {
+        return Err(ErpError::Validation(
+            "CFDI cancellation request must contain at least one Folio UUID".into(),
+        ));
+    }
+    for f in &req.folios {
+        let uuid = validate_sat_uuid(&f.uuid)?;
+        match f.motivo {
+            CfdiCancellationMotivo::ErrorsWithRelation => {
+                let sub = f
+                    .folio_sustitucion
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "SAT Motivo '01' (ErrorsWithRelation) for UUID '{uuid}' requires a valid FolioSustitucion UUID"
+                        ))
+                    })?;
+                let sub_norm = validate_sat_uuid(sub)?;
+                if sub_norm == uuid {
+                    return Err(ErpError::Validation(format!(
+                        "FolioSustitucion '{sub_norm}' cannot equal the cancelled UUID '{uuid}'"
+                    )));
+                }
+            }
+            CfdiCancellationMotivo::ErrorsWithoutRelation
+            | CfdiCancellationMotivo::OperationNotCarriedOut
+            | CfdiCancellationMotivo::GlobalInvoiceNominative => {
+                if f.folio_sustitucion
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(ErpError::Validation(format!(
+                        "SAT Motivo '{}' must not carry FolioSustitucion for UUID '{uuid}'",
+                        f.motivo.code()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sign_enveloped_xmldsig(
+    unsigned_xml: &str,
+    closing_tag: &str,
+    csd: &CsdCredentials,
+) -> ErpResult<(String, String)> {
+    let insert_pos = unsigned_xml.rfind(closing_tag).ok_or_else(|| {
+        ErpError::Validation(format!("missing closing tag '{closing_tag}' for XMLDSig"))
+    })?;
+
+    // Compute real SHA-256 digest over the canonical unsigned envelope
+    let digest_bytes = Sha256::digest(unsigned_xml.as_bytes());
+    let digest_b64 = BASE64.encode(digest_bytes);
+
+    let signed_info = format!(
+        "<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
+    );
+
+    let sig_value = csd.sign_sha256_base64(&signed_info)?;
+
+    // Strip redundant xmlns:ds inside <ds:SignedInfo> when serialized inside <ds:Signature xmlns:ds="...">
+    let signed_info_inner = signed_info.replacen(
+        &format!("<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\">"),
+        "<ds:SignedInfo>",
+        1,
+    );
+
+    let sig_block = format!(
+        "  <ds:Signature xmlns:ds=\"{XMLDSIG_NAMESPACE}\">{signed_info_inner}<ds:SignatureValue>{}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>\n",
+        escape_xml(&sig_value),
+        escape_xml(&csd.cert_der_b64),
+    );
+
+    let mut out = String::with_capacity(unsigned_xml.len() + sig_block.len());
+    out.push_str(&unsigned_xml[..insert_pos]);
+    out.push_str(&sig_block);
+    out.push_str(&unsigned_xml[insert_pos..]);
+    Ok((out, sig_value))
+}
+
+fn build_signed_cancellation_xml(
+    req: &CfdiCancellationRequest,
+    csd: &CsdCredentials,
+) -> ErpResult<(String, String)> {
+    let fecha = req.fecha.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let rfc = req.rfc_emisor.trim().to_ascii_uppercase();
+
+    let mut unsigned = String::with_capacity(1024);
+    unsigned.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        unsigned,
+        "<Cancelacion xmlns=\"{CANCELACION_NAMESPACE}\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" RfcEmisor=\"{}\" Fecha=\"{}\">",
+        escape_xml(&rfc),
+        escape_xml(&fecha)
+    );
+    unsigned.push_str("  <Folios>\n");
+    for f in &req.folios {
+        let uuid = f.uuid.trim().to_ascii_uppercase();
+        let _ = write!(
+            unsigned,
+            "    <Folio UUID=\"{}\" Motivo=\"{}\"",
+            escape_xml(&uuid),
+            escape_xml(f.motivo.code())
+        );
+        if let Some(sub) = f.folio_sustitucion.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = write!(
+                unsigned,
+                " FolioSustitucion=\"{}\"",
+                escape_xml(&sub.trim().to_ascii_uppercase())
+            );
+        }
+        unsigned.push_str("/>\n");
+    }
+    unsigned.push_str("  </Folios>\n</Cancelacion>\n");
+
+    sign_enveloped_xmldsig(&unsigned, "</Cancelacion>", csd)
+}
+
+fn build_signed_acuse_xml(
+    rfc_emisor: &str,
+    fecha: &str,
+    folios: &[AcuseCancelacionFolio],
+    pac_csd: &CsdCredentials,
+) -> ErpResult<(String, String)> {
+    let mut unsigned = String::with_capacity(1024);
+    unsigned.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        unsigned,
+        "<Acuse xmlns=\"{CANCELACION_NAMESPACE}\" RfcEmisor=\"{}\" Fecha=\"{}\">",
+        escape_xml(rfc_emisor),
+        escape_xml(fecha)
+    );
+    for f in folios {
+        unsigned.push_str("  <Folios>\n");
+        let _ = writeln!(unsigned, "    <UUID>{}</UUID>", escape_xml(&f.uuid));
+        let _ = writeln!(
+            unsigned,
+            "    <EstatusUUID>{}</EstatusUUID>",
+            escape_xml(&f.estatus_uuid)
+        );
+        unsigned.push_str("  </Folios>\n");
+    }
+    unsigned.push_str("</Acuse>\n");
+
+    sign_enveloped_xmldsig(&unsigned, "</Acuse>", pac_csd)
+}
+
+fn extract_tag_slice<'a>(xml: &'a str, open_prefix: &str, close_tag: &str) -> Option<&'a str> {
+    let start = xml.find(open_prefix)?;
+    let end = xml[start..].find(close_tag)? + start + close_tag.len();
+    Some(&xml[start..end])
+}
+
+fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+fn verify_enveloped_xmldsig(xml: &str, _closing_tag: &str) -> ErpResult<bool> {
+    let Some(sig_slice) = extract_tag_slice(xml, "<ds:Signature", "</ds:Signature>") else {
+        return Ok(false);
+    };
+    let Some(signed_info_slice) = extract_tag_slice(sig_slice, "<ds:SignedInfo", "</ds:SignedInfo>")
+    else {
+        return Ok(false);
+    };
+    let Some(expected_digest) = extract_tag_text(signed_info_slice, "ds:DigestValue") else {
+        return Ok(false);
+    };
+    let Some(sig_value) = extract_tag_text(sig_slice, "ds:SignatureValue") else {
+        return Ok(false);
+    };
+    let Some(cert_b64) = extract_tag_text(sig_slice, "ds:X509Certificate") else {
+        return Ok(false);
+    };
+
+    // Strip the exact enveloped <ds:Signature> block (including surrounding line indentation + newline)
+    let sig_start = xml.find("<ds:Signature").unwrap();
+    let line_start = xml[..sig_start]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let sig_end = sig_start + sig_slice.len();
+    let after_end = if xml[sig_end..].starts_with('\n') {
+        sig_end + 1
+    } else {
+        sig_end
+    };
+
+    let mut stripped = String::with_capacity(xml.len() - (after_end - line_start));
+    stripped.push_str(&xml[..line_start]);
+    stripped.push_str(&xml[after_end..]);
+
+    let actual_digest = BASE64.encode(Sha256::digest(stripped.as_bytes()));
+    if actual_digest != expected_digest {
+        return Ok(false);
+    }
+
+    let canonical_signed_info = if signed_info_slice.contains("xmlns:ds=") {
+        signed_info_slice.to_string()
+    } else {
+        signed_info_slice.replacen(
+            "<ds:SignedInfo>",
+            &format!("<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\">"),
+            1,
+        )
+    };
+
+    verify_csd_signature(&canonical_signed_info, &sig_value, &cert_b64)
+}
+
+fn parse_cancellation_xml(xml: &str) -> ErpResult<ParsedCancelacion> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut rfc_emisor = String::new();
+    let mut fecha = String::new();
+    let mut folios = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let attrs = collect_attrs(&e);
+                match local.as_str() {
+                    "Cancelacion" => {
+                        rfc_emisor = attrs.get("RfcEmisor").cloned().unwrap_or_default();
+                        fecha = attrs.get("Fecha").cloned().unwrap_or_default();
+                    }
+                    "Folio" => {
+                        folios.push(ParsedCancelFolio {
+                            uuid: attrs.get("UUID").cloned().unwrap_or_default(),
+                            motivo: attrs.get("Motivo").cloned().unwrap_or_default(),
+                            folio_sustitucion: attrs.get("FolioSustitucion").cloned(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(ErpError::Validation(format!(
+                    "malformed Cancelacion XML at {}: {e}",
+                    reader.error_position()
+                )));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(ParsedCancelacion {
+        rfc_emisor,
+        fecha,
+        folios,
+    })
+}
+
+/// Validates a SAT `CancelaCFD` (`<Cancelacion>`) XML request: verifies W3C XMLDSig schema via
+/// `xmllint --nonet`, RFC, Motivo rules (`01`..`04`, mandatory `FolioSustitucion` for `01`),
+/// SHA-256 enveloped digest, and OpenSSL RSA-SHA256 signature verification.
+pub fn verify_cancellation_xml(xml: &str) -> ErpResult<ValidationReport> {
+    let mut errors = Vec::new();
+
+    match parse_cancellation_xml(xml) {
+        Err(e) => errors.push(format!("[Cancelacion-Parse] {e}")),
+        Ok(parsed) => {
+            if let Err(e) = sat_catalogs::validate_rfc(&parsed.rfc_emisor) {
+                errors.push(format!("[Cancelacion] {e}"));
+            }
+            if parsed.fecha.trim().is_empty() {
+                errors.push("[Cancelacion] missing @Fecha attribute".into());
+            }
+            if parsed.folios.is_empty() {
+                errors.push("[Cancelacion] must contain at least one <Folio>".into());
+            }
+            for f in &parsed.folios {
+                let uuid_ok = validate_sat_uuid(&f.uuid);
+                if let Err(e) = &uuid_ok {
+                    errors.push(format!("[Cancelacion] {e}"));
+                }
+                match CfdiCancellationMotivo::from_code(&f.motivo) {
+                    Err(e) => errors.push(format!("[Cancelacion] {e}")),
+                    Ok(CfdiCancellationMotivo::ErrorsWithRelation) => {
+                        match f.folio_sustitucion.as_deref().filter(|s| !s.trim().is_empty()) {
+                            None => errors.push(format!(
+                                "[Cancelacion] Motivo '01' requires FolioSustitucion for UUID '{}'",
+                                f.uuid
+                            )),
+                            Some(sub) => {
+                                if let Err(e) = validate_sat_uuid(sub) {
+                                    errors.push(format!("[Cancelacion] invalid FolioSustitucion: {e}"));
+                                } else if let Ok(u) = &uuid_ok {
+                                    if sub.trim().eq_ignore_ascii_case(u) {
+                                        errors.push(format!(
+                                            "[Cancelacion] FolioSustitucion cannot equal cancelled UUID '{u}'"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        if f.folio_sustitucion
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            errors.push(format!(
+                                "[Cancelacion] Motivo '{}' forbids FolioSustitucion for UUID '{}'",
+                                f.motivo, f.uuid
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate <ds:Signature> against official vendored W3C xmldsig-core-schema.xsd via xmllint --nonet
+    if let Some(sig_slice) = extract_tag_slice(xml, "<ds:Signature", "</ds:Signature>") {
+        let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+        let it_dir = schemas_dir().join("it");
+        let xsd_outcome = validate_xsd(
+            sig_doc.as_bytes(),
+            &it_dir.join("xmldsig-core-schema.xsd"),
+            &it_dir.join("catalog.xml"),
+        )?;
+        if !xsd_outcome.valid {
+            for e in xsd_outcome.errors {
+                errors.push(format!("[XMLDSig-XSD] {e}"));
+            }
+        }
+    } else {
+        errors.push("[XMLDSig] missing <ds:Signature> element".into());
+    }
+
+    // Cryptographic SHA-256 Digest + OpenSSL RSA-SHA256 verification
+    match verify_enveloped_xmldsig(xml, "</Cancelacion>") {
+        Ok(true) => {}
+        Ok(false) => errors.push(
+            "[XMLDSig] enveloped SHA-256 digest or RSA-SHA256 signature verification failed".into(),
+        ),
+        Err(e) => errors.push(format!("[XMLDSig] verification error: {e}")),
+    }
+
+    Ok(ValidationReport {
+        valid: errors.is_empty(),
+        validator: "xmllint-xsd:xmldsig-core-schema.xsd+sat-cancelacion+openssl-rsa-sha256".into(),
+        errors,
+        warnings: Vec::new(),
+    })
 }

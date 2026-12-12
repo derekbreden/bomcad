@@ -1,0 +1,25 @@
+[package]
+name = "bomcad-compliance-global"
+description = "Global statutory e-invoicing compliance packs validated against official schemas: Brazil NF-e 4.00 and India GST e-Invoice v1.1."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+quick-xml.workspace = true
+jsonschema.workspace = true
+tempfile.workspace = true
+bomcad-erp-core.workspace = true
+
+[dev-dependencies]

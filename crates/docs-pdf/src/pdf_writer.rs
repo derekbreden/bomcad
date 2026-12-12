@@ -1,0 +1,2537 @@
+//! Pure-Rust PDF 1.7 + PDF/A-3b multi-page document writer, vector QR & Code128B renderer,
+//! and real PDF embedded-XML parser.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
+use std::io::{Read, Write};
+
+use chrono::{DateTime, Utc};
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use qrcode::{Color as QrColor, EcLevel, QrCode};
+
+use crate::{PdfError, PdfResult};
+
+/// BOMCAD industrial teal accent (`#007A76`).
+pub const TEAL_ACCENT: Color = Color::from_rgb8(0x00, 0x7A, 0x76);
+pub const TEAL_LIGHT_BG: Color = Color::from_rgb8(0xEE, 0xF5, 0xF4);
+pub const TEAL_BADGE_BG: Color = Color::from_rgb8(0xCC, 0xFB, 0xF1);
+pub const SLATE_DARK: Color = Color::from_rgb8(0x11, 0x18, 0x27);
+pub const SLATE_MUTED: Color = Color::from_rgb8(0x4B, 0x55, 0x63);
+pub const BORDER_LIGHT: Color = Color::from_rgb8(0xCB, 0xD5, 0xE1);
+pub const ZEBRA_BG: Color = Color::from_rgb8(0xF8, 0xFA, 0xFC);
+pub const WHITE: Color = Color::from_rgb8(0xFF, 0xFF, 0xFF);
+pub const BLACK: Color = Color::from_rgb8(0x00, 0x00, 0x00);
+
+const MARGIN_X: f64 = 36.0;
+const MARGIN_TOP: f64 = 36.0;
+const FOOTER_HEIGHT: f64 = 34.0;
+const MARGIN_BOTTOM: f64 = 48.0;
+
+/// Standard paper sizes in PDF points (`1 pt = 1/72 inch`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PageSize {
+    /// US Letter (`612 x 792 pt`, `8.5 x 11 in`).
+    Letter,
+    /// ISO A4 (`595.28 x 841.89 pt`, `210 x 297 mm`).
+    A4,
+}
+
+impl PageSize {
+    pub const fn width(self) -> f64 {
+        match self {
+            Self::Letter => 612.0,
+            Self::A4 => 595.28,
+        }
+    }
+
+    pub const fn height(self) -> f64 {
+        match self {
+            Self::Letter => 792.0,
+            Self::A4 => 841.89,
+        }
+    }
+}
+
+/// RGB color in normalized `[0.0, 1.0]` PDF DeviceRGB coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+impl Color {
+    pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            r: r as f64 / 255.0,
+            g: g as f64 / 255.0,
+            b: b as f64 / 255.0,
+        }
+    }
+}
+
+/// Built-in PDF Base-14 Type1 fonts configured with WinAnsiEncoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Font {
+    Helvetica,
+    HelveticaBold,
+    Courier,
+}
+
+impl Font {
+    pub const fn pdf_name(self) -> &'static str {
+        match self {
+            Self::Helvetica => "/F1",
+            Self::HelveticaBold => "/F2",
+            Self::Courier => "/F3",
+        }
+    }
+}
+
+/// Text alignment inside columns and boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Visual status badge palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeStyle {
+    Pass,
+    Fail,
+    Warn,
+    Teal,
+    Neutral,
+}
+
+impl BadgeStyle {
+    pub const fn colors(self) -> (Color, Color) {
+        match self {
+            Self::Pass => (
+                Color::from_rgb8(0xDC, 0xFC, 0xE7),
+                Color::from_rgb8(0x16, 0x65, 0x34),
+            ),
+            Self::Fail => (
+                Color::from_rgb8(0xFE, 0xE2, 0xE2),
+                Color::from_rgb8(0x99, 0x1B, 0x1B),
+            ),
+            Self::Warn => (
+                Color::from_rgb8(0xFE, 0xF3, 0xC7),
+                Color::from_rgb8(0x92, 0x40, 0x0E),
+            ),
+            Self::Teal => (TEAL_BADGE_BG, TEAL_ACCENT),
+            Self::Neutral => (
+                Color::from_rgb8(0xF1, 0xF5, 0xF9),
+                Color::from_rgb8(0x33, 0x41, 0x55),
+            ),
+        }
+    }
+}
+
+/// PDF document metadata stamped into `/Info` and XMP packets.
+#[derive(Debug, Clone)]
+pub struct DocumentMeta {
+    pub title: String,
+    pub subject: String,
+    pub author: String,
+    pub creator: String,
+    pub footer_left: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl DocumentMeta {
+    pub fn new(title: impl Into<String>, footer_left: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            subject: "BOMCAD Industrial Document".into(),
+            author: "BOMCAD ERP".into(),
+            creator: "bomcad-docs-pdf 0.1.0".into(),
+            footer_left: footer_left.into(),
+            created_at: Utc::now(),
+        }
+    }
+}
+
+/// PDF/A-3b hybrid XML attachment descriptor (Factur-X / ZUGFeRD EN 16931).
+#[derive(Debug, Clone)]
+pub struct PdfA3Attachment {
+    /// Embedded filename, e.g. `factur-x.xml` or `zugferd-invoice.xml`.
+    pub filename: String,
+    /// Human-readable description for `/Filespec /Desc`.
+    pub description: String,
+    /// Raw XML bytes to embed verbatim.
+    pub xml_bytes: Vec<u8>,
+    /// Factur-X `fx:DocumentType` value (standard: `"INVOICE"`).
+    pub document_type: String,
+    /// Factur-X `fx:Version` value (standard: `"1.0"`).
+    pub version: String,
+    /// Factur-X `fx:ConformanceLevel` value (standard: `"EN 16931"`).
+    pub conformance_level: String,
+    /// Whether to Flate-compress the embedded XML stream (defaults to `true`).
+    pub compress_stream: bool,
+}
+
+impl PdfA3Attachment {
+    pub fn facturx_en16931(filename: impl Into<String>, xml_bytes: Vec<u8>) -> Self {
+        Self {
+            filename: filename.into(),
+            description: "Factur-X / ZUGFeRD EN 16931 Cross-Industry Invoice XML".into(),
+            xml_bytes,
+            document_type: "INVOICE".into(),
+            version: "1.0".into(),
+            conformance_level: "EN 16931".into(),
+            compress_stream: true,
+        }
+    }
+}
+
+/// Column definition for structured tables.
+#[derive(Debug, Clone)]
+pub struct TableColumn {
+    pub header: String,
+    pub width: f64,
+    pub align: Align,
+}
+
+impl TableColumn {
+    pub fn new(header: impl Into<String>, width: f64, align: Align) -> Self {
+        Self {
+            header: header.into(),
+            width,
+            align,
+        }
+    }
+}
+
+/// Individual cell payload inside a [`TableRow`].
+#[derive(Debug, Clone)]
+pub enum CellContent {
+    Text(String),
+    Bold(String),
+    Monospace(String),
+    Badge(String, BadgeStyle),
+    /// Boxed field for handwritten shop-floor sign-offs, actuals, or checkboxes.
+    WriteBox { label: String, checkbox: bool },
+}
+
+impl From<String> for CellContent {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for CellContent {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+/// Row inside a structured table.
+#[derive(Debug, Clone)]
+pub struct TableRow {
+    pub cells: Vec<CellContent>,
+    pub highlight: Option<Color>,
+}
+
+impl TableRow {
+    pub fn new(cells: Vec<CellContent>) -> Self {
+        Self {
+            cells,
+            highlight: None,
+        }
+    }
+
+    pub fn texts<I, S>(cells: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            cells: cells.into_iter().map(|s| CellContent::Text(s.into())).collect(),
+            highlight: None,
+        }
+    }
+}
+
+/// Multi-page pure-Rust PDF 1.7 + PDF/A-3b layout & rendering engine.
+pub struct PdfDocument {
+    page_size: PageSize,
+    meta: DocumentMeta,
+    pages: Vec<String>,
+    cursor_y: f64,
+    continuation_title: String,
+    continuation_ref: String,
+    pdfa3: Option<PdfA3Attachment>,
+}
+
+impl PdfDocument {
+    pub fn new(page_size: PageSize, meta: DocumentMeta) -> Self {
+        let mut doc = Self {
+            page_size,
+            meta,
+            pages: vec![String::with_capacity(4096)],
+            cursor_y: page_size.height() - MARGIN_TOP,
+            continuation_title: String::new(),
+            continuation_ref: String::new(),
+            pdfa3: None,
+        };
+        doc.cursor_y = page_size.height() - MARGIN_TOP;
+        doc
+    }
+
+    pub fn set_pdfa3_attachment(&mut self, attachment: PdfA3Attachment) -> PdfResult<()> {
+        if attachment.filename.trim().is_empty() {
+            return Err(PdfError::InvalidInput(
+                "PDF/A-3b attachment filename must not be empty".into(),
+            ));
+        }
+        if attachment.xml_bytes.is_empty() {
+            return Err(PdfError::InvalidInput(
+                "PDF/A-3b attachment XML payload must not be empty".into(),
+            ));
+        }
+        self.pdfa3 = Some(attachment);
+        Ok(())
+    }
+
+    pub fn page_size(&self) -> PageSize {
+        self.page_size
+    }
+
+    pub fn page_width(&self) -> f64 {
+        self.page_size.width()
+    }
+
+    pub fn page_height(&self) -> f64 {
+        self.page_size.height()
+    }
+
+    pub fn margin_left(&self) -> f64 {
+        MARGIN_X
+    }
+
+    pub fn margin_right(&self) -> f64 {
+        self.page_size.width() - MARGIN_X
+    }
+
+    pub fn content_width(&self) -> f64 {
+        self.page_size.width() - 2.0 * MARGIN_X
+    }
+
+    pub fn cursor_y(&self) -> f64 {
+        self.cursor_y
+    }
+
+    pub fn set_cursor_y(&mut self, y: f64) {
+        self.cursor_y = y;
+    }
+
+    pub fn advance_y(&mut self, pts: f64) {
+        self.cursor_y -= pts;
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn set_continuation_header(&mut self, title: impl Into<String>, doc_ref: impl Into<String>) {
+        self.continuation_title = title.into();
+        self.continuation_ref = doc_ref.into();
+    }
+
+    fn current_stream(&mut self) -> &mut String {
+        self.pages.last_mut().expect("PdfDocument always has >= 1 page")
+    }
+
+    /// Starts a new page and draws a compact industrial continuation header.
+    pub fn add_page(&mut self) {
+        self.pages.push(String::with_capacity(4096));
+        let top = self.page_height();
+        let w = self.page_width();
+
+        // Top industrial teal accent strip on continuation pages.
+        self.draw_rect(0.0, top - 4.0, w, 4.0, Some(TEAL_ACCENT), None);
+        let y = top - 24.0;
+        let title = if self.continuation_title.is_empty() {
+            self.meta.title.clone()
+        } else {
+            self.continuation_title.clone()
+        };
+        let doc_ref = self.continuation_ref.clone();
+        self.draw_text(MARGIN_X, y, &title, Font::HelveticaBold, 9.5, SLATE_DARK);
+        if !doc_ref.is_empty() {
+            self.draw_text_aligned(
+                MARGIN_X,
+                y,
+                self.content_width(),
+                &format!("{doc_ref} (continued)"),
+                Font::Courier,
+                8.5,
+                SLATE_MUTED,
+                Align::Right,
+            );
+        }
+        self.draw_line(
+            MARGIN_X,
+            y - 6.0,
+            self.margin_right(),
+            y - 6.0,
+            TEAL_ACCENT,
+            1.0,
+        );
+        self.cursor_y = y - 18.0;
+    }
+
+    /// Ensures at least `needed_pts` vertical space remain above the bottom footer margin.
+    /// Returns `true` if a page break occurred.
+    pub fn ensure_space(&mut self, needed_pts: f64) -> bool {
+        if self.cursor_y - needed_pts < MARGIN_BOTTOM {
+            self.add_page();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Draws a filled and/or stroked rectangle with bottom-left corner `(x, y)`.
+    pub fn draw_rect(
+        &mut self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        fill: Option<Color>,
+        stroke: Option<(Color, f64)>,
+    ) {
+        let s = self.current_stream();
+        let _ = writeln!(s, "q");
+        if let Some(c) = fill {
+            let _ = writeln!(s, "{:.4} {:.4} {:.4} rg", c.r, c.g, c.b);
+        }
+        if let Some((c, lw)) = stroke {
+            let _ = writeln!(s, "{:.4} {:.4} {:.4} RG {:.3} w", c.r, c.g, c.b, lw);
+        }
+        let op = match (fill.is_some(), stroke.is_some()) {
+            (true, true) => "B",
+            (true, false) => "f",
+            (false, true) => "S",
+            (false, false) => "n",
+        };
+        let _ = writeln!(s, "{x:.2} {y:.2} {w:.2} {h:.2} re {op}");
+        let _ = writeln!(s, "Q");
+    }
+
+    /// Draws a straight line segment.
+    pub fn draw_line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64) {
+        let s = self.current_stream();
+        let _ = writeln!(
+            s,
+            "q {:.4} {:.4} {:.4} RG {:.3} w {:.2} {:.2} m {:.2} {:.2} l S Q",
+            color.r, color.g, color.b, width, x1, y1, x2, y2
+        );
+    }
+
+    /// Draws a single line of left-aligned text at baseline `(x, y)`.
+    pub fn draw_text(
+        &mut self,
+        x: f64,
+        y: f64,
+        text: &str,
+        font: Font,
+        size: f64,
+        color: Color,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let encoded = encode_pdf_string(text);
+        let s = self.current_stream();
+        let _ = writeln!(
+            s,
+            "BT {} {:.2} Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+            font.pdf_name(),
+            size,
+            color.r,
+            color.g,
+            color.b,
+            x,
+            y,
+            encoded
+        );
+    }
+
+    /// Draws text aligned inside `[x, x + width]` at baseline `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_aligned(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        text: &str,
+        font: Font,
+        size: f64,
+        color: Color,
+        align: Align,
+    ) {
+        let tw = measure_text_width(text, font, size);
+        let draw_x = match align {
+            Align::Left => x,
+            Align::Center => x + ((width - tw) * 0.5).max(0.0),
+            Align::Right => x + (width - tw).max(0.0),
+        };
+        self.draw_text(draw_x, y, text, font, size, color);
+    }
+
+    /// Draws a compact industrial status badge with top edge `y_top` and returns its rendered width.
+    pub fn draw_badge(&mut self, x: f64, y_top: f64, label: &str, style: BadgeStyle) -> f64 {
+        let (bg, fg) = style.colors();
+        let font = Font::HelveticaBold;
+        let size = 7.5;
+        let pad_x = 6.0;
+        let h = 14.0;
+        let w = measure_text_width(label, font, size) + 2.0 * pad_x;
+        let y_bottom = y_top - h;
+        self.draw_rect(x, y_bottom, w, h, Some(bg), Some((fg, 0.6)));
+        self.draw_text(x + pad_x, y_bottom + 4.2, label, font, size, fg);
+        w
+    }
+
+    /// Draws a real vector QR code directly as PDF rectangles (`re f`) inside `(x, y_bottom, size_pt, size_pt)`.
+    pub fn draw_qr_code(
+        &mut self,
+        x: f64,
+        y_bottom: f64,
+        size_pt: f64,
+        payload: &str,
+    ) -> PdfResult<()> {
+        if payload.is_empty() {
+            return Err(PdfError::Qr("QR payload cannot be empty".into()));
+        }
+        let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+            .or_else(|_| QrCode::new(payload.as_bytes()))
+            .map_err(|e| PdfError::Qr(e.to_string()))?;
+
+        let modules = code.width();
+        let quiet = 2usize;
+        let total = modules + 2 * quiet;
+        let mod_pt = size_pt / total as f64;
+        let colors = code.to_colors();
+
+        let s = self.current_stream();
+        let _ = writeln!(s, "q");
+        // White quiet-zone background with crisp hairline frame.
+        let _ = writeln!(
+            s,
+            "1 1 1 rg {:.4} {:.4} {:.4} RG 0.4 w {:.2} {:.2} {:.2} {:.2} re B",
+            BORDER_LIGHT.r, BORDER_LIGHT.g, BORDER_LIGHT.b, x, y_bottom, size_pt, size_pt
+        );
+        // Dark QR modules (horizontal run-length merged per row for compact crisp vectors).
+        let _ = writeln!(s, "0 0 0 rg");
+        let y_top = y_bottom + size_pt;
+        for row in 0..modules {
+            let mut col = 0;
+            while col < modules {
+                if colors[row * modules + col] == QrColor::Dark {
+                    let start = col;
+                    while col < modules && colors[row * modules + col] == QrColor::Dark {
+                        col += 1;
+                    }
+                    let rx = x + (quiet + start) as f64 * mod_pt;
+                    let rw = (col - start) as f64 * mod_pt;
+                    let ry = y_top - (quiet + row + 1) as f64 * mod_pt;
+                    let _ = writeln!(s, "{rx:.3} {ry:.3} {rw:.3} {mod_pt:.3} re f");
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        let _ = writeln!(s, "Q");
+        Ok(())
+    }
+
+    /// Draws a real ISO/IEC 15417 Code128B vector barcode with 10-module quiet zones and optional human-readable label.
+    pub fn draw_code128_barcode(
+        &mut self,
+        x: f64,
+        y_bottom: f64,
+        max_width_pt: f64,
+        bar_height_pt: f64,
+        data: &str,
+        show_label: bool,
+    ) -> PdfResult<()> {
+        let bars = encode_code128b(data)?;
+        let quiet_modules: u32 = 10;
+        let data_modules: u32 = bars.iter().map(|&w| u32::from(w)).sum();
+        let total_modules = data_modules + 2 * quiet_modules;
+
+        // Fit inside max_width_pt while preserving crisp bar module width.
+        let mod_w = (max_width_pt / f64::from(total_modules)).min(1.6);
+        let actual_w = mod_w * f64::from(total_modules);
+        let offset_x = x + (max_width_pt - actual_w).max(0.0);
+        let label_h = if show_label { 10.0 } else { 0.0 };
+        let bars_y = y_bottom + label_h;
+
+        let s = self.current_stream();
+        let _ = writeln!(s, "q");
+        // White quiet-zone background.
+        let _ = writeln!(
+            s,
+            "1 1 1 rg {:.2} {:.2} {:.2} {:.2} re f",
+            offset_x,
+            bars_y,
+            actual_w,
+            bar_height_pt
+        );
+        let _ = writeln!(s, "0 0 0 rg");
+
+        let mut cur_x = offset_x + f64::from(quiet_modules) * mod_w;
+        for (idx, &run_mods) in bars.iter().enumerate() {
+            let run_w = f64::from(run_mods) * mod_w;
+            // Even indices are dark bars, odd indices are white spaces.
+            if idx % 2 == 0 {
+                let _ = writeln!(
+                    s,
+                    "{cur_x:.3} {bars_y:.3} {run_w:.3} {bar_height_pt:.3} re f"
+                );
+            }
+            cur_x += run_w;
+        }
+        let _ = writeln!(s, "Q");
+
+        if show_label {
+            self.draw_text_aligned(
+                offset_x,
+                y_bottom + 1.5,
+                actual_w,
+                data,
+                Font::Courier,
+                7.5,
+                SLATE_DARK,
+                Align::Center,
+            );
+        }
+        Ok(())
+    }
+
+    /// Draws the standardized BOMCAD industrial document header banner with `#007A76` teal accent bar,
+    /// optional status/WBS pill, scannable Code128B barcode, and real vector QR code.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_header_banner(
+        &mut self,
+        doc_type: &str,
+        doc_number: &str,
+        subtitle: &str,
+        badges: &[(&str, BadgeStyle)],
+        qr_payload: Option<&str>,
+        barcode_value: Option<&str>,
+    ) -> PdfResult<()> {
+        let top = self.page_height();
+        let w = self.page_width();
+
+        // Top full-bleed industrial teal rule.
+        self.draw_rect(0.0, top - 6.0, w, 6.0, Some(TEAL_ACCENT), None);
+
+        let header_top = top - 20.0;
+        let qr_size = if qr_payload.is_some() { 58.0 } else { 0.0 };
+        let barcode_w = if barcode_value.is_some() { 132.0 } else { 0.0 };
+
+        // Right-aligned QR code and Code128 barcode.
+        let mut right_edge = self.margin_right();
+        if let Some(qr) = qr_payload {
+            let qr_x = right_edge - qr_size;
+            let qr_y = header_top - qr_size - 4.0;
+            self.draw_qr_code(qr_x, qr_y, qr_size, qr)?;
+            right_edge = qr_x - 10.0;
+        }
+        if let Some(bc) = barcode_value {
+            let bc_x = right_edge - barcode_w;
+            let bc_y = header_top - 48.0;
+            self.draw_code128_barcode(bc_x, bc_y, barcode_w, 30.0, bc, true)?;
+        }
+
+        let left_max_w = (right_edge - barcode_w - MARGIN_X - 12.0).max(180.0);
+
+        // Left side typography block.
+        self.draw_text(
+            MARGIN_X,
+            header_top - 10.0,
+            "BOMCAD INDUSTRIAL ERP",
+            Font::HelveticaBold,
+            8.0,
+            TEAL_ACCENT,
+        );
+        self.draw_text(
+            MARGIN_X,
+            header_top - 28.0,
+            &truncate_to_width(doc_type, Font::HelveticaBold, 17.5, left_max_w),
+            Font::HelveticaBold,
+            17.5,
+            SLATE_DARK,
+        );
+        self.draw_text(
+            MARGIN_X,
+            header_top - 42.5,
+            &truncate_to_width(doc_number, Font::Courier, 10.5, left_max_w),
+            Font::Courier,
+            10.5,
+            SLATE_DARK,
+        );
+        if !subtitle.is_empty() {
+            self.draw_text(
+                MARGIN_X,
+                header_top - 55.0,
+                &truncate_to_width(subtitle, Font::Helvetica, 8.2, left_max_w),
+                Font::Helvetica,
+                8.2,
+                SLATE_MUTED,
+            );
+        }
+
+        // Optional status / WBS pills below subtitle.
+        let mut badge_bottom = header_top - 62.0;
+        if !badges.is_empty() {
+            let mut bx = MARGIN_X;
+            let by_top = header_top - 62.0;
+            for &(label, style) in badges {
+                let bw = self.draw_badge(bx, by_top, label, style);
+                bx += bw + 6.0;
+            }
+            badge_bottom = by_top - 18.0;
+        }
+
+        let rule_y = badge_bottom.min(header_top - qr_size - 10.0);
+        self.draw_line(
+            MARGIN_X,
+            rule_y,
+            self.margin_right(),
+            rule_y,
+            TEAL_ACCENT,
+            1.6,
+        );
+        self.cursor_y = rule_y - 12.0;
+
+        self.set_continuation_header(doc_type, doc_number);
+        Ok(())
+    }
+
+    /// Draws a horizontal key-value metadata bar with evenly spaced columns.
+    pub fn draw_kv_strip(&mut self, items: &[(&str, String)]) {
+        if items.is_empty() {
+            return;
+        }
+        let h = 28.0;
+        self.ensure_space(h + 8.0);
+        let cw = self.content_width();
+        let col_w = cw / items.len() as f64;
+        let y_bottom = self.cursor_y - h;
+        self.draw_rect(
+            MARGIN_X,
+            y_bottom,
+            cw,
+            h,
+            Some(ZEBRA_BG),
+            Some((BORDER_LIGHT, 0.5)),
+        );
+        for (i, (k, v)) in items.iter().enumerate() {
+            let x = MARGIN_X + i as f64 * col_w;
+            if i > 0 {
+                self.draw_line(x, y_bottom, x, y_bottom + h, BORDER_LIGHT, 0.5);
+            }
+            self.draw_text(
+                x + 6.0,
+                y_bottom + h - 10.0,
+                &k.to_ascii_uppercase(),
+                Font::HelveticaBold,
+                6.5,
+                SLATE_MUTED,
+            );
+            let max_w = col_w - 12.0;
+            let fitted = truncate_to_width(v, Font::HelveticaBold, 8.5, max_w);
+            self.draw_text(
+                x + 6.0,
+                y_bottom + 6.5,
+                &fitted,
+                Font::HelveticaBold,
+                8.5,
+                SLATE_DARK,
+            );
+        }
+        self.cursor_y = y_bottom - 10.0;
+    }
+
+    /// Draws two side-by-side info cards (e.g. Vendor / Ship-To, Exporter / Importer).
+    pub fn draw_two_column_cards(
+        &mut self,
+        left_title: &str,
+        left_lines: &[String],
+        right_title: &str,
+        right_lines: &[String],
+    ) {
+        let gap = 12.0;
+        let card_w = (self.content_width() - gap) * 0.5;
+        let inner_w = card_w - 14.0;
+        let font_size = 8.2;
+        let line_h = 10.8;
+
+        let wrap_block = |lines: &[String]| -> Vec<(String, bool)> {
+            let mut out = Vec::new();
+            for (idx, l) in lines.iter().enumerate() {
+                let is_bold = idx == 0;
+                let font = if is_bold {
+                    Font::HelveticaBold
+                } else {
+                    Font::Helvetica
+                };
+                for wrapped in wrap_text(l, font, font_size, inner_w) {
+                    out.push((wrapped, is_bold));
+                }
+            }
+            out
+        };
+
+        let left_wrapped = wrap_block(left_lines);
+        let right_wrapped = wrap_block(right_lines);
+        let max_lines = left_wrapped.len().max(right_wrapped.len()).max(1);
+        let header_h = 16.0;
+        let body_h = max_lines as f64 * line_h + 10.0;
+        let total_h = header_h + body_h;
+
+        self.ensure_space(total_h + 10.0);
+
+        let y_top = self.cursor_y;
+        let y_bottom = y_top - total_h;
+        let right_x = MARGIN_X + card_w + gap;
+
+        for &(cx, title, ref wrapped) in &[
+            (MARGIN_X, left_title, left_wrapped),
+            (right_x, right_title, right_wrapped),
+        ] {
+            self.draw_rect(
+                cx,
+                y_bottom,
+                card_w,
+                total_h,
+                Some(WHITE),
+                Some((BORDER_LIGHT, 0.6)),
+            );
+            self.draw_rect(
+                cx,
+                y_top - header_h,
+                card_w,
+                header_h,
+                Some(TEAL_LIGHT_BG),
+                Some((BORDER_LIGHT, 0.5)),
+            );
+            self.draw_text(
+                cx + 7.0,
+                y_top - header_h + 4.8,
+                &title.to_ascii_uppercase(),
+                Font::HelveticaBold,
+                7.5,
+                TEAL_ACCENT,
+            );
+            let mut ly = y_top - header_h - 11.5;
+            for (line, is_bold) in wrapped {
+                let font = if *is_bold {
+                    Font::HelveticaBold
+                } else {
+                    Font::Helvetica
+                };
+                let color = if *is_bold { SLATE_DARK } else { SLATE_MUTED };
+                self.draw_text(cx + 7.0, ly, line, font, font_size, color);
+                ly -= line_h;
+            }
+        }
+
+        self.cursor_y = y_bottom - 12.0;
+    }
+
+    /// Draws an industrial section heading with teal accent indicator bar.
+    pub fn draw_section_heading(&mut self, title: &str) {
+        self.ensure_space(44.0);
+        let y = self.cursor_y;
+        self.draw_rect(MARGIN_X, y - 11.0, 3.0, 11.0, Some(TEAL_ACCENT), None);
+        self.draw_text(
+            MARGIN_X + 7.0,
+            y - 9.0,
+            &title.to_ascii_uppercase(),
+            Font::HelveticaBold,
+            9.0,
+            SLATE_DARK,
+        );
+        self.draw_line(
+            MARGIN_X,
+            y - 14.0,
+            self.margin_right(),
+            y - 14.0,
+            BORDER_LIGHT,
+            0.6,
+        );
+        self.cursor_y = y - 20.0;
+    }
+
+    /// Draws a structured, word-wrapping, auto-paginating table with repeated headers on page breaks.
+    pub fn draw_table(&mut self, columns: &[TableColumn], rows: &[TableRow]) {
+        if columns.is_empty() {
+            return;
+        }
+        let header_h = 18.0;
+        let pad_x = 4.0;
+        let pad_y = 4.0;
+        let font_size = 7.8;
+        let line_h = 9.8;
+
+        // Normalize column widths to fit content_width cleanly.
+        let sum_w: f64 = columns.iter().map(|c| c.width).sum();
+        let scale = if sum_w > 0.0 {
+            self.content_width() / sum_w
+        } else {
+            1.0
+        };
+        let col_widths: Vec<f64> = columns.iter().map(|c| c.width * scale).collect();
+
+        self.ensure_space(header_h + 24.0);
+        self.draw_table_header(columns, &col_widths, header_h, pad_x);
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            // Measure wrapped lines per cell to compute row height.
+            let mut wrapped_cells: Vec<Vec<String>> = Vec::with_capacity(columns.len());
+            let mut max_lines = 1usize;
+
+            for (ci, col_w) in col_widths.iter().enumerate() {
+                let inner_w = (col_w - 2.0 * pad_x).max(12.0);
+                let cell = row.cells.get(ci);
+                let lines = match cell {
+                    Some(CellContent::Text(t)) => wrap_text(t, Font::Helvetica, font_size, inner_w),
+                    Some(CellContent::Bold(t)) => {
+                        wrap_text(t, Font::HelveticaBold, font_size, inner_w)
+                    }
+                    Some(CellContent::Monospace(t)) => {
+                        wrap_text(t, Font::Courier, font_size - 0.3, inner_w)
+                    }
+                    Some(CellContent::Badge(t, _)) => vec![t.clone()],
+                    Some(CellContent::WriteBox { label, .. }) => vec![label.clone()],
+                    None => vec![String::new()],
+                };
+                max_lines = max_lines.max(lines.len().max(1));
+                wrapped_cells.push(lines);
+            }
+
+            let has_write_box = row
+                .cells
+                .iter()
+                .any(|c| matches!(c, CellContent::WriteBox { .. }));
+            let has_badge = row
+                .cells
+                .iter()
+                .any(|c| matches!(c, CellContent::Badge(_, _)));
+            let min_row_h = if has_write_box {
+                22.0
+            } else if has_badge {
+                19.0
+            } else {
+                16.0
+            };
+            let row_h = (max_lines as f64 * line_h + 2.0 * pad_y).max(min_row_h);
+
+            if self.ensure_space(row_h + 4.0) {
+                self.draw_table_header(columns, &col_widths, header_h, pad_x);
+            }
+
+            let y_top = self.cursor_y;
+            let y_bottom = y_top - row_h;
+
+            let bg = row.highlight.or(if row_idx % 2 == 1 {
+                Some(ZEBRA_BG)
+            } else {
+                None
+            });
+            if let Some(fill) = bg {
+                self.draw_rect(MARGIN_X, y_bottom, self.content_width(), row_h, Some(fill), None);
+            }
+
+            let mut cx = MARGIN_X;
+            for (ci, col) in columns.iter().enumerate() {
+                let cw = col_widths[ci];
+                let cell = row.cells.get(ci);
+                match cell {
+                    Some(CellContent::Badge(label, style)) => {
+                        let (bbg, bfg) = style.colors();
+                        let bfont = Font::HelveticaBold;
+                        let bsize = 6.8;
+                        let bw = (measure_text_width(label, bfont, bsize) + 8.0).min(cw - 4.0);
+                        let bh = 12.5;
+                        let bx = match col.align {
+                            Align::Left => cx + pad_x,
+                            Align::Center => cx + (cw - bw) * 0.5,
+                            Align::Right => cx + cw - pad_x - bw,
+                        };
+                        let by = y_bottom + (row_h - bh) * 0.5;
+                        self.draw_rect(bx, by, bw, bh, Some(bbg), Some((bfg, 0.5)));
+                        self.draw_text_aligned(
+                            bx,
+                            by + 3.6,
+                            bw,
+                            label,
+                            bfont,
+                            bsize,
+                            bfg,
+                            Align::Center,
+                        );
+                    }
+                    Some(CellContent::WriteBox { label, checkbox }) => {
+                        if *checkbox {
+                            let bsize = 10.0;
+                            let bx = cx + (cw - bsize) * 0.5;
+                            let by = y_bottom + (row_h - bsize) * 0.5;
+                            self.draw_rect(
+                                bx,
+                                by,
+                                bsize,
+                                bsize,
+                                Some(WHITE),
+                                Some((SLATE_DARK, 0.8)),
+                            );
+                            if !label.is_empty() {
+                                self.draw_text(
+                                    bx + bsize + 3.0,
+                                    by + 2.0,
+                                    label,
+                                    Font::Helvetica,
+                                    7.0,
+                                    SLATE_MUTED,
+                                );
+                            }
+                        } else {
+                            let bx = cx + 3.0;
+                            let bw = (cw - 6.0).max(8.0);
+                            let bh = (row_h - 6.0).max(12.0);
+                            let by = y_bottom + 3.0;
+                            self.draw_rect(
+                                bx,
+                                by,
+                                bw,
+                                bh,
+                                Some(WHITE),
+                                Some((BORDER_LIGHT, 0.7)),
+                            );
+                            if !label.is_empty() {
+                                self.draw_text(
+                                    bx + 3.0,
+                                    by + 3.5,
+                                    &truncate_to_width(label, Font::Helvetica, 6.5, bw - 6.0),
+                                    Font::Helvetica,
+                                    6.5,
+                                    SLATE_MUTED,
+                                );
+                            }
+                        }
+                    }
+                    Some(CellContent::Bold(_)) => {
+                        let mut ly = y_top - pad_y - font_size;
+                        for line in &wrapped_cells[ci] {
+                            self.draw_text_aligned(
+                                cx + pad_x,
+                                ly,
+                                cw - 2.0 * pad_x,
+                                line,
+                                Font::HelveticaBold,
+                                font_size,
+                                SLATE_DARK,
+                                col.align,
+                            );
+                            ly -= line_h;
+                        }
+                    }
+                    Some(CellContent::Monospace(_)) => {
+                        let mut ly = y_top - pad_y - (font_size - 0.3);
+                        for line in &wrapped_cells[ci] {
+                            self.draw_text_aligned(
+                                cx + pad_x,
+                                ly,
+                                cw - 2.0 * pad_x,
+                                line,
+                                Font::Courier,
+                                font_size - 0.3,
+                                SLATE_DARK,
+                                col.align,
+                            );
+                            ly -= line_h;
+                        }
+                    }
+                    Some(CellContent::Text(_)) | None => {
+                        let mut ly = y_top - pad_y - font_size;
+                        for line in &wrapped_cells[ci] {
+                            self.draw_text_aligned(
+                                cx + pad_x,
+                                ly,
+                                cw - 2.0 * pad_x,
+                                line,
+                                Font::Helvetica,
+                                font_size,
+                                SLATE_DARK,
+                                col.align,
+                            );
+                            ly -= line_h;
+                        }
+                    }
+                }
+                cx += cw;
+            }
+
+            // Bottom hairline divider.
+            self.draw_line(
+                MARGIN_X,
+                y_bottom,
+                self.margin_right(),
+                y_bottom,
+                BORDER_LIGHT,
+                0.4,
+            );
+            self.cursor_y = y_bottom;
+        }
+
+        self.cursor_y -= 10.0;
+    }
+
+    fn draw_table_header(
+        &mut self,
+        columns: &[TableColumn],
+        col_widths: &[f64],
+        header_h: f64,
+        pad_x: f64,
+    ) {
+        let y_top = self.cursor_y;
+        let y_bottom = y_top - header_h;
+        self.draw_rect(
+            MARGIN_X,
+            y_bottom,
+            self.content_width(),
+            header_h,
+            Some(TEAL_LIGHT_BG),
+            None,
+        );
+        self.draw_line(
+            MARGIN_X,
+            y_bottom,
+            self.margin_right(),
+            y_bottom,
+            TEAL_ACCENT,
+            1.1,
+        );
+
+        let mut cx = MARGIN_X;
+        for (col, &cw) in columns.iter().zip(col_widths.iter()) {
+            let fitted =
+                truncate_to_width(&col.header.to_ascii_uppercase(), Font::HelveticaBold, 7.0, cw - 2.0 * pad_x);
+            self.draw_text_aligned(
+                cx + pad_x,
+                y_bottom + 5.6,
+                cw - 2.0 * pad_x,
+                &fitted,
+                Font::HelveticaBold,
+                7.0,
+                TEAL_ACCENT,
+                col.align,
+            );
+            cx += cw;
+        }
+        self.cursor_y = y_bottom;
+    }
+
+    /// Draws a right-aligned totals summary box; entries with `emphasized == true` get a teal highlight.
+    pub fn draw_totals_box(&mut self, rows: &[(&str, String, bool)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let box_w = 240.0_f64.min(self.content_width());
+        let row_h = 17.0;
+        let total_h = rows.len() as f64 * row_h + 6.0;
+        self.ensure_space(total_h + 10.0);
+
+        let x = self.margin_right() - box_w;
+        let y_top = self.cursor_y;
+        let y_bottom = y_top - total_h;
+        self.draw_rect(
+            x,
+            y_bottom,
+            box_w,
+            total_h,
+            Some(WHITE),
+            Some((BORDER_LIGHT, 0.6)),
+        );
+
+        let mut ry = y_top - 3.0;
+        for &(label, ref val, emphasized) in rows {
+            let row_bottom = ry - row_h;
+            if emphasized {
+                self.draw_rect(x, row_bottom, box_w, row_h, Some(TEAL_LIGHT_BG), None);
+                self.draw_line(x, ry, x + box_w, ry, TEAL_ACCENT, 1.0);
+            }
+            let font = if emphasized {
+                Font::HelveticaBold
+            } else {
+                Font::Helvetica
+            };
+            let size = if emphasized { 9.0 } else { 8.2 };
+            let color = if emphasized { SLATE_DARK } else { SLATE_MUTED };
+            self.draw_text(x + 8.0, row_bottom + 5.0, label, font, size, color);
+            self.draw_text_aligned(
+                x + 8.0,
+                row_bottom + 5.0,
+                box_w - 16.0,
+                val,
+                if emphasized {
+                    Font::HelveticaBold
+                } else {
+                    Font::Courier
+                },
+                size,
+                SLATE_DARK,
+                Align::Right,
+            );
+            ry = row_bottom;
+        }
+        self.cursor_y = y_bottom - 12.0;
+    }
+
+    /// Draws a bordered callout box (terms, customs declarations, special notes).
+    pub fn draw_callout_box(&mut self, title: &str, paragraphs: &[String]) {
+        if paragraphs.is_empty() {
+            return;
+        }
+        let cw = self.content_width();
+        let inner_w = cw - 16.0;
+        let font_size = 7.8;
+        let line_h = 10.2;
+        let mut lines = Vec::new();
+        for p in paragraphs {
+            lines.extend(wrap_text(p, Font::Helvetica, font_size, inner_w));
+        }
+        let h = 18.0 + lines.len() as f64 * line_h + 8.0;
+        self.ensure_space(h + 8.0);
+
+        let y_top = self.cursor_y;
+        let y_bottom = y_top - h;
+        self.draw_rect(
+            MARGIN_X,
+            y_bottom,
+            cw,
+            h,
+            Some(ZEBRA_BG),
+            Some((BORDER_LIGHT, 0.6)),
+        );
+        self.draw_rect(MARGIN_X, y_bottom, 3.0, h, Some(TEAL_ACCENT), None);
+        self.draw_text(
+            MARGIN_X + 9.0,
+            y_top - 13.0,
+            &title.to_ascii_uppercase(),
+            Font::HelveticaBold,
+            7.5,
+            TEAL_ACCENT,
+        );
+        let mut ly = y_top - 25.0;
+        for l in &lines {
+            self.draw_text(MARGIN_X + 9.0, ly, l, Font::Helvetica, font_size, SLATE_DARK);
+            ly -= line_h;
+        }
+        self.cursor_y = y_bottom - 10.0;
+    }
+
+    /// Draws a multi-column signature / approval block.
+    pub fn draw_signature_block(&mut self, slots: &[(&str, Option<String>)]) {
+        if slots.is_empty() {
+            return;
+        }
+        let block_h = 46.0;
+        self.ensure_space(block_h + 10.0);
+        let gap = 16.0;
+        let n = slots.len() as f64;
+        let slot_w = (self.content_width() - gap * (n - 1.0)) / n;
+        let y_top = self.cursor_y;
+        let line_y = y_top - 26.0;
+
+        for (i, (label, value)) in slots.iter().enumerate() {
+            let x = MARGIN_X + i as f64 * (slot_w + gap);
+            if let Some(val) = value {
+                self.draw_text(
+                    x + 2.0,
+                    line_y + 6.0,
+                    &truncate_to_width(val, Font::Helvetica, 8.0, slot_w - 4.0),
+                    Font::Helvetica,
+                    8.0,
+                    SLATE_DARK,
+                );
+            }
+            self.draw_line(x, line_y, x + slot_w, line_y, SLATE_DARK, 0.7);
+            self.draw_text(
+                x,
+                line_y - 11.0,
+                &label.to_ascii_uppercase(),
+                Font::HelveticaBold,
+                7.0,
+                SLATE_MUTED,
+            );
+        }
+        self.cursor_y = y_top - block_h;
+    }
+
+    /// Stamps `Page X of Y` footers on every page and serializes the complete PDF 1.7 (or PDF/A-3b) bytes.
+    pub fn finish(mut self) -> PdfResult<Vec<u8>> {
+        let total_pages = self.pages.len();
+        let footer_left = self.meta.footer_left.clone();
+        let w = self.page_width();
+        let h = self.page_height();
+        let right_x = self.margin_right();
+        let cw = self.content_width();
+
+        // Stamp footer onto every page stream before compression.
+        for (idx, page_stream) in self.pages.iter_mut().enumerate() {
+            let page_no = idx + 1;
+            let rule_y = FOOTER_HEIGHT;
+            let text_y = FOOTER_HEIGHT - 13.0;
+            let _ = writeln!(
+                page_stream,
+                "q {:.4} {:.4} {:.4} RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S Q",
+                BORDER_LIGHT.r, BORDER_LIGHT.g, BORDER_LIGHT.b, MARGIN_X, rule_y, right_x, rule_y
+            );
+            let left_enc = encode_pdf_string(&footer_left);
+            let _ = writeln!(
+                page_stream,
+                "BT /F1 7.20 Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                SLATE_MUTED.r, SLATE_MUTED.g, SLATE_MUTED.b, MARGIN_X, text_y, left_enc
+            );
+            let right_label = format!("Page {page_no} of {total_pages}");
+            let rw = measure_text_width(&right_label, Font::HelveticaBold, 7.5);
+            let rx = MARGIN_X + (cw - rw).max(0.0);
+            let right_enc = encode_pdf_string(&right_label);
+            let _ = writeln!(
+                page_stream,
+                "BT /F2 7.50 Tf {:.4} {:.4} {:.4} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET",
+                SLATE_DARK.r, SLATE_DARK.g, SLATE_DARK.b, rx, text_y, right_enc
+            );
+        }
+
+        // Assemble PDF indirect objects cleanly.
+        let mut objects: Vec<Vec<u8>> = Vec::new();
+        let reserve = |objs: &mut Vec<Vec<u8>>| -> usize {
+            objs.push(Vec::new());
+            objs.len() // 1-based object number
+        };
+
+        let catalog_id = reserve(&mut objects);
+        let pages_id = reserve(&mut objects);
+        let font_f1_id = reserve(&mut objects);
+        let font_f2_id = reserve(&mut objects);
+        let font_f3_id = reserve(&mut objects);
+        let info_id = reserve(&mut objects);
+
+        // Fonts with WinAnsiEncoding so €, äöüß, ±, °, ñ render cleanly across PDF readers.
+        objects[font_f1_id - 1] =
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec();
+        objects[font_f2_id - 1] =
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+                .to_vec();
+        objects[font_f3_id - 1] =
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>"
+                .to_vec();
+
+        // Pages & Flate-compressed content streams.
+        let mut page_obj_ids = Vec::with_capacity(total_pages);
+        for page_stream in &self.pages {
+            let compressed = flate_compress(page_stream.as_bytes())?;
+            let stream_id = reserve(&mut objects);
+            let mut stream_obj = Vec::with_capacity(compressed.len() + 96);
+            let _ = write!(
+                stream_obj,
+                "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                compressed.len()
+            );
+            stream_obj.extend_from_slice(&compressed);
+            stream_obj.extend_from_slice(b"\nendstream");
+            objects[stream_id - 1] = stream_obj;
+
+            let page_id = reserve(&mut objects);
+            let page_dict = format!(
+                "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {w:.2} {h:.2}] \
+                 /Resources << /Font << /F1 {font_f1_id} 0 R /F2 {font_f2_id} 0 R /F3 {font_f3_id} 0 R >> >> \
+                 /Contents {stream_id} 0 R >>"
+            );
+            objects[page_id - 1] = page_dict.into_bytes();
+            page_obj_ids.push(page_id);
+        }
+
+        let kids_str = page_obj_ids
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        objects[pages_id - 1] =
+            format!("<< /Type /Pages /Kids [ {kids_str} ] /Count {total_pages} >>").into_bytes();
+
+        // /Info dictionary.
+        let pdf_date = format_pdf_date(self.meta.created_at);
+        let producer = "BOMCAD Pure-Rust PDF 1.7 / PDF/A-3b Engine";
+        objects[info_id - 1] = format!(
+            "<< /Title ({}) /Subject ({}) /Author ({}) /Creator ({}) /Producer ({}) /CreationDate ({}) /ModDate ({}) >>",
+            encode_pdf_string(&self.meta.title),
+            encode_pdf_string(&self.meta.subject),
+            encode_pdf_string(&self.meta.author),
+            encode_pdf_string(&self.meta.creator),
+            encode_pdf_string(producer),
+            pdf_date,
+            pdf_date,
+        )
+        .into_bytes();
+
+        // Optional PDF/A-3b hybrid XML attachment, OutputIntents (sRGB ICC), and XMP Metadata.
+        let catalog_body = if let Some(att) = &self.pdfa3 {
+            // 1. EmbeddedFile stream.
+            let ef_stream_id = reserve(&mut objects);
+            let raw_len = att.xml_bytes.len();
+            let (payload, filter_clause) = if att.compress_stream {
+                (flate_compress(&att.xml_bytes)?, "/Filter /FlateDecode ")
+            } else {
+                (att.xml_bytes.clone(), "")
+            };
+            let mut ef_obj = Vec::with_capacity(payload.len() + 256);
+            let _ = write!(
+                ef_obj,
+                "<< /Type /EmbeddedFile /Subtype /text#2Fxml {filter_clause}/Length {} \
+                 /Params << /Size {raw_len} /CreationDate ({pdf_date}) /ModDate ({pdf_date}) >> >>\nstream\n",
+                payload.len()
+            );
+            ef_obj.extend_from_slice(&payload);
+            ef_obj.extend_from_slice(b"\nendstream");
+            objects[ef_stream_id - 1] = ef_obj;
+
+            // 2. Filespec with /AFRelationship /Alternative.
+            let filespec_id = reserve(&mut objects);
+            let fname_enc = encode_pdf_string(&att.filename);
+            let desc_enc = encode_pdf_string(&att.description);
+            objects[filespec_id - 1] = format!(
+                "<< /Type /Filespec /F ({fname_enc}) /UF ({fname_enc}) /Desc ({desc_enc}) \
+                 /AFRelationship /Alternative /EF << /F {ef_stream_id} 0 R /UF {ef_stream_id} 0 R >> >>"
+            )
+            .into_bytes();
+
+            // 3. Real minimal valid sRGB ICC v2.1 profile stream + /OutputIntent.
+            let icc_raw = build_minimal_srgb_icc_profile();
+            let icc_compressed = flate_compress(&icc_raw)?;
+            let icc_id = reserve(&mut objects);
+            let mut icc_obj = Vec::with_capacity(icc_compressed.len() + 128);
+            let _ = write!(
+                icc_obj,
+                "<< /N 3 /Filter /FlateDecode /Length {} >>\nstream\n",
+                icc_compressed.len()
+            );
+            icc_obj.extend_from_slice(&icc_compressed);
+            icc_obj.extend_from_slice(b"\nendstream");
+            objects[icc_id - 1] = icc_obj;
+
+            let output_intent_id = reserve(&mut objects);
+            objects[output_intent_id - 1] = format!(
+                "<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) \
+                 /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) \
+                 /DestOutputProfile {icc_id} 0 R >>"
+            )
+            .into_bytes();
+
+            // 4. Uncompressed XMP Metadata stream (PDF/A-3b forbids compressing /Metadata).
+            let xmp_bytes = build_pdfa3_facturx_xmp(&self.meta, producer, att);
+            let xmp_id = reserve(&mut objects);
+            let mut xmp_obj = Vec::with_capacity(xmp_bytes.len() + 96);
+            let _ = write!(
+                xmp_obj,
+                "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+                xmp_bytes.len()
+            );
+            xmp_obj.extend_from_slice(&xmp_bytes);
+            xmp_obj.extend_from_slice(b"\nendstream");
+            objects[xmp_id - 1] = xmp_obj;
+
+            format!(
+                "<< /Type /Catalog /Version /1.7 /Pages {pages_id} 0 R \
+                 /Names << /EmbeddedFiles << /Names [ ({fname_enc}) {filespec_id} 0 R ] >> >> \
+                 /AF [ {filespec_id} 0 R ] \
+                 /OutputIntents [ {output_intent_id} 0 R ] \
+                 /Metadata {xmp_id} 0 R >>"
+            )
+        } else {
+            format!("<< /Type /Catalog /Version /1.7 /Pages {pages_id} 0 R >>")
+        };
+
+        objects[catalog_id - 1] = catalog_body.into_bytes();
+
+        // Serialize final PDF 1.7 file with exact byte offsets in xref.
+        let mut out = Vec::with_capacity(16_384);
+        // Header + 4 high-bit binary comment bytes (per PDF 1.7 §7.5.2 & ISO 19005-3).
+        out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            let obj_num = idx + 1;
+            offsets.push(out.len());
+            let _ = writeln!(out, "{obj_num} 0 obj");
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+
+        let xref_offset = out.len();
+        let total_objs = objects.len() + 1;
+        let _ = writeln!(out, "xref");
+        let _ = writeln!(out, "0 {total_objs}");
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            let _ = writeln!(out, "{off:010} 00000 n ");
+        }
+
+        let doc_id = compute_pdf_file_id(&self.meta, total_objs, xref_offset);
+        let _ = write!(
+            out,
+            "trailer\n<< /Size {total_objs} /Root {catalog_id} 0 R /Info {info_id} 0 R /ID [<{doc_id}> <{doc_id}>] >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        );
+
+        Ok(out)
+    }
+}
+
+fn flate_compress(data: &[u8]) -> PdfResult<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(data)
+        .map_err(|e| PdfError::Compression(e.to_string()))?;
+    encoder
+        .finish()
+        .map_err(|e| PdfError::Compression(e.to_string()))
+}
+
+fn format_pdf_date(dt: DateTime<Utc>) -> String {
+    dt.format("D:%Y%m%d%H%M%SZ").to_string()
+}
+
+fn compute_pdf_file_id(meta: &DocumentMeta, total_objs: usize, xref_offset: usize) -> String {
+    // Deterministic 128-bit hex file identifier derived via FNV-1a (two independent lanes).
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for b in meta
+        .title
+        .as_bytes()
+        .iter()
+        .chain(meta.footer_left.as_bytes())
+        .chain(meta.created_at.to_rfc3339().as_bytes())
+        .chain(&(total_objs as u64).to_le_bytes())
+        .chain(&(xref_offset as u64).to_le_bytes())
+    {
+        h1 ^= u64::from(*b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(*b).rotate_left(3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{h1:016X}{h2:016X}")
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a valid UTF-8 PDF/A-3b + Factur-X 1.0 / ZUGFeRD 2.x XMP metadata packet.
+fn build_pdfa3_facturx_xmp(
+    meta: &DocumentMeta,
+    producer: &str,
+    att: &PdfA3Attachment,
+) -> Vec<u8> {
+    let iso_date = meta.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let title = xml_escape(&meta.title);
+    let subject = xml_escape(&meta.subject);
+    let author = xml_escape(&meta.author);
+    let creator = xml_escape(&meta.creator);
+    let producer = xml_escape(producer);
+    let filename = xml_escape(&att.filename);
+    let doc_type = xml_escape(&att.document_type);
+    let version = xml_escape(&att.version);
+    let conformance = xml_escape(&att.conformance_level);
+
+    let xmp = format!(
+        r#"<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
+      <pdfaid:part>3</pdfaid:part>
+      <pdfaid:conformance>B</pdfaid:conformance>
+    </rdf:Description>
+    <rdf:Description rdf:about=""
+        xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>
+        <rdf:Alt>
+          <rdf:li xml:lang="x-default">{title}</rdf:li>
+        </rdf:Alt>
+      </dc:title>
+      <dc:creator>
+        <rdf:Seq>
+          <rdf:li>{author}</rdf:li>
+        </rdf:Seq>
+      </dc:creator>
+      <dc:description>
+        <rdf:Alt>
+          <rdf:li xml:lang="x-default">{subject}</rdf:li>
+        </rdf:Alt>
+      </dc:description>
+    </rdf:Description>
+    <rdf:Description rdf:about=""
+        xmlns:pdf="http://ns.adobe.com/pdf/1.3/">
+      <pdf:Producer>{producer}</pdf:Producer>
+    </rdf:Description>
+    <rdf:Description rdf:about=""
+        xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+      <xmp:CreatorTool>{creator}</xmp:CreatorTool>
+      <xmp:CreateDate>{iso_date}</xmp:CreateDate>
+      <xmp:ModifyDate>{iso_date}</xmp:ModifyDate>
+    </rdf:Description>
+    <rdf:Description rdf:about=""
+        xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/"
+        xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#"
+        xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">
+      <pdfaExtension:schemas>
+        <rdf:Bag>
+          <rdf:li rdf:parseType="Resource">
+            <pdfaSchema:schema>Factur-X PDFA Extension Schema</pdfaSchema:schema>
+            <pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>
+            <pdfaSchema:prefix>fx</pdfaSchema:prefix>
+            <pdfaSchema:property>
+              <rdf:Seq>
+                <rdf:li rdf:parseType="Resource">
+                  <pdfaProperty:name>DocumentFileName</pdfaProperty:name>
+                  <pdfaProperty:valueType>Text</pdfaProperty:valueType>
+                  <pdfaProperty:category>external</pdfaProperty:category>
+                  <pdfaProperty:description>The name of the embedded XML document</pdfaProperty:description>
+                </rdf:li>
+                <rdf:li rdf:parseType="Resource">
+                  <pdfaProperty:name>DocumentType</pdfaProperty:name>
+                  <pdfaProperty:valueType>Text</pdfaProperty:valueType>
+                  <pdfaProperty:category>external</pdfaProperty:category>
+                  <pdfaProperty:description>The type of the hybrid document (INVOICE)</pdfaProperty:description>
+                </rdf:li>
+                <rdf:li rdf:parseType="Resource">
+                  <pdfaProperty:name>Version</pdfaProperty:name>
+                  <pdfaProperty:valueType>Text</pdfaProperty:valueType>
+                  <pdfaProperty:category>external</pdfaProperty:category>
+                  <pdfaProperty:description>The Factur-X specification version</pdfaProperty:description>
+                </rdf:li>
+                <rdf:li rdf:parseType="Resource">
+                  <pdfaProperty:name>ConformanceLevel</pdfaProperty:name>
+                  <pdfaProperty:valueType>Text</pdfaProperty:valueType>
+                  <pdfaProperty:category>external</pdfaProperty:category>
+                  <pdfaProperty:description>The conformance level of the embedded XML document</pdfaProperty:description>
+                </rdf:li>
+              </rdf:Seq>
+            </pdfaSchema:property>
+          </rdf:li>
+        </rdf:Bag>
+      </pdfaExtension:schemas>
+    </rdf:Description>
+    <rdf:Description rdf:about=""
+        xmlns:fx="urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#">
+      <fx:DocumentType>{doc_type}</fx:DocumentType>
+      <fx:DocumentFileName>{filename}</fx:DocumentFileName>
+      <fx:Version>{version}</fx:Version>
+      <fx:ConformanceLevel>{conformance}</fx:ConformanceLevel>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#
+    );
+    xmp.into_bytes()
+}
+
+/// Constructs a compact, spec-valid ICC v2.1.0 Display sRGB profile (`IEC 61966-2.1`)
+/// with D50-adapted sRGB primaries and gamma 2.2 TRC for PDF/A-3b `/OutputIntents`.
+fn build_minimal_srgb_icc_profile() -> Vec<u8> {
+    let mut desc_tag = Vec::new();
+    let desc_ascii = b"sRGB IEC61966-2.1\0";
+    desc_tag.extend_from_slice(b"desc");
+    desc_tag.extend_from_slice(&0u32.to_be_bytes());
+    desc_tag.extend_from_slice(&(desc_ascii.len() as u32).to_be_bytes());
+    desc_tag.extend_from_slice(desc_ascii);
+    // Unicode language code (4), unicode count (4), ScriptCode code (2), mac count (1), mac string (67) = 78 bytes
+    desc_tag.extend_from_slice(&[0u8; 78]);
+
+    let mut cprt_tag = Vec::new();
+    cprt_tag.extend_from_slice(b"text");
+    cprt_tag.extend_from_slice(&0u32.to_be_bytes());
+    cprt_tag.extend_from_slice(b"BOMCAD Public Domain sRGB\0");
+
+    let xyz_tag = |x: i32, y: i32, z: i32| -> Vec<u8> {
+        let mut b = Vec::with_capacity(20);
+        b.extend_from_slice(b"XYZ ");
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&x.to_be_bytes());
+        b.extend_from_slice(&y.to_be_bytes());
+        b.extend_from_slice(&z.to_be_bytes());
+        b
+    };
+
+    // Standard ICC v2 sRGB D65 media white point & D50-adapted primaries (s15Fixed16Number).
+    let wtpt_tag = xyz_tag(0x0000_F351, 0x0001_0000, 0x0001_16CC);
+    let rxyz_tag = xyz_tag(0x0000_6FA2, 0x0000_38F5, 0x0000_0390);
+    let gxyz_tag = xyz_tag(0x0000_6299, 0x0000_B785, 0x0000_18DA);
+    let bxyz_tag = xyz_tag(0x0000_24A0, 0x0000_0F84, 0x0000_B6CF);
+
+    // 1-entry gamma 2.2 curve (`u8Fixed8Number` 0x0233 = 2.1992).
+    let mut curv_tag = Vec::with_capacity(14);
+    curv_tag.extend_from_slice(b"curv");
+    curv_tag.extend_from_slice(&0u32.to_be_bytes());
+    curv_tag.extend_from_slice(&1u32.to_be_bytes());
+    curv_tag.extend_from_slice(&0x0233u16.to_be_bytes());
+
+    let unique_tags: &[(&[u8; 4], &[u8])] = &[
+        (b"desc", &desc_tag),
+        (b"cprt", &cprt_tag),
+        (b"wtpt", &wtpt_tag),
+        (b"rXYZ", &rxyz_tag),
+        (b"gXYZ", &gxyz_tag),
+        (b"bXYZ", &bxyz_tag),
+        (b"rTRC", &curv_tag),
+    ];
+
+    // 9 tag table entries (gTRC and bTRC alias rTRC's offset & size).
+    let tag_count: u32 = 9;
+    let table_start = 128usize;
+    let data_start = table_start + 4 + (tag_count as usize) * 12;
+
+    let mut data_buf = Vec::new();
+    let mut tag_entries: Vec<([u8; 4], u32, u32)> = Vec::with_capacity(9);
+    let mut trc_loc = (0u32, 0u32);
+
+    for &(sig, bytes) in unique_tags {
+        while !(data_start + data_buf.len()).is_multiple_of(4) {
+            data_buf.push(0);
+        }
+        let off = (data_start + data_buf.len()) as u32;
+        let len = bytes.len() as u32;
+        data_buf.extend_from_slice(bytes);
+        tag_entries.push((*sig, off, len));
+        if sig == b"rTRC" {
+            trc_loc = (off, len);
+        }
+    }
+    tag_entries.push((*b"gTRC", trc_loc.0, trc_loc.1));
+    tag_entries.push((*b"bTRC", trc_loc.0, trc_loc.1));
+    while !(data_start + data_buf.len()).is_multiple_of(4) {
+        data_buf.push(0);
+    }
+
+    let total_size = (data_start + data_buf.len()) as u32;
+    let mut icc = vec![0u8; 128];
+    icc[0..4].copy_from_slice(&total_size.to_be_bytes());
+    icc[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes()); // v2.1.0
+    icc[12..16].copy_from_slice(b"mntr");
+    icc[16..20].copy_from_slice(b"RGB ");
+    icc[20..24].copy_from_slice(b"XYZ ");
+    // Creation date: 2026-01-01 00:00:00
+    icc[24..26].copy_from_slice(&2026u16.to_be_bytes());
+    icc[26..28].copy_from_slice(&1u16.to_be_bytes());
+    icc[28..30].copy_from_slice(&1u16.to_be_bytes());
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[48..52].copy_from_slice(b"none");
+    // PCS illuminant D50: X=0.9642, Y=1.0, Z=0.8249
+    icc[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+    icc[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    icc[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+    icc[80..84].copy_from_slice(b"BCAD");
+
+    icc.extend_from_slice(&tag_count.to_be_bytes());
+    for (sig, off, len) in tag_entries {
+        icc.extend_from_slice(&sig);
+        icc.extend_from_slice(&off.to_be_bytes());
+        icc.extend_from_slice(&len.to_be_bytes());
+    }
+    icc.extend_from_slice(&data_buf);
+    icc
+}
+
+// ============================================================================
+// Real PDF Embedded XML Extractor (`extract_embedded_xml`)
+// ============================================================================
+
+/// Real PDF object parser that extracts an embedded XML attachment (`/Type /Filespec` -> `/EF`
+/// -> `/Type /EmbeddedFile` stream), decompressing `/FlateDecode` streams when compressed,
+/// and returning `(filename, exact_xml_bytes)`.
+pub fn extract_embedded_xml(pdf_bytes: &[u8]) -> PdfResult<(String, Vec<u8>)> {
+    if !pdf_bytes.starts_with(b"%PDF-") {
+        return Err(PdfError::Parse("input does not start with %PDF- header".into()));
+    }
+
+    // 1. Parse `startxref` -> `xref` table to obtain exact indirect object byte offsets.
+    let (xref_offsets, trailer_dict) = parse_xref_and_trailer(pdf_bytes)?;
+
+    // 2. Locate /Filespec object via Catalog /AF or /Names /EmbeddedFiles (with full scan fallback).
+    let mut filespec_candidates = Vec::new();
+    if let Some(root_obj_num) = parse_indirect_ref_after_key(&trailer_dict, b"/Root")
+        && let Ok(catalog_body) = slice_indirect_object(pdf_bytes, &xref_offsets, root_obj_num)
+    {
+        if let Some(af_refs) = parse_array_refs_after_key(&catalog_body, b"/AF") {
+            filespec_candidates.extend(af_refs);
+        }
+        if let Some(ef_ref) = parse_embedded_files_ref(&catalog_body)
+            && !filespec_candidates.contains(&ef_ref)
+        {
+            filespec_candidates.push(ef_ref);
+        }
+    }
+    // Fallback: inspect all xref objects for /Type /Filespec.
+    if filespec_candidates.is_empty() {
+        for &obj_num in xref_offsets.keys() {
+            if let Ok(body) = slice_indirect_object(pdf_bytes, &xref_offsets, obj_num)
+                && find_subslice(&body, b"/Filespec").is_some()
+                && find_subslice(&body, b"/EF").is_some()
+            {
+                filespec_candidates.push(obj_num);
+            }
+        }
+    }
+
+    if filespec_candidates.is_empty() {
+        return Err(PdfError::EmbeddedXmlNotFound(
+            "no /Filespec embedded attachment found in PDF".into(),
+        ));
+    }
+
+    // 3. Resolve /Filespec -> filename + /EF stream object -> extract & decompress bytes.
+    for fs_obj_num in filespec_candidates {
+        let fs_body = slice_indirect_object(pdf_bytes, &xref_offsets, fs_obj_num)?;
+        let filename = extract_pdf_string_value(&fs_body, b"/UF")
+            .or_else(|| extract_pdf_string_value(&fs_body, b"/F"))
+            .ok_or_else(|| {
+                PdfError::Parse(format!(
+                    "/Filespec object {fs_obj_num} missing /UF and /F filename"
+                ))
+            })?;
+
+        let ef_pos = find_subslice(&fs_body, b"/EF").ok_or_else(|| {
+            PdfError::Parse(format!("/Filespec object {fs_obj_num} missing /EF entry"))
+        })?;
+        let ef_slice = &fs_body[ef_pos..];
+        let stream_obj_num = parse_indirect_ref_after_key(ef_slice, b"/UF")
+            .or_else(|| parse_indirect_ref_after_key(ef_slice, b"/F"))
+            .ok_or_else(|| {
+                PdfError::Parse(format!(
+                    "/Filespec object {fs_obj_num} /EF missing stream reference"
+                ))
+            })?;
+
+        let ef_body = slice_indirect_object(pdf_bytes, &xref_offsets, stream_obj_num)?;
+        let raw_stream = extract_stream_bytes(&ef_body, &xref_offsets, pdf_bytes)?;
+
+        // If a PDF carries multiple attachments, prefer XML ones; otherwise return the first match.
+        let lower = filename.to_ascii_lowercase();
+        let is_xml = lower.ends_with(".xml")
+            || find_subslice(&ef_body, b"/text#2Fxml").is_some()
+            || find_subslice(&ef_body, b"/application#2Fxml").is_some();
+        if is_xml {
+            return Ok((filename, raw_stream));
+        }
+    }
+
+    Err(PdfError::EmbeddedXmlNotFound(
+        "no XML /EmbeddedFile found among PDF attachments".into(),
+    ))
+}
+
+fn parse_xref_and_trailer(pdf: &[u8]) -> PdfResult<(BTreeMap<usize, usize>, Vec<u8>)> {
+    let startxref_pos = rfind_subslice(pdf, b"startxref")
+        .ok_or_else(|| PdfError::Parse("missing startxref keyword".into()))?;
+    let after = &pdf[startxref_pos + b"startxref".len()..];
+    let xref_offset = parse_first_usize(after)
+        .ok_or_else(|| PdfError::Parse("invalid startxref byte offset".into()))?;
+    if xref_offset >= pdf.len() || !pdf[xref_offset..].starts_with(b"xref") {
+        return Err(PdfError::Parse(format!(
+            "xref table not found at startxref offset {xref_offset}"
+        )));
+    }
+
+    let trailer_rel = find_subslice(&pdf[xref_offset..], b"trailer")
+        .ok_or_else(|| PdfError::Parse("missing trailer dictionary after xref".into()))?;
+    let xref_section = std::str::from_utf8(&pdf[xref_offset..xref_offset + trailer_rel])
+        .map_err(|_| PdfError::Parse("non-ASCII bytes in xref table".into()))?;
+
+    let mut offsets = BTreeMap::new();
+    let mut lines = xref_section.lines();
+    let _ = lines.next(); // "xref"
+    while let Some(header) = lines.next() {
+        let header = header.trim();
+        if header.is_empty() {
+            continue;
+        }
+        let mut parts = header.split_whitespace();
+        let start_obj: usize = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PdfError::Parse(format!("bad xref subsection header '{header}'")))?;
+        let count: usize = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PdfError::Parse(format!("bad xref subsection count '{header}'")))?;
+        for i in 0..count {
+            let entry = lines
+                .next()
+                .ok_or_else(|| PdfError::Parse("truncated xref subsection".into()))?;
+            let mut ep = entry.split_whitespace();
+            let off_str = ep.next().unwrap_or("");
+            let _gen_str = ep.next().unwrap_or("");
+            let kind = ep.next().unwrap_or("");
+            if kind == "n" {
+                let off: usize = off_str.parse().map_err(|_| {
+                    PdfError::Parse(format!("invalid xref offset '{off_str}'"))
+                })?;
+                offsets.insert(start_obj + i, off);
+            }
+        }
+    }
+
+    let trailer_bytes = pdf[xref_offset + trailer_rel..startxref_pos].to_vec();
+    Ok((offsets, trailer_bytes))
+}
+
+fn slice_indirect_object(
+    pdf: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    obj_num: usize,
+) -> PdfResult<Vec<u8>> {
+    let &off = xref
+        .get(&obj_num)
+        .ok_or_else(|| PdfError::Parse(format!("object {obj_num} not found in xref table")))?;
+    if off >= pdf.len() {
+        return Err(PdfError::Parse(format!(
+            "xref offset {off} out of range for object {obj_num}"
+        )));
+    }
+    let slice = &pdf[off..];
+    let obj_kw = find_subslice(slice, b"obj")
+        .ok_or_else(|| PdfError::Parse(format!("missing 'obj' header for object {obj_num}")))?;
+    let body_start = off + obj_kw + 3;
+
+    // If this object contains a stream, respect /Length when locating `endobj` so binary stream
+    // contents cannot prematurely match `endobj`.
+    let head_end = (body_start + 1024).min(pdf.len());
+    let head = &pdf[body_start..head_end];
+    let body_end = if let Some(stream_rel) = find_stream_keyword(head) {
+        let dict_part = &head[..stream_rel];
+        let mut after_stream = body_start + stream_rel + b"stream".len();
+        if pdf.get(after_stream) == Some(&b'\r') && pdf.get(after_stream + 1) == Some(&b'\n') {
+            after_stream += 2;
+        } else if pdf.get(after_stream) == Some(&b'\n') {
+            after_stream += 1;
+        }
+        let declared_len = resolve_stream_length(dict_part, xref, pdf)?;
+        let after_payload = after_stream
+            .checked_add(declared_len)
+            .filter(|&p| p <= pdf.len())
+            .ok_or_else(|| PdfError::Parse(format!("stream /Length out of bounds in obj {obj_num}")))?;
+        let endobj_rel = find_subslice(&pdf[after_payload..], b"endobj")
+            .ok_or_else(|| PdfError::Parse(format!("missing endobj after stream in obj {obj_num}")))?;
+        after_payload + endobj_rel
+    } else {
+        let endobj_rel = find_subslice(&pdf[body_start..], b"endobj")
+            .ok_or_else(|| PdfError::Parse(format!("missing endobj for object {obj_num}")))?;
+        body_start + endobj_rel
+    };
+
+    Ok(pdf[body_start..body_end].to_vec())
+}
+
+fn extract_stream_bytes(
+    obj_body: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+) -> PdfResult<Vec<u8>> {
+    let stream_rel = find_stream_keyword(obj_body)
+        .ok_or_else(|| PdfError::Parse("embedded file object has no stream keyword".into()))?;
+    let dict = &obj_body[..stream_rel];
+    let declared_len = resolve_stream_length(dict, xref, pdf)?;
+
+    let mut data_start = stream_rel + b"stream".len();
+    if obj_body.get(data_start) == Some(&b'\r') && obj_body.get(data_start + 1) == Some(&b'\n') {
+        data_start += 2;
+    } else if obj_body.get(data_start) == Some(&b'\n') {
+        data_start += 1;
+    }
+    let data_end = data_start
+        .checked_add(declared_len)
+        .filter(|&e| e <= obj_body.len())
+        .ok_or_else(|| PdfError::Parse("embedded file stream truncated relative to /Length".into()))?;
+    let raw = &obj_body[data_start..data_end];
+
+    let is_flate = find_subslice(dict, b"/FlateDecode").is_some();
+    let decoded = if is_flate {
+        let mut decoder = ZlibDecoder::new(raw);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| PdfError::Compression(format!("failed to Flate-decompress stream: {e}")))?;
+        out
+    } else {
+        raw.to_vec()
+    };
+
+    // Cross-check `/Params << ... /Size N ... >>` if declared.
+    if let Some(params_pos) = find_subslice(dict, b"/Params")
+        && let Some(expected_size) = parse_usize_after_key(&dict[params_pos..], b"/Size")
+        && decoded.len() != expected_size
+    {
+        return Err(PdfError::Parse(format!(
+            "embedded XML decompressed size {} does not match /Params /Size {}",
+            decoded.len(),
+            expected_size
+        )));
+    }
+
+    Ok(decoded)
+}
+
+fn resolve_stream_length(
+    dict: &[u8],
+    xref: &BTreeMap<usize, usize>,
+    pdf: &[u8],
+) -> PdfResult<usize> {
+    // Handle both direct `/Length 1234` and indirect `/Length 9 0 R`.
+    if let Some(indirect_obj) = parse_indirect_ref_after_key(dict, b"/Length") {
+        let len_body = slice_indirect_object(pdf, xref, indirect_obj)?;
+        return parse_first_usize(&len_body)
+            .ok_or_else(|| PdfError::Parse("invalid indirect /Length integer".into()));
+    }
+    parse_usize_after_key(dict, b"/Length")
+        .ok_or_else(|| PdfError::Parse("stream dictionary missing /Length".into()))
+}
+
+fn find_stream_keyword(buf: &[u8]) -> Option<usize> {
+    let needle = b"stream";
+    let mut pos = 0;
+    while let Some(rel) = find_subslice(&buf[pos..], needle) {
+        let idx = pos + rel;
+        let prev_ok = idx == 0 || !buf[idx - 1].is_ascii_alphanumeric();
+        let next = buf.get(idx + needle.len()).copied();
+        let next_ok = matches!(next, Some(b'\n' | b'\r'));
+        if prev_ok && next_ok {
+            return Some(idx);
+        }
+        pos = idx + needle.len();
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn parse_first_usize(buf: &[u8]) -> Option<usize> {
+    let start = buf.iter().position(|b| b.is_ascii_digit())?;
+    let end = buf[start..]
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .map(|p| start + p)
+        .unwrap_or(buf.len());
+    std::str::from_utf8(&buf[start..end]).ok()?.parse().ok()
+}
+
+fn find_key_pos(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(rel) = find_subslice(&dict[pos..], key) {
+        let idx = pos + rel;
+        let after = dict.get(idx + key.len()).copied();
+        if !after.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Some(idx + key.len());
+        }
+        pos = idx + key.len();
+    }
+    None
+}
+
+fn parse_usize_after_key(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let after = &dict[find_key_pos(dict, key)?..];
+    let trimmed = skip_ws(after);
+    let end = trimmed
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&trimmed[..end]).ok()?.parse().ok()
+}
+
+fn parse_indirect_ref_after_key(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let after = skip_ws(&dict[find_key_pos(dict, key)?..]);
+    parse_leading_indirect_ref(after).map(|(obj, _)| obj)
+}
+
+fn parse_leading_indirect_ref(buf: &[u8]) -> Option<(usize, usize)> {
+    let s = skip_ws(buf);
+    let d1_end = s.iter().position(|b| !b.is_ascii_digit())?;
+    if d1_end == 0 {
+        return None;
+    }
+    let obj_num: usize = std::str::from_utf8(&s[..d1_end]).ok()?.parse().ok()?;
+    let rem1 = skip_ws(&s[d1_end..]);
+    let d2_end = rem1.iter().position(|b| !b.is_ascii_digit())?;
+    if d2_end == 0 {
+        return None;
+    }
+    let rem2 = skip_ws(&rem1[d2_end..]);
+    if rem2.first() == Some(&b'R')
+        && !rem2
+            .get(1)
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
+        let consumed = (rem2.as_ptr() as usize - buf.as_ptr() as usize) + 1;
+        Some((obj_num, consumed))
+    } else {
+        None
+    }
+}
+
+fn parse_array_refs_after_key(dict: &[u8], key: &[u8]) -> Option<Vec<usize>> {
+    let after = skip_ws(&dict[find_key_pos(dict, key)?..]);
+    if after.first() != Some(&b'[') {
+        return None;
+    }
+    let close = after.iter().position(|&b| b == b']')?;
+    let mut inner = &after[1..close];
+    let mut refs = Vec::new();
+    while !inner.is_empty() {
+        inner = skip_ws(inner);
+        if let Some((obj, consumed)) = parse_leading_indirect_ref(inner) {
+            refs.push(obj);
+            inner = &inner[consumed..];
+        } else {
+            break;
+        }
+    }
+    Some(refs)
+}
+
+fn parse_embedded_files_ref(catalog: &[u8]) -> Option<usize> {
+    let pos = find_subslice(catalog, b"/EmbeddedFiles")?;
+    let slice = &catalog[pos..];
+    let arr_start = slice.iter().position(|&b| b == b'[')?;
+    let arr_end = slice[arr_start..].iter().position(|&b| b == b']')? + arr_start;
+    let inner = &slice[arr_start + 1..arr_end];
+    // Scan past `(name)` or `<hex>` to find the indirect ref `N 0 R`.
+    for i in 0..inner.len() {
+        if inner[i].is_ascii_digit()
+            && let Some((obj, _)) = parse_leading_indirect_ref(&inner[i..])
+        {
+            return Some(obj);
+        }
+    }
+    None
+}
+
+fn extract_pdf_string_value(dict: &[u8], key: &[u8]) -> Option<String> {
+    let after = skip_ws(&dict[find_key_pos(dict, key)?..]);
+    if after.first() == Some(&b'(') {
+        let mut out = Vec::new();
+        let mut i = 1;
+        let mut depth = 1usize;
+        while i < after.len() {
+            let b = after[i];
+            if b == b'\\' && i + 1 < after.len() {
+                i += 1;
+                match after[i] {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'(' => out.push(b'('),
+                    b')' => out.push(b')'),
+                    b'\\' => out.push(b'\\'),
+                    c if (b'0'..=b'7').contains(&c) => {
+                        let mut val = c - b'0';
+                        for _ in 0..2 {
+                            if i + 1 < after.len()
+                                && (b'0'..=b'7').contains(&after[i + 1])
+                            {
+                                i += 1;
+                                val = val.wrapping_mul(8).wrapping_add(after[i] - b'0');
+                            }
+                        }
+                        out.push(val);
+                    }
+                    other => out.push(other),
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+                out.push(b);
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                out.push(b);
+            } else {
+                out.push(b);
+            }
+            i += 1;
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    } else if after.first() == Some(&b'<') && after.get(1) != Some(&b'<') {
+        let close = after.iter().position(|&b| b == b'>')?;
+        let hex_str = std::str::from_utf8(&after[1..close]).ok()?;
+        let hex_clean: String = hex_str.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut bytes = Vec::with_capacity(hex_clean.len() / 2);
+        let chars: Vec<u8> = hex_clean.bytes().collect();
+        let mut i = 0;
+        while i + 1 < chars.len() {
+            let pair = std::str::from_utf8(&chars[i..i + 2]).ok()?;
+            bytes.push(u8::from_str_radix(pair, 16).ok()?);
+            i += 2;
+        }
+        // Decode UTF-16BE if BOM present.
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            let u16s: Vec<u16> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            Some(String::from_utf16_lossy(&u16s))
+        } else {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    } else {
+        None
+    }
+}
+
+fn skip_ws(mut buf: &[u8]) -> &[u8] {
+    while let Some(&b) = buf.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            buf = &buf[1..];
+        } else {
+            break;
+        }
+    }
+    buf
+}
+
+// ============================================================================
+// ISO/IEC 15417 Code 128B Vector Encoder
+// ============================================================================
+
+/// Complete ISO/IEC 15417 Code 128 symbol table (values 0..=105).
+/// Each entry has 6 alternating `[bar, space, bar, space, bar, space]` module widths summing to 11.
+const CODE128_PATTERNS: [[u8; 6]; 106] = [
+    [2, 1, 2, 2, 2, 2], [2, 2, 2, 1, 2, 2], [2, 2, 2, 2, 2, 1], [1, 2, 1, 2, 2, 3],
+    [1, 2, 1, 3, 2, 2], [1, 3, 1, 2, 2, 2], [1, 2, 2, 2, 1, 3], [1, 2, 2, 3, 1, 2],
+    [1, 3, 2, 2, 1, 2], [2, 2, 1, 2, 1, 3], [2, 2, 1, 3, 1, 2], [2, 3, 1, 2, 1, 2],
+    [1, 1, 2, 2, 3, 2], [1, 2, 2, 1, 3, 2], [1, 2, 2, 2, 3, 1], [1, 1, 3, 2, 2, 2],
+    [1, 2, 3, 1, 2, 2], [1, 2, 3, 2, 2, 1], [2, 2, 3, 2, 1, 1], [2, 2, 1, 1, 3, 2],
+    [2, 2, 1, 2, 3, 1], [2, 1, 3, 2, 1, 2], [2, 2, 3, 1, 1, 2], [3, 1, 2, 1, 3, 1],
+    [3, 1, 1, 2, 2, 2], [3, 2, 1, 1, 2, 2], [3, 2, 1, 2, 2, 1], [3, 1, 2, 2, 1, 2],
+    [3, 2, 2, 1, 1, 2], [3, 2, 2, 2, 1, 1], [2, 1, 2, 1, 2, 3], [2, 1, 2, 3, 2, 1],
+    [2, 3, 2, 1, 2, 1], [1, 1, 1, 3, 2, 3], [1, 3, 1, 1, 2, 3], [1, 3, 1, 3, 2, 1],
+    [1, 1, 2, 3, 1, 3], [1, 3, 2, 1, 1, 3], [1, 3, 2, 3, 1, 1], [2, 1, 1, 3, 1, 3],
+    [2, 3, 1, 1, 1, 3], [2, 3, 1, 3, 1, 1], [1, 1, 2, 1, 3, 3], [1, 1, 2, 3, 3, 1],
+    [1, 3, 2, 1, 3, 1], [1, 1, 3, 1, 2, 3], [1, 1, 3, 3, 2, 1], [1, 3, 3, 1, 2, 1],
+    [3, 1, 3, 1, 2, 1], [2, 1, 1, 3, 3, 1], [2, 3, 1, 1, 3, 1], [2, 1, 3, 1, 1, 3],
+    [2, 1, 3, 3, 1, 1], [2, 1, 3, 1, 3, 1], [3, 1, 1, 1, 2, 3], [3, 1, 1, 3, 2, 1],
+    [3, 3, 1, 1, 2, 1], [3, 1, 2, 1, 1, 3], [3, 1, 2, 3, 1, 1], [3, 3, 2, 1, 1, 1],
+    [3, 1, 4, 1, 1, 1], [2, 2, 1, 4, 1, 1], [4, 3, 1, 1, 1, 1], [1, 1, 1, 2, 2, 4],
+    [1, 1, 1, 4, 2, 2], [1, 2, 1, 1, 2, 4], [1, 2, 1, 4, 2, 1], [1, 4, 1, 1, 2, 2],
+    [1, 4, 1, 2, 2, 1], [1, 1, 2, 2, 1, 4], [1, 1, 2, 4, 1, 2], [1, 2, 2, 1, 1, 4],
+    [1, 2, 2, 4, 1, 1], [1, 4, 2, 1, 1, 2], [1, 4, 2, 2, 1, 1], [2, 4, 1, 2, 1, 1],
+    [2, 2, 1, 1, 1, 4], [4, 1, 3, 1, 1, 1], [2, 4, 1, 1, 1, 2], [1, 3, 4, 1, 1, 1],
+    [1, 1, 1, 2, 4, 2], [1, 2, 1, 1, 4, 2], [1, 2, 1, 2, 4, 1], [1, 1, 4, 2, 1, 2],
+    [1, 2, 4, 1, 1, 2], [1, 2, 4, 2, 1, 1], [4, 1, 1, 2, 1, 2], [4, 2, 1, 1, 1, 2],
+    [4, 2, 1, 2, 1, 1], [2, 1, 2, 1, 4, 1], [2, 1, 4, 1, 2, 1], [4, 1, 2, 1, 2, 1],
+    [1, 1, 1, 1, 4, 3], [1, 1, 1, 3, 4, 1], [1, 3, 1, 1, 4, 1], [1, 1, 4, 1, 1, 3],
+    [1, 1, 4, 3, 1, 1], [4, 1, 1, 1, 1, 3], [4, 1, 1, 3, 1, 1], [1, 1, 3, 1, 4, 1],
+    [1, 1, 4, 1, 3, 1], [3, 1, 1, 1, 4, 1], [4, 1, 1, 1, 3, 1], [2, 1, 1, 4, 1, 2],
+    [2, 1, 1, 2, 1, 4], [2, 1, 1, 2, 3, 2],
+];
+
+const CODE128_START_B: usize = 104;
+const CODE128_STOP_PATTERN: [u8; 7] = [2, 3, 3, 1, 1, 1, 2];
+
+/// Encodes printable ASCII (`0x20..=0x7E`) into alternating Code 128B `[bar, space, ...]` module runs,
+/// including Start Code B, weighted modulo-103 checksum, and Stop pattern with termination bar.
+pub fn encode_code128b(data: &str) -> PdfResult<Vec<u8>> {
+    if data.is_empty() {
+        return Err(PdfError::Barcode(
+            "Code128B input string must not be empty".into(),
+        ));
+    }
+    let mut values = Vec::with_capacity(data.len() + 2);
+    values.push(CODE128_START_B);
+
+    let mut checksum: usize = CODE128_START_B;
+    for (idx, ch) in data.chars().enumerate() {
+        let code = ch as u32;
+        if !(32..=126).contains(&code) {
+            return Err(PdfError::Barcode(format!(
+                "Code128B supports printable ASCII 32..=126, found '{ch}' (U+{code:04X})"
+            )));
+        }
+        let val = (code - 32) as usize;
+        values.push(val);
+        checksum += (idx + 1) * val;
+    }
+    values.push(checksum % 103);
+
+    let mut runs = Vec::with_capacity(values.len() * 6 + 7);
+    for v in values {
+        runs.extend_from_slice(&CODE128_PATTERNS[v]);
+    }
+    runs.extend_from_slice(&CODE128_STOP_PATTERN);
+    Ok(runs)
+}
+
+// ============================================================================
+// Typography, WinAnsi Encoding & Word Wrapping
+// ============================================================================
+
+/// Standard Adobe AFM widths (1/1000 em) for Helvetica ASCII 32..=126.
+const HELVETICA_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+/// Standard Adobe AFM widths (1/1000 em) for Helvetica-Bold ASCII 32..=126.
+const HELVETICA_BOLD_WIDTHS: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
+
+/// Computes the rendered width of `text` in PDF points for the given font & size.
+pub fn measure_text_width(text: &str, font: Font, size: f64) -> f64 {
+    let bytes = to_winansi_bytes(text);
+    let units: u32 = bytes
+        .into_iter()
+        .map(|b| match font {
+            Font::Courier => 600u32,
+            Font::Helvetica => {
+                if (32..=126).contains(&b) {
+                    u32::from(HELVETICA_WIDTHS[(b - 32) as usize])
+                } else {
+                    556
+                }
+            }
+            Font::HelveticaBold => {
+                if (32..=126).contains(&b) {
+                    u32::from(HELVETICA_BOLD_WIDTHS[(b - 32) as usize])
+                } else {
+                    580
+                }
+            }
+        })
+        .sum();
+    (units as f64 / 1000.0) * size
+}
+
+/// Word-wraps `text` cleanly into lines fitting inside `max_width` points.
+pub fn wrap_text(text: &str, font: Font, size: f64, max_width: f64) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut result = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            result.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in raw_line.split_whitespace() {
+            if current.is_empty() {
+                if measure_text_width(word, font, size) <= max_width {
+                    current.push_str(word);
+                } else {
+                    // Hard-break an oversized token (e.g. long SHA or part code).
+                    let parts = break_long_token(word, font, size, max_width);
+                    if let Some((last, head)) = parts.split_last() {
+                        for h in head {
+                            result.push(h.clone());
+                        }
+                        current = last.clone();
+                    }
+                }
+            } else {
+                let candidate = format!("{current} {word}");
+                if measure_text_width(&candidate, font, size) <= max_width {
+                    current = candidate;
+                } else {
+                    result.push(current);
+                    if measure_text_width(word, font, size) <= max_width {
+                        current = word.to_string();
+                    } else {
+                        let parts = break_long_token(word, font, size, max_width);
+                        if let Some((last, head)) = parts.split_last() {
+                            for h in head {
+                                result.push(h.clone());
+                            }
+                            current = last.clone();
+                        } else {
+                            current = String::new();
+                        }
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            result.push(current);
+        }
+    }
+    if result.is_empty() {
+        result.push(String::new());
+    }
+    result
+}
+
+fn break_long_token(token: &str, font: Font, size: f64, max_width: f64) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for ch in token.chars() {
+        let mut test = cur.clone();
+        test.push(ch);
+        if !cur.is_empty() && measure_text_width(&test, font, size) > max_width {
+            chunks.push(cur);
+            cur = String::new();
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn truncate_to_width(text: &str, font: Font, size: f64, max_width: f64) -> String {
+    if measure_text_width(text, font, size) <= max_width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut test = out.clone();
+        test.push(ch);
+        test.push_str("...");
+        if measure_text_width(&test, font, size) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str("...");
+    out
+}
+
+/// Converts UTF-8 text to Windows-1252 (`WinAnsiEncoding`) bytes for PDF Type1 fonts.
+fn to_winansi_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{0020}'..='\u{007E}' => out.push(ch as u8),
+            '€' => out.push(0x80),
+            '…' => out.push(0x85),
+            '‘' => out.push(0x91),
+            '’' => out.push(0x92),
+            '“' => out.push(0x93),
+            '”' => out.push(0x94),
+            '•' => out.push(0x95),
+            '–' => out.push(0x96),
+            '—' => out.push(0x97),
+            '\u{00A0}'..='\u{00FF}' => out.push(ch as u8),
+            '≥' => out.extend_from_slice(b">="),
+            '≤' => out.extend_from_slice(b"<="),
+            '→' => out.extend_from_slice(b"->"),
+            '✓' | '✔' => out.push(b'+'),
+            '✗' | '✘' => out.push(b'X'),
+            '\t' | '\n' | '\r' => out.push(b' '),
+            _ => out.push(b'?'),
+        }
+    }
+    out
+}
+
+/// Encodes UTF-8 text as an escaped PDF literal string interior (without outer `(` and `)`).
+fn encode_pdf_string(s: &str) -> String {
+    let bytes = to_winansi_bytes(s);
+    let mut out = String::with_capacity(bytes.len() + 8);
+    for b in bytes {
+        match b {
+            b'(' => out.push_str("\\("),
+            b')' => out.push_str("\\)"),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7E => out.push(b as char),
+            _ => {
+                let _ = write!(out, "\\{b:03o}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn code128_table_satisfies_iso_15417_invariants() {
+        let mut seen = BTreeSet::new();
+        for (idx, pat) in CODE128_PATTERNS.iter().enumerate() {
+            let sum: u8 = pat.iter().sum();
+            assert_eq!(sum, 11, "pattern {idx} must sum to 11 modules");
+            let bar_sum = pat[0] + pat[2] + pat[4];
+            let space_sum = pat[1] + pat[3] + pat[5];
+            assert_eq!(bar_sum % 2, 0, "pattern {idx} bars must have even parity");
+            assert_eq!(space_sum % 2, 1, "pattern {idx} spaces must have odd parity");
+            assert!(seen.insert(*pat), "duplicate Code128 pattern at index {idx}");
+        }
+        let stop_sum: u8 = CODE128_STOP_PATTERN.iter().sum();
+        assert_eq!(stop_sum, 13);
+    }
+
+    #[test]
+    fn code128b_encodes_po_id_with_exact_module_count() {
+        let runs = encode_code128b("PO-2026-0001").unwrap();
+        // Start B (1) + 12 chars + checksum (1) = 14 symbols * 6 runs + 7 stop runs = 91 runs
+        assert_eq!(runs.len(), 14 * 6 + 7);
+        let modules: u32 = runs.iter().map(|&r| u32::from(r)).sum();
+        assert_eq!(modules, 14 * 11 + 13);
+    }
+}

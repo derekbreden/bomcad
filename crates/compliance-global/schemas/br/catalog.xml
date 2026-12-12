@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">
+  <uri name="http://www.portalfiscal.inf.br/nfe/nfe_v4.00.xsd" uri="nfe_v4.00.xsd"/>
+  <uri name="http://www.portalfiscal.inf.br/nfe/leiauteNFe_v4.00.xsd" uri="leiauteNFe_v4.00.xsd"/>
+  <uri name="http://www.portalfiscal.inf.br/nfe/tiposBasico_v4.00.xsd" uri="tiposBasico_v4.00.xsd"/>
+  <uri name="http://www.portalfiscal.inf.br/nfe/procNFe_v4.00.xsd" uri="procNFe_v4.00.xsd"/>
+  <uri name="http://www.w3.org/2000/09/xmldsig#" uri="xmldsig-core-schema_v1.01.xsd"/>
+  <uri name="xmldsig-core-schema_v1.01.xsd" uri="xmldsig-core-schema_v1.01.xsd"/>
+  <system systemId="xmldsig-core-schema_v1.01.xsd" uri="xmldsig-core-schema_v1.01.xsd"/>
+  <system systemId="leiauteNFe_v4.00.xsd" uri="leiauteNFe_v4.00.xsd"/>
+  <system systemId="tiposBasico_v4.00.xsd" uri="tiposBasico_v4.00.xsd"/>
+  <system systemId="nfe_v4.00.xsd" uri="nfe_v4.00.xsd"/>
+  <system systemId="procNFe_v4.00.xsd" uri="procNFe_v4.00.xsd"/>
+</catalog>

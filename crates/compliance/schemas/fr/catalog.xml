@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">
+  <uri name="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100" uri="cii/CrossIndustryInvoice_100pD16B.xsd"/>
+  <uri name="urn:un:unece:uncefact:data:standard:QualifiedDataType:100" uri="cii/CrossIndustryInvoice_QualifiedDataType_100pD16B.xsd"/>
+  <uri name="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100" uri="cii/CrossIndustryInvoice_ReusableAggregateBusinessInformationEntity_100pD16B.xsd"/>
+  <uri name="urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100" uri="cii/CrossIndustryInvoice_UnqualifiedDataType_100pD16B.xsd"/>
+</catalog>
