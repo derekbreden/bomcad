@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad · 3D CAD viewer and BOM planner for Mac</title>
-<meta name="description" content="Open STEP, STL and 3MF files on your Mac. Check assembly fit, compare CAD revisions and plan what to make or buy from your bill of materials.">
-<meta property="og:title" content="bomcad · 3D CAD viewer and BOM planner for Mac">
-<meta property="og:description" content="Review CAD changes, measure clearances and plan builds with your coding agent. Try three examples from a pump assembly.">
+<title>bomcad · Build hardware with your coding agent</title>
+<meta name="description" content="A Mac app for you and tools for your coding agent. Share a 3D view, check a design change, preview a print and plan what to make or buy.">
+<meta property="og:title" content="bomcad · Build hardware with your coding agent">
+<meta property="og:description" content="Point to a part on your Mac. Your coding agent can work on the design and send you a link to see exactly what changed.">
 <meta property="og:image" content="https://bomcad.com/images/hero-3d-1600.webp">
 <meta property="og:image:alt" content="The pump mount assembly open in bomcad on Mac">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
@@ -31,8 +31,8 @@
   <section class="hero" aria-labelledby="top">
     <div class="wrap">
       <div>
-        <h1 id="top">A 3D CAD viewer <span>and BOM planner.</span></h1>
-        <p class="lead">Design in your CAD tool or in code. Open <a href="reference/formats/">STEP, STL or 3MF</a> files on your Mac to review the assembly with your coding agent. Add a <a href="reference/projects/#the-catalog-partsjson">bill of materials</a> to plan what to make or buy.</p>
+        <h1 id="top">Build your product <span>with your agent.</span></h1>
+        <p class="lead">A Mac app for you and tools for your coding agent. Share the same 3D models, print files and parts list from the first prototype to the next batch.</p>
         <div class="actions">
           <a class="button" href="#site" id="try-model">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
@@ -54,127 +54,72 @@
   <section class="wrap why" id="why" aria-labelledby="look-title">
     <header id="look">
       <h2 id="look-title">Why use bomcad?</h2>
-      <p class="lead">You and your agent can <a href="#assembly-fit">check fit</a>, <a href="#bracket-change">compare CAD revisions</a> and <a href="#build-plan">plan a build</a> from the same project folder.</p>
+      <p class="lead">You can feel when a part fits. Your agent can carry that decision through the whole project.</p>
     </header>
-
-    <div class="tasks">
-      <div class="roles">
-        <div id="folder">
-          <svg viewBox="0 0 32 32" aria-hidden="true">
-            <path fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M6 3L26 17 17 18 22 28 17.5 30 12.5 20 7 26Z"/>
-          </svg>
-          If you do this
-        </div>
-        <div id="agent">
-          <svg viewBox="0 0 32 32" aria-hidden="true">
-            <path stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M4 7L13 16 4 25M17 25H28"/>
-          </svg>
-          and your agent does this
-        </div>
+    <table aria-labelledby="look-title">
+      <thead>
+        <tr>
+          <th scope="col" id="folder">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <path fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M6 3L26 17 17 18 22 28 17.5 30 12.5 20 7 26Z"/>
+            </svg>
+            If you do this
+          </th>
+          <th scope="col" id="agent">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <path stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M4 7L13 16 4 25M17 25H28"/>
+            </svg>
+            and your agent does this
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Point to a bracket. “It flexes when the pump runs.”</td>
+          <td>Thickens the foot from 3 to 4 mm and sends you a <button class="compare" popovertarget="bracket-change">side-by-side view</button>.</td>
+        </tr>
+        <tr>
+          <td>Try a connector in three openings. “This one fits.”</td>
+          <td>Uses that size for all ten sockets and shows you the <a href="#check">clearances</a>.</td>
+        </tr>
+        <tr>
+          <td>Approve the design. “Can I reuse this print file?”</td>
+          <td>Checks the slice against the model and flags any parts to <a href="#make">re-slice</a>.</td>
+        </tr>
+        <tr>
+          <td>Choose a clearer label for a port. “Call it Drain.”</td>
+          <td>Updates the label on the part, in the parts list and in the install guide.</td>
+        </tr>
+        <tr>
+          <td>Plan ten more builds. “What do I need to order?”</td>
+          <td>Checks the <a href="images/materials-1600.webp">bill of materials</a> against your stock and lists what’s missing.</td>
+        </tr>
+        <tr>
+          <td>Show a customer how it all fits together.</td>
+          <td>Puts the <a href="#site">same 3D model</a> on your site for customers to explore.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="handoff">Pick a face or edge on your Mac and choose <strong>Ask your agent…</strong>. Click <strong>Copy for Agent</strong> and paste the question into your chat. Your agent gets the exact spot you meant and can send back a <a href="reference/links/">link to the result</a>. <a class="more" href="#connect">Connect your agent</a></p>
+    <div id="bracket-change" popover role="dialog" aria-labelledby="change-title">
+      <header>
+        <h3 id="change-title">A thicker foot for the bracket</h3>
+        <button popovertarget="bracket-change" popovertargetaction="hide" aria-label="Close comparison" autofocus>
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4L14 14M14 4L4 14"/></svg>
+        </button>
+      </header>
+      <div class="pair">
+        <figure>
+          <img src="images/foot-3mm.png" width="480" height="360" alt="Side view of the screw resting on the original bracket foot." loading="lazy">
+          <figcaption>3 mm foot</figcaption>
+        </figure>
+        <figure>
+          <img src="images/foot-4mm.png" width="480" height="360" alt="The thicker foot raises the same screw by one millimeter." loading="lazy">
+          <figcaption>4 mm foot</figcaption>
+        </figure>
       </div>
-
-      <section class="task" id="assembly-fit" aria-labelledby="fit-task">
-        <div role="group" aria-label="You">
-          <h3 id="fit-task">Check assembly fit</h3>
-          <p>Choose the cover or bracket to check against the pump.</p>
-          <div class="diagram pick" role="group" aria-label="Part to measure against the pump">
-            <img src="images/pump-mount/pick-cover.webp" width="1120" height="448" alt="The pump and cover in the assembled mount.">
-            <img src="images/pump-mount/pick-bracket.webp" width="1120" height="448" alt="The pump and bracket in the assembled mount." hidden>
-            <svg viewBox="0 0 1120 448" aria-hidden="true">
-              <path d="M955 118H714 M175 165H285L385 260H443"/>
-              <circle cx="714" cy="118" r="9"/><circle cx="443" cy="260" r="9"/>
-            </svg>
-            <button type="button" aria-pressed="true" aria-controls="gap-result">Cover</button>
-            <button type="button" aria-pressed="false" aria-controls="gap-result">Bracket</button>
-          </div>
-        </div>
-        <div role="group" aria-label="Your agent">
-          <h3>Measures the minimum gap</h3>
-          <p>Checks the <a href="#check">clearance</a> against your design limits.</p>
-          <div class="diagram" id="gap-result" aria-live="polite" aria-atomic="true">
-            <div>
-              <img src="images/pump-mount/fit-cover.webp" width="1120" height="448" alt="Gap between the cover and pump">
-              <svg viewBox="0 0 1120 448" aria-hidden="true">
-                <path d="M235 138V84H594"/><circle cx="594" cy="84" r="9"/>
-              </svg>
-              <div class="gap"><strong>1.50 mm</strong><span><span class="visually-hidden">Passes. </span>1 mm minimum</span></div>
-            </div>
-            <div hidden>
-              <img src="images/pump-mount/fit-bracket.webp" width="1120" height="448" alt="Gap between the bracket and pump">
-              <svg viewBox="0 0 1120 448" aria-hidden="true">
-                <path d="M235 138V95H534"/><circle cx="534" cy="95" r="9"/>
-              </svg>
-              <div class="gap"><strong>0.20 mm</strong><span><span class="visually-hidden">Passes. </span>0.05–0.30 mm</span></div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="task" id="bracket-change" aria-labelledby="change-task">
-        <div role="group" aria-label="You">
-          <h3 id="change-task">Request a design change</h3>
-          <p>Point to the bracket. “Make this foot 1&nbsp;mm thicker.”</p>
-          <div class="diagram">
-            <img src="images/pump-mount/foot-3.webp" width="1120" height="448" loading="lazy" alt="The original bracket foot under the screw.">
-            <svg viewBox="0 0 1120 448" aria-hidden="true">
-              <path d="M238 242H325M238 355H325M264 242V355M253 262L264 242L275 262M253 335L264 355L275 335"/>
-              <path fill="#152429" stroke="white" stroke-width="4" d="M438 262l51 33-23 3 13 25-12 6-13-25-17 15Z"/>
-            </svg>
-            <strong class="dimension">3 mm</strong>
-          </div>
-        </div>
-        <div role="group" aria-label="Your agent">
-          <h3>Compares the CAD revisions</h3>
-          <p>Edits the model script and shows both screws moving up 1&nbsp;mm.</p>
-          <div class="diagram">
-            <img src="images/pump-mount/foot-4.webp" width="1120" height="448" loading="lazy" alt="The thicker foot raises the screw. The dashed line marks the old surface.">
-            <svg viewBox="0 0 1120 448" aria-hidden="true">
-              <path d="M238 205H325M238 355H325M264 205V355M253 225L264 205L275 225M253 335L264 355L275 335"/>
-              <path d="M336 242H1120" stroke="white" stroke-dasharray="12 9"/>
-            </svg>
-            <strong class="dimension revised">4 mm</strong>
-          </div>
-        </div>
-      </section>
-
-      <section class="task" id="build-plan" aria-labelledby="build-task">
-        <div role="group" aria-label="You">
-          <h3 id="build-task">Plan a build from the BOM</h3>
-          <p>Choose how many pump mounts to build.</p>
-          <div class="diagram batch">
-            <img src="images/pump-mount/build.webp" width="1120" height="448" loading="lazy" alt="One complete pump mount.">
-            <label>Batch size
-              <select id="batch-size" aria-controls="batch-parts">
-                <option>1</option><option>5</option><option selected>10</option>
-                <option>25</option><option>50</option><option>100</option>
-              </select>
-            </label>
-          </div>
-        </div>
-        <div role="group" aria-label="Your agent">
-          <h3>Totals what to make and buy</h3>
-          <p>Combines repeated parts into one <a href="images/materials-1600.webp">materials list</a> for the batch.</p>
-          <div class="bill" id="batch-parts" aria-live="polite" aria-atomic="true">
-            <div>
-              <h4>Make</h4>
-              <ul>
-                <li><img src="images/pump-mount/item-base.webp" alt="" loading="lazy">Base plate <strong data-each="1">10</strong></li>
-                <li><img src="images/pump-mount/item-bracket.webp" alt="" loading="lazy">Bracket <strong data-each="1">10</strong></li>
-                <li><img src="images/pump-mount/item-cover.webp" alt="" loading="lazy">Cover <strong data-each="1">10</strong></li>
-              </ul>
-            </div>
-            <div>
-              <h4>Buy</h4>
-              <ul>
-                <li><img src="images/pump-mount/item-pump.webp" alt="" loading="lazy">Pump <strong data-each="1">10</strong></li>
-                <li><img src="images/pump-mount/item-screw-1.webp" alt="" loading="lazy">M4 screw <strong data-each="2">20</strong></li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </section>
+      <p>The two screws sit <strong>1 mm higher</strong>. The pump still clears the bracket by <strong>0.20 mm</strong>.</p>
     </div>
-    <p class="handoff">Your agent inspects the project through <a href="reference/agent-tools/">MCP</a> or the <a href="reference/commands/#agent-tools-as-commands">command line</a>. It edits design files with its own tools and can send you a <a href="reference/links/">link to the result</a>. <a class="more" href="#connect">Connect your agent</a></p>
   </section>
 
   <section id="site" aria-labelledby="site-title">
@@ -182,8 +127,8 @@
       <div class="explain">
         <h2 id="site-title">Take a closer look.</h2>
         <p>Drag to rotate the pump mount. Select the bracket to see it through the other parts.</p>
-        <p>Switch to <strong>Pick</strong> and click any face or edge. With the <a href="#plugin">Antigravity and Codex plugin</a>, your pick attaches straight to your prompt as a pill — try the loop below.</p>
-        <p class="demo-links"><a class="more" href="#plugin">Install the agent plugin</a> <a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
+        <p>Switch to <strong>Pick</strong> and choose a face or edge. Paste the selection into your agent’s chat and ask, “What does this touch? Show me the clearance.”</p>
+        <p><a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
       </div>
       <div id="viewer-box">
         <img class="poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy"
@@ -193,24 +138,8 @@
       </div>
       <noscript>Turn on JavaScript to rotate the model and pick a face.</noscript>
       <div class="readout" hidden>
-        <div class="prompt-preview">
-          <div class="prompt-head">
-            <span class="pick-pill"><span class="pick-dot" aria-hidden="true"></span><span id="pick-summary"></span></span>
-            <span class="prompt-badge">Plugin prompt preview</span>
-          </div>
-          <form class="prompt-form" id="prompt-form">
-            <input id="prompt-input" type="text" autocomplete="off" aria-label="Question about the picked geometry" />
-            <button type="submit">Ask agent</button>
-          </form>
-          <div class="prompt-reply" id="prompt-reply" aria-live="polite" hidden>
-            <p id="prompt-answer"></p>
-            <a id="prompt-link" class="more" href="#"></a>
-          </div>
-          <details class="pick-raw">
-            <summary>Exact pick text sent to the agent</summary>
-            <pre aria-labelledby="pick-summary" aria-live="polite"><code id="pick-line"></code></pre>
-          </details>
-        </div>
+        <strong id="pick-label">Last pick</strong>
+        <pre aria-labelledby="pick-label" aria-live="polite"><code id="pick-line"></code></pre>
       </div>
       <p class="error" role="status"></p>
     </div>
@@ -259,48 +188,11 @@ scripts/build-app.sh --release
 open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre>
       </div>
     </div>
-    <div class="setup" id="plugin">
-      <div>
-        <h3>First-party agent plugin</h3>
-        <p>Open <code>.mesh</code>, <code>.glb</code> and <code>.stl</code> files in interactive 3D tabs inside <strong>Antigravity</strong> and <strong>Codex</strong>, let your agent update the side panel as it edits geometry, and attach picked faces straight to your prompt.</p>
-        <div class="ecosystem-grid">
-          <div>
-            <h4>Inside your agent</h4>
-            <ul>
-              <li>3D file tabs for <code>.mesh</code>, <code>.glb</code>, <code>.stl</code></li>
-              <li>Live <code>Bomcad 3D</code> side panel</li>
-              <li>Click a face to attach a pick pill</li>
-            </ul>
-          </div>
-          <div>
-            <h4>Bomcad for Mac</h4>
-            <ul>
-              <li>Multi-million-triangle assemblies</li>
-              <li>Fit clearance sections &amp; Print re-slicing</li>
-              <li>Materials, stock and PDF guides</li>
-            </ul>
-          </div>
-        </div>
-        <p><a class="more" href="reference/plugin/">Plugin reference</a></p>
-      </div>
-      <div class="commands plugin-commands">
-        <div>
-          <span class="cmd-tabs" role="tablist" aria-label="Plugin host">
-            <button type="button" role="tab" aria-selected="true" data-plugin-host="codex">Codex</button>
-            <button type="button" role="tab" aria-selected="false" data-plugin-host="antigravity">Antigravity</button>
-          </span>
-          <button id="copy-plugin" type="button" hidden>Copy commands</button>
-        </div>
-        <pre><code id="plugin-commands">cargo install --path crates/cli
-codex plugin marketplace add derekbreden/bomcad
-codex plugin add bomcad@bomcad-local</code></pre>
-      </div>
-    </div>
     <div class="setup" id="connect">
-      <h3>Connect via Bomcad for Mac</h3>
+      <h3>Connect your coding agent</h3>
       <div>
-        <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong> and copy the setup line for Claude Code, Codex, Antigravity, OpenCode, VS Code, Cursor or Claude Desktop. The built-in MCP server gives read-only access to the project folders you’ve opened — and in Antigravity and Codex, Settings also offers the first-party plugin right below the connection line.</p>
-        <p>From the Mac app, pick any face or edge and choose <strong>Ask your agent…</strong> to share the exact geometry and a view link.</p>
+        <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>. Copy the setup line for your agent app. The built-in MCP server gives it read-only access to the project folders you’ve opened.</p>
+        <p>Your coding agent uses its own access to edit design files, guides and web pages. It can use bomcad to check the fit, compare models and show you the result.</p>
         <p><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
       </div>
     </div>
@@ -322,11 +214,11 @@ bomcad --root examples/pump-mount checks</code></pre>
     </div>
     <figure>
       <!-- model shares -->
-      <figcaption>Share of 36 source commits by model</figcaption>
+      <figcaption>Share of 35 source commits by model</figcaption>
       <ul role="list">
-        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/e534223411e1ab5df41941c6f0383d036fcc2916"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -86.60254,-50.00000 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">30 commits</span><strong>83.3%</strong></a></li>
-        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/c1f3f79a3fd57a0a5d96382502b05657ee30a382"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-86.60254,-50.00000 A100,100 0 0,1 -34.20201,-93.96926 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">4 commits</span><strong>11.1%</strong></a></li>
-        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/13c405cfa70a6dab3e9d6faaa18770b30e9dbd58"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-34.20201,-93.96926 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">2 commits</span><strong>5.6%</strong></a></li>
+        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/e534223411e1ab5df41941c6f0383d036fcc2916"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -78.18315,-62.34898 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">30 commits</span><strong>85.7%</strong></a></li>
+        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/c1f3f79a3fd57a0a5d96382502b05657ee30a382"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-78.18315,-62.34898 A100,100 0 0,1 -17.85569,-98.39296 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">4 commits</span><strong>11.4%</strong></a></li>
+        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/868dcb626f22ade6063ed8857643422269e8fb83"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-17.85569,-98.39296 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">1 commit</span><strong>2.9%</strong></a></li>
       </ul>
       <!-- end model shares -->
       <p class="credit-hint">Choose a model to see its latest contribution.</p>
@@ -348,27 +240,6 @@ bomcad --root examples/pump-mount checks</code></pre>
 </footer>
 
 <script type="module">
-const picks = document.querySelectorAll(".pick button");
-const assemblies = document.querySelectorAll(".pick img");
-const gaps = document.querySelectorAll("#gap-result > div");
-picks.forEach((button, index) => {
-  button.addEventListener("click", () => {
-    picks.forEach((pick, i) => {
-      pick.setAttribute("aria-pressed", String(i === index));
-      assemblies[i].hidden = gaps[i].hidden = i !== index;
-    });
-  });
-});
-
-const batch = document.querySelector("#batch-size");
-function updateBatch() {
-  for (const count of document.querySelectorAll("#batch-parts [data-each]")) {
-    count.textContent = Number(batch.value) * Number(count.dataset.each);
-  }
-}
-batch.addEventListener("change", updateBatch);
-updateBatch();
-
 const box = document.querySelector("#viewer-box");
 const gate = box.querySelector(".viewer-gate");
 const done = box.querySelector(".viewer-done");
@@ -414,7 +285,6 @@ async function explore() {
     viewer.addEventListener("error", unavailable, { once: true });
     viewer.addEventListener("pick", ({ detail }) => {
       document.querySelector("#pick-line").textContent = detail.text;
-      showPickPrompt(detail);
       readout.hidden = false;
     });
     box.insertBefore(viewer, gate);
@@ -422,118 +292,6 @@ async function explore() {
   } catch {
     unavailable();
   }
-}
-
-const pickSummary = document.querySelector("#pick-summary");
-const promptForm = document.querySelector("#prompt-form");
-const promptInput = document.querySelector("#prompt-input");
-const promptReply = document.querySelector("#prompt-reply");
-const promptAnswer = document.querySelector("#prompt-answer");
-const promptLink = document.querySelector("#prompt-link");
-let activePick = null;
-
-function summarizePick(detail) {
-  const solid = detail.solid || "solid";
-  const p = detail.pick;
-  if (!p) return solid;
-  if (p.kind === "plane") return `${solid} · plane`;
-  if (p.kind === "cylinder") return `${solid} · cyl r=${Number(p.r).toFixed(2)} mm`;
-  if (p.kind === "circle") return `${solid} · circle ⌀${Number(p.d).toFixed(2)} mm`;
-  if (p.kind === "arc") return `${solid} · arc r=${Number(p.r).toFixed(2)} mm`;
-  if (p.kind === "straight") return `${solid} · edge ${Number(p.length).toFixed(2)} mm`;
-  return `${solid} · ${p.kind}`;
-}
-
-function answerForPick(detail) {
-  const solid = (detail?.solid || "").toLowerCase();
-  if (solid.includes("cover")) {
-    return {
-      question: "How much clearance does this have?",
-      answer: "Minimum clearance from cover to pump is 1.50 mm — passes your 1.00 mm rule with 0.50 mm to spare.",
-      linkText: "Open Fit in Bomcad",
-      href: "open/#fit/pump+cover?project=pump-mount",
-    };
-  }
-  if (solid.includes("pump")) {
-    return {
-      question: "What does this clear and by how much?",
-      answer: "Pump clears bracket by 0.20 mm (target 0.05–0.30 mm, passes) and clears the vented cover by 1.50 mm.",
-      linkText: "Open Fit in Bomcad",
-      href: "open/#fit/pump-on-bracket?project=pump-mount",
-    };
-  }
-  if (solid.includes("bracket")) {
-    return {
-      question: "Is this bracket print still up to date?",
-      answer: "Bracket (PM-0003) clears the pump by 0.20 mm and matches its 156-layer slice in prints/bracket.gcode.3mf.",
-      linkText: "Open Print in Bomcad",
-      href: "open/#print/PM-0003?project=pump-mount",
-    };
-  }
-  if (solid.includes("screw")) {
-    return {
-      question: "How many of these do I need for 10 units?",
-      answer: "M4 screw (PM-0005) is used twice per mount — 20 screws for a 10-unit build, rolled up in the BOM.",
-      linkText: "Open Materials in Bomcad",
-      href: "open/#build/PM-0001?project=pump-mount&quantity=10",
-    };
-  }
-  return {
-    question: "What touches this part and do all checks pass?",
-    answer: "Base plate (PM-0002) supports the bracket and pump assembly; all 8 project checks currently pass.",
-    linkText: "Open Checks in Bomcad",
-    href: "open/#check?project=pump-mount",
-  };
-}
-
-function showPickPrompt(detail) {
-  activePick = detail;
-  const info = answerForPick(detail);
-  pickSummary.textContent = summarizePick(detail);
-  promptInput.value = info.question;
-  promptAnswer.textContent = info.answer;
-  promptLink.textContent = info.linkText;
-  promptLink.href = info.href;
-  promptReply.hidden = false;
-}
-
-promptForm?.addEventListener("submit", event => {
-  event.preventDefault();
-  if (!activePick) return;
-  const info = answerForPick(activePick);
-  promptAnswer.textContent = info.answer;
-  promptLink.textContent = info.linkText;
-  promptLink.href = info.href;
-  promptReply.hidden = false;
-});
-
-const pluginSnippets = {
-  codex: "cargo install --path crates/cli\ncodex plugin marketplace add derekbreden/bomcad\ncodex plugin add bomcad@bomcad-local",
-  antigravity: "cargo install --path crates/cli\nagy plugin install ./plugin",
-};
-const pluginCode = document.querySelector("#plugin-commands");
-const pluginTabs = document.querySelectorAll("[data-plugin-host]");
-pluginTabs.forEach(tab => {
-  tab.addEventListener("click", () => {
-    const host = tab.dataset.pluginHost;
-    pluginTabs.forEach(t => t.setAttribute("aria-selected", String(t === tab)));
-    if (pluginCode && pluginSnippets[host]) pluginCode.textContent = pluginSnippets[host];
-  });
-});
-
-function wireCopy(button, target) {
-  if (!button || !target) return;
-  button.hidden = !navigator.clipboard?.writeText;
-  button.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(target.textContent);
-      button.textContent = "Copied";
-    } catch {
-      window.getSelection().selectAllChildren(target);
-      button.textContent = "Select and copy";
-    }
-    setTimeout(() => { button.textContent = "Copy commands"; }, 2200);
-  });
 }
 
 gate.hidden = false;
@@ -548,8 +306,19 @@ done.addEventListener("click", () => {
   gate.focus({ preventScroll: true });
 });
 
-wireCopy(document.querySelector("#copy-commands"), document.querySelector("#build-commands"));
-wireCopy(document.querySelector("#copy-plugin"), pluginCode);
+const copy = document.querySelector("#copy-commands");
+const commands = document.querySelector("#build-commands");
+copy.hidden = !navigator.clipboard?.writeText;
+copy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(commands.textContent);
+    copy.textContent = "Copied";
+  } catch {
+    window.getSelection().selectAllChildren(commands);
+    copy.textContent = "Select and copy";
+  }
+  setTimeout(() => { copy.textContent = "Copy commands"; }, 2200);
+});
 </script>
 </body>
 </html>
