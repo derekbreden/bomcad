@@ -319,6 +319,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "bomcad-configurator"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-fit",
+ "bomcad-io",
+ "bomcad-ops",
+ "bomcad-query",
+ "bomcad-scene",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bomcad-ecm"
+version = "0.1.0"
+dependencies = [
+ "bomcad-compare",
+ "bomcad-erp-core",
+ "bomcad-ledger",
+ "bomcad-ops",
+ "bomcad-procure",
+ "bomcad-scene",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "bomcad-erp-core"
 version = "0.1.0"
 dependencies = [
@@ -332,6 +371,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "bomcad-eto"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-finance",
+ "bomcad-ledger",
+ "bomcad-procure",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -351,6 +405,18 @@ dependencies = [
  "bomcad-tools",
  "serde_json",
  "zip",
+]
+
+[[package]]
+name = "bomcad-field"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -580,6 +646,41 @@ dependencies = [
  "serde_json",
  "tiny-skia",
  "wgpu",
+]
+
+[[package]]
+name = "bomcad-sales"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-finance",
+ "bomcad-ledger",
+ "bomcad-mrp",
+ "bomcad-ops",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "bomcad-sap-bridge"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-finance",
+ "bomcad-ledger",
+ "bomcad-procure",
+ "bomcad-scene",
+ "chrono",
+ "csv",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]

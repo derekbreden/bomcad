@@ -1,0 +1,1221 @@
+//! Sales & Distribution (SD) document lifecycle:
+//! `SalesQuote -> SalesOrder -> Multi-Plant Allocation -> Serialized Shipment (601 + COGS 5000) -> Canonical TaxInvoice`.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::RoundingStrategy;
+use serde::{Deserialize, Serialize};
+
+use bomcad_erp_core::{
+    AccountCode, Actor, Authorizer, CompanyCode, CompliancePack, Currency, CustomerId, ErpError,
+    ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FxTable, InvoiceKind, LotId, Money,
+    PartId, PartyTaxInfo, Permission, PlantId, Qty, SerialNo, StorageLocation, TaxInvoice,
+    TaxInvoiceLine, Unit, WbsId, accounts,
+};
+use bomcad_finance::{FinanceEngine, SubledgerInvoicePosting};
+use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, StockBucket};
+
+use crate::atp::{AtpQuery, FulfillmentPath, GlobalAtpNetwork, PromiseResult, evaluate_atp_ctp};
+use crate::master::{CustomerMaster, PriceList};
+
+// ============================================================================
+// Sales Quote
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteStatus {
+    Draft,
+    Configured,
+    Converted,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteLineRequest {
+    pub line_no: u32,
+    pub part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesQuoteLine {
+    pub line_no: u32,
+    pub part_id: PartId,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity: Decimal,
+    pub unit: Unit,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub list_unit_price: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub discount_pct: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_unit_price: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub line_total: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commodity_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atp_promise: Option<PromiseResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesQuote {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub customer_id: CustomerId,
+    pub price_list_id: String,
+    pub currency: Currency,
+    pub quote_date: NaiveDate,
+    pub valid_until: NaiveDate,
+    pub status: QuoteStatus,
+    pub lines: Vec<SalesQuoteLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub subtotal: Decimal,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_so_id: Option<String>,
+}
+
+impl SalesQuote {
+    /// Creates a priced [`SalesQuote`] using `price_list` + `customer` tiers/discounts, optionally
+    /// running live multi-plant ATP/CTP checks for each line, and persists `quote.configured`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure(
+        id: impl Into<String>,
+        customer: &CustomerMaster,
+        price_list: &PriceList,
+        quote_date: NaiveDate,
+        valid_until: NaiveDate,
+        requested_delivery_date: NaiveDate,
+        line_requests: &[QuoteLineRequest],
+        fx_table: Option<&FxTable>,
+        atp_network: Option<&GlobalAtpNetwork>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<Self> {
+        Authorizer::check(
+            actor,
+            Permission::ConfigureQuote,
+            &customer.company,
+            Some(&customer.default_plant),
+        )?;
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(ErpError::Validation("quote id cannot be empty".into()));
+        }
+        if !customer.active {
+            return Err(ErpError::Validation(format!(
+                "customer '{}' is inactive",
+                customer.id
+            )));
+        }
+        if valid_until < quote_date {
+            return Err(ErpError::Validation(
+                "quote valid_until cannot precede quote_date".into(),
+            ));
+        }
+        if line_requests.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "quote '{id}' must contain at least one line"
+            )));
+        }
+
+        let mut seen = BTreeMap::new();
+        let mut lines = Vec::with_capacity(line_requests.len());
+        let mut subtotal = Decimal::ZERO;
+
+        for req in line_requests {
+            if seen.insert(req.line_no, ()).is_some() {
+                return Err(ErpError::Validation(format!(
+                    "quote '{id}' duplicate line_no {}",
+                    req.line_no
+                )));
+            }
+            let priced = price_list.price_line(
+                &req.part_id,
+                req.quantity,
+                customer,
+                quote_date,
+                fx_table,
+            )?;
+            let atp_promise = if let Some(net) = atp_network {
+                Some(evaluate_atp_ctp(
+                    net,
+                    &AtpQuery {
+                        request_id: format!("{id}-L{}", req.line_no),
+                        part_id: req.part_id.clone(),
+                        requesting_company: customer.company.clone(),
+                        requesting_plant: customer.default_plant.clone(),
+                        qty: req.quantity,
+                        request_date: quote_date,
+                        requested_delivery_date,
+                        allow_split: true,
+                        allow_ctp: true,
+                    },
+                )?)
+            } else {
+                None
+            };
+            subtotal += priced.line_total;
+            lines.push(SalesQuoteLine {
+                line_no: req.line_no,
+                part_id: priced.part_id,
+                description: priced.description,
+                quantity: priced.quantity,
+                unit: priced.unit,
+                list_unit_price: priced.list_unit_price,
+                discount_pct: priced.applied_discount_pct,
+                net_unit_price: priced.net_unit_price,
+                line_total: priced.line_total,
+                commodity_code: priced.commodity_code,
+                wbs_id: req.wbs_id.clone(),
+                atp_promise,
+            });
+        }
+
+        let quote = Self {
+            id: id.clone(),
+            company: customer.company.clone(),
+            plant: customer.default_plant.clone(),
+            customer_id: customer.id.clone(),
+            price_list_id: price_list.id.clone(),
+            currency: customer.currency,
+            quote_date,
+            valid_until,
+            status: QuoteStatus::Configured,
+            lines,
+            subtotal: round_money(subtotal, customer.currency),
+            created_by: actor.id.clone(),
+            created_at: Utc::now(),
+            converted_so_id: None,
+        };
+
+        let env = EventEnvelope::new(
+            quote.company.clone(),
+            Some(quote.plant.clone()),
+            &actor.id,
+            writer_id,
+            "quote",
+            &id,
+            "quote.configured",
+            serde_json::to_value(&quote)?,
+        );
+        store.append(&[env])?;
+        Ok(quote)
+    }
+}
+
+// ============================================================================
+// Sales Order, Allocation, Serialized Shipment & TaxInvoice
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SalesOrderStatus {
+    Created,
+    Allocated,
+    PartiallyShipped,
+    Shipped,
+    Invoiced,
+    Closed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesOrderLine {
+    pub line_no: u32,
+    pub part_id: PartId,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ordered_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub allocated_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub shipped_qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub invoiced_qty: Decimal,
+    pub unit: Unit,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub list_unit_price: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub discount_pct: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_unit_price: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub line_total: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commodity_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plant: Option<PlantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fulfillment_path: Option<FulfillmentPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promised_date: Option<NaiveDate>,
+}
+
+impl SalesOrderLine {
+    pub fn open_to_ship(&self) -> Decimal {
+        (self.ordered_qty - self.shipped_qty).max(Decimal::ZERO)
+    }
+
+    pub fn uninvoiced_shipped_qty(&self) -> Decimal {
+        (self.shipped_qty - self.invoiced_qty).max(Decimal::ZERO)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipmentLineInput {
+    pub so_line_no: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity: Decimal,
+    pub storage_location: StorageLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    /// Exact serialized unit IDs being shipped (when non-empty, len must equal `quantity`).
+    #[serde(default)]
+    pub serial_nos: Vec<SerialNo>,
+    /// Defaults to `StockBucket::Unrestricted` (or `ProjectQStock(wbs_id)` for ETO deliveries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bucket: Option<StockBucket>,
+    #[serde(default)]
+    pub consume_reservation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipmentRequest {
+    pub shipment_id: String,
+    pub ship_date: NaiveDate,
+    /// Optional fulfilling plant override (defaults to `order.plant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_from_plant: Option<PlantId>,
+    pub carrier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_no: Option<String>,
+    pub lines: Vec<ShipmentLineInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipmentLine {
+    pub so_line_no: u32,
+    pub part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub quantity_shipped: Decimal,
+    pub unit: Unit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    pub serial_nos: Vec<SerialNo>,
+    pub cogs_value: Money,
+    pub stock_event_ids: Vec<EventId>,
+    pub journal_entry_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shipment {
+    pub shipment_id: String,
+    pub sales_order_id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub customer_id: CustomerId,
+    pub ship_date: NaiveDate,
+    pub carrier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_no: Option<String>,
+    pub total_cogs: Money,
+    pub shipped_by: String,
+    pub lines: Vec<ShipmentLine>,
+}
+
+/// Command parameters for invoicing a [`SalesOrder`] into a canonical [`TaxInvoice`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesInvoiceRequest {
+    pub invoice_id: String,
+    pub series: String,
+    pub folio: String,
+    pub invoice_date: NaiveDate,
+    pub seller: PartyTaxInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_category: Option<String>,
+    /// Optional fallback tax rate when no [`CompliancePack`] is supplied.
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub fallback_tax_rate: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rate_to_functional: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_code: Option<String>,
+    /// Optional override revenue account (defaults to `4000` Product, `4100` ETO WBS, or `4050` Intercompany).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_account: Option<AccountCode>,
+    /// When `true`, invoices only shipped-but-uninvoiced quantities; when `false`, allows invoicing
+    /// full ordered quantities (e.g. pre-shipment billing).
+    pub shipped_only: bool,
+}
+
+/// Result of [`invoice_sales_order`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SalesInvoiceOutcome {
+    pub invoice: TaxInvoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ar_posting: Option<SubledgerInvoicePosting>,
+    pub so_event: EventEnvelope,
+}
+
+/// Complete SAP SD Sales Order aggregate with deterministic `EventStore` replay (`so.*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesOrder {
+    pub id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub customer_id: CustomerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_po: Option<String>,
+    pub currency: Currency,
+    pub functional_currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fx_rate_to_functional: Decimal,
+    pub order_date: NaiveDate,
+    pub requested_delivery_date: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promised_delivery_date: Option<NaiveDate>,
+    pub status: SalesOrderStatus,
+    pub lines: Vec<SalesOrderLine>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub subtotal: Decimal,
+    pub shipments: Vec<Shipment>,
+    pub invoice_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_company: Option<CompanyCode>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SoAllocatedPayload {
+    promises: Vec<(u32, PromiseResult)>,
+    promised_delivery_date: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SoShippedPayload {
+    shipment: Shipment,
+    new_status: SalesOrderStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SoInvoicedPayload {
+    invoice_id: String,
+    line_invoiced_qtys: Vec<(u32, Decimal)>,
+    grand_total: Money,
+    new_status: SalesOrderStatus,
+}
+
+impl SalesOrder {
+    /// Converts an active, non-expired [`SalesQuote`] into a confirmed [`SalesOrder`] (`so.created`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_quote(
+        so_id: impl Into<String>,
+        quote: &mut SalesQuote,
+        customer_po: Option<String>,
+        functional_currency: Currency,
+        fx_rate_to_functional: Decimal,
+        order_date: NaiveDate,
+        requested_delivery_date: NaiveDate,
+        partner_company: Option<CompanyCode>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<Self> {
+        if quote.status != QuoteStatus::Configured {
+            return Err(ErpError::Validation(format!(
+                "quote '{}' cannot be converted from status {:?}",
+                quote.id, quote.status
+            )));
+        }
+        if order_date > quote.valid_until {
+            return Err(ErpError::Validation(format!(
+                "quote '{}' expired on {} (order_date {})",
+                quote.id, quote.valid_until, order_date
+            )));
+        }
+
+        let lines: Vec<SalesOrderLine> = quote
+            .lines
+            .iter()
+            .map(|ql| SalesOrderLine {
+                line_no: ql.line_no,
+                part_id: ql.part_id.clone(),
+                description: ql.description.clone(),
+                ordered_qty: ql.quantity,
+                allocated_qty: Decimal::ZERO,
+                shipped_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: ql.unit,
+                list_unit_price: ql.list_unit_price,
+                discount_pct: ql.discount_pct,
+                net_unit_price: ql.net_unit_price,
+                line_total: ql.line_total,
+                commodity_code: ql.commodity_code.clone(),
+                wbs_id: ql.wbs_id.clone(),
+                source_plant: ql.atp_promise.as_ref().map(|p| p.source_plant.clone()),
+                fulfillment_path: ql.atp_promise.as_ref().map(|p| p.fulfillment_path),
+                promised_date: ql.atp_promise.as_ref().and_then(|p| p.promised_date),
+            })
+            .collect();
+
+        let so = Self::create(
+            so_id,
+            quote.company.clone(),
+            quote.plant.clone(),
+            quote.customer_id.clone(),
+            Some(quote.id.clone()),
+            customer_po,
+            quote.currency,
+            functional_currency,
+            fx_rate_to_functional,
+            order_date,
+            requested_delivery_date,
+            lines,
+            partner_company,
+            actor,
+            store,
+            writer_id,
+        )?;
+        quote.status = QuoteStatus::Converted;
+        quote.converted_so_id = Some(so.id.clone());
+        Ok(so)
+    }
+
+    /// Creates a new [`SalesOrder`] directly and persists `so.created` to `EventStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        id: impl Into<String>,
+        company: CompanyCode,
+        plant: PlantId,
+        customer_id: CustomerId,
+        quote_id: Option<String>,
+        customer_po: Option<String>,
+        currency: Currency,
+        functional_currency: Currency,
+        fx_rate_to_functional: Decimal,
+        order_date: NaiveDate,
+        requested_delivery_date: NaiveDate,
+        lines: Vec<SalesOrderLine>,
+        partner_company: Option<CompanyCode>,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<Self> {
+        Authorizer::check(actor, Permission::WriteDraft, &company, Some(&plant))?;
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(ErpError::Validation("sales order id cannot be empty".into()));
+        }
+        if fx_rate_to_functional <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "fx_rate_to_functional must be positive".into(),
+            ));
+        }
+        if currency == functional_currency && fx_rate_to_functional != Decimal::ONE {
+            return Err(ErpError::Validation(
+                "fx_rate_to_functional must be 1 when order currency equals functional currency"
+                    .into(),
+            ));
+        }
+        if lines.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "sales order '{id}' must contain at least one line"
+            )));
+        }
+
+        let mut seen = BTreeMap::new();
+        let mut subtotal = Decimal::ZERO;
+        for l in &lines {
+            if l.ordered_qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "SO '{id}' line {} ordered_qty must be positive",
+                    l.line_no
+                )));
+            }
+            if l.net_unit_price < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "SO '{id}' line {} net_unit_price cannot be negative",
+                    l.line_no
+                )));
+            }
+            if seen.insert(l.line_no, ()).is_some() {
+                return Err(ErpError::Validation(format!(
+                    "SO '{id}' duplicate line_no {}",
+                    l.line_no
+                )));
+            }
+            subtotal += l.line_total;
+        }
+
+        let promised_delivery_date = lines.iter().filter_map(|l| l.promised_date).max();
+        let so = Self {
+            id: id.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            customer_id,
+            quote_id,
+            customer_po,
+            currency,
+            functional_currency,
+            fx_rate_to_functional,
+            order_date,
+            requested_delivery_date,
+            promised_delivery_date,
+            status: SalesOrderStatus::Created,
+            lines,
+            subtotal: round_money(subtotal, currency),
+            shipments: Vec::new(),
+            invoice_ids: Vec::new(),
+            partner_company,
+            created_by: actor.id.clone(),
+            created_at: Utc::now(),
+        };
+
+        let env = EventEnvelope::new(
+            company,
+            Some(plant),
+            &actor.id,
+            writer_id,
+            "so",
+            &id,
+            "so.created",
+            serde_json::to_value(&so)?,
+        );
+        store.append(&[env])?;
+        Ok(so)
+    }
+
+    /// Reconstructs a [`SalesOrder`] deterministically from `so.*` events in `EventStore`.
+    pub fn replay_from_store(store: &dyn EventStore, so_id: &str) -> ErpResult<Self> {
+        let events = store.query(&EventFilter {
+            aggregate_type: Some("so".to_string()),
+            aggregate_id: Some(so_id.to_string()),
+            ..Default::default()
+        })?;
+        let mut so_opt: Option<Self> = None;
+        for ev in events {
+            match ev.event_type.as_str() {
+                "so.created" => {
+                    let created: Self = serde_json::from_value(ev.payload)?;
+                    so_opt = Some(created);
+                }
+                "so.allocated" => {
+                    let p: SoAllocatedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(so) = so_opt.as_mut() {
+                        for (line_no, pr) in p.promises {
+                            if let Some(l) = so.lines.iter_mut().find(|l| l.line_no == line_no) {
+                                l.allocated_qty = pr.promised_qty;
+                                l.source_plant = Some(pr.source_plant);
+                                l.fulfillment_path = Some(pr.fulfillment_path);
+                                l.promised_date = pr.promised_date;
+                            }
+                        }
+                        so.promised_delivery_date = p.promised_delivery_date;
+                        if so.status == SalesOrderStatus::Created {
+                            so.status = SalesOrderStatus::Allocated;
+                        }
+                    }
+                }
+                "so.shipped" => {
+                    let p: SoShippedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(so) = so_opt.as_mut() {
+                        for sl in &p.shipment.lines {
+                            if let Some(l) = so.lines.iter_mut().find(|l| l.line_no == sl.so_line_no)
+                            {
+                                l.shipped_qty += sl.quantity_shipped;
+                            }
+                        }
+                        so.status = p.new_status;
+                        so.shipments.push(p.shipment);
+                    }
+                }
+                "so.invoiced" => {
+                    let p: SoInvoicedPayload = serde_json::from_value(ev.payload)?;
+                    if let Some(so) = so_opt.as_mut() {
+                        for (line_no, qty) in p.line_invoiced_qtys {
+                            if let Some(l) = so.lines.iter_mut().find(|l| l.line_no == line_no) {
+                                l.invoiced_qty += qty;
+                            }
+                        }
+                        so.invoice_ids.push(p.invoice_id);
+                        so.status = p.new_status;
+                    }
+                }
+                _ => {}
+            }
+        }
+        so_opt.ok_or_else(|| ErpError::NotFound(format!("sales order '{so_id}' not found")))
+    }
+}
+
+/// Runs Multi-Plant ATP & CTP across every line of `order`, records the promised source plant,
+/// fulfillment path, and promised date on each line, and emits `so.allocated` to `EventStore`.
+#[allow(clippy::too_many_arguments)]
+pub fn allocate_sales_order(
+    order: &mut SalesOrder,
+    network: &GlobalAtpNetwork,
+    as_of: NaiveDate,
+    allow_split: bool,
+    allow_ctp: bool,
+    actor: &Actor,
+    store: &dyn EventStore,
+    writer_id: &str,
+) -> ErpResult<Vec<(u32, PromiseResult)>> {
+    Authorizer::check(
+        actor,
+        Permission::WriteDraft,
+        &order.company,
+        Some(&order.plant),
+    )?;
+    if matches!(
+        order.status,
+        SalesOrderStatus::Cancelled | SalesOrderStatus::Closed
+    ) {
+        return Err(ErpError::Validation(format!(
+            "cannot allocate sales order '{}' in status {:?}",
+            order.id, order.status
+        )));
+    }
+
+    let mut promises = Vec::with_capacity(order.lines.len());
+    for line in &order.lines {
+        let open = line.open_to_ship();
+        if open <= Decimal::ZERO {
+            continue;
+        }
+        let promise = evaluate_atp_ctp(
+            network,
+            &AtpQuery {
+                request_id: format!("{}-L{}", order.id, line.line_no),
+                part_id: line.part_id.clone(),
+                requesting_company: order.company.clone(),
+                requesting_plant: order.plant.clone(),
+                qty: open,
+                request_date: as_of,
+                requested_delivery_date: order.requested_delivery_date,
+                allow_split,
+                allow_ctp,
+            },
+        )?;
+        promises.push((line.line_no, promise));
+    }
+
+    let all_promised = promises.iter().all(|(_, p)| p.promised_date.is_some());
+    let promised_delivery_date = if all_promised {
+        promises.iter().filter_map(|(_, p)| p.promised_date).max()
+    } else {
+        None
+    };
+
+    let payload = SoAllocatedPayload {
+        promises: promises.clone(),
+        promised_delivery_date,
+    };
+    let env = EventEnvelope::new(
+        order.company.clone(),
+        Some(order.plant.clone()),
+        &actor.id,
+        writer_id,
+        "so",
+        &order.id,
+        "so.allocated",
+        serde_json::to_value(&payload)?,
+    );
+    store.append(&[env])?;
+
+    for (line_no, pr) in &promises {
+        if let Some(l) = order.lines.iter_mut().find(|l| l.line_no == *line_no) {
+            l.allocated_qty = pr.promised_qty;
+            l.source_plant = Some(pr.source_plant.clone());
+            l.fulfillment_path = Some(pr.fulfillment_path);
+            l.promised_date = pr.promised_date;
+        }
+    }
+    order.promised_delivery_date = promised_delivery_date;
+    if order.status == SalesOrderStatus::Created {
+        order.status = SalesOrderStatus::Allocated;
+    }
+
+    Ok(promises)
+}
+
+/// Posts a serialized (or non-serialized) customer shipment for `order`:
+/// 1. Validates open quantities and serial-number counts.
+/// 2. Posts MATDOC `SalesDelivery` (SAP `601`) + balanced `DR COGS (5000) / CR Inventory`
+///    (or `5050` for intercompany) via [`LedgerService::post_movement`].
+/// 3. Records [`Shipment`] on the order and emits `so.shipped` to `EventStore`.
+pub fn ship_sales_order(
+    order: &mut SalesOrder,
+    req: ShipmentRequest,
+    policy: &LedgerPolicy,
+    actor: &Actor,
+    store: &dyn EventStore,
+    writer_id: &str,
+) -> ErpResult<Shipment> {
+    let ship_plant = req
+        .ship_from_plant
+        .clone()
+        .unwrap_or_else(|| order.plant.clone());
+    Authorizer::check(actor, Permission::PostStock, &order.company, Some(&ship_plant))?;
+
+    if matches!(
+        order.status,
+        SalesOrderStatus::Cancelled | SalesOrderStatus::Closed | SalesOrderStatus::Invoiced
+    ) {
+        return Err(ErpError::Validation(format!(
+            "sales order '{}' cannot ship in status {:?}",
+            order.id, order.status
+        )));
+    }
+    if req.shipment_id.trim().is_empty() {
+        return Err(ErpError::Validation("shipment_id cannot be empty".into()));
+    }
+    if order
+        .shipments
+        .iter()
+        .any(|s| s.shipment_id == req.shipment_id)
+    {
+        return Err(ErpError::Validation(format!(
+            "duplicate shipment_id '{}' on SO '{}'",
+            req.shipment_id, order.id
+        )));
+    }
+    if req.lines.is_empty() {
+        return Err(ErpError::Validation(
+            "shipment must contain at least one line".into(),
+        ));
+    }
+
+    // Validate all requested shipment lines before posting any stock movement.
+    let mut pending_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+    for inp in &req.lines {
+        if inp.quantity <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "shipment '{}' line {} qty must be positive",
+                req.shipment_id, inp.so_line_no
+            )));
+        }
+        let so_line = order
+            .lines
+            .iter()
+            .find(|l| l.line_no == inp.so_line_no)
+            .ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "SO '{}' line {} not found",
+                    order.id, inp.so_line_no
+                ))
+            })?;
+        if !inp.serial_nos.is_empty()
+            && Decimal::from(inp.serial_nos.len() as u64) != inp.quantity
+        {
+            return Err(ErpError::Validation(format!(
+                "shipment '{}' line {} serial_nos count ({}) must equal quantity ({})",
+                req.shipment_id,
+                inp.so_line_no,
+                inp.serial_nos.len(),
+                inp.quantity
+            )));
+        }
+        let acc = pending_by_line
+            .entry(inp.so_line_no)
+            .or_insert(Decimal::ZERO);
+        *acc += inp.quantity;
+        if *acc > so_line.open_to_ship() {
+            return Err(ErpError::Validation(format!(
+                "shipment '{}' line {} qty ({}) exceeds open unshipped qty ({})",
+                req.shipment_id,
+                inp.so_line_no,
+                acc,
+                so_line.open_to_ship()
+            )));
+        }
+    }
+
+    let func_ccy = policy.functional_currency(&order.company);
+    let mut ship_lines = Vec::with_capacity(req.lines.len());
+    let mut total_cogs = Money::zero(func_ccy);
+
+    for inp in &req.lines {
+        let so_line = order
+            .lines
+            .iter()
+            .find(|l| l.line_no == inp.so_line_no)
+            .expect("validated above")
+            .clone();
+
+        let bucket = inp.source_bucket.clone().unwrap_or_else(|| {
+            match &so_line.wbs_id {
+                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+                None => StockBucket::Unrestricted,
+            }
+        });
+
+        let mut line_cogs = Money::zero(func_ccy);
+        let mut stock_event_ids = Vec::new();
+        let mut journal_entry_ids = Vec::new();
+
+        if inp.serial_nos.is_empty() {
+            let mut mov = MovementRequest::sales_delivery(
+                order.company.clone(),
+                ship_plant.clone(),
+                inp.storage_location.clone(),
+                so_line.part_id.clone(),
+                Qty::new(inp.quantity, so_line.unit),
+                req.ship_date,
+                format!("{}:{}", order.id, req.shipment_id),
+            )
+            .with_bucket(bucket)
+            .with_consume_reservation(inp.consume_reservation);
+            if let Some(lot) = inp.lot_id.clone() {
+                mov = mov.with_lot(lot);
+            }
+            if let Some(wbs) = so_line.wbs_id.clone() {
+                mov = mov.with_wbs(wbs);
+            }
+            if let Some(partner) = order.partner_company.clone() {
+                mov = mov.with_partner_company(partner);
+            }
+            let res = LedgerService::post_movement(store, actor, policy, mov)?;
+            line_cogs = line_cogs.checked_add(res.total_value)?;
+            stock_event_ids.push(res.stock_event_id);
+            if let Some(je) = res.journal_entry {
+                journal_entry_ids.push(je.id);
+            }
+        } else {
+            // Post one serialized SAP 601 delivery per SerialNo so lot/serial genealogy tracks every unit.
+            for sn in &inp.serial_nos {
+                let mut mov = MovementRequest::sales_delivery(
+                    order.company.clone(),
+                    ship_plant.clone(),
+                    inp.storage_location.clone(),
+                    so_line.part_id.clone(),
+                    Qty::new(Decimal::ONE, so_line.unit),
+                    req.ship_date,
+                    format!("{}:{}:{}", order.id, req.shipment_id, sn),
+                )
+                .with_bucket(bucket.clone())
+                .with_serial(sn.clone())
+                .with_consume_reservation(inp.consume_reservation);
+                if let Some(lot) = inp.lot_id.clone() {
+                    mov = mov.with_lot(lot);
+                }
+                if let Some(wbs) = so_line.wbs_id.clone() {
+                    mov = mov.with_wbs(wbs);
+                }
+                if let Some(partner) = order.partner_company.clone() {
+                    mov = mov.with_partner_company(partner);
+                }
+                let res = LedgerService::post_movement(store, actor, policy, mov)?;
+                line_cogs = line_cogs.checked_add(res.total_value)?;
+                stock_event_ids.push(res.stock_event_id);
+                if let Some(je) = res.journal_entry {
+                    journal_entry_ids.push(je.id);
+                }
+            }
+        }
+
+        total_cogs = total_cogs.checked_add(line_cogs)?;
+        ship_lines.push(ShipmentLine {
+            so_line_no: so_line.line_no,
+            part_id: so_line.part_id,
+            quantity_shipped: inp.quantity,
+            unit: so_line.unit,
+            lot_id: inp.lot_id.clone(),
+            serial_nos: inp.serial_nos.clone(),
+            cogs_value: line_cogs.rounded(),
+            stock_event_ids,
+            journal_entry_ids,
+        });
+    }
+
+    let mut next_lines = order.lines.clone();
+    for (line_no, qty) in &pending_by_line {
+        if let Some(l) = next_lines.iter_mut().find(|l| l.line_no == *line_no) {
+            l.shipped_qty += *qty;
+        }
+    }
+    let all_shipped = next_lines.iter().all(|l| l.open_to_ship().is_zero());
+    let new_status = if all_shipped {
+        SalesOrderStatus::Shipped
+    } else {
+        SalesOrderStatus::PartiallyShipped
+    };
+
+    let shipment = Shipment {
+        shipment_id: req.shipment_id,
+        sales_order_id: order.id.clone(),
+        company: order.company.clone(),
+        plant: ship_plant.clone(),
+        customer_id: order.customer_id.clone(),
+        ship_date: req.ship_date,
+        carrier: req.carrier,
+        tracking_no: req.tracking_no,
+        total_cogs: total_cogs.rounded(),
+        shipped_by: actor.id.clone(),
+        lines: ship_lines,
+    };
+
+    let payload = SoShippedPayload {
+        shipment: shipment.clone(),
+        new_status,
+    };
+    let env = EventEnvelope::new(
+        order.company.clone(),
+        Some(ship_plant),
+        &actor.id,
+        writer_id,
+        "so",
+        &order.id,
+        "so.shipped",
+        serde_json::to_value(&payload)?,
+    );
+    store.append(&[env])?;
+
+    order.lines = next_lines;
+    order.status = new_status;
+    order.shipments.push(shipment.clone());
+
+    Ok(shipment)
+}
+
+/// Builds a canonical [`TaxInvoice`] from a [`SalesOrder`] (ready for `bomcad-compliance` US/DE/MX
+/// tax calculation & e-invoicing), optionally runs `compliance_pack`, optionally posts AR + Revenue
+/// to [`FinanceEngine`], and emits `so.invoiced` to `EventStore`.
+#[allow(clippy::too_many_arguments)]
+pub fn invoice_sales_order(
+    order: &mut SalesOrder,
+    customer: &CustomerMaster,
+    req: SalesInvoiceRequest,
+    compliance_pack: Option<&dyn CompliancePack>,
+    finance: Option<&FinanceEngine>,
+    actor: &Actor,
+    store: &dyn EventStore,
+    writer_id: &str,
+) -> ErpResult<SalesInvoiceOutcome> {
+    Authorizer::check(actor, Permission::PostInvoice, &order.company, None)?;
+    if req.invoice_id.trim().is_empty() {
+        return Err(ErpError::Validation("invoice_id cannot be empty".into()));
+    }
+    if order.customer_id != customer.id {
+        return Err(ErpError::Validation(format!(
+            "customer '{}' does not match SO '{}' customer '{}'",
+            customer.id, order.id, order.customer_id
+        )));
+    }
+    if req.fallback_tax_rate < Decimal::ZERO {
+        return Err(ErpError::Validation(
+            "fallback_tax_rate cannot be negative".into(),
+        ));
+    }
+
+    let fx_rate = req
+        .fx_rate_to_functional
+        .unwrap_or(order.fx_rate_to_functional);
+    if fx_rate <= Decimal::ZERO {
+        return Err(ErpError::Validation(
+            "fx_rate_to_functional must be positive".into(),
+        ));
+    }
+
+    let mut inv_lines = Vec::new();
+    let mut line_invoiced_qtys = Vec::new();
+    let mut subtotal = Decimal::ZERO;
+    let mut tax_total = Decimal::ZERO;
+    let default_tax_cat = req
+        .tax_category
+        .clone()
+        .unwrap_or_else(|| "S".to_string());
+
+    for l in &order.lines {
+        let billable = if req.shipped_only {
+            l.uninvoiced_shipped_qty()
+        } else {
+            (l.ordered_qty - l.invoiced_qty).max(Decimal::ZERO)
+        };
+        if billable <= Decimal::ZERO {
+            continue;
+        }
+        let line_sub = round_money(billable * l.net_unit_price, order.currency);
+        let line_tax = if compliance_pack.is_some() {
+            Decimal::ZERO
+        } else {
+            round_money(line_sub * req.fallback_tax_rate, order.currency)
+        };
+        let line_rate = if compliance_pack.is_some() {
+            Decimal::ZERO
+        } else {
+            req.fallback_tax_rate
+        };
+
+        subtotal += line_sub;
+        tax_total += line_tax;
+        line_invoiced_qtys.push((l.line_no, billable));
+        inv_lines.push(TaxInvoiceLine {
+            line_no: l.line_no,
+            part_id: l.part_id.clone(),
+            description: l.description.clone(),
+            quantity: billable,
+            unit: l.unit,
+            unit_price: l.net_unit_price,
+            line_total: line_sub,
+            commodity_code: l.commodity_code.clone(),
+            tax_category: default_tax_cat.clone(),
+            tax_rate: line_rate,
+            tax_amount: line_tax,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        });
+    }
+
+    if inv_lines.is_empty() {
+        return Err(ErpError::Validation(format!(
+            "sales order '{}' has no uninvoiced {} quantities to bill",
+            order.id,
+            if req.shipped_only { "shipped" } else { "ordered" }
+        )));
+    }
+
+    let issue_dt = req
+        .invoice_date
+        .and_time(NaiveTime::from_hms_opt(12, 0, 0).expect("valid noon"))
+        .and_utc();
+    let due_date = req.invoice_date + Duration::days(customer.payment_days);
+    let kind = if order.partner_company.is_some() {
+        InvoiceKind::Intercompany
+    } else {
+        InvoiceKind::Standard
+    };
+    let wbs_id = order.lines.iter().find_map(|l| l.wbs_id.clone());
+
+    let mut invoice = TaxInvoice {
+        invoice_id: req.invoice_id.clone(),
+        company: order.company.clone(),
+        series: req.series,
+        folio: req.folio,
+        kind,
+        issue_datetime: issue_dt,
+        due_date,
+        currency: order.currency,
+        fx_rate_to_functional: fx_rate,
+        seller: req.seller,
+        buyer: customer.tax_info.clone(),
+        payment_terms: customer.payment_terms.clone(),
+        payment_method: customer.payment_method.clone(),
+        payment_form: customer.payment_form.clone(),
+        buyer_reference: customer.buyer_reference.clone(),
+        export_code: req.export_code,
+        lines: inv_lines,
+        subtotal: round_money(subtotal, order.currency),
+        tax_total: round_money(tax_total, order.currency),
+        withholding_total: Decimal::ZERO,
+        grand_total: round_money(subtotal + tax_total, order.currency),
+        reference_po: order.customer_po.clone(),
+        reference_so: Some(order.id.clone()),
+        wbs_id,
+        partner_company: order.partner_company.clone(),
+    };
+
+    // Delegate tax calculation to a live US/DE/MX CompliancePack when provided.
+    if let Some(pack) = compliance_pack {
+        pack.calculate_tax(&mut invoice)?;
+    }
+
+    // Post AR subledger + Universal Journal entry when a FinanceEngine is supplied.
+    let ar_posting = if let Some(fin) = finance {
+        let rev_acct = req.revenue_account.or_else(|| {
+            if invoice.partner_company.is_some() {
+                Some(AccountCode::from(accounts::INTERCOMPANY_REVENUE))
+            } else if invoice.wbs_id.is_some() {
+                Some(AccountCode::from(accounts::ETO_PROJECT_REVENUE))
+            } else {
+                Some(AccountCode::from(accounts::PRODUCT_REVENUE))
+            }
+        });
+        Some(fin.post_ar_invoice(
+            store,
+            actor,
+            &invoice,
+            order.functional_currency,
+            rev_acct,
+        )?)
+    } else {
+        None
+    };
+
+    let mut next_lines = order.lines.clone();
+    for (line_no, qty) in &line_invoiced_qtys {
+        if let Some(l) = next_lines.iter_mut().find(|l| l.line_no == *line_no) {
+            l.invoiced_qty += *qty;
+        }
+    }
+    let all_invoiced = next_lines
+        .iter()
+        .all(|l| l.invoiced_qty >= l.ordered_qty);
+    let new_status = if all_invoiced {
+        SalesOrderStatus::Invoiced
+    } else {
+        order.status
+    };
+
+    let payload = SoInvoicedPayload {
+        invoice_id: invoice.invoice_id.clone(),
+        line_invoiced_qtys,
+        grand_total: Money::new(invoice.grand_total, invoice.currency),
+        new_status,
+    };
+    let mut env = EventEnvelope::new(
+        order.company.clone(),
+        Some(order.plant.clone()),
+        &actor.id,
+        writer_id,
+        "so",
+        &order.id,
+        "so.invoiced",
+        serde_json::to_value(&payload)?,
+    );
+    if let Some(ar) = &ar_posting {
+        env.causation_id = Some(ar.journal.event_id);
+    }
+    let appended = store.append(&[env])?;
+    let so_event = appended
+        .into_iter()
+        .next()
+        .ok_or_else(|| ErpError::Storage("so.invoiced not appended".into()))?;
+
+    order.lines = next_lines;
+    order.status = new_status;
+    order.invoice_ids.push(invoice.invoice_id.clone());
+
+    Ok(SalesInvoiceOutcome {
+        invoice,
+        ar_posting,
+        so_event,
+    })
+}
+
+fn round_money(amount: Decimal, currency: Currency) -> Decimal {
+    amount.round_dp_with_strategy(
+        currency.minor_units(),
+        RoundingStrategy::MidpointNearestEven,
+    )
+}

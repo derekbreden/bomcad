@@ -1,0 +1,22 @@
+[package]
+name = "bomcad-eto"
+description = "Engineer-to-Order Project Systems (PS/WBS): provisional BOMs, Q-stock procurement, milestone billing, and earned value."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-finance.workspace = true
+bomcad-procure.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

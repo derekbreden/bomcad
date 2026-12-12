@@ -5,6 +5,7 @@ members = [
     "crates/stage-print", "crates/stage-fit", "crates/tools", "crates/compare", "crates/stage-compare",
     "crates/remote",
     "crates/erp-core", "crates/ledger", "crates/finance", "crates/procure", "crates/ops", "crates/mrp", "crates/quality", "crates/compliance",
+    "crates/ecm", "crates/configurator", "crates/eto", "crates/sales", "crates/field", "crates/sap-bridge",
 ]
 resolver = "2"
 
@@ -65,6 +66,12 @@ bomcad-ops = { path = "crates/ops" }
 bomcad-mrp = { path = "crates/mrp" }
 bomcad-quality = { path = "crates/quality" }
 bomcad-compliance = { path = "crates/compliance" }
+bomcad-ecm = { path = "crates/ecm" }
+bomcad-configurator = { path = "crates/configurator" }
+bomcad-eto = { path = "crates/eto" }
+bomcad-sales = { path = "crates/sales" }
+bomcad-field = { path = "crates/field" }
+bomcad-sap-bridge = { path = "crates/sap-bridge" }
 
 [profile.release]
 debug = 0

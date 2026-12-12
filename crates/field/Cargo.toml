@@ -1,0 +1,19 @@
+[package]
+name = "bomcad-field"
+description = "As-Built 3D Field Digital Twin & ECO-aware 20-year spare parts ordering from 3D picks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+bomcad-erp-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

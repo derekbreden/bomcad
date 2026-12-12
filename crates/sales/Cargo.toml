@@ -1,0 +1,23 @@
+[package]
+name = "bomcad-sales"
+description = "Sales & Distribution (SD): quotes, sales orders, multi-plant ATP/CTP, serialized shipments, and canonical TaxInvoice emission."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-finance.workspace = true
+bomcad-mrp.workspace = true
+bomcad-ops.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
