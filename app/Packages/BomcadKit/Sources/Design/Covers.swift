@@ -28,6 +28,8 @@ public actor CoverStore {
         }
         await enter()
         defer { leave() }
+        // A tile scrolled away while it waited lets the ones on screen now go first.
+        if Task.isCancelled { return nil }
         let image = await Task.detached(priority: .utility) { Self.draw(path, pixels: pixels) }.value
         guard let image else { return nil }
         memory.setObject(image, forKey: key as NSString)
@@ -43,11 +45,12 @@ public actor CoverStore {
         await withCheckedContinuation { waiting.append($0) }
     }
 
+    /// The cover asked for last is drawn next: on a long shelf, the tiles on screen now.
     private func leave() {
         if waiting.isEmpty {
             drawing -= 1
         } else {
-            waiting.removeFirst().resume()
+            waiting.removeLast().resume()
         }
     }
 

@@ -186,15 +186,5 @@ private struct CheckRow: View {
         .openingRow(check.title, value: [check.state.title, detail].filter { !$0.isEmpty }.joined(separator: ", "), hint: "Shows this check")
     }
 
-    private var detail: String {
-        let meant = check.meant?.lineText.map { "Target \($0)" }
-        let found: String? =
-            switch check.state {
-            case .unmeasured: check.reason
-            case .measuring: "Measuring…"
-            case .pass, .fail: check.measurementSummary
-            }
-        if let found, found.count > 68 || check.kind == "print" { return found }
-        return [found, meant].compactMap { $0 }.joined(separator: "  ·  ")
-    }
+    private var detail: String { rowDetail(of: check) }
 }

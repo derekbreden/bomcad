@@ -48,10 +48,29 @@ struct PrintInfo: Decodable, Hashable, Sendable {
     struct Slice: Decodable, Hashable, Sendable {
         /// `current`, `stale` or `unknown`.
         let state: String
+        /// The verdict in a few words: "Matches the current model".
+        let verdict: String?
         /// The evidence, in a sentence.
         let said: String
         /// What to do about a stale slice.
         let next: String?
+
+        init(state: String, verdict: String? = nil, said: String, next: String? = nil) {
+            self.state = state
+            self.verdict = verdict
+            self.said = said
+            self.next = next
+        }
+
+        /// The verdict a person reads: the engine's, else one from the state alone.
+        var shownVerdict: String {
+            if let verdict, !verdict.isEmpty { return verdict }
+            switch state {
+            case "current": return "Matches the current model"
+            case "stale": return "Older than the model: slice again"
+            default: return "Could not be compared"
+            }
+        }
     }
 
     struct Summary: Decodable, Hashable, Sendable {
@@ -135,16 +154,15 @@ enum PrintFormat {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
-    /// How long something takes: `45 s`, `12 min`, `3 h 5 min`, `1 d 2 h`.
+    /// How long something takes, as Details writes a print's time: `45 s`, `12 min`, `3 h 5 min`,
+    /// `35 h 6 min`.
     static func duration(_ seconds: Double) -> String {
         let total = max(0, Int(seconds.rounded()))
         if total < 60 { return "\(total) s" }
         let minutes = (total + 30) / 60
         if minutes < 60 { return "\(minutes) min" }
         let (h, m) = (minutes / 60, minutes % 60)
-        if h < 24 { return m == 0 ? "\(h) h" : "\(h) h \(m) min" }
-        let (d, hours) = (h / 24, h % 24)
-        return hours == 0 ? "\(d) d" : "\(d) d \(hours) h"
+        return m == 0 ? "\(h) h" : "\(h) h \(m) min"
     }
 
     /// A weight of filament: `3.4 g`, `412 g`, `1.24 kg`.

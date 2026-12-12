@@ -635,7 +635,13 @@ impl PrintStage {
         }
         let extents = || p.summary.build_volume.as_ref().map(|b| (b.min, b.max));
         let slice = self.service.slice_verdict(&self.print.path, self.print.plate, extents).unwrap_or_else(|| {
-            json!({ "state": "unknown", "said": "could not tell: this plate is no part's print, so there is no model to compare", "next": null })
+            json!({
+                "state": "unknown",
+                "verdict": "Could not be compared: this plate is no part's print",
+                "why": "This plate is no part's print",
+                "said": "could not tell: this plate is no part's print, so there is no model to compare",
+                "next": null
+            })
         });
         let stale = match slice["state"].as_str() {
             Some("stale") => json!(true),

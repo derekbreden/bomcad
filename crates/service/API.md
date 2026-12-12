@@ -116,11 +116,13 @@ Row = { "label": "Size", "value": "120 × 64 × 40 mm" }
     | { "label": "Pick", "copy": "…pick text…" }
     | { "label": "Sliced", "value": "2026-12-11T08:53:48", "time": "2026-12-11T08:53:48", "lead"?: "The version read" }
     | { "label": "Digest", "value": "e4838ab3f975", "code": true }
+    | { "label": "Slice", "value": "Matches the current model", "help": "Matching geometry · 12720 mm³, …" }
 ```
 
 A row with `time` is a moment: `value` is how an agent reads it, `time` the same moment in ISO
 8601 (with its zone when it is known), which the app writes in the person's own date and time
-format, after `lead` when there is one. A row with `code` holds code, such as a digest.
+format, after `lead` when there is one. A row with `code` holds code, such as a digest. A row
+with `help` keeps the evidence behind its value out of sight, for a tooltip.
 
 ## Views and links
 
@@ -174,9 +176,9 @@ either `scene` (an absolute path, with optional `units` and `up`) or `project` w
 
 | op | Request | Result |
 | --- | --- | --- |
-| `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "measuring" \| "unmeasured", "measured", "meant", "reason", "evidence", "at", "view": View, "evidence_view": View }], "counts": { "pass": 6, ... } }`, at once. |
+| `checks.list` | `project` | `{ "checks": [{ "id", "kind", "title", "state": "pass" \| "fail" \| "measuring" \| "unmeasured", "measured", "meant", "reason", "evidence", "next", "at", "view": View, "evidence_view": View }], "counts": { "pass": 6, ... } }`, at once. `measured` and `reason` are plain sentences without paths. A `print:` check's `evidence` is `{ "said", "next", "model", "slice" }`: the evidence in a sentence, the next step, and the model and sliced files from the root; a failing one has the next step as `next` too. |
 | `check.run` | `project`, `id` (optional) | The same, measured now and waited for: every check, or the one named. |
-| `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate`, `stale` (`true` when the slice is not of the part's model as it is now, `false` when it is, `null` when that could not be told) and `slice` (`state`: `current`, `stale` or `unknown`; `said`: the evidence in a sentence). How it is decided is the `print:` check's rule, below. |
+| `print.summary` | `project`, `name`, `plate` (optional) | The [print crate's](../print) summary of that plate (`plates`, `layers`, `seconds`, `filament`, `grams`, `features`, `nozzle`, `printer`, `slicer`, `sliced_at`, ...) with `file`, `plate`, `stale` (`true` when the slice is not of the part's model as it is now, `false` when it is, `null` when that could not be told) and `slice` (`state`: `current`, `stale` or `unknown`; `verdict`: the verdict in a few words, "Matches the current model", "Older than the model: slice again" or "Could not be compared: " and why; `why`: what was found in a plain sentence, without paths or measures; `said`: the evidence in a sentence; `next`: for a stale slice, the model file to slice again and where to save the slice). How it is decided is the `print:` check's rule, below. |
 | `print.targets` | | `unsupported`: the app finds what on the Mac can print or slice. |
 | `fit.measure` | `project`, `fit` (a fit's id, or a part with a declared fit) or `a` and `b` (part ids or solid globs). Add `model` (part ID or file) to choose two named solids in that assembly and get `meant: null`. | `{ "state": "fits" \| "tight" \| "loose" \| "cuts" \| "unmeasured", "least": { "mm", "at": [x, y, z], "on_b" }, "meant": [lo, hi], "interference_mm3", "travel": { "free_mm", "meant_mm" }, "pull": [x, y, z], "summary", "a", "b", "reasons", "view": View, "report" }`: `a` and `b` are the two sides' solids as the summary names them: `report` is the [fit crate's](../fit) whole report. |
 | `fit.choices` | `project`, `name` (a fit's id, `A+B`, or a part or solid glob), `neighbours` (optional, default `true`) | What a fit view can move to: `{ "scene", "side": [globs], "solids": [names], "neighbours": [{ "name", "mm" }], "fits": [{ "id", "name", "state" }] }`. `fits` comes first in what the app offers: the declared fits that name the same part, each with the state its check last had (`pass`, `fail`, `measuring` or `unmeasured`). `side` is what the name's part (`A`, the fit's `a`, or the part named) stands for in the scene; `solids` the scene's other solids in name order; `neighbours` those within 25 mm of it, nearest first. Of a flat scene file only the side and the solids whose boxes come within 25 mm of it are read. |

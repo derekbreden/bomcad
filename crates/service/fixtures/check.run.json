@@ -249,6 +249,12 @@
       },
       {
         "at": 1765359000.0,
+        "evidence": {
+          "model": "cad/bracket.stl",
+          "next": null,
+          "said": "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
+          "slice": "prints/bracket.gcode.3mf"
+        },
         "evidence_view": {
           "name": "PM-0003",
           "view": "print"
@@ -256,7 +262,7 @@
         "id": "print:PM-0003",
         "kind": "print",
         "meant": "Slice matches the current model",
-        "measured": "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
+        "measured": "The slice holds the model as it is now",
         "state": "pass",
         "title": "Bracket print",
         "view": {

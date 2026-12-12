@@ -36,6 +36,8 @@ enum DetailRow: Hashable {
     case copy(label: String, String)
     /// Code, such as a digest, set in monospaced type.
     case code(label: String, String)
+    /// A value with the evidence behind it kept for a tooltip, such as a slice's verdict.
+    case explained(label: String, String, evidence: String)
 
     /// The row, or nil when it has nothing in it.
     init?(_ row: PartDetails.Row) {
@@ -45,6 +47,8 @@ enum DetailRow: Hashable {
             self = .copy(label: row.label, copy)
         } else if let time = row.time, let date = moment(time) {
             self = .value(label: row.label, personTime(date, lead: row.lead))
+        } else if let value = row.value, !value.isEmpty, let help = row.help, !help.isEmpty {
+            self = .explained(label: row.label, value, evidence: help)
         } else if let value = row.value, !value.isEmpty, row.code == true {
             self = .code(label: row.label, value)
         } else if let value = row.value, !value.isEmpty {
@@ -56,7 +60,9 @@ enum DetailRow: Hashable {
 
     var label: String {
         switch self {
-        case .file(let label, _, _), .value(let label, _), .links(let label, _, _), .copy(let label, _), .code(let label, _): label
+        case .file(let label, _, _), .value(let label, _), .links(let label, _, _), .copy(let label, _), .code(let label, _),
+            .explained(let label, _, _):
+            label
         }
     }
 }
@@ -97,6 +103,7 @@ private func renamedGroup(_ row: DetailRow) -> DetailRow {
     case .links(_, let links, let more): return .links(label: name, links, more: more)
     case .copy(_, let text): return .copy(label: name, text)
     case .code(_, let text): return .code(label: name, text)
+    case .explained(_, let value, let evidence): return .explained(label: name, value, evidence: evidence)
     }
 }
 

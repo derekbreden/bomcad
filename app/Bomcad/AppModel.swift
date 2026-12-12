@@ -261,14 +261,14 @@ final class AppModel {
     /// The recent projects whose folders are still there: one deleted, or moved to the Trash, is
     /// left out.
     func existingRecent() -> [FolderGrant] {
-        bookmarks.recent.filter { grant in
+        bookmarks.recent { grant in
             var stale = false
             guard
                 let url = try? URL(
                     resolvingBookmarkData: grant.bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting], relativeTo: nil,
                     bookmarkDataIsStale: &stale)
             else { return false }
-            return !url.path(percentEncoded: false).contains("/.Trash/")
+            return FolderPath.isThere(url.path(percentEncoded: false))
         }
     }
 
@@ -390,7 +390,8 @@ final class AppModel {
         }
     }
 
-    /// Reopens the windows and tabs that were open when the app last quit.
+    /// Reopens the windows and tabs that were open when the app last quit, except those whose
+    /// folder is gone.
     func restoreWindows() {
         guard !ephemeral, let data = try? Data(contentsOf: savedStateURL),
             let saved = try? JSONDecoder().decode(SavedWindows.self, from: data)
@@ -407,14 +408,13 @@ final class AppModel {
                 continue
             }
             let root = FolderPath.standard(group.root)
+            guard FolderPath.isThere(root) else { continue }
             if let session = sessions[root] {
                 session.restore(group)
                 continue
             }
             let folder = URL(fileURLWithPath: root, isDirectory: true)
-            guard let grant = bookmarks.grant(covering: root), let url = resolve(grant),
-                FileManager.default.fileExists(atPath: root)
-            else {
+            guard let grant = bookmarks.grant(covering: root), let url = resolve(grant) else {
                 let session = ProjectSession(root: folder, lease: nil, isSample: false, app: self)
                 sessions[root] = session
                 session.fail(Self.unavailable(folder))

@@ -136,6 +136,9 @@ impl Service {
 /// How far the fit crate follows `a` along its pull when no longer travel is meant, mm
 /// (`bomcad_fit::Options::travel_limit_mm`'s default): a solid whose box is farther from `a`'s
 /// than this cannot be met.
+/// Why a plate no part prints from cannot be compared.
+const NO_PART: &str = "This plate is no part's print";
+
 const TRAVEL_LOOKED_AT_MM: f64 = 100.0;
 
 /// The distance between two boxes, 0 when they touch or overlap.
@@ -319,9 +322,9 @@ fn summary_in(project: &Project, view: &Value, plate: Option<u32>) -> Reply {
     let owner = project.parts.iter().find(|p| p.models.first().is_some() && p.prints.first().is_some_and(|r| project.path(&r.file) == print.path && r.plate == plate));
     let judged = match owner {
         Some(part) => crate::slices::judge(project, part, || toolpath.summary.build_volume.as_ref().map(|b| (b.min, b.max))),
-        None => crate::slices::Judged::unknown("could not tell: this plate is no part's print, so there is no model to compare"),
+        None => crate::slices::Judged::unknown(NO_PART, "could not tell: this plate is no part's print, so there is no model to compare"),
     };
     out["stale"] = judged.stale();
-    out["slice"] = json!({ "state": judged.state(), "said": judged.said, "next": judged.next });
+    out["slice"] = judged.json();
     Ok(out)
 }

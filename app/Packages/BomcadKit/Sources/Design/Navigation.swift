@@ -11,6 +11,19 @@ extension Palette {
     public static let enamel = Swatch(hex: 0x007A76).color
 }
 
+/// An action written as a link, in the accent teal.
+public struct MarineLink: ButtonStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(Palette.marine)
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .contentShape(.rect)
+            .pointerStyle(.link)
+    }
+}
+
 extension Item {
     public var kindSymbol: String {
         switch kind {

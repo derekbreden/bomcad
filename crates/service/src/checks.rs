@@ -131,17 +131,22 @@ fn toolpath_extents(project: &Project, part: &bomcad_project::Part) -> Option<([
 }
 
 fn print_check(project: &Project, part_id: &str, id: &str, title: &str) -> Value {
-    let Some(part) = project.part(part_id) else { return unmeasured(id, "print", title, PRINT_MEANT, "the part is gone") };
+    let Some(part) = project.part(part_id) else { return unmeasured(id, "print", title, PRINT_MEANT, "The part is gone") };
     let judged = crate::slices::judge(project, part, || toolpath_extents(project, part));
     let mut out = match judged.verdict {
-        crate::slices::Verdict::Current => check(id, "print", title, "pass", Some(judged.said), PRINT_MEANT),
-        crate::slices::Verdict::Stale => {
-            let mut out = check(id, "print", title, "fail", Some(format!("{}; next: {}", judged.said, judged.next.clone().unwrap_or_default())), PRINT_MEANT);
-            out["evidence"] = json!({ "said": judged.said, "next": judged.next });
-            out
-        }
-        crate::slices::Verdict::Unknown => unmeasured(id, "print", title, PRINT_MEANT, &judged.said),
+        crate::slices::Verdict::Current => check(id, "print", title, "pass", Some(judged.why.clone()), PRINT_MEANT),
+        crate::slices::Verdict::Stale => check(id, "print", title, "fail", Some(judged.why.clone()), PRINT_MEANT),
+        crate::slices::Verdict::Unknown => unmeasured(id, "print", title, PRINT_MEANT, &judged.why),
     };
+    out["evidence"] = json!({
+        "said": judged.said,
+        "next": judged.next,
+        "model": part.models.first().map(|m| &m.file),
+        "slice": part.prints.first().map(|p| &p.file),
+    });
+    if let Some(next) = &judged.next {
+        out["next"] = json!(next);
+    }
     out["evidence_view"] = json!({ "view": "print", "name": part_id });
     out
 }
@@ -269,7 +274,7 @@ fn now() -> f64 {
 
 /// What checks measure and how their results read, counted: raised whenever either changes, so a
 /// result kept from before is measured again.
-const REVISION: u32 = 3;
+const REVISION: u32 = 4;
 
 /// Everything a check's result depends on, as one digest: the definition of the check, the
 /// digest of every file it reads, and [`REVISION`]. An error says why it cannot be measured.

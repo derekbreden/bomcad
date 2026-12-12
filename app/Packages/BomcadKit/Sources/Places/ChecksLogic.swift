@@ -64,6 +64,27 @@ private func summary(ofMeasured checks: [ChecksList.Check]) -> String {
     return line + "."
 }
 
+/// The second line of a check's row: what was found, and after it the target when that is a
+/// measure ("at least 1 mm"). A target that is a sentence of its own ("Every solid belongs to a
+/// part or group") is left to the check's page, as is a print's.
+func rowDetail(of check: ChecksList.Check) -> String {
+    let found: String? =
+        switch check.state {
+        case .unmeasured: check.reason
+        case .measuring: "Measuring…"
+        case .pass, .fail: check.measurementSummary
+        }
+    let meant = check.meant?.lineText.flatMap { $0.first?.isUppercase == false ? "Target \($0)" : nil }
+    if let found, found.count > 68 || check.kind == "print" { return found }
+    return [found, meant].compactMap { $0 }.joined(separator: "  ·  ")
+}
+
+/// A file a check's evidence names from the project's root: a print check's `model` or `slice`.
+func evidenceFile(of check: ChecksList.Check, _ key: String) -> String? {
+    guard case .object(let data)? = check.evidence, let file = data[key]?.string, !file.isEmpty else { return nil }
+    return file
+}
+
 /// What a check's evidence lists for a person: the problems found or the solids left over.
 func evidenceLines(of check: ChecksList.Check) -> [String] {
     guard case .array(let values)? = check.evidence else { return [] }

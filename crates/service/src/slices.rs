@@ -80,21 +80,39 @@ pub(crate) enum Verdict {
     Unknown,
 }
 
-/// A verdict and the sentence that gives its evidence.
+/// A verdict, the finding in plain words, and the sentence that gives its evidence.
 pub(crate) struct Judged {
     pub verdict: Verdict,
+    /// What was found, as a person reads it: no paths and no measures.
+    pub why: String,
+    /// The evidence: the measures compared, the objects named, the times apart.
     pub said: String,
     /// What to do about a stale slice: which model file to slice again, and where the slice goes.
     pub next: Option<String>,
 }
 
 impl Judged {
-    fn new(verdict: Verdict, said: String) -> Judged {
-        Judged { verdict, said, next: None }
+    fn new(verdict: Verdict, why: &str, said: String) -> Judged {
+        Judged { verdict, why: why.to_owned(), said, next: None }
     }
 
-    pub fn unknown(said: &str) -> Judged {
-        Judged::new(Verdict::Unknown, said.to_owned())
+    pub fn unknown(why: &str, said: &str) -> Judged {
+        Judged::new(Verdict::Unknown, why, said.to_owned())
+    }
+
+    /// The verdict in a few words: whether the slice matches, and why not when that could not
+    /// be told.
+    pub fn words(&self) -> String {
+        match self.verdict {
+            Verdict::Current => "Matches the current model".to_owned(),
+            Verdict::Stale => "Older than the model: slice again".to_owned(),
+            Verdict::Unknown => format!("Could not be compared: {}", lower_first(&self.why)),
+        }
+    }
+
+    /// `print.summary`'s `slice`.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "state": self.state(), "verdict": self.words(), "why": self.why, "said": self.said, "next": self.next })
     }
 
     /// `stale` as `print.summary` gives it: true, false, or null when it could not tell.
@@ -161,6 +179,23 @@ impl Measures {
     }
 }
 
+/// `text` with a lower-case first letter, to follow a colon.
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_lowercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+/// A span of time as a person says it: `25 minutes`, `3 hours`, `11 days`.
+pub(crate) fn span(seconds: f64) -> String {
+    let minutes = (seconds.abs() / 60.0).round() as u64;
+    let (n, unit) = match minutes {
+        m if m < 60 => (m, "minute"),
+        m if m < 48 * 60 => ((m as f64 / 60.0).round() as u64, "hour"),
+        m => ((m as f64 / 1440.0).round() as u64, "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 /// A number to three decimals at most, without trailing zeros.
 fn n(v: f64) -> String {
     let text = format!("{v:.3}");
@@ -221,7 +256,7 @@ fn objects(scene: &Scene) -> Vec<(String, Measures)> {
 /// toolpaths span; it is called only when the file carries no model to compare.
 pub(crate) fn judge(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Judged {
     if part.prints.first().is_some_and(|p| p.file.ends_with(".json.gz")) {
-        return Judged::unknown("Recorded preview only. Open the model in a slicer to prepare a print.");
+        return Judged::unknown("This is a recorded preview, not a slice", "Recorded preview only. Open the model in a slicer to prepare a print.");
     }
     let mut judged = evidence(project, part, extents);
     if let (Verdict::Stale, Some(print), Some(model)) = (judged.verdict, part.prints.first(), part.models.first()) {
@@ -233,22 +268,22 @@ pub(crate) fn judge(project: &Project, part: &Part, extents: impl FnOnce() -> Op
 
 fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Judged {
     let (Some(print), Some(model)) = (part.prints.first(), part.models.first()) else {
-        return Judged::new(Verdict::Unknown, "the part has no print or no model".into());
+        return Judged::new(Verdict::Unknown, "The part has no model or no print", "the part has no print or no model".into());
     };
     let sliced = project.path(&print.file);
     if !sliced.is_file() {
-        return Judged::new(Verdict::Stale, format!("{} does not exist", print.file));
+        return Judged::new(Verdict::Stale, "Not sliced yet", format!("{} does not exist", print.file));
     }
     if !project.path(&model.read).is_file() {
-        return Judged::new(Verdict::Unknown, format!("could not tell: {} does not exist", model.read));
+        return Judged::new(Verdict::Unknown, "The model file is missing", format!("could not tell: {} does not exist", model.read));
     }
     let options = bomcad_io::LoadOptions { units: model.units, up: model.up };
     let scene = match bomcad_io::load(&project.path(&model.read), &options) {
         Ok(scene) => scene,
-        Err(e) => return Judged::new(Verdict::Unknown, format!("could not tell: {} cannot be read ({})", model.read, first_line(&format!("{e:#}"), &project.root))),
+        Err(e) => return Judged::new(Verdict::Unknown, "The model file could not be read", format!("could not tell: {} cannot be read ({})", model.read, first_line(&format!("{e:#}"), &project.root))),
     };
     let (Some(drawn), bodies) = (of_solids(&scene, &model.solids), bodies(&scene, &model.solids)) else {
-        return Judged::new(Verdict::Unknown, format!("could not tell: {} holds none of the part's solids", model.read));
+        return Judged::new(Verdict::Unknown, "The model holds none of the part's solids", format!("could not tell: {} holds none of the part's solids", model.read));
     };
     let carried = if print.file.to_ascii_lowercase().ends_with(".3mf") { bomcad_io::load(&sliced, &bomcad_io::LoadOptions::default()).ok() } else { None };
     if let Some(carried) = carried.filter(|s| !s.solids.is_empty()) {
@@ -256,11 +291,11 @@ fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f
         let on_plate = |m: &Measures| found.iter().find(|(_, f)| f.same(m));
         if let Some((name, m)) = on_plate(&drawn) {
             let which = if found.len() > 1 { format!(" as {name}") } else { String::new() };
-            return Judged::new(Verdict::Current, format!("matching geometry{which} · {}", m.words()));
+            return Judged::new(Verdict::Current, "The slice holds the model as it is now", format!("matching geometry{which} · {}", m.words()));
         }
         let missing: Vec<&(String, Measures)> = bodies.iter().filter(|(_, m)| on_plate(m).is_none()).collect();
         if bodies.len() > 1 && missing.is_empty() {
-            return Judged::new(Verdict::Current, format!("geometry matches all {} model objects", bodies.len()));
+            return Judged::new(Verdict::Current, "The slice holds the model as it is now", format!("geometry matches all {} model objects", bodies.len()));
         }
         let nearest = |m: &Measures| {
             found.iter().min_by(|a, b| (a.1.volume.abs() - m.volume.abs()).abs().total_cmp(&(b.1.volume.abs() - m.volume.abs()).abs())).map(|(_, f)| f.words()).unwrap_or_default()
@@ -269,6 +304,7 @@ fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f
             let names: Vec<&str> = missing.iter().map(|(n, _)| n.as_str()).collect();
             return Judged::new(
                 Verdict::Unknown,
+                "Some of the model's objects changed or are not on this plate",
                 format!(
                     "could not tell: the slice carries {} of the model's {} objects as they are now, but not {}, which changed since or was left off this plate",
                     bodies.len() - missing.len(),
@@ -282,7 +318,7 @@ fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f
             (_, 1) => format!("none of the {} objects the slice carries is the model as it is now ({}); the nearest holds {}", found.len(), drawn.words(), nearest(&drawn)),
             _ => format!("none of the model's {} objects is on the plate as it is now; the slice carries {} objects, none of them the model's", bodies.len(), found.len()),
         };
-        return Judged::new(Verdict::Stale, said);
+        return Judged::new(Verdict::Stale, "The slice holds a different shape than the model", said);
     }
     let extents = extents();
     if let Some((_, hi)) = extents {
@@ -290,19 +326,22 @@ fn evidence(project: &Project, part: &Part, extents: impl FnOnce() -> Option<([f
         // thinnest side proves the slice is of another model.
         let [thin, _, _] = drawn.sizes();
         if hi[2] < thin - 1.0_f64.max(0.05 * thin) {
-            return Judged::new(Verdict::Stale, format!("the toolpaths stand {} mm tall, lower than the model's thinnest side, {} mm", n(hi[2]), n(thin)));
+            return Judged::new(Verdict::Stale, "The toolpaths stand lower than the model", format!("the toolpaths stand {} mm tall, lower than the model's thinnest side, {} mm", n(hi[2]), n(thin)));
         }
     }
     let times = (Stamp::of(&sliced), [&model.file, &model.read].iter().filter_map(|f| Stamp::of(&project.path(f))).map(|s| s.modified).reduce(f64::max));
     match times {
         (Some(s), Some(m)) if m - s.modified > SETTLED => {
-            Judged::new(Verdict::Stale, format!("sliced {:.0} minutes before the model last changed, and the slice carries no model to compare", (m - s.modified) / 60.0))
+            let apart = span(m - s.modified);
+            Judged::new(Verdict::Stale, &format!("Sliced {apart} before the model last changed"), format!("sliced {apart} before the model last changed, and the slice carries no model to compare"))
         }
         (Some(s), Some(m)) if s.modified - m > SETTLED => {
-            Judged::new(Verdict::Current, format!("sliced {:.0} minutes after the model last changed; the slice carries no model to compare", (s.modified - m) / 60.0))
+            let apart = span(s.modified - m);
+            Judged::new(Verdict::Current, &format!("Sliced {apart} after the model last changed"), format!("sliced {apart} after the model last changed; the slice carries no model to compare"))
         }
         _ => Judged::new(
             Verdict::Unknown,
+            "The slice holds no model, and the two files were saved too close together to tell",
             format!(
                 "could not tell: the slice carries no model to compare, {}and the two files' times lie within {} minutes of each other, as a clone or an unzip leaves them",
                 if extents.is_some() { "its toolpaths stand no lower than the model, " } else { "" },
@@ -335,8 +374,8 @@ fn bodies(scene: &Scene, globs: &[String]) -> Vec<(String, Measures)> {
 }
 
 impl crate::Service {
-    /// What the open projects say of the sliced file at `path`, plate `plate`: `{ "state", "said",
-    /// "next" }` as `print.summary`'s `slice`, judged for the part whose print it is, or `None`
+    /// What the open projects say of the sliced file at `path`, plate `plate`: `{ "state",
+    /// "verdict", "why", "said", "next" }` as `print.summary`'s `slice`, judged for the part whose print it is, or `None`
     /// when no open project has a part printed from it. `extents` reads the box the toolpaths
     /// span.
     pub fn slice_verdict(&self, path: &std::path::Path, plate: u32, extents: impl FnOnce() -> Option<([f64; 3], [f64; 3])>) -> Option<serde_json::Value> {
@@ -345,9 +384,27 @@ impl crate::Service {
             let owner = project.parts.iter().find(|p| p.models.first().is_some() && p.prints.first().is_some_and(|r| project.path(&r.file) == path && r.plate == plate));
             if let Some(part) = owner {
                 let judged = judge(&project, part, extents);
-                return Some(serde_json::json!({ "state": judged.state(), "said": judged.said, "next": judged.next }));
+                return Some(judged.json());
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spans_and_verdicts_read_as_a_person_says_them() {
+        assert_eq!(span(60.0), "1 minute");
+        assert_eq!(span(25.0 * 60.0), "25 minutes");
+        assert_eq!(span(3.0 * 3600.0), "3 hours");
+        assert_eq!(span(16_377.0 * 60.0), "11 days");
+        assert_eq!(span(86_400.0), "24 hours");
+        let judged = |verdict| Judged::new(verdict, "The model file is missing", "could not tell".into());
+        assert_eq!(judged(Verdict::Current).words(), "Matches the current model");
+        assert_eq!(judged(Verdict::Stale).words(), "Older than the model: slice again");
+        assert_eq!(judged(Verdict::Unknown).words(), "Could not be compared: the model file is missing");
     }
 }

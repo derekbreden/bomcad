@@ -197,23 +197,27 @@ public struct AgentsStatusButton: View {
             HStack(spacing: Spacing.s) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
                     .font(.system(size: 15))
+                    .accessibilityHidden(true)
                 Text("Agent connection")
                 Spacer()
                 Circle()
                     .fill(model.isOn ? AnyShapeStyle(Palette.pass) : AnyShapeStyle(.tertiary))
                     .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
                 Text(model.isOn ? "On" : "Off")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.up")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .help(model.isOn ? "Agent apps on this Mac can connect" : model.failure ?? "Agent apps can't connect")
-        .accessibilityLabel(model.isOn ? "Agents on" : "Agents off")
+        .accessibilityLabel("Agent connection")
+        .accessibilityValue(model.isOn ? "On" : "Off")
         .accessibilityHint("Shows the agent connection")
         .task { await model.refresh() }
         .popover(isPresented: $showing, arrowEdge: .top) {

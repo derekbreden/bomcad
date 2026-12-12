@@ -105,7 +105,9 @@
     "slice": {
       "next": null,
       "said": "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm",
-      "state": "current"
+      "state": "current",
+      "verdict": "Matches the current model",
+      "why": "The slice holds the model as it is now"
     },
     "sliced_at": "2026-12-11T08:53:48",
     "slicer": "BambuStudio 02.08.02.61",

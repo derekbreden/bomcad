@@ -149,7 +149,7 @@ final class RecentMenu: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let recent = AppModel.shared?.bookmarks.recent ?? []
+        let recent = AppModel.shared?.existingRecent() ?? []
         for grant in recent {
             let item = NSMenuItem(title: grant.name, action: #selector(AppDelegate.openRecentProject(_:)), keyEquivalent: "")
             item.representedObject = grant.path

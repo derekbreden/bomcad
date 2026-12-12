@@ -42,7 +42,8 @@ private let apps = [
     #expect(PrintFormat.duration(286) == "5 min")
     #expect(PrintFormat.duration(3600) == "1 h")
     #expect(PrintFormat.duration(11100) == "3 h 5 min")
-    #expect(PrintFormat.duration(134_159) == "1 d 13 h")
+    #expect(PrintFormat.duration(134_159) == "37 h 16 min")
+    #expect(PrintFormat.duration(126_368) == "35 h 6 min", "as Details writes it")
 }
 
 @Test func filamentReadsAsMaterialAndWeight() {
@@ -107,4 +108,15 @@ private let apps = [
     #expect(brief.contains("PETG"))
     #expect(brief.contains("Recorded preview"))
     #expect(!brief.contains(".json.gz"))
+}
+
+@Test func aSliceReadsAsAShortVerdictWithTheEvidenceKeptAside() throws {
+    let json = #"{"state": "current", "verdict": "Matches the current model", "why": "The slice holds the model as it is now", "said": "matching geometry · 12720 mm³", "next": null}"#
+    let slice = try JSONDecoder().decode(PrintInfo.Slice.self, from: Data(json.utf8))
+    #expect(slice.shownVerdict == "Matches the current model")
+    #expect(slice.said.hasPrefix("matching geometry"))
+    #expect(PrintInfo.Slice(state: "stale", said: "sliced 11 days before").shownVerdict == "Older than the model: slice again")
+    #expect(PrintInfo.Slice(state: "unknown", said: "could not tell").shownVerdict == "Could not be compared")
+    let unknown = PrintInfo.Slice(state: "unknown", verdict: "Could not be compared: the model file is missing", said: "could not tell")
+    #expect(unknown.shownVerdict == "Could not be compared: the model file is missing")
 }

@@ -656,7 +656,11 @@ fn details_answer_for_every_view() {
 
     let print = e.ask(json!({"op": "view.details", "project": p, "view": {"view": "print", "name": "PM-0003"}}));
     let summary = section(&print, "Print");
-    assert_eq!((value(summary, "Layers"), value(summary, "Time"), value(summary, "Material")), ("156", "36 min 51 s", "PETG"));
+    assert_eq!((value(summary, "Layers"), value(summary, "Time"), value(summary, "Material")), ("156", "37 min", "PETG"));
+    let slice = summary["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Slice").unwrap();
+    assert_eq!(slice["value"], "Matches the current model");
+    assert!(slice["help"].as_str().unwrap().starts_with("Matching geometry"), "the evidence stays at hand: {slice}");
+    assert!(summary["rows"].as_array().unwrap().iter().all(|r| r["label"] != "Next"));
     assert_eq!(value(summary, "File"), "prints/bracket.gcode.3mf", "a path in the details is from the project's root");
     assert_eq!(print["item"]["name"], "PM-0003");
     assert_eq!(print["sections"].as_array().unwrap().iter().filter(|s| s["title"] == "Print").count(), 1, "the summary stands for the part's print section");

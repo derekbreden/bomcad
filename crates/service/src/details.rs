@@ -15,13 +15,17 @@ fn mm(v: f64) -> String {
     format!("{} mm", bomcad_link::fixed(v, 3))
 }
 
-/// Seconds as a person reads a print's time: `2 h 05 min`, `12 min 30 s`, `45 s`.
+/// Seconds as a person reads a print's time, as the Print view writes it: `35 h 6 min`, `2 h`,
+/// `13 min`, `45 s`.
 pub(crate) fn duration(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as u64;
-    match (s / 3600, s % 3600 / 60, s % 60) {
-        (0, 0, s) => format!("{s} s"),
-        (0, m, s) => format!("{m} min {s:02} s"),
-        (h, m, _) => format!("{h} h {m:02} min"),
+    if s < 60 {
+        return format!("{s} s");
+    }
+    match ((s + 30) / 60 / 60, (s + 30) / 60 % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -230,11 +234,12 @@ fn print_rows(summary: &Value, root: &std::path::Path) -> Vec<Value> {
     if let Some(at) = summary["sliced_at"].as_str() {
         rows.push(timed("Sliced", at, at, None));
     }
-    if let Some(said) = summary["slice"]["said"].as_str() {
-        rows.push(row("Slice", capital(said)));
-    }
-    if let Some(next) = summary["slice"]["next"].as_str() {
-        rows.push(row("Next", capital(next)));
+    if let Some(verdict) = summary["slice"]["verdict"].as_str() {
+        let mut slice = row("Slice", verdict);
+        if let Some(said) = summary["slice"]["said"].as_str() {
+            slice["help"] = json!(capital(said));
+        }
+        rows.push(slice);
     }
     rows
 }
@@ -448,8 +453,10 @@ mod tests {
     #[test]
     fn times_read_as_a_person_writes_them() {
         assert_eq!(duration(45.4), "45 s");
-        assert_eq!(duration(755.3), "12 min 35 s");
-        assert_eq!(duration(7_530.0), "2 h 05 min");
+        assert_eq!(duration(755.3), "13 min");
+        assert_eq!(duration(7_530.0), "2 h 6 min");
+        assert_eq!(duration(7_200.0), "2 h");
+        assert_eq!(duration(126_368.0), "35 h 6 min");
         assert_eq!(when(0.0), "1970-01-01 00:00 UTC");
         assert_eq!(when(1_765_359_000.0), "2025-12-10 09:30 UTC");
         assert_eq!(when(951_782_400.0), "2000-02-29 00:00 UTC");

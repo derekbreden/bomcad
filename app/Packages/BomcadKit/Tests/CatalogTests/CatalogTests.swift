@@ -288,3 +288,17 @@ private func fixture(_ op: String) -> URL {
     tab.switchMode(to: "print")
     #expect(tab.current.options.isEmpty)
 }
+
+@Test func askingTheAgentAboutProblemsIncludesEachOne() throws {
+    let p = try project(places: ["parts"])
+    let problems = [
+        ProjectInfo.Problem(file: "bomcad.toml", line: 33, message: "a fit needs a: solid globs or a part id"),
+        ProjectInfo.Problem(file: "changes/x/views.json", message: "not JSON"),
+    ]
+    let brief = AgentBrief(project: p, view: ViewSpec(view: "parts"), title: nil, pick: nil, note: nil, problems: problems)
+    #expect(brief.subject == "2 problems opening the project")
+    #expect(brief.suggestion.contains("Fix them"))
+    let context = brief.context(link: nil)
+    #expect(context.contains("- bomcad.toml, line 33: a fit needs a: solid globs or a part id"))
+    #expect(context.contains("- changes/x/views.json: not JSON"))
+}

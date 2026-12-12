@@ -36,16 +36,32 @@ func holdings(_ counts: ProjectInfo.Counts) -> String {
     }
 }
 
-/// Guides in the sections the reply gives them, in the order each section first appears.
+/// Guides in the sections the reply gives them, in the order each section first appears, each
+/// under its folder's readable name.
 func shelves(_ guides: [GuidesList.Guide], projectName: String) -> [(title: String, guides: [GuidesList.Guide])] {
     var order: [String] = []
     var bySection: [String: [GuidesList.Guide]] = [:]
     for guide in guides {
-        let section = guide.section ?? projectName
+        let section = guide.section ?? ""
         if bySection[section] == nil { order.append(section) }
         bySection[section, default: []].append(guide)
     }
-    return order.map { ($0, bySection[$0]!) }
+    let titles = order.map { $0.isEmpty ? projectName : shelfTitle($0) }
+    return zip(order, titles).map { section, title in
+        let shared = titles.filter { $0 == title }.count > 1 && !section.isEmpty
+        return (shared ? shelfTitle(section, whole: true) : title, bySection[section]!)
+    }
+}
+
+/// A guide folder as a heading: its own name with `-` and `_` as spaces and a capital first
+/// letter ("assembly-manuals" reads "Assembly manuals"); `whole`, every folder of its path, for
+/// two folders of the same name.
+func shelfTitle(_ folder: String, whole: Bool = false) -> String {
+    let names = folder.split(separator: "/").map { name in
+        let words = name.replacing(/[-_]+/, with: " ").trimmingCharacters(in: .whitespaces)
+        return words.prefix(1).uppercased() + words.dropFirst()
+    }
+    return whole ? names.joined(separator: " › ") : names.last ?? folder
 }
 
 /// Whether `text` holds every word of `query`, ignoring case and accents.

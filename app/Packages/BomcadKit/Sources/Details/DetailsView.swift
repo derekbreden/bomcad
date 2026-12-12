@@ -153,8 +153,7 @@ private struct Inspector: View {
         case "check": return "Checks"
         case "change": return "Changes"
         case "guide": return "Guides"
-        case "cost": return "Cost"
-        case "build": return "Build"
+        case "cost", "build": return "Materials"
         default: return tab.project.name
         }
     }
@@ -282,6 +281,9 @@ private struct DetailSectionView: View {
                     }
                 case .code(let label, let value):
                     Fact(label: label, value: value, code: true)
+                case .explained(let label, let value, let evidence):
+                    Fact(label: factTitle(label), value: value, code: false)
+                        .help(evidence)
                 case .links(let label, let links, let more):
                     VStack(alignment: .leading, spacing: 2) {
                         if label != section.title && label != "Open" {
@@ -292,7 +294,7 @@ private struct DetailSectionView: View {
                         }
                         if links.count > 6 {
                             Button(expanded ? "Show fewer" : "Show all \(links.count)") { expanded.toggle() }
-                                .buttonStyle(.link)
+                                .buttonStyle(MarineLink())
                                 .font(.callout)
                                 .padding(.top, 4)
                         }

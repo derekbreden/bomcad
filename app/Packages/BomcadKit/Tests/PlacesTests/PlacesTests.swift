@@ -159,7 +159,7 @@ func theSummarySaysWhetherEverythingHolds(states: [CheckState], line: String) {
 
 @Test func guidesShelveAsTheReplyGroupsThem() throws {
     let list: GuidesList = try fixture("guides.list")
-    #expect(shelves(list.guides, projectName: "P").map(\.title) == ["docs"])
+    #expect(shelves(list.guides, projectName: "P").map(\.title) == ["Docs"])
     let guides = [
         GuidesList.Guide(name: "a/x.pdf", title: "X", section: "a", path: "/a/x.pdf"),
         GuidesList.Guide(name: "b/y.pdf", title: "Y", section: "b", path: "/b/y.pdf"),
@@ -167,8 +167,20 @@ func theSummarySaysWhetherEverythingHolds(states: [CheckState], line: String) {
         GuidesList.Guide(name: "w.pdf", title: "W", path: "/w.pdf"),
     ]
     let shelved = shelves(guides, projectName: "Pump mount")
-    #expect(shelved.map(\.title) == ["a", "b", "Pump mount"])
+    #expect(shelved.map(\.title) == ["A", "B", "Pump mount"])
     #expect(shelved[0].guides.map(\.title) == ["X", "Z"])
+}
+
+@Test func aShelfIsHeadedByItsFoldersOwnName() {
+    #expect(shelfTitle("documents/assembly-manuals") == "Assembly manuals")
+    #expect(shelfTitle("service_notes") == "Service notes")
+    #expect(shelfTitle("a/b--c") == "B c")
+    let guides = [
+        GuidesList.Guide(name: "pump/manuals/x.pdf", title: "X", section: "pump/manuals", path: "/x.pdf"),
+        GuidesList.Guide(name: "valve/manuals/y.pdf", title: "Y", section: "valve/manuals", path: "/y.pdf"),
+        GuidesList.Guide(name: "parts-list/z.pdf", title: "Z", section: "parts-list", path: "/z.pdf"),
+    ]
+    #expect(shelves(guides, projectName: "P").map(\.title) == ["Pump › Manuals", "Valve › Manuals", "Parts list"])
 }
 
 // MARK: The catalog page
@@ -251,4 +263,20 @@ func theSummarySaysWhetherEverythingHolds(states: [CheckState], line: String) {
     #expect(fit.measurementSummary == "\(0.2.formatted(.number.precision(.fractionLength(2)))) mm minimum clearance")
     #expect(collision.measurementSummary?.hasSuffix("mm³ overlap") == true)
     #expect(collision.measurementSummary?.contains("4") == true)
+}
+
+@Test func checkRowsReadAsPlainSentences() {
+    let solids = ChecksList.Check(
+        id: "solids:A", kind: "solids", title: "A parts list", state: .fail, measured: .string("174 of 737 solids assigned"),
+        meant: .string("Every solid belongs to a part or group"))
+    #expect(rowDetail(of: solids) == "174 of 737 solids assigned")
+    let gap = ChecksList.Check(id: "rule:g", title: "gap", state: .pass, measured: .string("1.5 mm"), meant: .string("at least 1 mm"))
+    #expect(rowDetail(of: gap) == "1.5 mm  ·  Target at least 1 mm")
+    let print = ChecksList.Check(
+        id: "print:A", kind: "print", title: "A print", state: .fail, measured: .string("Sliced 11 days before the model last changed"),
+        meant: .string("Slice matches the current model"),
+        evidence: .object(["model": .string("cad/a.step"), "slice": .string("prints/a.gcode.3mf")]))
+    #expect(rowDetail(of: print) == "Sliced 11 days before the model last changed")
+    #expect(evidenceFile(of: print, "model") == "cad/a.step")
+    #expect(evidenceFile(of: gap, "model") == nil)
 }

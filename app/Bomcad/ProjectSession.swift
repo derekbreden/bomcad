@@ -100,6 +100,7 @@ final class ProjectSession {
             existing.show(view)
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate()
+            if fromLink { existing.focusContent() }
             return
         }
         openTab(view)
@@ -124,6 +125,7 @@ final class ProjectSession {
             window.center()
         }
         window.makeKeyAndOrderFront(nil)
+        controller.focusContent()
         AppModel.shared.stateDidChange()
         return controller
     }

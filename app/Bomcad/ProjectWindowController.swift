@@ -1,6 +1,7 @@
 import AppKit
 import Engine
 import Part3D
+import Stage
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -54,6 +55,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         slot.close = { [weak window] in window?.performClose(nil) }
         buildPanes()
         buildToolbar()
+        window.initialFirstResponder = contentView
         window.setContentSize(NSSize(width: 1280, height: 800))
         sessionDidChange()
     }
@@ -72,6 +74,21 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     /// The content column's view: where the stage is.
     var contentView: NSView? { split.splitViewItems.count > 1 ? split.splitViewItems[1].viewController.view : nil }
+
+    /// Puts keyboard focus on what the tab shows, its stage when it has one, rather than on the
+    /// sidebar's search field, once the content has had a moment to appear.
+    func focusContent() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, let window, let content = contentView else { return }
+            if let stage = Self.stage(in: content), window.makeFirstResponder(stage) { return }
+            if !window.makeFirstResponder(content) { window.makeFirstResponder(nil) }
+        }
+    }
+
+    private static func stage(in view: NSView) -> NSView? {
+        if view is StageLayerView { return view }
+        return view.subviews.lazy.compactMap { stage(in: $0) }.first
+    }
 
     // MARK: Building the window
 
@@ -208,7 +225,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         }
         let view = tab.current
         let title = readableTitle ?? resolved?.title ?? ViewTitles.placeholder(for: view)
-        setTitle(title)
+        setTitle(title, tab: view.tabTitle(title))
         window.subtitle = ""
 
         if let navigation, navigation.subitems.count == 2 {
@@ -220,15 +237,17 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         setModes(shown, selected: view.view)
     }
 
-    /// The window's title and its tab's, the tab's cut in the middle when it is long.
-    private func setTitle(_ title: String) {
+    /// The window's title and its tab's (`tab`, when it differs), the tab's cut in the middle
+    /// when it is long.
+    private func setTitle(_ title: String, tab: String? = nil) {
         guard let window else { return }
+        let tabTitle = tab ?? title
         window.title = ViewTitles.middleTruncated(title, limit: 72)
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingMiddle
         style.alignment = .center
-        window.tab.attributedTitle = NSAttributedString(string: title, attributes: [.paragraphStyle: style])
-        window.tab.toolTip = title
+        window.tab.attributedTitle = NSAttributedString(string: tabTitle, attributes: [.paragraphStyle: style])
+        window.tab.toolTip = tabTitle
     }
 
     /// All three modes stay in place as the user moves between models.
@@ -515,8 +534,9 @@ extension ProjectWindowController: NSToolbarDelegate {
 
 /// The places of a project and the names people see for views.
 enum Place {
-    /// Places in the order the sidebar and the Go menu show them, as `project.open` names them.
-    static let all = ["parts", "checks", "changes", "guides", "cost", "build"]
+    /// Places in the order the Go menu shows them, as `project.open` names them. A `cost` view
+    /// opens Materials, so it is not a place of its own.
+    static let all = ["parts", "checks", "changes", "guides", "build"]
 
     /// The link view that shows a place.
     static func view(of place: String) -> String {
@@ -537,8 +557,7 @@ enum Place {
         case "check", "checks": "Checks"
         case "change", "changes": "Changes"
         case "guide", "guides": "Guides"
-        case "cost": "Cost"
-        case "build": "Materials"
+        case "cost", "build": "Materials"
         default: viewOrPlace.capitalized
         }
     }
@@ -549,7 +568,6 @@ enum Place {
         case "checks": "checkmark.circle"
         case "changes": "clock.arrow.circlepath"
         case "guides": "book"
-        case "cost": "dollarsign.circle"
         case "build": "list.bullet.rectangle"
         default: "circle"
         }

@@ -108,7 +108,7 @@ extension AppDelegate: NSMenuItemValidation {
             menuItem.state = (menuItem.representedObject as? String) == layout ? .on : .off
         }
         if menuItem.action == #selector(clearRecentProjects(_:)) {
-            return !(model?.bookmarks.recent.isEmpty ?? true)
+            return !(model?.existingRecent().isEmpty ?? true)
         }
         return model != nil || menuItem.action == #selector(showHelp(_:))
     }

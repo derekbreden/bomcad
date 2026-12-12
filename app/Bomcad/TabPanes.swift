@@ -61,7 +61,7 @@ struct SidebarPane: View {
         let isSample = slot.tab.map { AppModel.shared.sessions[FolderPath.standard($0.project.root)]?.isSample == true } ?? false
         return ProjectMenuActions(
             openFolder: { AppModel.shared.chooseFolder() },
-            recent: AppModel.shared.bookmarks.recent.map { URL(fileURLWithPath: $0.path) },
+            recent: AppModel.shared.existingRecent().map { URL(fileURLWithPath: $0.path) },
             openRecent: { AppModel.shared.openRecent(path: $0.path) },
             saveSampleCopy: isSample ? { AppModel.shared.saveSampleCopy() } : nil)
     }
@@ -74,7 +74,7 @@ struct ProjectHeader: View {
     var body: some View {
         Menu {
             Button("Open Folder…") { AppModel.shared.chooseFolder() }
-            let recent = AppModel.shared.bookmarks.recent
+            let recent = AppModel.shared.existingRecent()
             if !recent.isEmpty {
                 Section("Recent projects") {
                     ForEach(recent, id: \.path) { grant in

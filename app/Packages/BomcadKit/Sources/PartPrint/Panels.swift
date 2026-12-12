@@ -57,14 +57,15 @@ struct PrintSummary: View {
                     .foregroundStyle(.secondary)
                     .help("This recording shows sampled layers. Print opens the model in a slicer.")
             } else if let slice = info.slice, slice.state == "stale" {
-                Label(PrintFormat.sentence(slice.next.map { "Not of the model as it is now. Next, \($0)." } ?? slice.said), systemImage: "exclamationmark.triangle")
+                Label(slice.shownVerdict, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Palette.warning)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(PrintFormat.sentence(slice.said))
             } else if let slice = info.slice, slice.state == "unknown" {
-                Label(PrintFormat.sentence(slice.said), systemImage: "questionmark.circle")
+                Label(slice.shownVerdict, systemImage: "questionmark.circle")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(PrintFormat.sentence(slice.said))
             }
             if !info.recording && info.summary.plates > 1 {
                 Picker("Plate", selection: Binding(get: { info.plate }, set: { show(plate: $0) })) {

@@ -87,9 +87,11 @@ fn a_print_is_judged_by_the_model_it_carries_not_by_file_times() {
     let check = |e: &Engine| e.ask(json!({"op": "check.run", "project": p, "id": "print:PM-0003"}))["checks"][0].clone();
     let now = check(&e);
     assert_eq!(now["state"], "pass", "sliced long before the model's file time, as a clone may leave it: {now}");
-    assert_eq!(now["measured"], "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm");
+    assert_eq!(now["measured"], "The slice holds the model as it is now");
+    assert_eq!(now["evidence"]["said"], "matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm");
     let summary = e.ask(json!({"op": "print.summary", "project": p, "name": "PM-0003"}));
     assert_eq!((summary["stale"].clone(), summary["slice"]["state"].clone()), (json!(false), json!("current")));
+    assert_eq!(summary["slice"]["verdict"], "Matches the current model");
 
     // The foot 1 mm thicker: every vertex at its top moves up.
     let mut stl = std::fs::read(&model).unwrap();
@@ -106,8 +108,11 @@ fn a_print_is_judged_by_the_model_it_carries_not_by_file_times() {
     std::fs::write(&model, stl).unwrap();
     let stale = check(&e);
     assert_eq!(stale["state"], "fail", "{stale}");
-    assert!(stale["measured"].as_str().unwrap().starts_with("the slice carries a model of 12720 mm³"), "{stale}");
+    assert_eq!(stale["measured"], "The slice holds a different shape than the model", "{stale}");
+    assert!(stale["evidence"]["said"].as_str().unwrap().starts_with("the slice carries a model of 12720 mm³"), "{stale}");
     assert_eq!(stale["evidence"]["next"], "slice cad/bracket.stl again and save the slice as prints/bracket.gcode.3mf");
+    assert_eq!(stale["next"], stale["evidence"]["next"]);
     let summary = e.ask(json!({"op": "print.summary", "project": p, "name": "PM-0003"}));
     assert_eq!((summary["stale"].clone(), summary["slice"]["next"].clone()), (json!(true), stale["evidence"]["next"].clone()));
+    assert_eq!(summary["slice"]["verdict"], "Older than the model: slice again");
 }

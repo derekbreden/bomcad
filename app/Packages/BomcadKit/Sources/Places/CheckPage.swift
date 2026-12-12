@@ -121,6 +121,16 @@ private struct CheckHeader: View {
                 }
                 .fixedSize()
             }
+            if check.kind == "print", let print = stageView(of: check), let name = print.name {
+                Button("Open in 3D") { open(ViewSpec(view: "3d", name: name), in: tab, ClickIntent.current) }
+                    .help("Show the part's model")
+            }
+            if let model = evidenceFile(of: check, "model") {
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: tab.project.root).appending(path: model)])
+                }
+                .help("Show the model file to slice in Finder")
+            }
         }
         .fixedSize()
     }

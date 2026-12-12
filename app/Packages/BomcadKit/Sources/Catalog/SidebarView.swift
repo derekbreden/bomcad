@@ -119,15 +119,19 @@ private struct CatalogSidebar: View {
                     } label: {
                         HStack {
                             Image(systemName: active?.systemImage ?? "tray.full").frame(width: 18)
+                                .accessibilityHidden(true)
                             Text(active?.title ?? "Project review")
                             Spacer()
                             Image(systemName: "chevron.up.chevron.down").font(.caption)
+                                .accessibilityHidden(true)
                         }
                         .foregroundStyle(active == nil ? Color.secondary : Palette.marine)
                         .contentShape(.rect)
                     }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                     .help("Checks, changes and guides")
+                    .accessibilityLabel("Project review")
+                    .accessibilityValue(active?.title ?? "")
                 }
                 AgentBriefButton(tab: tab, model: model)
                 AgentsStatusButton(engine: tab.engine)
@@ -249,9 +253,9 @@ private struct ProjectHeader: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .accessibilityLabel("Project")
+        .accessibilityValue(project.name)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Project, \(project.name)")
         .accessibilityHint("Open a folder, switch projects, or reveal this folder")
         .help(project.root)
     }

@@ -6,15 +6,16 @@
 
 Open a folder to browse its files. A project can provide a parts catalog, checks, changes
 and guides. Its name and folder menu sit above the destinations in the sidebar.
-The window title identifies the item in the active tab. A model keeps 3D, Print and Fit together
-in the toolbar. The inspector shows the part number, dimensions,
+The window title identifies the item in the active tab; a tab on Print or Fit adds the view to the
+name ("Bracket · Print"). A model keeps 3D, Print and Fit together in the toolbar. The inspector shows the part number, dimensions,
 relationships and linked documents.
 
 - A click opens an item here. Use ⌘-click, a middle click or a double click to open another tab.
 - Use ⌘[ and ⌘] for Back and Forward. Tabs support dragging, merging and restoring on launch.
 - Open Quickly (⇧⌘O) searches the project by name or ID.
 - Share offers Copy Link (⇧⌘C), Copy Picture, Save Picture and Reveal in Finder.
-  A [link](../crates/link/LINKS.md) opens a tab or brings a matching tab forward.
+  A [link](../crates/link/LINKS.md) opens a tab or brings a matching tab forward, with keyboard
+  focus on what the tab shows.
 - The sidebar and Details (⌥⌘I) can each be hidden.
 
 ## Sidebar
@@ -23,17 +24,20 @@ The project menu opens another folder, switches to a recent project or reveals t
 Finder. In the sample, the same menu saves a working copy. Each available destination has a
 name, a symbol and a count when available.
 
-- **Parts** opens the catalog with category filters. Select a part to see its model, print or
+- **Parts** opens the catalog with category filters. Problems found opening the project fold into
+  one line above it, with their files behind a disclosure and a question for the agent to fix them. Select a part to see its model, print or
   catalog record. The compact browser groups parts by category or folder. Search matches
   names, IDs, aliases and filenames. Switch to tiles beside the search field or in View.
   A printer marks parts or assemblies with print previews. A red dot flags a failed check.
 - **Materials** opens the selected assembly’s bill of materials. Choose a product and quantity
   to see what to make and buy. With a project ledger, check priced rows, labor and stock.
-- **Project review** contains Checks, Changes and Guides. The Go menu also opens each one.
-- **Checks** groups results by status, with failures first. Run Again repeats the checks.
+- **Project review** contains Checks, Changes and Guides. The Go menu also opens each one, and
+  Parts and Materials.
+- **Checks** groups results by status, with failures first, each in a plain sentence. Run Again
+  repeats the checks. A print's check opens its Print or 3D, or reveals the model to slice.
 - **Changes** lists changes on disk and recorded versions. Review a pair with the wipe,
   side by side or by flipping the images.
-- **Guides** shows document covers and opens PDFs with search, zoom, print and links to parts.
+- **Guides** shows document covers, shelved under each folder's name, and opens PDFs with search, zoom, print and links to parts.
   A page strip appears for multi-page guides.
 - **Ask your agent…** prepares an editable question with the selection, a local view link
   and the current measurement, print or build when available. Copy it to share in chat.
@@ -77,7 +81,9 @@ for the playback bar, summary and layer slider.
 
 Choose a printable component in the assembly or select it in 3D before opening Print.
 **Print…** opens a sliced file in the chosen app. For a recorded preview, open the source
-model or the matching project in a slicer to prepare a new slice. Bomcad flags stale slices.
+model or the matching project in a slicer to prepare a new slice. Bomcad flags stale slices in a
+few words ("Older than the model: slice again"); the evidence is in the tooltip. Times read in
+hours and minutes in the summary and Details, and as a clock on the timeline.
 
 ### Fit
 
@@ -119,7 +125,8 @@ for IDs. Status uses system green, red, orange and the secondary label colour.
 ## First run
 
 Welcome offers Open a Folder, Open the Sample and Connect an Agent. The right side previews
-the pump mount on first use and lists recent projects when available.
+the pump mount on first use and lists recent projects when available. A project whose folder
+is gone is not listed and its windows are not restored.
 
 ## Agents
 

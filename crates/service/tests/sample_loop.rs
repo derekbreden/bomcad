@@ -83,7 +83,8 @@ fn a_dimension_changed_in_the_script_reaches_the_checks_and_the_comparison() {
     assert!(summary["slice"]["next"].as_str().is_some_and(|n| !n.is_empty()), "{summary}");
     let check = run("print:PM-0003");
     assert_eq!(check["state"], "fail", "{check}");
-    assert!(check["measured"].as_str().unwrap().contains("next:"), "{check}");
+    assert!(!check["measured"].as_str().unwrap().contains(".stl"), "the sentence names no file: {check}");
+    assert_eq!(check["next"], summary["slice"]["next"], "{check}");
 
     ask(&service, json!({"op": "info", "project": p, "name": "PM-0003"}));
     versions(&service, &p, "PM-0003", 2);

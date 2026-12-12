@@ -66,5 +66,12 @@ import Testing
             }
             #expect(shown, "\(name) shows its model as it is now")
         }
+        // A part whose file the rebuild left alone keeps its picture.
+        let rebuilt: Set<String> = ["PM-0001", "PM-0002", "PM-0003", "PM-0004", "PM-0006"]
+        for item in items where !rebuilt.contains(item.name) {
+            let listed = (model.parts.value ?? []).flatMap(\.items).first { $0.name == item.name }
+            let path = listed.flatMap { model.thumbPath(for: $0) }
+            #expect(path.map { FileManager.default.fileExists(atPath: $0) } == true, "\(item.name) keeps its picture")
+        }
     }
 }

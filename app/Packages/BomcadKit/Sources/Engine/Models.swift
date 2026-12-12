@@ -108,6 +108,19 @@ public struct ViewSpec: Codable, Hashable, Sendable {
             return true
         }
     }
+
+    /// What a tab on this view says, given the item's `title`: the bare name in 3D, and the
+    /// mode after it in Print and Fit ("Bracket · Print"), so two tabs on one item differ.
+    public func tabTitle(_ title: String) -> String {
+        let mode: String? =
+            switch view {
+            case "print": "Print"
+            case "fit": "Fit"
+            default: nil
+            }
+        guard let mode, !title.isEmpty, title != mode else { return title }
+        return "\(title) · \(mode)"
+    }
 }
 
 /// An open project, as `project.open` answers.
@@ -234,10 +247,12 @@ public struct PartDetails: Decodable, Hashable, Sendable {
         public let lead: String?
         /// The value is code, such as a digest.
         public let code: Bool?
+        /// The evidence behind the value, kept out of sight for a tooltip.
+        public let help: String?
 
         public init(
             label: String, value: String? = nil, links: [Link]? = nil, copy: String? = nil, time: String? = nil, lead: String? = nil,
-            code: Bool? = nil
+            code: Bool? = nil, help: String? = nil
         ) {
             self.label = label
             self.value = value
@@ -246,6 +261,7 @@ public struct PartDetails: Decodable, Hashable, Sendable {
             self.time = time
             self.lead = lead
             self.code = code
+            self.help = help
         }
     }
 

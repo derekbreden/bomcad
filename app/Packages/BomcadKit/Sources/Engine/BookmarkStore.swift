@@ -16,6 +16,14 @@ public enum FolderPath {
         if folder == "/" { return path.hasPrefix("/") }
         return path == folder || path.hasPrefix(folder + "/")
     }
+
+    /// Whether a project's folder is still where it was: a folder at `path`, not in the Trash.
+    /// One that is gone is neither reopened at launch nor offered as a recent project.
+    public static func isThere(_ path: String) -> Bool {
+        var folder: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &folder) && folder.boolValue
+            && !path.contains("/.Trash/")
+    }
 }
 
 /// A folder the person chose, and the security-scoped bookmark that reopens it.
@@ -53,6 +61,12 @@ public struct BookmarkStore: Codable, Hashable, Sendable {
 
     /// The projects to list in Open Recent and the welcome window.
     public var recent: [FolderGrant] { Array(grants.prefix(Self.recentLimit)) }
+
+    /// The projects to list in Open Recent and the welcome window, of those `keep` says are
+    /// still there.
+    public func recent(where keep: (FolderGrant) -> Bool) -> [FolderGrant] {
+        Array(grants.lazy.filter(keep).prefix(Self.recentLimit))
+    }
 
     /// The grant for exactly this folder.
     public func grant(for path: String) -> FolderGrant? {

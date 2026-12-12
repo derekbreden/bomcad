@@ -229,3 +229,9 @@ private func details() throws -> PartDetails {
     try manager.createSymbolicLink(at: url, withDestinationURL: outside)
     #expect(throws: ProjectFile.Problem.self) { try item.read() }
 }
+
+@Test func aVerdictRowKeepsItsEvidenceForATooltip() {
+    let row = PartDetails.Row(label: "Slice", value: "Matches the current model", help: "Matching geometry · 12720 mm³")
+    #expect(DetailRow(row) == .explained(label: "Slice", "Matches the current model", evidence: "Matching geometry · 12720 mm³"))
+    #expect(DetailRow(row)?.label == "Slice")
+}
