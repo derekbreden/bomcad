@@ -9,14 +9,26 @@ use std::fs;
 use std::path::Path;
 
 use bomcad_compliance::{
-    CsdCredentials, DeEuCompliancePack, EuEInvoiceProfile, MockPacTransport, MxCfdiPack,
-    NexusConfig, NexusType, StateNexus, UsSalesTaxPack,
+    CfdiCancellationFolio, CfdiCancellationMotivo, CfdiCancellationRequest, CsdCredentials,
+    DeEuCompliancePack, EuEInvoiceProfile, FacturXProfile, FatturaPaFormat, FecExportRequest,
+    FecJournalMetadata, FrFacturXPack, FrSellerConfig, ItFatturaPaPack, ItSellerConfig,
+    MockPacTransport, MxCfdiPack, NexusConfig, NexusType, StateNexus, UsSalesTaxPack,
+    compute_fr_vat_id_from_siren, generate_fec_export,
 };
+use bomcad_compliance_global::{
+    BrNfePack, InGstPack, MockNicIrpTransport, MockSefazTransport, compute_cnpj_with_check_digits,
+    make_valid_gstin,
+};
+use bomcad_copilots::{
+    ApprovalQueue, CopilotKind, ProposalAction, ProposalRequest, ProposalSeverity,
+};
+use bomcad_docs_pdf::extract_embedded_xml;
 use bomcad_erp_core::{
-    Actor, BusinessCalendar, CompanyCode, CompanyProfile, CompliancePack, Currency,
-    EInvoiceTransport, ErpOrigin, FiscalPeriod, FxRate, InvoiceKind, JournalEntry, JournalLine,
-    JsonlSqliteStore, PartId, PartyTaxInfo, PlantId, PlantProfile, Qty, Revision,
-    SqliteWalServerStore, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, WbsId, accounts,
+    Actor, BusinessCalendar, CompanyCode, CompanyProfile, ComplianceArtifact, CompliancePack,
+    Currency, EInvoiceTransport, ErpOrigin, FiscalPeriod, FxRate, InvoiceKind, JournalEntry,
+    JournalLine, JsonlSqliteStore, PartId, PartyTaxInfo, PlantId, PlantProfile, Qty, Revision,
+    Role, SqliteWalServerStore, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, VendorId,
+    WbsId, accounts,
 };
 use bomcad_ffi::{BCEngine, bc_call, bc_engine_free, bc_engine_new, bc_free};
 use bomcad_finance::FinanceEngine;
@@ -1003,6 +1015,668 @@ fn erp_ffi_tier1_jsonl_and_errors_and_homesodamachine() {
         assert!(hsm["parts_total"].as_u64().unwrap() > 100);
         assert!(hsm["events_ingested"].as_u64().unwrap() > 100);
     }
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn erp_ffi_copilots_live_queue_and_dry_run_preview() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("volttrack-copilots");
+    let cache = tmp.path().join("cache");
+    build_enterprise_workspace(&ws);
+
+    let engine = new_engine(&cache);
+
+    // 1. Fresh workspace with zero copilot.* events -> dry-run preview synthesizes real proposals
+    //    from live SAP S/4+B1 anomalies & MRP shortages, plus lists all 6 printable PDF docs.
+    let preview = call(engine, json!({ "op": "erp.copilots", "workspace": ws }));
+    assert_eq!(preview["ok"], true, "{preview}");
+    let pr = &preview["result"];
+    assert_eq!(pr["source"], "dry_run_preview", "{pr}");
+    assert_eq!(pr["rbac"]["agent_can_propose"], true);
+    assert_eq!(pr["rbac"]["agent_can_approve"], false);
+    assert_eq!(pr["rbac"]["agent_can_execute"], false);
+    assert_eq!(pr["rbac"]["human_approval_required"], true);
+    let preview_props = pr["proposals"].as_array().unwrap();
+    assert!(
+        !preview_props.is_empty(),
+        "expected dry-run copilot proposals from live SAP/MRP anomalies: {pr}"
+    );
+    assert!(
+        preview_props.iter().all(|p| p["status"] == "pending_approval"),
+        "all dry-run proposals must await human approval: {preview_props:?}"
+    );
+    let docs = pr["documents"].as_array().unwrap();
+    let doc_kinds: Vec<&str> = docs.iter().filter_map(|d| d["kind"].as_str()).collect();
+    assert_eq!(
+        doc_kinds,
+        vec![
+            "po",
+            "packing-slip",
+            "commercial-invoice",
+            "coc",
+            "hybrid-facturx",
+            "traveler",
+        ]
+    );
+    let hybrid_doc = docs.iter().find(|d| d["kind"] == "hybrid-facturx").unwrap();
+    assert_eq!(hybrid_doc["embedded_xml_name"], "factur-x.xml");
+
+    // 2. Persist real copilot.* events into server.sqlite (Role::Agent proposes; human Buyer approves).
+    let store = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+    let agent = Actor {
+        id: "copilot-shortage-bot".into(),
+        display_name: "Shortage Copilot".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: Vec::new(),
+        allowed_plants: Vec::new(),
+    };
+    let buyer = Actor {
+        id: "human-buyer-us".into(),
+        display_name: "Alice Buyer".into(),
+        roles: vec![Role::Buyer],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let mut queue = ApprovalQueue::new();
+    let p1 = queue
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-FFI-001".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Expedite 5 EA VT-DRUM-600 for SO-2026-010".into(),
+                summary: "Expedited replenishment closes April 14 shortage window.".into(),
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Buyer, Role::Planner],
+                evidence: json!({ "shortage_qty": "5", "recovery_days": 5 }),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-EXP-2026-99".into(),
+                    vendor_id: VendorId::new("V-HEARTLAND"),
+                    part_id: PartId::new("VT-DRUM-600"),
+                    description: "600mm Cable Reel Drum (Expedite)".into(),
+                    quantity: dec(5),
+                    unit: Unit::Ea,
+                    unit_price: dec(450),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2026, 4, 9),
+                    lead_days: 3,
+                    expedite: true,
+                },
+            },
+        )
+        .unwrap();
+    let p2 = queue
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-FFI-002".into()),
+                copilot_kind: CopilotKind::SapDirtyDataRepair,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Rescue B1 Monterrey stockout from US-01".into(),
+                summary: "Transfer 5 EA VT-DRUM-600 across S/4 -> B1.".into(),
+                severity: ProposalSeverity::Critical,
+                required_human_roles: vec![Role::Buyer, Role::Planner],
+                evidence: json!({ "b1_doc_num": "B1-SO-9001" }),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-RESCUE-9001".into(),
+                    vendor_id: VendorId::new("V-HEARTLAND"),
+                    part_id: PartId::new("VT-DRUM-600"),
+                    description: "600mm Drum Rescue Replenishment".into(),
+                    quantity: dec(5),
+                    unit: Unit::Ea,
+                    unit_price: dec(420),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2026, 4, 10),
+                    lead_days: 5,
+                    expedite: false,
+                },
+            },
+        )
+        .unwrap();
+    // Prove Role::Agent cannot approve, while human Buyer can approve p1.
+    assert!(queue.approve(&store, &p1.id, &agent, None).is_err());
+    queue
+        .approve(&store, &p1.id, &buyer, Some("Approved expedite".into()))
+        .unwrap();
+    drop(store);
+
+    // 3. erp.copilots now replays the live EventStore queue!
+    let live = call(engine, json!({ "op": "erp.copilots", "workspace": ws }));
+    assert_eq!(live["ok"], true, "{live}");
+    let lr = &live["result"];
+    assert_eq!(lr["source"], "event_store", "{lr}");
+    assert_eq!(lr["summary"]["total"], 2);
+    assert_eq!(lr["summary"]["approved"], 1);
+    assert_eq!(lr["summary"]["pending_approval"], 1);
+    let live_props = lr["proposals"].as_array().unwrap();
+    let rec1 = live_props.iter().find(|p| p["id"] == p1.id).unwrap();
+    assert_eq!(rec1["status"], "approved");
+    assert_eq!(rec1["decided_by"], "human-buyer-us");
+    let rec2 = live_props.iter().find(|p| p["id"] == p2.id).unwrap();
+    assert_eq!(rec2["status"], "pending_approval");
+
+    // Overview reflects live copilot queue summary too.
+    let ov = call(
+        engine,
+        json!({ "op": "erp.overview", "workspace": ws, "include_hsm": false }),
+    );
+    assert_eq!(ov["ok"], true, "{ov}");
+    assert_eq!(ov["result"]["phase2"]["copilots"]["total"], 2);
+    assert_eq!(ov["result"]["phase2"]["copilots"]["pending_approval"], 1);
+    assert_eq!(ov["result"]["phase2"]["copilots"]["approved"], 1);
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn erp_ffi_export_all_six_real_pdfs_including_hybrid_pdfa3b() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("volttrack-pdfs");
+    let out_dir = tmp.path().join("exported-pdfs");
+    let cache = tmp.path().join("cache");
+    build_enterprise_workspace(&ws);
+
+    let engine = new_engine(&cache);
+
+    for kind in [
+        "po",
+        "packing-slip",
+        "commercial-invoice",
+        "coc",
+        "hybrid-facturx",
+        "traveler",
+    ] {
+        let out_path = out_dir.join(format!("test-{kind}.pdf"));
+        let res = call(
+            engine,
+            json!({
+                "op": "erp.export_pdf",
+                "workspace": ws,
+                "kind": kind,
+                "out_path": out_path,
+            }),
+        );
+        assert_eq!(res["ok"], true, "export_pdf failed for {kind}: {res}");
+        let r = &res["result"];
+        assert_eq!(r["kind"], kind);
+        assert_eq!(r["path"], out_path.to_string_lossy().as_ref());
+        let bytes_len = r["bytes"].as_u64().unwrap() as usize;
+        assert!(bytes_len > 1500, "{kind} PDF unexpectedly small: {bytes_len}");
+
+        let raw = fs::read(&out_path).unwrap();
+        assert_eq!(raw.len(), bytes_len);
+        assert!(raw.starts_with(b"%PDF-1."), "{kind} missing %PDF header");
+        let tail = String::from_utf8_lossy(&raw[raw.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"), "{kind} missing %%EOF trailer");
+
+        if kind == "hybrid-facturx" {
+            assert_eq!(r["embedded_xml_name"], "factur-x.xml");
+            let (xml_name, xml_bytes) = extract_embedded_xml(&raw).unwrap();
+            assert_eq!(xml_name, "factur-x.xml");
+            let fr_pack = FrFacturXPack::default();
+            let rep = fr_pack
+                .validate_artifact(&ComplianceArtifact {
+                    format: "factur-x-en16931-cii-xml".into(),
+                    filename: xml_name,
+                    mime_type: "application/xml".into(),
+                    content: xml_bytes,
+                    fiscal_uuid: None,
+                    digital_signature: None,
+                    validation: None,
+                })
+                .unwrap();
+            assert!(
+                rep.valid,
+                "extracted PDF/A-3b factur-x.xml failed official xmllint XSD validation: {:?}",
+                rep.errors
+            );
+        }
+    }
+
+    // Default cache path when out_path is omitted works too.
+    let default_out = call(
+        engine,
+        json!({ "op": "erp.export_pdf", "workspace": ws, "kind": "traveler" }),
+    );
+    assert_eq!(default_out["ok"], true, "{default_out}");
+    let default_path = default_out["result"]["path"].as_str().unwrap();
+    assert!(Path::new(default_path).is_file());
+
+    // Invalid PDF kind returns clean bad_request error.
+    let bad = call(
+        engine,
+        json!({ "op": "erp.export_pdf", "workspace": ws, "kind": "nonexistent-doc" }),
+    );
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["error"]["code"], "bad_request");
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn erp_ffi_audit_all_seven_compliance_jurisdictions() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("volttrack-7country");
+    let cache = tmp.path().join("cache");
+    // Starts with US, DE, MX artifacts on disk.
+    build_enterprise_workspace(&ws);
+    let comp_dir = ws.join("compliance");
+
+    // 4. Add FR Factur-X EN 16931 CII XML + FR 18-column DGFiP FEC TXT
+    let fr_seller_vat = compute_fr_vat_id_from_siren("732829320").unwrap();
+    let fr_buyer_vat = compute_fr_vat_id_from_siren("552100554").unwrap();
+    let fr_pack = FrFacturXPack::new(FrSellerConfig {
+        siret: Some("73282932000074".into()),
+        iban: "FR7630006000011234567890189".into(),
+        bic: "AGRIFRPPXXX".into(),
+        account_name: "VoltTrack Motion France SAS".into(),
+        contact_name: "Camille Laurent".into(),
+        contact_phone: "+33 1 42 68 50 10".into(),
+        contact_email: "facturation-fr@volttrack.example".into(),
+        profile: FacturXProfile::En16931,
+    });
+    let mut fr_invoice = TaxInvoice {
+        invoice_id: "FR-FX-2026-0001".into(),
+        company: CompanyCode::new("FR01"),
+        series: "FX".into(),
+        folio: "0001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 7, 15, 10, 0, 0).unwrap(),
+        due_date: d(2026, 8, 14),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VoltTrack Motion France SAS".into(),
+            tax_id: fr_seller_vat,
+            country_iso2: "FR".into(),
+            postal_code: "75008".into(),
+            state: "IDF".into(),
+            city: "Paris".into(),
+            street: "25 Rue du Faubourg Saint-Honore".into(),
+            tax_regime: None,
+            email: Some("facturation-fr@volttrack.example".into()),
+            electronic_address: Some("facturation-fr@volttrack.example".into()),
+            electronic_scheme: Some("EM".into()),
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "Lyon Port Systems SAS".into(),
+            tax_id: fr_buyer_vat,
+            country_iso2: "FR".into(),
+            postal_code: "69002".into(),
+            state: "ARA".into(),
+            city: "Lyon".into(),
+            street: "14 Rue de la Republique".into(),
+            tax_regime: None,
+            email: Some("ap@lyon-port.example".into()),
+            electronic_address: Some("ap@lyon-port.example".into()),
+            electronic_scheme: Some("EM".into()),
+            exemption_certificate: None,
+        },
+        payment_terms: "Net 30".into(),
+        payment_method: "SEPA".into(),
+        payment_form: "58".into(),
+        buyer_reference: Some("BC-LYON-0742".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MCR-600"),
+            description: "Enrouleur de cable motorise 600mm".into(),
+            quantity: dec(2),
+            unit: Unit::Ea,
+            unit_price: dec(6400),
+            line_total: Decimal::ZERO,
+            commodity_code: Some("85030099".into()),
+            tax_category: "S".into(),
+            tax_rate: Decimal::new(20, 2),
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: Some("BC-LYON-0742".into()),
+        reference_so: Some("SO-FR-001".into()),
+        wbs_id: None,
+        partner_company: None,
+    };
+    fr_pack.calculate_tax(&mut fr_invoice).unwrap();
+    let fr_art = fr_pack
+        .generate_einvoice_with_profile(&fr_invoice, FacturXProfile::En16931)
+        .unwrap();
+    fs::write(comp_dir.join("fr-facturx-2026-001.xml"), &fr_art.content).unwrap();
+
+    let fec_je = JournalEntry {
+        id: "JE-FR-001".into(),
+        company: CompanyCode::new("FR01"),
+        posting_date: d(2026, 7, 15),
+        document_date: d(2026, 7, 15),
+        period: FiscalPeriod::new(2026, 7).unwrap(),
+        reference: "FR-FX-2026-0001".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit(accounts::ACCOUNTS_RECEIVABLE, dec(15360), Currency::EUR, "Client Lyon Port"),
+            JournalLine::credit(accounts::PRODUCT_REVENUE, dec(12800), Currency::EUR, "Vente enrouleurs"),
+            JournalLine::credit(accounts::TAX_PAYABLE, dec(2560), Currency::EUR, "TVA collectee 20%"),
+        ],
+        posted_by: "comptable-fr".into(),
+    };
+    let fec_bundle = generate_fec_export(&FecExportRequest {
+        siren: "732829320".into(),
+        closing_date: d(2026, 12, 31),
+        company: CompanyCode::new("FR01"),
+        journal_entries: vec![fec_je],
+        entry_metadata: BTreeMap::from([(
+            "JE-FR-001".into(),
+            FecJournalMetadata {
+                journal_code: "VE".into(),
+                journal_lib: "Journal des Ventes".into(),
+                valid_date: Some(d(2026, 7, 15)),
+                comp_aux_num: Some("C-LYON-01".into()),
+                comp_aux_lib: Some("Lyon Port Systems SAS".into()),
+                ecriture_let: None,
+                date_let: None,
+            },
+        )]),
+        account_labels: BTreeMap::new(),
+    })
+    .unwrap();
+    fs::write(comp_dir.join(&fec_bundle.filename), &fec_bundle.content).unwrap();
+
+    // 5. Add IT FatturaPA v1.2.2 XML (SDI FPR12)
+    let it_pack = ItFatturaPaPack::new(ItSellerConfig {
+        regime_fiscale: "RF01".into(),
+        rea_ufficio: Some("MI".into()),
+        rea_numero: Some("2104590".into()),
+        iban: "IT60X0542811101000000123456".into(),
+        bic: "BCITITMMXXX".into(),
+        istituto_finanziario: "Intesa Sanpaolo S.p.A.".into(),
+        telefono: "0212345678".into(),
+        email: "fatturazione-it@volttrack.example".into(),
+        transmission_format: Some(FatturaPaFormat::Fpr12),
+    });
+    let mut it_invoice = TaxInvoice {
+        invoice_id: "IT-FPA-2026-0001".into(),
+        company: CompanyCode::new("IT01"),
+        series: "IT".into(),
+        folio: "0001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 8, 12, 11, 30, 0).unwrap(),
+        due_date: d(2026, 9, 11),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VoltTrack Motion Italia S.r.l.".into(),
+            tax_id: "IT12345670157".into(),
+            country_iso2: "IT".into(),
+            postal_code: "20121".into(),
+            state: "MI".into(),
+            city: "Milano".into(),
+            street: "Via Monte Napoleone 12".into(),
+            tax_regime: Some("RF01".into()),
+            email: Some("fatturazione-it@volttrack.example".into()),
+            electronic_address: Some("SUBM70N".into()),
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "Automazione Portuale Genova S.p.A.".into(),
+            tax_id: "IT09876540155".into(),
+            country_iso2: "IT".into(),
+            postal_code: "16121".into(),
+            state: "GE".into(),
+            city: "Genova".into(),
+            street: "Via XX Settembre 44".into(),
+            tax_regime: None,
+            email: Some("fatture@automazione-ge.pec.it".into()),
+            electronic_address: Some("SUBM70N".into()),
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        payment_terms: "Bonifico 30 gg".into(),
+        payment_method: "MP05".into(),
+        payment_form: "MP05".into(),
+        buyer_reference: Some("ORD-GE-410".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-SLIPRING-8P"),
+            description: "Collettore rotante ATEX 8 poli 400A".into(),
+            quantity: dec(5),
+            unit: Unit::Ea,
+            unit_price: dec(920),
+            line_total: Decimal::ZERO,
+            commodity_code: Some("85030099".into()),
+            tax_category: "S".into(),
+            tax_rate: Decimal::new(22, 2),
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: Some("ORD-GE-410".into()),
+        reference_so: Some("SO-IT-001".into()),
+        wbs_id: None,
+        partner_company: None,
+    };
+    it_pack.calculate_tax(&mut it_invoice).unwrap();
+    let it_art = it_pack
+        .generate_einvoice_with_format(&it_invoice, FatturaPaFormat::Fpr12)
+        .unwrap();
+    fs::write(comp_dir.join("it-fatturapa-2026-001.xml"), &it_art.content).unwrap();
+
+    // 6. Add BR SEFAZ NF-e 4.00 XML (<nfeProc> authorized + OpenSSL XMLDSig + Chave mod-11)
+    let br_pack = BrNfePack::new();
+    let sefaz = MockSefazTransport::new();
+    let brl = Currency::new("BRL").unwrap();
+    let mut br_invoice = TaxInvoice {
+        invoice_id: "BR-NFE-2026-0001".into(),
+        company: CompanyCode::new("BR01"),
+        series: "1".into(),
+        folio: "1001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 9, 10, 14, 20, 0).unwrap(),
+        due_date: d(2026, 10, 10),
+        currency: brl,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VOLTTRACK MOTION SYSTEMS DO BRASIL LTDA".into(),
+            tax_id: compute_cnpj_with_check_digits("112223330001").unwrap(),
+            country_iso2: "BR".into(),
+            postal_code: "01310-100".into(),
+            state: "SP".into(),
+            city: "Sao Paulo".into(),
+            street: "Avenida Paulista, 1578".into(),
+            tax_regime: Some("3".into()),
+            email: Some("fiscal-br@volttrack.example".into()),
+            electronic_address: Some("110042490114".into()),
+            electronic_scheme: Some("IE".into()),
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "SANTOS TERMINAIS PORTUARIOS SA".into(),
+            tax_id: compute_cnpj_with_check_digits("223334440001").unwrap(),
+            country_iso2: "BR".into(),
+            postal_code: "13010-111".into(),
+            state: "SP".into(),
+            city: "Campinas".into(),
+            street: "Rua Barao de Jaguara, 901".into(),
+            tax_regime: Some("3".into()),
+            email: Some("nfe@santosportos.example".into()),
+            electronic_address: Some("244123456118".into()),
+            electronic_scheme: Some("IE".into()),
+            exemption_certificate: None,
+        },
+        payment_terms: "30 dias boleto".into(),
+        payment_method: "BOLETO".into(),
+        payment_form: "15".into(),
+        buyer_reference: Some("PO-BR-01".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MCR-600"),
+            description: "Enrolador de Cabo Motorizado 600mm".into(),
+            quantity: dec(2),
+            unit: Unit::Ea,
+            unit_price: dec(32000),
+            line_total: Decimal::ZERO,
+            commodity_code: Some("85030090".into()),
+            tax_category: String::new(),
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: Some("PO-BR-01".into()),
+        reference_so: Some("SO-BR-001".into()),
+        wbs_id: None,
+        partner_company: None,
+    };
+    br_pack.calculate_tax(&mut br_invoice).unwrap();
+    let br_pre = br_pack.generate_einvoice(&br_invoice).unwrap();
+    let br_proc = sefaz.submit(br_pre).unwrap();
+    fs::write(comp_dir.join("br-nfe-2026-001.xml"), &br_proc.content).unwrap();
+
+    // 7. Add IN NIC GST e-Invoice v1.1 JSON (JSON Schema + SHA-256 IRN + OpenSSL RS256 JWT)
+    let in_pack = InGstPack::new();
+    let nic_irp = MockNicIrpTransport::new();
+    let inr = Currency::new("INR").unwrap();
+    let mut in_invoice = TaxInvoice {
+        invoice_id: "IN-GST-2026-0001".into(),
+        company: CompanyCode::new("IN01"),
+        series: "VTIN".into(),
+        folio: "2601".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 10, 14, 9, 45, 0).unwrap(),
+        due_date: d(2026, 11, 13),
+        currency: inr,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VoltTrack Motion India Private Limited".into(),
+            tax_id: make_valid_gstin("29AABCV4829A1Z").unwrap(),
+            country_iso2: "IN".into(),
+            postal_code: "560001".into(),
+            state: "KA".into(),
+            city: "Bengaluru".into(),
+            street: "42 Peenya Industrial Area".into(),
+            tax_regime: None,
+            email: Some("gst-in@volttrack.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "Nhava Sheva Crane Drives Limited".into(),
+            tax_id: make_valid_gstin("27AADCM9012B1Z").unwrap(),
+            country_iso2: "IN".into(),
+            postal_code: "400001".into(),
+            state: "MH".into(),
+            city: "Mumbai".into(),
+            street: "18 Nariman Point Tower".into(),
+            tax_regime: None,
+            email: Some("ap@nhavasheva.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        payment_terms: "Net 30 RTGS".into(),
+        payment_method: "RTGS".into(),
+        payment_form: "RTGS".into(),
+        buyer_reference: Some("PO-IN-88".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MCR-600"),
+            description: "ATEX Motorized Cable Reel 600mm".into(),
+            quantity: dec(2),
+            unit: Unit::Ea,
+            unit_price: dec(520000),
+            line_total: Decimal::ZERO,
+            commodity_code: Some("85030090".into()),
+            tax_category: String::new(),
+            tax_rate: Decimal::new(18, 2),
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: Some("PO-IN-88".into()),
+        reference_so: Some("SO-IN-001".into()),
+        wbs_id: None,
+        partner_company: None,
+    };
+    in_pack.calculate_tax(&mut in_invoice).unwrap();
+    let in_pre = in_pack.generate_einvoice(&in_invoice).unwrap();
+    let in_signed = nic_irp.submit(in_pre).unwrap();
+    fs::write(comp_dir.join("in-gst-einvoice-2026-001.json"), &in_signed.content).unwrap();
+
+    // Bonus: Add MX SAT Cancellation Acuse XML to prove Acuse XMLDSig + W3C XSD validation!
+    let mx_pack = MxCfdiPack::new();
+    let pac = MockPacTransport::new();
+    let cancel_art = mx_pack
+        .generate_cancellation(&CfdiCancellationRequest {
+            rfc_emisor: "VTM200101AB1".into(),
+            fecha: Utc.with_ymd_and_hms(2026, 5, 21, 9, 0, 0).unwrap(),
+            folios: vec![CfdiCancellationFolio {
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                motivo: CfdiCancellationMotivo::ErrorsWithoutRelation,
+                folio_sustitucion: None,
+            }],
+        })
+        .unwrap();
+    let acuse = pac.cancel_cfdi(&cancel_art).unwrap();
+    fs::write(comp_dir.join("mx-cancel-2026-001.xml"), acuse.xml.as_bytes()).unwrap();
+
+    let engine = new_engine(&cache);
+    let audit = call(engine, json!({ "op": "erp.audit", "workspace": ws }));
+    assert_eq!(audit["ok"], true, "{audit}");
+    let comp = &audit["result"]["compliance"];
+    assert_eq!(comp["total_count"], 9, "{comp}");
+    assert_eq!(comp["passed_count"], 9, "{comp}");
+    assert_eq!(comp["failed_count"], 0, "{comp}");
+    assert_eq!(
+        comp["jurisdictions_supported"],
+        json!(["US", "DE", "MX", "FR", "IT", "BR", "IN"])
+    );
+    let by_jur = comp["by_jurisdiction"].as_object().unwrap();
+    for code in ["US", "DE", "MX", "FR", "IT", "BR", "IN"] {
+        let entry = by_jur.get(code).unwrap_or_else(|| panic!("missing jurisdiction {code} in {by_jur:?}"));
+        assert!(
+            entry["passed"].as_u64().unwrap() >= 1 && entry["passed"] == entry["total"],
+            "jurisdiction {code} not 100% valid: {entry}"
+        );
+    }
+
+    let artifacts = comp["artifacts"].as_array().unwrap();
+    assert!(artifacts.iter().any(|a| a["jurisdiction"] == "FR" && a["format"].as_str().unwrap().contains("Factur-X")));
+    assert!(artifacts.iter().any(|a| a["jurisdiction"] == "FR" && a["format"].as_str().unwrap().contains("FEC")));
+    assert!(artifacts.iter().any(|a| a["jurisdiction"] == "IT" && a["valid"] == true));
+    assert!(artifacts.iter().any(|a| a["jurisdiction"] == "BR" && a["valid"] == true && a["fiscal_uuid"].as_str().unwrap().len() == 44));
+    assert!(artifacts.iter().any(|a| a["jurisdiction"] == "IN" && a["valid"] == true && a["fiscal_uuid"].as_str().unwrap().len() == 64));
 
     unsafe { bc_engine_free(engine) };
 }

@@ -121,7 +121,8 @@ fn every_tool_is_described_read_only_and_closed() {
         [
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
             "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
-            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm"
+            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm",
+            "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue"
         ]
     );
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
@@ -1022,4 +1023,338 @@ fn erp_mcp_operator_tools_run_live_engines_end_to_end() {
         assert_eq!(hsm["purchase_spend_delta"]["amount"], "0.00");
         assert!(hsm["parts_total"].as_u64().unwrap() > 100);
     }
+}
+
+#[test]
+fn erp_copilot_mcp_tools_shortage_invoice_sap_and_approval_queue() {
+    use bomcad_copilots::{
+        ApprovalQueue, CopilotKind, ProposalAction, ProposalRequest, ProposalSeverity,
+    };
+    use bomcad_erp_core::{
+        Actor, BusinessCalendar, CompanyCode, CompanyProfile, Currency, ErpOrigin, EventFilter,
+        EventStore, InvoiceKind, Money, PartId, PartyTaxInfo, PlantId, PlantProfile, Role,
+        SqliteWalServerStore, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, VendorId,
+    };
+    use bomcad_mrp::{
+        BomEdge, DemandSource, IndependentDemand, LotSizingRule, MakeOrBuy, MrpInput, MrpPart,
+    };
+    use bomcad_procure::{GoodsReceipt, GoodsReceiptLine, PoLine, PoStatus, PurchaseOrder};
+    use bomcad_server::ErpStateSnapshot;
+    use bomcad_wire::{Edi810, X12EnvelopeConfig};
+    use chrono::{NaiveDate, NaiveTime, Utc};
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    let kit = kit();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("state")).unwrap();
+    std::fs::create_dir_all(ws.path().join("sap/s4")).unwrap();
+
+    let store = SqliteWalServerStore::open(ws.path().join("server.sqlite")).unwrap();
+
+    // Seed one persisted PendingApproval proposal in the live EventStore for `erp_approval_queue`
+    let agent = Actor {
+        id: "seed-agent".into(),
+        display_name: "Seed Copilot".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    let mut seed_queue = ApprovalQueue::new();
+    seed_queue
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-MCP-SEED-001".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Expedite IEC132 Motor PO".into(),
+                summary: "Seeded pending proposal".into(),
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Buyer],
+                evidence: json!({"shortage_qty": "4"}),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-EXP-MCP-01".into(),
+                    vendor_id: VendorId::new("V-NORD"),
+                    part_id: PartId::new("VT-MTR-IEC132"),
+                    description: "IEC132 Gearmotor".into(),
+                    quantity: Decimal::from(4),
+                    unit: Unit::Ea,
+                    unit_price: Decimal::from(950),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2026, 6, 10),
+                    lead_days: 2,
+                    expedite: true,
+                },
+            },
+        )
+        .unwrap();
+    let events_before = store.query(&EventFilter::default()).unwrap().len();
+
+    // Seed dirty S/4 MARA.csv (invalid UoM "PCSX") for `erp_copilot_sap_repair`
+    std::fs::write(
+        ws.path().join("sap/s4/MARA.csv"),
+        "MATNR,MTART,MEINS,MAKTX,BRGEW,GEWEI\nVT-BOLT-M10,ROH,PCSX,M10 Stainless Bolt,0.05,KG\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("sap/s4/MARC.csv"),
+        "MATNR,WERKS,DISMM,PLIFZ,EISBE,BESKZ,SOBSL\nVT-BOLT-M10,US-01,PD,5,10,F,\n",
+    )
+    .unwrap();
+
+    // Seed MRP input with shortage + received PO for 3-way match
+    let mut init_stock = BTreeMap::new();
+    init_stock.insert(PartId::new("VT-MCR-600"), Decimal::ZERO);
+    init_stock.insert(PartId::new("VT-MTR-IEC132"), Decimal::ZERO);
+    let mrp_input = MrpInput {
+        planning_date: d(2026, 6, 1),
+        calendar: BusinessCalendar::standard_mon_fri("US-01-STD"),
+        parts: vec![
+            MrpPart {
+                part_id: PartId::new("VT-MCR-600"),
+                plant: PlantId::new("US-01"),
+                lead_days: 5,
+                safety_stock: Decimal::from(1),
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: Decimal::from(4500),
+            },
+            MrpPart {
+                part_id: PartId::new("VT-MTR-IEC132"),
+                plant: PlantId::new("US-01"),
+                lead_days: 15,
+                safety_stock: Decimal::from(2),
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: Decimal::from(950),
+            },
+        ],
+        bom_edges: vec![BomEdge::new("VT-MCR-600", "VT-MTR-IEC132", Decimal::ONE)],
+        initial_stock: init_stock,
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-SHORT-1".into(),
+            part_id: PartId::new("VT-MCR-600"),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 6, 5),
+            qty: Decimal::from(4),
+        }],
+    };
+
+    let now = Utc::now();
+    let po = PurchaseOrder {
+        id: "PO-MCP-MATCH-01".into(),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        vendor_id: VendorId::new("V-NORD"),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        status: PoStatus::Received,
+        rfq_id: None,
+        created_by: "buyer".into(),
+        approved_by: Some("admin".into()),
+        created_at: now,
+        approved_at: Some(now),
+        lines: vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MTR-IEC132"),
+            description: "IEC132 Flameproof Gearmotor".into(),
+            ordered_qty: Decimal::from(4),
+            received_qty: Decimal::from(4),
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: Decimal::from(950),
+            weight_kg_per_unit: Some(Decimal::from(50)),
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 1)),
+        }],
+        receipts: vec![GoodsReceipt {
+            gr_id: "GR-MCP-01".into(),
+            po_id: "PO-MCP-MATCH-01".into(),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            vendor_id: VendorId::new("V-NORD"),
+            receipt_date: d(2026, 6, 2),
+            currency: Currency::USD,
+            delivery_note: Some("DN-MCP-01".into()),
+            journal_entry_id: "JE-GR-MCP-01".into(),
+            received_by: "warehouse".into(),
+            lines: vec![GoodsReceiptLine {
+                po_line_no: 1,
+                part_id: PartId::new("VT-MTR-IEC132"),
+                quantity_received: Decimal::from(4),
+                unit: Unit::Ea,
+                unit_price: Decimal::from(950),
+                extended_value: Money::new(Decimal::from(3800), Currency::USD),
+                lot_id: None,
+                wbs_id: None,
+                storage_location: Some("RAW1".into()),
+            }],
+        }],
+        cancel_reason: None,
+    };
+
+    let snapshot = ErpStateSnapshot {
+        schema_version: 1,
+        workspace_name: "MCP Copilot Test".into(),
+        fiscal_year: 2026,
+        companies: vec![CompanyProfile {
+            code: CompanyCode::new("US01"),
+            legal_name: "VoltTrack US Inc.".into(),
+            country_iso2: "US".into(),
+            functional_currency: Currency::USD,
+            tax_id: "47-4829104".into(),
+            fiscal_year_start_month: 1,
+            erp_origin: ErpOrigin::Native,
+        }],
+        plants: vec![PlantProfile {
+            id: PlantId::new("US-01"),
+            company: CompanyCode::new("US01"),
+            name: "Omaha".into(),
+            city: "Omaha".into(),
+            country_iso2: "US".into(),
+            calendar_id: "US-01-STD".into(),
+            default_storage_location: StorageLocation::new("RAW1"),
+        }],
+        purchase_orders: vec![po],
+        mrp_input: Some(mrp_input),
+        ..ErpStateSnapshot::default()
+    };
+    std::fs::write(
+        ws.path().join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let ws_str = ws.path().display().to_string();
+
+    // 1. `erp_copilot_shortage` — returns 3D-verified + rejected clashing substitute + proposals
+    let shortage = kit.ok("erp_copilot_shortage", json!({ "workspace": ws_str }));
+    assert!(shortage["shortages_analyzed"].as_u64().unwrap() >= 1);
+    assert!(
+        !shortage["verified_substitutes"].as_array().unwrap().is_empty(),
+        "expected real 3D verified substitute: {shortage}"
+    );
+    assert!(
+        !shortage["rejected_substitutes"].as_array().unwrap().is_empty(),
+        "expected real 3D clashing substitute rejected: {shortage}"
+    );
+    assert!(!shortage["proposals"].as_array().unwrap().is_empty());
+
+    // 2. `erp_copilot_invoice_match` — validates & 3-way-matches a real ANSI X12 810 invoice
+    let tax_inv = TaxInvoice {
+        invoice_id: "INV-X12-MCP-001".into(),
+        company: CompanyCode::new("US01"),
+        series: "US".into(),
+        folio: "001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: d(2026, 6, 3)
+            .and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap())
+            .and_utc(),
+        due_date: d(2026, 7, 3),
+        currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "NordDrive Industrial".into(),
+            tax_id: "42-1111111".into(),
+            country_iso2: "US".into(),
+            postal_code: "68102".into(),
+            state: "NE".into(),
+            city: "Omaha".into(),
+            street: "1 Motor Way".into(),
+            tax_regime: None,
+            email: None,
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "VoltTrack US Inc.".into(),
+            tax_id: "47-4829104".into(),
+            country_iso2: "US".into(),
+            postal_code: "68102".into(),
+            state: "NE".into(),
+            city: "Omaha".into(),
+            street: "1450 Industrial Pkwy".into(),
+            tax_regime: None,
+            email: None,
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        payment_terms: "Net 30".into(),
+        payment_method: "ACH".into(),
+        payment_form: "ACH".into(),
+        buyer_reference: Some("PO-MCP-MATCH-01".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MTR-IEC132"),
+            description: "IEC132 Flameproof Gearmotor".into(),
+            quantity: Decimal::from(4),
+            unit: Unit::Ea,
+            unit_price: Decimal::from(950),
+            line_total: Decimal::from(3800),
+            commodity_code: None,
+            tax_category: "S".into(),
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::from(3800),
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::from(3800),
+        reference_po: Some("PO-MCP-MATCH-01".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let raw_x12 = Edi810::from_tax_invoice(&tax_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let inv_match = kit.ok(
+        "erp_copilot_invoice_match",
+        json!({
+            "workspace": ws_str,
+            "format": "x12_810",
+            "payload": raw_x12,
+            "po_id_hint": "PO-MCP-MATCH-01"
+        }),
+    );
+    assert_eq!(inv_match["validation"]["valid"], true);
+    assert_eq!(inv_match["approved_for_posting_proposal"], true);
+    assert_eq!(inv_match["proposal"]["status"], "pending_approval");
+
+    // 3. `erp_copilot_sap_repair` — synthesizes UoM repair proposal from dirty S/4 MARA.csv
+    let sap_rep = kit.ok("erp_copilot_sap_repair", json!({ "workspace": ws_str }));
+    assert!(
+        sap_rep["actionable_proposals_enqueued"].as_u64().unwrap() >= 1,
+        "expected SAP UoM repair proposal: {sap_rep}"
+    );
+    assert_eq!(
+        sap_rep["proposals"][0]["action_payload"]["action"],
+        "fix_sap_uom"
+    );
+
+    // 4. `erp_approval_queue` — inspects persisted workspace proposals AND confirms read-only tools did NOT mutate store!
+    let queue = kit.ok(
+        "erp_approval_queue",
+        json!({ "workspace": ws_str, "status": "pending_approval" }),
+    );
+    assert_eq!(queue["summary"]["pending_approval"], 1);
+    assert_eq!(queue["proposals"][0]["id"], "PROP-MCP-SEED-001");
+    let events_after = store.query(&EventFilter::default()).unwrap().len();
+    assert_eq!(
+        events_before, events_after,
+        "MCP copilot tools must remain strictly read-only on the workspace EventStore"
+    );
 }

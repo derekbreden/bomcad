@@ -2,7 +2,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use bomcad_compliance::{DeEuCompliancePack, MxCfdiPack, NexusConfig, UsSalesTaxPack, UsSalesTaxReturn};
+use bomcad_compliance::xml_util::{schemas_dir, validate_xsd};
+use bomcad_compliance::{
+    AcuseCancelacion, DeEuCompliancePack, FrFacturXPack, ItFatturaPaPack, MockPacTransport,
+    MxCfdiPack, NexusConfig, UsSalesTaxPack, UsSalesTaxReturn, validate_fec_export,
+};
+use bomcad_compliance_global::{BrNfePack, InGstPack};
+use bomcad_docs_pdf::extract_embedded_xml;
 use bomcad_configurator::{
     Characteristic, CharacteristicValue, ConfigurationInput, ConfiguratorError,
     ConfiguredQuoteEngine, ConstraintViolation, ExplodedBom, FitCheckResult, GeometryViolation,
@@ -919,10 +925,11 @@ pub fn run_multi_plant_atp(
 }
 
 // ============================================================================
-// 5. Live Compliance Artifact Validation (`xmllint` XSD / DTD / Schematron)
+// 5. Live 7-Country Compliance Artifact Validation (`xmllint` / `jsonschema` / OpenSSL)
 // ============================================================================
 
-/// Runs LIVE offline statutory validation (`xmllint` XSD / Schematron / DTD or US SHA-256 JSON check)
+/// Runs LIVE offline 7-country statutory validation (`US`, `DE`, `MX` + `Pagos 2.0`/Cancel,
+/// `FR` Factur-X/FEC/PDF-A-3b, `IT` FatturaPA, `BR` NF-e 4.00, `IN` GST e-Invoice v1.1)
 /// on raw compliance artifact bytes.
 pub fn validate_compliance_bytes(
     jurisdiction: &str,
@@ -930,12 +937,191 @@ pub fn validate_compliance_bytes(
     filename: &str,
     bytes: &[u8],
 ) -> ErpResult<ValidationReport> {
+    validate_compliance_bytes_with_hint(jurisdiction, format, filename, None, bytes)
+}
+
+/// Variant of [`validate_compliance_bytes`] accepting an optional canonical `invoice_id_or_fec_name`
+/// (e.g. DGFiP `<SIREN>FEC<YYYYMMDD>.txt` stored in `ComplianceRecord.invoice_id`).
+pub fn validate_compliance_bytes_with_hint(
+    jurisdiction: &str,
+    format: &str,
+    filename: &str,
+    invoice_id_hint: Option<&str>,
+    bytes: &[u8],
+) -> ErpResult<ValidationReport> {
     let jur = jurisdiction.trim().to_ascii_uppercase();
     let cleaned_format = format.trim().trim_matches('"');
     let fmt = cleaned_format.to_ascii_lowercase();
     let fname_lower = filename.to_ascii_lowercase();
+    let text_preview = std::str::from_utf8(bytes).unwrap_or("");
 
-    if jur == "MX" || fmt.contains("cfdi") || fname_lower.contains("cfdi") {
+    // 1. Brazil SEFAZ NF-e 4.00 (`<nfeProc>` / `<NFe>`): xmllint SEFAZ XSD + Chave mod-11 + OpenSSL XMLDSig
+    if jur == "BR"
+        || jur.starts_with("BR-")
+        || fmt.contains("nfe")
+        || fname_lower.starts_with("br-")
+        || fname_lower.contains("nfe")
+        || text_preview.contains("<nfeProc")
+        || text_preview.contains("<NFe")
+    {
+        let pack = BrNfePack::new();
+        let artifact = ComplianceArtifact {
+            format: if cleaned_format.is_empty() {
+                "br-nfe-4.00-xml".to_string()
+            } else {
+                cleaned_format.to_string()
+            },
+            filename: filename.to_string(),
+            mime_type: "application/xml".to_string(),
+            content: bytes.to_vec(),
+            fiscal_uuid: None,
+            digital_signature: None,
+            validation: None,
+        };
+        return pack.validate_artifact(&artifact);
+    }
+
+    // 2. India NIC GST e-Invoice v1.1 JSON (JSON Schema + GSTIN mod-36 + SHA-256 IRN + OpenSSL RS256 JWT)
+    if jur == "IN"
+        || jur.starts_with("IN-")
+        || fmt.contains("gst")
+        || fmt.contains("nic")
+        || fname_lower.starts_with("in-")
+        || fname_lower.contains("gst-einvoice")
+    {
+        let pack = InGstPack::new();
+        let artifact = ComplianceArtifact {
+            format: if cleaned_format.is_empty() {
+                "in-gst-einvoice-v1.1-json".to_string()
+            } else {
+                cleaned_format.to_string()
+            },
+            filename: filename.to_string(),
+            mime_type: "application/json".to_string(),
+            content: bytes.to_vec(),
+            fiscal_uuid: None,
+            digital_signature: None,
+            validation: None,
+        };
+        return pack.validate_artifact(&artifact);
+    }
+
+    // 3. France: Hybrid PDF/A-3b Factur-X, Factur-X EN 16931 CII XML, and 18-column DGFiP FEC TXT
+    if jur == "FR"
+        || jur.starts_with("FR-")
+        || fmt.contains("factur")
+        || fmt.contains("cii")
+        || fmt.contains("fec")
+        || fname_lower.starts_with("fr-")
+        || fname_lower.contains("facturx")
+        || fname_lower.contains("factur-x")
+        || text_preview.contains("CrossIndustryInvoice")
+    {
+        // Hybrid PDF/A-3b: extract embedded `factur-x.xml` and validate against D16B + Factur-X XSD!
+        if bytes.starts_with(b"%PDF-") || fname_lower.ends_with(".pdf") {
+            let (xml_name, xml_bytes) = extract_embedded_xml(bytes).map_err(|e| {
+                ErpError::Validation(format!(
+                    "failed extracting embedded Factur-X XML from PDF/A-3b '{filename}': {e}"
+                ))
+            })?;
+            let pack = FrFacturXPack::default();
+            let artifact = ComplianceArtifact {
+                format: "factur-x-en16931-cii-xml".to_string(),
+                filename: xml_name,
+                mime_type: "application/xml".to_string(),
+                content: xml_bytes,
+                fiscal_uuid: None,
+                digital_signature: None,
+                validation: None,
+            };
+            let mut rep = pack.validate_artifact(&artifact)?;
+            rep.validator = format!("pdfa3b-extract+{}", rep.validator);
+            return Ok(rep);
+        }
+
+        // DGFiP 18-column FEC text export
+        if fmt.contains("fec") || fname_lower.contains("fec") || fname_lower.ends_with(".txt") {
+            let content = std::str::from_utf8(bytes)
+                .map_err(|e| ErpError::Validation(format!("FR FEC file is not valid UTF-8: {e}")))?;
+            let base = Path::new(filename)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(filename);
+            let fec_name = if base.contains("FEC") && base.len() >= 24 {
+                base
+            } else if let Some(hint) = invoice_id_hint {
+                if hint.contains("FEC") { hint } else { base }
+            } else {
+                base
+            };
+            return Ok(validate_fec_export(fec_name, content));
+        }
+
+        let pack = FrFacturXPack::default();
+        let artifact = ComplianceArtifact {
+            format: if cleaned_format.is_empty() {
+                "factur-x-en16931-cii-xml".to_string()
+            } else {
+                cleaned_format.to_string()
+            },
+            filename: filename.to_string(),
+            mime_type: "application/xml".to_string(),
+            content: bytes.to_vec(),
+            fiscal_uuid: None,
+            digital_signature: None,
+            validation: None,
+        };
+        return pack.validate_artifact(&artifact);
+    }
+
+    // 4. Italy Agenzia delle Entrate / SDI FatturaPA v1.2.2 XML
+    if jur == "IT"
+        || jur.starts_with("IT-")
+        || fmt.contains("fatturapa")
+        || fmt.contains("fpr12")
+        || fmt.contains("fpa12")
+        || fname_lower.starts_with("it-")
+        || fname_lower.contains("fatturapa")
+        || text_preview.contains("FatturaElettronica")
+    {
+        let pack = ItFatturaPaPack::default();
+        let artifact = ComplianceArtifact {
+            format: if cleaned_format.is_empty() {
+                "it-fatturapa-v1.2.2-fpr12".to_string()
+            } else {
+                cleaned_format.to_string()
+            },
+            filename: filename.to_string(),
+            mime_type: "application/xml".to_string(),
+            content: bytes.to_vec(),
+            fiscal_uuid: None,
+            digital_signature: None,
+            validation: None,
+        };
+        return pack.validate_artifact(&artifact);
+    }
+
+    // 5. Mexico SAT CFDI 4.0 + Complemento de Pago 2.0 + CancelaCFD + PAC AcuseCancelacion
+    if jur == "MX"
+        || jur.starts_with("MX-")
+        || fmt.contains("cfdi")
+        || fmt.contains("pagos")
+        || fmt.contains("cancel")
+        || fname_lower.contains("cfdi")
+        || fname_lower.contains("pagos")
+        || fname_lower.starts_with("mx-")
+        || text_preview.contains("cfdi:Comprobante")
+        || text_preview.contains("<Cancelacion")
+        || text_preview.contains("<Acuse")
+    {
+        // SAT PAC <Acuse> cancellation acknowledgment (W3C XMLDSig XSD + OpenSSL RSA-SHA256 signature)
+        if (fmt.contains("acuse") || text_preview.contains("<Acuse"))
+            && !text_preview.contains("<Cancelacion")
+            && !text_preview.contains("cfdi:Comprobante")
+        {
+            return validate_mx_acuse_cancelacion_xml(text_preview);
+        }
+
         let pack = MxCfdiPack::new();
         let artifact = ComplianceArtifact {
             format: if cleaned_format.is_empty() {
@@ -953,12 +1139,14 @@ pub fn validate_compliance_bytes(
         return pack.validate_artifact(&artifact);
     }
 
+    // 6. Germany / EU GoBD/GDPdU + XRechnung 3.0 + Peppol BIS 3.0 UBL 2.1
     if fmt.contains("gobd") || fmt.contains("gdpdu") || fname_lower.ends_with("index.xml") {
         let pack = DeEuCompliancePack::default();
         return pack.validate_gobd_index_xml(bytes);
     }
 
     if jur == "DE"
+        || jur.starts_with("DE-")
         || jur == "EU"
         || fmt.contains("xrechnung")
         || fmt.contains("peppol")
@@ -986,7 +1174,7 @@ pub fn validate_compliance_bytes(
         return pack.validate_artifact(&artifact);
     }
 
-    // US sales tax JSON: either single-invoice UsSalesTaxArtifact or period UsSalesTaxReturn.
+    // 7. United States Sales Tax JSON (period return or single invoice artifact)
     if let Ok(ret) = serde_json::from_slice::<UsSalesTaxReturn>(bytes) {
         let mut errors = Vec::new();
         if ret.currency != Currency::USD {
@@ -1023,6 +1211,65 @@ pub fn validate_compliance_bytes(
         validation: None,
     };
     pack.validate_artifact(&artifact)
+}
+
+fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
+    let mut errors = Vec::new();
+    if !xml.contains("<Acuse") || !xml.contains("</Acuse>") {
+        errors.push("[SAT-Acuse] missing <Acuse> root element".into());
+    }
+    if !xml.contains("<Folios>") || !xml.contains("<EstatusUUID>") {
+        errors.push("[SAT-Acuse] missing <Folios>/<EstatusUUID> cancellation status".into());
+    }
+
+    // Validate embedded <ds:Signature> block against official vendored W3C xmldsig-core-schema.xsd
+    if let Some(start) = xml.find("<ds:Signature") {
+        let close = "</ds:Signature>";
+        if let Some(rel_end) = xml[start..].find(close) {
+            let sig_slice = &xml[start..start + rel_end + close.len()];
+            let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+            let it_dir = schemas_dir().join("it");
+            let xsd_outcome = validate_xsd(
+                sig_doc.as_bytes(),
+                &it_dir.join("xmldsig-core-schema.xsd"),
+                &it_dir.join("catalog.xml"),
+            )?;
+            if !xsd_outcome.valid {
+                for e in xsd_outcome.errors {
+                    errors.push(format!("[XMLDSig-XSD] {e}"));
+                }
+            }
+        } else {
+            errors.push("[XMLDSig] unterminated </ds:Signature> element".into());
+        }
+    } else {
+        errors.push("[XMLDSig] missing <ds:Signature> element in <Acuse>".into());
+    }
+
+    // Cryptographically verify enveloped SHA-256 digest & OpenSSL RSA-SHA256 PAC signature
+    let pac = MockPacTransport::new();
+    let probe = AcuseCancelacion {
+        rfc_emisor: String::new(),
+        fecha: String::new(),
+        folios: Vec::new(),
+        xml: xml.to_string(),
+        digital_signature: String::new(),
+    };
+    match pac.verify_acuse_signature(&probe) {
+        Ok(true) => {}
+        Ok(false) => errors.push(
+            "[XMLDSig] OpenSSL RSA-SHA256 signature verification failed on SAT <Acuse>".into(),
+        ),
+        Err(e) => errors.push(format!("[XMLDSig] verification error: {e}")),
+    }
+
+    Ok(ValidationReport {
+        valid: errors.is_empty(),
+        validator: "xmllint-xsd:xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256"
+            .into(),
+        errors,
+        warnings: Vec::new(),
+    })
 }
 
 // ============================================================================

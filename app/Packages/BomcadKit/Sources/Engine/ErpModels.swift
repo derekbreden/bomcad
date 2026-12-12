@@ -18,6 +18,7 @@ public struct ErpOverview: Decodable, Hashable, Sendable {
     public let sap: SapOverviewSummary?
     public let compliance: ComplianceOverviewSummary
     public let ecm: EcmOverviewSummary
+    public let phase2: Phase2OperationsSummary?
     public let homesodamachine: HsmOverviewSummary?
 
     enum CodingKeys: String, CodingKey {
@@ -35,6 +36,7 @@ public struct ErpOverview: Decodable, Hashable, Sendable {
         case sap
         case compliance
         case ecm
+        case phase2
         case homesodamachine
     }
 
@@ -207,16 +209,115 @@ public struct ErpOverview: Decodable, Hashable, Sendable {
         public let total: Int
         public let passed: Int
         public let failed: Int
+        public let jurisdictionsSupported: [String]?
         public let byJurisdiction: [String: JurisdictionCount]
 
         enum CodingKeys: String, CodingKey {
             case total, passed, failed
+            case jurisdictionsSupported = "jurisdictions_supported"
             case byJurisdiction = "by_jurisdiction"
         }
 
         public struct JurisdictionCount: Decodable, Hashable, Sendable {
             public let total: Int
             public let passed: Int
+        }
+    }
+
+    public struct Phase2OperationsSummary: Decodable, Hashable, Sendable {
+        public let wms: WmsSummary
+        public let mes: MesSummary
+        public let maintenance: MaintenanceSummary
+        public let copilots: CopilotsCountSummary
+        public let wire: WireSummary
+        public let docs: DocsCountSummary
+
+        public struct WmsSummary: Decodable, Hashable, Sendable {
+            public let binsCount: Int
+            public let occupiedBins: Int
+            public let wavesCount: Int
+            public let handlingUnitsCount: Int
+            public let conservationVerified: Bool
+            public let eventCount: Int
+
+            enum CodingKeys: String, CodingKey {
+                case binsCount = "bins_count"
+                case occupiedBins = "occupied_bins"
+                case wavesCount = "waves_count"
+                case handlingUnitsCount = "handling_units_count"
+                case conservationVerified = "conservation_verified"
+                case eventCount = "event_count"
+            }
+        }
+
+        public struct MesSummary: Decodable, Hashable, Sendable {
+            public let stationsCount: Int
+            public let dispatchItemsCount: Int
+            public let executionsCount: Int
+            public let genealogyLinksCount: Int
+            public let frozenAsBuiltCount: Int
+            public let eventCount: Int
+
+            enum CodingKeys: String, CodingKey {
+                case stationsCount = "stations_count"
+                case dispatchItemsCount = "dispatch_items_count"
+                case executionsCount = "executions_count"
+                case genealogyLinksCount = "genealogy_links_count"
+                case frozenAsBuiltCount = "frozen_as_built_count"
+                case eventCount = "event_count"
+            }
+        }
+
+        public struct MaintenanceSummary: Decodable, Hashable, Sendable {
+            public let equipmentCount: Int
+            public let pmPlansCount: Int
+            public let ordersCount: Int
+            public let duePmOrdersCount: Int
+            public let activeBreakdownsCount: Int
+            public let eventCount: Int
+
+            enum CodingKeys: String, CodingKey {
+                case equipmentCount = "equipment_count"
+                case pmPlansCount = "pm_plans_count"
+                case ordersCount = "orders_count"
+                case duePmOrdersCount = "due_pm_orders_count"
+                case activeBreakdownsCount = "active_breakdowns_count"
+                case eventCount = "event_count"
+            }
+        }
+
+        public struct CopilotsCountSummary: Decodable, Hashable, Sendable {
+            public let total: Int
+            public let pendingApproval: Int
+            public let approved: Int
+            public let executed: Int
+            public let rejected: Int
+
+            enum CodingKeys: String, CodingKey {
+                case total
+                case pendingApproval = "pending_approval"
+                case approved, executed, rejected
+            }
+        }
+
+        public struct WireSummary: Decodable, Hashable, Sendable {
+            public let filesCount: Int
+            public let odataEndpointsCount: Int
+
+            enum CodingKeys: String, CodingKey {
+                case filesCount = "files_count"
+                case odataEndpointsCount = "odata_endpoints_count"
+            }
+        }
+
+        public struct DocsCountSummary: Decodable, Hashable, Sendable {
+            public let templatesAvailable: Int
+            public let generatedOnDisk: Int
+
+            enum CodingKeys: String, CodingKey {
+                case templatesAvailable = "templates_available"
+                case generatedOnDisk = "generated_on_disk"
+            }
         }
     }
 
@@ -1059,12 +1160,16 @@ public struct ErpAuditReport: Decodable, Hashable, Sendable {
         public let totalCount: Int
         public let passedCount: Int
         public let failedCount: Int
+        public let jurisdictionsSupported: [String]?
+        public let byJurisdiction: [String: ErpOverview.ComplianceOverviewSummary.JurisdictionCount]?
         public let artifacts: [Artifact]
 
         enum CodingKeys: String, CodingKey {
             case totalCount = "total_count"
             case passedCount = "passed_count"
             case failedCount = "failed_count"
+            case jurisdictionsSupported = "jurisdictions_supported"
+            case byJurisdiction = "by_jurisdiction"
             case artifacts
         }
 
@@ -1090,5 +1195,170 @@ public struct ErpAuditReport: Decodable, Hashable, Sendable {
                 case valid, validator, errors, warnings, summary
             }
         }
+    }
+}
+
+// MARK: - erp.copilots & erp.export_pdf (Agentic Copilots, Human Approval Queue & Printable PDFs)
+
+/// Live Agentic Copilot Approval Queue + Printable PDF / Hybrid PDF/A-3b catalog returned by `erp.copilots`.
+public struct ErpCopilotsReport: Decodable, Hashable, Sendable {
+    public let workspace: String
+    public let source: String
+    public let rbac: RbacPolicy
+    public let summary: QueueSummary
+    public let proposals: [Proposal]
+    public let documents: [PrintableDocument]
+
+    public var sourceDisplayName: String {
+        switch source {
+        case "event_store": "Live EventStore Queue"
+        case "dry_run_preview": "Dry-Run Copilot Preview"
+        default: source
+        }
+    }
+
+    public struct RbacPolicy: Decodable, Hashable, Sendable {
+        public let agentCanPropose: Bool
+        public let agentCanApprove: Bool
+        public let agentCanExecute: Bool
+        public let humanApprovalRequired: Bool
+        public let idempotentExecution: Bool
+        public let policyLabel: String
+
+        enum CodingKeys: String, CodingKey {
+            case agentCanPropose = "agent_can_propose"
+            case agentCanApprove = "agent_can_approve"
+            case agentCanExecute = "agent_can_execute"
+            case humanApprovalRequired = "human_approval_required"
+            case idempotentExecution = "idempotent_execution"
+            case policyLabel = "policy_label"
+        }
+    }
+
+    public struct QueueSummary: Decodable, Hashable, Sendable {
+        public let total: Int
+        public let pendingApproval: Int
+        public let approved: Int
+        public let executed: Int
+        public let rejected: Int
+
+        enum CodingKeys: String, CodingKey {
+            case total
+            case pendingApproval = "pending_approval"
+            case approved, executed, rejected
+        }
+    }
+
+    public struct Proposal: Decodable, Hashable, Sendable, Identifiable {
+        public let id: String
+        public let copilotKind: String
+        public let company: String
+        public let plant: String?
+        public let title: String
+        public let summary: String
+        public let severity: String
+        public let requiredHumanRoles: [String]
+        public let proposedByActor: String
+        public let proposedAt: String
+        public let status: String
+        public let actionKind: String
+        public let decidedBy: String?
+        public let decidedAt: String?
+        public let decisionNote: String?
+        public let executedBy: String?
+        public let executedAt: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case copilotKind = "copilot_kind"
+            case company, plant, title, summary, severity
+            case requiredHumanRoles = "required_human_roles"
+            case proposedByActor = "proposed_by_actor"
+            case proposedAt = "proposed_at"
+            case status
+            case actionKind = "action_kind"
+            case decidedBy = "decided_by"
+            case decidedAt = "decided_at"
+            case decisionNote = "decision_note"
+            case executedBy = "executed_by"
+            case executedAt = "executed_at"
+        }
+
+        public var copilotDisplayName: String {
+            switch copilotKind {
+            case "shortage_reschedule": "Shortage + 3D Fit"
+            case "invoice_three_way_match": "Invoice 3-Way Match"
+            case "sap_dirty_data_repair": "SAP Dirty-Data Repair"
+            default: copilotKind
+            }
+        }
+
+        public var statusDisplayName: String {
+            switch status {
+            case "pending_approval": "Pending Approval"
+            case "approved": "Approved"
+            case "executed": "Executed"
+            case "rejected": "Rejected"
+            default: status.capitalized
+            }
+        }
+
+        public var actionDisplayName: String {
+            switch actionKind {
+            case "draft_po": "Draft PO"
+            case "intercompany_sto": "Intercompany STO"
+            case "approved_substitute_swap": "3D Substitute Swap"
+            case "post_ap_invoice": "Post AP Invoice"
+            case "block_invoice_exception": "Block Exception"
+            case "fix_sap_uom": "Fix SAP UoM"
+            case "break_sap_bom_cycle": "Break BOM Cycle"
+            case "align_intercompany_price": "Align IC Price"
+            case "create_counterparty_order": "Create Counterparty Order"
+            case "rescue_b1_stockout": "Rescue B1 Stockout"
+            default: actionKind
+            }
+        }
+    }
+
+    public struct PrintableDocument: Decodable, Hashable, Sendable, Identifiable {
+        public let kind: String
+        public let title: String
+        public let subtitle: String
+        public let standard: String
+        public let defaultFilename: String
+        public let existingPath: String?
+        public let existingBytes: Int?
+        public let embeddedXmlName: String?
+        public let referenceId: String
+
+        public var id: String { kind }
+
+        public var isHybridPdfA3: Bool {
+            kind == "hybrid-facturx" || embeddedXmlName != nil || standard.contains("PDF/A-3")
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case kind, title, subtitle, standard
+            case defaultFilename = "default_filename"
+            case existingPath = "existing_path"
+            case existingBytes = "existing_bytes"
+            case embeddedXmlName = "embedded_xml_name"
+            case referenceId = "reference_id"
+        }
+    }
+}
+
+/// Exported PDF / Hybrid PDF/A-3b artifact confirmation returned by `erp.export_pdf`.
+public struct ErpPdfExportResult: Decodable, Hashable, Sendable {
+    public let path: String
+    public let bytes: Int
+    public let kind: String
+    public let title: String?
+    public let standard: String?
+    public let embeddedXmlName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case path, bytes, kind, title, standard
+        case embeddedXmlName = "embedded_xml_name"
     }
 }

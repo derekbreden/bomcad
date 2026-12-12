@@ -1,12 +1,18 @@
-// View 7: SAP S/4HANA + Business One Shadow Audit & Multi-Plant ATP/CTP Tester
-// Live endpoints: GET /api/sap/audit + POST /api/sales/atp
+// View 7: SAP S/4HANA + Business One Shadow Audit, Multi-Plant ATP/CTP, and Enterprise Wire Protocols
+// Live endpoints:
+//   GET  /api/sap/audit
+//   POST /api/sales/atp
+//   GET  /api/wire/samples
+//   POST /api/wire/parse
+//   GET  /sap/opu/odata4/bomcad/...
 
 import {
   esc,
+  fmtBytes,
   fmtDate,
   fmtEnum,
-  fmtNum,
   fmtQty,
+  highlightArtifact,
   toNum,
 } from "../lib/format.js";
 import { badge, banner, emptyState, errorBanner, kpiCard, statusTone } from "../lib/ui.js";
@@ -21,20 +27,153 @@ const ANOMALY_CATEGORIES = [
   { id: "blind_regional_atp_gap", label: "6. Blind B1 ATP Gaps" },
 ];
 
+const DEFAULT_ODATA_ENDPOINTS = [
+  { label: "$metadata (EDMX v4.0 XML)", path: "/sap/opu/odata4/bomcad/$metadata" },
+  { label: "API_PRODUCT_SRV / A_Product", path: "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product" },
+  { label: "API_BILL_OF_MATERIAL_SRV / MaterialBOM", path: "/sap/opu/odata4/bomcad/API_BILL_OF_MATERIAL_SRV/MaterialBOM" },
+  { label: "API_SALES_ORDER_SRV / A_SalesOrder", path: "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder" },
+  { label: "API_PURCHASEORDER_PROCESS_SRV / PurchaseOrder", path: "/sap/opu/odata4/bomcad/API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder" },
+  { label: "API_MATERIAL_DOCUMENT_SRV / A_MaterialDocumentHeader", path: "/sap/opu/odata4/bomcad/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader" },
+];
+
+function normalizeWireSamples(raw) {
+  const src = raw?.wire || raw || {};
+  const list = [];
+  const rawSamples = src.samples || src.files || src.messages || [];
+  if (Array.isArray(rawSamples)) {
+    for (const s of rawSamples) {
+      if (!s) continue;
+      const proto = String(s.protocol || "").toLowerCase().includes("idoc") ? "idoc" : "x12";
+      list.push({
+        id: s.id || s.filename || `${proto}-${s.message_type || list.length}`,
+        protocol: proto,
+        message_type: s.message_type || s.type || s.doc_type || "WIRE",
+        filename: s.filename || s.name || "",
+        bytes: s.bytes ?? (s.payload ? String(s.payload).length : 0),
+        roundtrip_verified: s.roundtrip_verified !== false,
+        summary: s.summary || s.description || "",
+        payload: s.payload || s.content || s.raw || "",
+      });
+    }
+  } else if (rawSamples && typeof rawSamples === "object") {
+    for (const [k, v] of Object.entries(rawSamples)) {
+      const proto = k.toLowerCase().includes("idoc") || /MATMAS|BOMMAT|ORDERS|INVOIC/i.test(k) ? "idoc" : "x12";
+      list.push({
+        id: k,
+        protocol: proto,
+        message_type: k,
+        filename: typeof v === "object" ? (v.filename || k) : k,
+        bytes: typeof v === "string" ? v.length : (v?.bytes || 0),
+        roundtrip_verified: true,
+        summary: typeof v === "object" ? (v.summary || "") : "",
+        payload: typeof v === "string" ? v : (v?.payload || v?.content || ""),
+      });
+    }
+  }
+
+  // Also check explicit x12 / idoc nested maps if server shapes them that way
+  for (const [bucket, proto] of [["x12", "x12"], ["edi_x12", "x12"], ["idoc", "idoc"], ["sap_idoc", "idoc"]]) {
+    const group = src[bucket];
+    if (Array.isArray(group)) {
+      for (const s of group) {
+        list.push({
+          id: s.id || s.filename || `${proto}-${s.message_type || list.length}`,
+          protocol: proto,
+          message_type: s.message_type || s.type || "MSG",
+          filename: s.filename || "",
+          bytes: s.bytes ?? (s.payload ? String(s.payload).length : 0),
+          roundtrip_verified: s.roundtrip_verified !== false,
+          summary: s.summary || "",
+          payload: s.payload || s.content || "",
+        });
+      }
+    } else if (group && typeof group === "object") {
+      for (const [msgType, val] of Object.entries(group)) {
+        list.push({
+          id: `${proto}-${msgType}`,
+          protocol: proto,
+          message_type: msgType,
+          filename: typeof val === "object" ? (val.filename || `${msgType}.txt`) : `${msgType}.txt`,
+          bytes: typeof val === "string" ? val.length : (val?.bytes || 0),
+          roundtrip_verified: true,
+          summary: typeof val === "object" ? (val.summary || "") : "",
+          payload: typeof val === "string" ? val : (val?.payload || val?.content || ""),
+        });
+      }
+    }
+  }
+
+  const odataRaw = Array.isArray(src.odata_endpoints || src.odata_urls) ? (src.odata_endpoints || src.odata_urls) : [];
+  const odataEndpoints = odataRaw.length
+    ? odataRaw.map((ep) =>
+        typeof ep === "string"
+          ? { label: ep.replace(/^\/sap\/opu\/odata4\/bomcad\/?/, "") || "$metadata", path: ep }
+          : { label: ep.label || ep.path, path: ep.path || ep.url },
+      )
+    : DEFAULT_ODATA_ENDPOINTS;
+
+  return { samples: list, odataEndpoints };
+}
+
 export async function renderSapAtp(stage, ctx, isStale) {
+  let activeTab = "audit"; // "audit" | "wire"
   let audit = null;
   let auditError = null;
+  let wireData = { samples: [], odataEndpoints: DEFAULT_ODATA_ENDPOINTS };
+  let wireError = null;
+
   let categoryFilter = "all";
   let atpResult = null;
   let atpError = null;
   let atpBusy = false;
 
-  try {
-    audit = await ctx.api.sapAudit();
-  } catch (err) {
-    auditError = err;
-  }
+  // Wire explorer state
+  let selectedSampleId = "";
+  let wireProtocol = "x12";
+  let wirePayload = "";
+  let wireParseBusy = false;
+  let wireParseResult = null;
+  let wireParseError = null;
+
+  // OData explorer state
+  let odataPath = DEFAULT_ODATA_ENDPOINTS[1].path;
+  let odataTop = "10";
+  let odataSkip = "";
+  let odataFilter = "";
+  let odataOrderBy = "";
+  let odataSelect = "";
+  let odataExpand = "";
+  let odataCount = true;
+  let odataBusy = false;
+  let odataResult = null;
+  let odataError = null;
+
+  const [auditRes, wireRes] = await Promise.allSettled([
+    ctx.api.sapAudit(),
+    ctx.api.wireSamples(),
+  ]);
   if (isStale()) return;
+
+  if (auditRes.status === "fulfilled") {
+    audit = auditRes.value;
+  } else {
+    auditError = auditRes.reason;
+  }
+
+  if (wireRes.status === "fulfilled") {
+    wireData = normalizeWireSamples(wireRes.value);
+    if (wireData.samples.length) {
+      const first = wireData.samples[0];
+      selectedSampleId = first.id;
+      wireProtocol = first.protocol;
+      wirePayload = first.payload || "";
+    }
+    if (wireData.odataEndpoints.length) {
+      odataPath = wireData.odataEndpoints.find((e) => e.path.includes("A_Product"))?.path || wireData.odataEndpoints[0].path;
+    }
+  } else {
+    wireError = wireRes.reason;
+  }
 
   const report = audit?.report || audit || {};
   const graph = report.graph || {};
@@ -49,7 +188,6 @@ export async function renderSapAtp(stage, ctx, isStale) {
     ? (Array.isArray(graph.entities) ? graph.entities : Object.values(graph.entities))
     : [];
 
-  // Build plant & part suggestions from live audit graph & rescue plans (zero hardcoded fake SKUs)
   const plantsSet = new Set();
   for (const e of entities) {
     for (const p of e.plants || []) plantsSet.add(p);
@@ -155,27 +293,13 @@ export async function renderSapAtp(stage, ctx, isStale) {
     `;
   }
 
-  function render() {
+  function renderAuditTab() {
     const filteredAnomalies =
       categoryFilter === "all"
         ? anomalies
         : anomalies.filter((a) => String(a.category) === categoryFilter);
 
-    stage.innerHTML = `
-      <div class="view-header">
-        <div>
-          <h1 class="view-title">SAP S/4HANA + Business One Shadow Audit &amp; Multi-Plant ATP</h1>
-          <p class="view-subtitle">
-            Unified federation across core S/4HANA plants and regional SAP B1 islands · 6-mode shadow-diff anomaly detector &amp; cross-plant ATP rescue
-          </p>
-        </div>
-        <div class="view-actions">
-          ${s4Files.length || b1Files.length ? badge(`${s4Files.length} S/4 CSVs · ${b1Files.length} B1 CSVs`, "neutral") : ""}
-          ${graph.snapshot_id ? badge(`Snapshot: ${graph.snapshot_id}`, "neutral") : ""}
-          ${graph.as_of_date ? badge(`As of ${fmtDate(graph.as_of_date)}`, "info") : ""}
-        </div>
-      </div>
-
+    return `
       ${auditError ? errorBanner(auditError, { context: "Could not load /api/sap/audit" }) : ""}
 
       <!-- Visual Federation Topology -->
@@ -391,8 +515,224 @@ export async function renderSapAtp(stage, ctx, isStale) {
         </div>
       </div>
     `;
+  }
 
-    // Wire filters & ATP tester
+  function renderOdataResult() {
+    if (odataError) {
+      return errorBanner(odataError, { context: "Live S/4HANA OData v4 Query Failed" });
+    }
+    if (!odataResult) return "";
+
+    const r = odataResult;
+    const rows = Array.isArray(r.data?.value) ? r.data.value : (r.data && !Array.isArray(r.data) && r.data["@odata.context"] ? [r.data] : []);
+    const cols = rows.length
+      ? Object.keys(rows[0]).filter((k) => !k.startsWith("@") && typeof rows[0][k] !== "object").slice(0, 8)
+      : [];
+
+    return `
+      <div class="stack" style="margin-top: 12px; gap: 10px;">
+        <div class="row-between">
+          <div class="row" style="gap: 6px;">
+            ${badge(`HTTP ${r.status}`, "pass")}
+            ${r.odataVersion ? badge(`OData-Version: ${r.odataVersion}`, "accent") : ""}
+            ${r.data?.["@odata.count"] !== undefined ? badge(`@odata.count = ${r.data["@odata.count"]}`, "info") : ""}
+            <span class="mono muted" style="font-size: 11px;">${esc(r.url)}</span>
+          </div>
+          <button type="button" class="btn btn-subtle btn-xs" id="odata-open-drawer">Expand Raw Response</button>
+        </div>
+
+        ${rows.length && cols.length ? `
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>
+              </thead>
+              <tbody>
+                ${rows.slice(0, 20).map((row) => `
+                  <tr>${cols.map((c) => `<td class="mono">${esc(row[c] ?? "—")}</td>`).join("")}</tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : ""}
+
+        <pre class="code-block" style="max-height: 36vh;">${highlightArtifact(r.data ? JSON.stringify(r.data, null, 2) : r.rawText, r.contentType)}</pre>
+      </div>
+    `;
+  }
+
+  function renderWireTab() {
+    const x12Samples = wireData.samples.filter((s) => s.protocol === "x12");
+    const idocSamples = wireData.samples.filter((s) => s.protocol === "idoc");
+
+    return `
+      ${wireError ? errorBanner(wireError, { context: "Could not load /api/wire/samples" }) : ""}
+
+      <div class="kpi-grid">
+        ${kpiCard({ label: "ANSI X12 EDI Samples", value: String(x12Samples.length), meta: "850 PO · 855 Ack · 856 ASN · 810 Invoice", tone: "accent" })}
+        ${kpiCard({ label: "SAP IDoc Samples", value: String(idocSamples.length), meta: "MATMAS05 · BOMMAT04 · ORDERS05 · INVOIC02", tone: "info" })}
+        ${kpiCard({ label: "Live OData v4 Routes", value: String(wireData.odataEndpoints.length), meta: "/sap/opu/odata4/bomcad/* ($metadata + 5 APIs)", tone: "pass" })}
+      </div>
+
+      <!-- EDI X12 & SAP IDoc Live Inspector & Parser -->
+      <div class="card" style="border-color: var(--accent-border);">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">EDI X12 &amp; SAP IDoc Live Inspector &amp; Parser (<code>POST /api/wire/parse</code>)</h2>
+            <div class="card-subtitle">Click any live generated sample to inspect raw wire segments and parse/validate through <code>crates/wire</code></div>
+          </div>
+          <div class="segmented">
+            <button type="button" class="${wireProtocol === "x12" ? "active" : ""}" data-wire-proto="x12">ANSI X12 EDI</button>
+            <button type="button" class="${wireProtocol === "idoc" ? "active" : ""}" data-wire-proto="idoc">SAP IDoc</button>
+          </div>
+        </div>
+        <div class="card-body stack" style="gap: 12px;">
+          ${wireData.samples.length ? `
+            <div class="chip-row">
+              ${wireData.samples.map((s) => `
+                <button type="button" class="chip ${selectedSampleId === s.id ? "active" : ""}" data-wire-sample="${esc(s.id)}">
+                  <span class="mono">${esc(s.protocol.toUpperCase())} ${esc(s.message_type)}</span>
+                  ${s.bytes ? `<span class="muted">(${esc(fmtBytes(s.bytes))})</span>` : ""}
+                </button>
+              `).join("")}
+            </div>
+          ` : `<div class="muted" style="font-size: 12px;">Paste any ANSI X12 (850/855/856/810) or SAP IDoc (MATMAS05/BOMMAT04/ORDERS05/INVOIC02) payload below to parse live.</div>`}
+
+          <form id="wire-parse-form" class="stack" style="gap: 10px;">
+            <div class="field">
+              <label for="wire-payload-input">
+                <span>Raw Wire Message Payload (${wireProtocol === "x12" ? "ANSI X12 106-char ISA Envelope" : "SAP IDoc EDI_DC40 Flat-File or PI/PO XML"})</span>
+                <span class="field-hint">${wirePayload.length} chars</span>
+              </label>
+              <textarea id="wire-payload-input" class="wire-textarea" placeholder="Select a sample above or paste raw X12 / IDoc payload…">${esc(wirePayload)}</textarea>
+            </div>
+            <div class="row-between">
+              <div class="muted" style="font-size: 11.5px;">
+                Supports <code>850</code>, <code>855</code>, <code>856</code>, <code>810</code> and <code>MATMAS05</code>, <code>BOMMAT04</code>, <code>ORDERS05</code>, <code>INVOIC02</code>
+              </div>
+              <button type="submit" class="btn btn-primary" ${wireParseBusy ? "disabled" : ""}>
+                ${wireParseBusy ? "Parsing & Validating…" : "Parse & Validate Live"}
+              </button>
+            </div>
+          </form>
+
+          ${wireParseError ? errorBanner(wireParseError, { context: "Wire Parse / Validation Failed" }) : ""}
+          ${wireParseResult ? `
+            <div class="stack" style="gap: 8px;">
+              <div class="banner banner-pass">
+                <div>
+                  <div class="banner-title">Wire Message Parsed &amp; Validated (${esc(wireProtocol.toUpperCase())})</div>
+                  <div>Envelope &amp; segment checksums verified live by <code>crates/wire</code>.</div>
+                </div>
+                <button type="button" class="btn btn-subtle btn-xs" id="wire-open-parsed-drawer">Expand Parsed JSON</button>
+              </div>
+              <pre class="code-block" style="max-height: 36vh;">${highlightArtifact(JSON.stringify(wireParseResult, null, 2), "application/json")}</pre>
+            </div>
+          ` : ""}
+        </div>
+      </div>
+
+      <!-- Live SAP S/4HANA OData v4 Query Explorer -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Live SAP S/4HANA OData v4 Explorer (<code>/sap/opu/odata4/bomcad/...</code>)</h2>
+            <div class="card-subtitle">Query mounted EDMX <code>$metadata</code> and all 5 S/4HANA entity sets with real recursive-descent <code>$filter</code> / <code>$orderby</code> / <code>$top</code> / <code>$expand</code></div>
+          </div>
+          ${badge("OData v4.0 Live", "info")}
+        </div>
+        <div class="card-body stack" style="gap: 12px;">
+          <div class="chip-row">
+            ${wireData.odataEndpoints.map((ep) => `
+              <button type="button" class="chip ${odataPath === ep.path ? "active" : ""}" data-odata-path="${esc(ep.path)}">
+                <span class="mono">${esc(ep.label)}</span>
+              </button>
+            `).join("")}
+          </div>
+
+          <form id="odata-form" class="stack" style="gap: 10px;">
+            <div class="field">
+              <label for="odata-endpoint">OData v4 Endpoint Path</label>
+              <input type="text" id="odata-endpoint" class="mono" value="${esc(odataPath)}" required>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="odata-top">$top</label>
+                <input type="number" id="odata-top" class="mono" min="1" value="${esc(odataTop)}" placeholder="10">
+              </div>
+              <div class="field">
+                <label for="odata-skip">$skip</label>
+                <input type="number" id="odata-skip" class="mono" min="0" value="${esc(odataSkip)}" placeholder="0">
+              </div>
+              <div class="field">
+                <label for="odata-filter">$filter</label>
+                <input type="text" id="odata-filter" class="mono" value="${esc(odataFilter)}" placeholder="e.g. Plant eq 'US-01'">
+              </div>
+              <div class="field">
+                <label for="odata-orderby">$orderby</label>
+                <input type="text" id="odata-orderby" class="mono" value="${esc(odataOrderBy)}" placeholder="e.g. Product asc">
+              </div>
+              <div class="field">
+                <label for="odata-select">$select</label>
+                <input type="text" id="odata-select" class="mono" value="${esc(odataSelect)}" placeholder="e.g. Product,Plant,BaseUnit">
+              </div>
+              <div class="field">
+                <label for="odata-expand">$expand</label>
+                <input type="text" id="odata-expand" class="mono" value="${esc(odataExpand)}" placeholder="e.g. to_Plant">
+              </div>
+            </div>
+            <div class="row-between">
+              <label class="row" style="gap: 6px; cursor: pointer;">
+                <input type="checkbox" id="odata-count" ${odataCount ? "checked" : ""}>
+                <span class="mono">$count=true</span>
+              </label>
+              <button type="submit" class="btn btn-primary" ${odataBusy ? "disabled" : ""}>
+                ${odataBusy ? "Querying OData v4…" : "Execute Live OData v4 Query"}
+              </button>
+            </div>
+          </form>
+
+          ${renderOdataResult()}
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    stage.innerHTML = `
+      <div class="view-header">
+        <div>
+          <h1 class="view-title">SAP S/4 + B1 Audit, Multi-Plant ATP &amp; Enterprise Wire</h1>
+          <p class="view-subtitle">
+            Unified S/4HANA + Business One shadow-diff audit, cross-plant ATP/CTP rescue, and live EDI X12 · SAP IDoc · S/4HANA OData v4 explorer
+          </p>
+        </div>
+        <div class="view-actions">
+          <div class="segmented" role="tablist" aria-label="SAP Audit and Wire sub-tabs">
+            <button type="button" class="${activeTab === "audit" ? "active" : ""}" data-sap-tab="audit">
+              SAP Audit &amp; Multi-ATP
+            </button>
+            <button type="button" class="${activeTab === "wire" ? "active" : ""}" data-sap-tab="wire">
+              Enterprise Wire (EDI · IDoc · OData v4)
+            </button>
+          </div>
+          ${s4Files.length || b1Files.length ? badge(`${s4Files.length} S/4 · ${b1Files.length} B1 CSVs`, "neutral") : ""}
+          ${graph.as_of_date ? badge(`As of ${fmtDate(graph.as_of_date)}`, "info") : ""}
+        </div>
+      </div>
+
+      ${activeTab === "audit" ? renderAuditTab() : renderWireTab()}
+    `;
+
+    // Wire sub-tabs
+    stage.querySelectorAll("[data-sap-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeTab = btn.dataset.sapTab;
+        render();
+      });
+    });
+
+    // Wire Audit & ATP events
     stage.querySelectorAll("[data-cat]").forEach((btn) => {
       btn.addEventListener("click", () => {
         categoryFilter = btn.dataset.cat;
@@ -424,6 +764,100 @@ export async function renderSapAtp(stage, ctx, isStale) {
       };
       runAtp();
     });
+
+    // Wire EDI / IDoc events
+    stage.querySelectorAll("[data-wire-proto]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        wireProtocol = btn.dataset.wireProto;
+        render();
+      });
+    });
+
+    stage.querySelectorAll("[data-wire-sample]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sample = wireData.samples.find((s) => s.id === btn.dataset.wireSample);
+        if (!sample) return;
+        selectedSampleId = sample.id;
+        wireProtocol = sample.protocol;
+        wirePayload = sample.payload || "";
+        wireParseResult = null;
+        wireParseError = null;
+        render();
+      });
+    });
+
+    stage.querySelector("#wire-payload-input")?.addEventListener("input", (ev) => {
+      wirePayload = ev.target.value;
+    });
+
+    stage.querySelector("#wire-parse-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (wireParseBusy) return;
+      wirePayload = stage.querySelector("#wire-payload-input")?.value || wirePayload;
+      wireParseBusy = true;
+      wireParseError = null;
+      wireParseResult = null;
+      render();
+      try {
+        const res = await ctx.api.wireParse({
+          protocol: wireProtocol,
+          payload: wirePayload,
+        });
+        if (isStale()) return;
+        wireParseResult = res;
+        wireParseBusy = false;
+        ctx.toast(`Parsed ${wireProtocol.toUpperCase()} message cleanly`, "pass");
+        render();
+      } catch (err) {
+        if (isStale()) return;
+        wireParseError = err;
+        wireParseBusy = false;
+        render();
+      }
+    });
+
+    stage.querySelector("#wire-open-parsed-drawer")?.addEventListener("click", () => {
+      if (!wireParseResult) return;
+      ctx.openCodeDrawer({
+        title: `Parsed Wire Payload (${wireProtocol.toUpperCase()})`,
+        subtitle: selectedSampleId || "POST /api/wire/parse",
+        content: JSON.stringify(wireParseResult, null, 2),
+        contentType: "application/json",
+      });
+    });
+
+    // Wire OData v4 Explorer events
+    stage.querySelectorAll("[data-odata-path]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        odataPath = btn.dataset.odataPath;
+        odataResult = null;
+        odataError = null;
+        runOdataQuery();
+      });
+    });
+
+    stage.querySelector("#odata-form")?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      odataPath = stage.querySelector("#odata-endpoint")?.value?.trim() || odataPath;
+      odataTop = stage.querySelector("#odata-top")?.value?.trim() || "";
+      odataSkip = stage.querySelector("#odata-skip")?.value?.trim() || "";
+      odataFilter = stage.querySelector("#odata-filter")?.value?.trim() || "";
+      odataOrderBy = stage.querySelector("#odata-orderby")?.value?.trim() || "";
+      odataSelect = stage.querySelector("#odata-select")?.value?.trim() || "";
+      odataExpand = stage.querySelector("#odata-expand")?.value?.trim() || "";
+      odataCount = Boolean(stage.querySelector("#odata-count")?.checked);
+      runOdataQuery();
+    });
+
+    stage.querySelector("#odata-open-drawer")?.addEventListener("click", () => {
+      if (!odataResult) return;
+      ctx.openCodeDrawer({
+        title: `OData v4 Response · ${odataPath}`,
+        subtitle: `HTTP ${odataResult.status} · ${odataResult.contentType}`,
+        content: odataResult.data ? JSON.stringify(odataResult.data, null, 2) : odataResult.rawText,
+        contentType: odataResult.contentType,
+      });
+    });
   }
 
   async function runAtp() {
@@ -445,6 +879,34 @@ export async function renderSapAtp(stage, ctx, isStale) {
       if (isStale()) return;
       atpError = err;
       atpBusy = false;
+      render();
+    }
+  }
+
+  async function runOdataQuery() {
+    odataBusy = true;
+    odataError = null;
+    render();
+    try {
+      const isMetadata = odataPath.endsWith("$metadata");
+      const query = isMetadata ? null : {
+        $top: odataTop,
+        $skip: odataSkip,
+        $filter: odataFilter,
+        $orderby: odataOrderBy,
+        $select: odataSelect,
+        $expand: odataExpand,
+        $count: odataCount ? "true" : "",
+      };
+      const res = await ctx.api.odataQuery(odataPath, query);
+      if (isStale()) return;
+      odataResult = res;
+      odataBusy = false;
+      render();
+    } catch (err) {
+      if (isStale()) return;
+      odataError = err;
+      odataBusy = false;
       render();
     }
   }

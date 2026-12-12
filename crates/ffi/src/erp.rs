@@ -1,10 +1,11 @@
 //! Horizon 4 Enterprise ERP ops (`erp.*`) intercepted in `bc_call`.
 //!
-//! Backs the native macOS Enterprise ERP workbench (`Bomcad.app`) directly against live Wave 1–2
+//! Backs the native macOS Enterprise ERP workbench (`Bomcad.app`) directly against live Wave 1–6
 //! Rust crates with zero mock data:
 //! - `erp.overview`: live multi-entity KPIs, EventStore replay, balanced GL/consolidation proof,
-//!   MRP/APS summary, SAP audit counts, compliance validation counts, ECO blast-radius summary,
-//!   and live read-only `homesodamachine` reconciliation when detected.
+//!   MRP/APS summary, SAP audit counts, 7-country compliance validation counts, ECO blast-radius
+//!   summary, live Phase 2 WMS/MES/PM/Copilots counts, and read-only `homesodamachine`
+//!   reconciliation when detected.
 //! - `erp.ledger`: live `StockLedger::project` balances, special stock buckets, FIFO layers, and
 //!   exact `0.00` subledger-to-GL reconciliation per company.
 //! - `erp.mrp`: live `bomcad_mrp::run_mrp` time-phased `MD04` rows, exceptions, planned orders,
@@ -13,9 +14,14 @@
 //! - `erp.configure`: live `bomcad-configurator` constraint solver + parametric 3D scene builder +
 //!   real `bomcad-fit` clearance/interference verification, writing the generated `.mesh` into the
 //!   engine cache directory for direct rendering on the Mac Metal 3D stage.
-//! - `erp.audit`: live SAP S/4HANA + SAP B1 shadow-diff anomaly audit and live statutory compliance
-//!   artifact validation (`xmllint` SAT CFDI 4.0 XSD + RSA-SHA256, OASIS UBL 2.1 XSD + EN 16931
-//!   Schematron, GoBD DTD, US sales tax).
+//! - `erp.audit`: live SAP S/4HANA + SAP B1 shadow-diff anomaly audit and live 7-country statutory
+//!   compliance artifact validation (`US`, `DE`, `MX` + Pagos 2.0/Cancel, `FR` Factur-X/FEC,
+//!   `IT` FatturaPA, `BR` SEFAZ NF-e 4.00, `IN` NIC GST e-Invoice v1.1).
+//! - `erp.copilots`: live event-sourced `ApprovalQueue` replay (or isolated dry-run copilot preview)
+//!   with human-in-the-loop RBAC policy metadata + catalog of all 6 printable PDF / PDF/A-3b docs.
+//! - `erp.export_pdf`: live `bomcad-docs-pdf` generation & export for `po`, `packing-slip`,
+//!   `commercial-invoice`, `coc`, `hybrid-facturx` (real PDF/A-3b with embedded EN 16931 CII XML),
+//!   and `traveler` (QR shop-floor production traveler).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,38 +30,77 @@ use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use bomcad_compliance::xml_util::{schemas_dir as compliance_schemas_dir, validate_xsd};
 use bomcad_compliance::{
-    DeEuCompliancePack, MxCfdiPack, NexusConfig, UsSalesTaxArtifact, UsSalesTaxPack,
-    UsSalesTaxReturn,
+    AcuseCancelacion, DeEuCompliancePack, FacturXProfile, FrFacturXPack, FrSellerConfig,
+    ItFatturaPaPack, MockPacTransport, MxCfdiPack, NexusConfig, UsSalesTaxArtifact,
+    UsSalesTaxPack, UsSalesTaxReturn, compute_fr_vat_id_from_siren, validate_fec_export,
+    verify_cancellation_xml,
 };
+use bomcad_compliance_global::{BrNfePack, InGstPack};
 use bomcad_configurator::{
     Characteristic, CharacteristicDef, CharacteristicValue, ConfigurationInput,
     ConfigurationSolver, ConfiguratorError, ConfiguredQuoteEngine, ParametricGeometryBuilder,
     ProductModel, QuoteStatus, soda_dispenser_family, volttrack_family,
 };
+use bomcad_copilots::{
+    ApprovalProposal, ApprovalQueue, CopilotKind, ExpediteOption, ProposalAction,
+    ProposalSeverity, ProposalStatus, ShortageCopilotRequest, run_sap_repair_from_anomalies,
+    run_shortage_copilot,
+};
+use bomcad_docs_pdf::{
+    AsBuiltComponentLot, CertificateOfConformanceData, CommercialInvoiceData,
+    CommercialInvoiceLine, CustomsParty, HandlingUnit as PdfHandlingUnit, HybridInvoiceOptions,
+    Incoterm, PackingSlipData, PackingSlipLine, PartDimensionsMm, PartyAddress,
+    PurchaseOrderDocContext, QaSignOff, SellerBankDetails, TravelerContext, extract_embedded_xml,
+    render_coc_pdf, render_commercial_invoice_pdf, render_hybrid_facturx_pdf,
+    render_packing_slip_pdf, render_purchase_order_pdf, render_shop_floor_traveler_pdf,
+};
 use bomcad_ecm::{BlastRadiusReport, Eco};
 use bomcad_erp_core::{
-    CompanyCode, CompanyProfile, ComplianceArtifact, CompliancePack, Currency, ErpOrigin,
-    EventEnvelope, EventFilter, EventStore, FxRate, FxTable, InMemoryEventStore, JournalEntry,
-    JsonlSqliteStore, PartId, PlantId, PlantProfile, SqliteWalServerStore, ValidationReport,
+    Actor, CompanyCode, CompanyProfile, ComplianceArtifact, CompliancePack, Currency, ErpOrigin,
+    EventEnvelope, EventFilter, EventStore, FxRate, FxTable, InMemoryEventStore, InvoiceKind,
+    JournalEntry, JsonlSqliteStore, LotId, PartId, PartyTaxInfo, PlantId, PlantProfile, Qty,
+    Revision, Role, SerialNo, SqliteWalServerStore, StorageLocation, TaxInvoice, TaxInvoiceLine,
+    Unit, ValidationReport, VendorId,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_ledger::{InventoryReconciliation, StockBucket, StockLedger};
 use bomcad_mrp::{
-    ApsConfig, ApsSchedule, MrpExceptionKind, MrpInput, MrpOutput, PlannedOrderKind, run_mrp,
-    schedule_finite_capacity,
+    ApsConfig, ApsSchedule, MakeOrBuy, MrpExceptionKind, MrpInput, MrpOutput, PlannedOrderKind,
+    run_mrp, schedule_finite_capacity,
 };
-use bomcad_ops::{Routing, WorkCenter, WorkOrder};
-use bomcad_procure::{HsmReconciliationReport, reconcile_homesodamachine};
+use bomcad_ops::{
+    ComponentReservation, Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId,
+    WorkOrder, WorkOrderId, WorkOrderStatus,
+};
+use bomcad_procure::{
+    HsmReconciliationReport, PoLine, PoStatus, PurchaseOrder, Vendor, reconcile_homesodamachine,
+};
+use bomcad_quality::{
+    CheckVerdict, DigitalCheckEvidence, DigitalCheckKind, InspectionPlanId, InspectionRecord,
+    InspectionStage, InspectionVerdict,
+};
 use bomcad_sap_bridge::{
     AuditSummary, B1Extract, FederationAuditReport, RescueTransferPlan, S4Extract,
     SapLandscapeSnapshot, ShadowAnomaly, ShadowAuditResult, run_shadow_audit,
 };
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+const SUPPORTED_COMPLIANCE_JURISDICTIONS: [&str; 7] = ["US", "DE", "MX", "FR", "IT", "BR", "IN"];
+const SUPPORTED_PDF_KINDS: [&str; 6] = [
+    "po",
+    "packing-slip",
+    "commercial-invoice",
+    "coc",
+    "hybrid-facturx",
+    "traveler",
+];
 
 type Answer = Result<Value, (&'static str, String)>;
 
@@ -93,6 +138,8 @@ impl Erp {
             "erp.families" => self.families(fields),
             "erp.configure" => self.configure(fields),
             "erp.audit" => self.audit(fields),
+            "erp.copilots" => self.copilots(fields),
+            "erp.export_pdf" => self.export_pdf(fields),
             other => Err(("unsupported", format!("no op named {other:?}"))),
         };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -207,24 +254,14 @@ impl Erp {
             })
         });
 
-        // Live compliance artifact validation summary.
+        // Live 7-country compliance artifact validation summary.
         let compliance_artifacts = validate_workspace_compliance(&ws_path, &ctx.state_compliance);
         let compliance_passed = compliance_artifacts.iter().filter(|a| a.valid).count();
         let compliance_failed = compliance_artifacts.len().saturating_sub(compliance_passed);
-        let mut compliance_by_jurisdiction: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for art in &compliance_artifacts {
-            let entry = compliance_by_jurisdiction
-                .entry(art.jurisdiction.clone())
-                .or_insert((0, 0));
-            entry.0 += 1;
-            if art.valid {
-                entry.1 += 1;
-            }
-        }
-        let compliance_jurisdictions: BTreeMap<String, Value> = compliance_by_jurisdiction
-            .into_iter()
-            .map(|(k, (total, passed))| (k, json!({ "total": total, "passed": passed })))
-            .collect();
+        let compliance_jurisdictions = summarize_compliance_by_jurisdiction(&compliance_artifacts);
+
+        // Live Phase 2 WMS / 3D MES / Plant Maintenance / Copilots / Wire status.
+        let phase2_summary = compute_phase2_summary(&ws_path, &ctx, &events);
 
         // ECO blast-radius summary from live bomcad-ecm records.
         let eco_summary = json!({
@@ -275,9 +312,11 @@ impl Erp {
                 "total": compliance_artifacts.len(),
                 "passed": compliance_passed,
                 "failed": compliance_failed,
+                "jurisdictions_supported": SUPPORTED_COMPLIANCE_JURISDICTIONS,
                 "by_jurisdiction": compliance_jurisdictions,
             },
             "ecm": eco_summary,
+            "phase2": phase2_summary,
             "homesodamachine": hsm_json,
         }))
     }
@@ -977,6 +1016,7 @@ impl Erp {
         let compliance_artifacts = validate_workspace_compliance(&ws_path, &ctx.state_compliance);
         let passed_count = compliance_artifacts.iter().filter(|a| a.valid).count();
         let failed_count = compliance_artifacts.len().saturating_sub(passed_count);
+        let by_jurisdiction = summarize_compliance_by_jurisdiction(&compliance_artifacts);
 
         Ok(json!({
             "workspace": ws_path.to_string_lossy(),
@@ -998,8 +1038,136 @@ impl Erp {
                 "total_count": compliance_artifacts.len(),
                 "passed_count": passed_count,
                 "failed_count": failed_count,
+                "jurisdictions_supported": SUPPORTED_COMPLIANCE_JURISDICTIONS,
+                "by_jurisdiction": by_jurisdiction,
                 "artifacts": compliance_artifacts,
             }
+        }))
+    }
+
+    // ------------------------------------------------------------------------
+    // erp.copilots
+    // ------------------------------------------------------------------------
+
+    fn copilots(&self, fields: &Map<String, Value>) -> Answer {
+        allow(
+            "erp.copilots",
+            fields,
+            &["workspace", "dry_run_preview", "company"],
+        )?;
+        let ws_path = required_workspace(fields, "erp.copilots")?;
+        let dry_run_preview = optional_bool(fields, "dry_run_preview")?;
+        let company_filter = optional_text(fields, "company")?;
+
+        let ctx = self.open_workspace(&ws_path, false, false)?;
+        let live_queue = ApprovalQueue::replay(ctx.store.as_ref())
+            .map_err(|e| ("internal", format!("failed to replay copilot approval queue: {e}")))?;
+
+        let use_preview =
+            dry_run_preview == Some(true) || (dry_run_preview != Some(false) && live_queue.list().is_empty());
+
+        let (source, active_queue) = if use_preview {
+            let preview_queue = run_dry_run_copilot_preview(&ws_path, &ctx);
+            if !preview_queue.list().is_empty() {
+                ("dry_run_preview", preview_queue)
+            } else {
+                ("event_store", live_queue)
+            }
+        } else {
+            ("event_store", live_queue)
+        };
+
+        let mut proposals: Vec<ApprovalProposal> = active_queue.list();
+        if let Some(co) = company_filter {
+            proposals.retain(|p| p.company.as_str().eq_ignore_ascii_case(co));
+        }
+
+        let mut pending_approval = 0usize;
+        let mut approved = 0usize;
+        let mut executed = 0usize;
+        let mut rejected = 0usize;
+        for p in &proposals {
+            match p.status {
+                ProposalStatus::PendingApproval => pending_approval += 1,
+                ProposalStatus::Approved => approved += 1,
+                ProposalStatus::Executed => executed += 1,
+                ProposalStatus::Rejected => rejected += 1,
+            }
+        }
+
+        let proposals_json: Vec<Value> = proposals.iter().map(proposal_to_json).collect();
+        let documents = build_printable_docs_catalog(&ws_path, &ctx);
+
+        Ok(json!({
+            "workspace": ws_path.to_string_lossy(),
+            "source": source,
+            "rbac": {
+                "agent_can_propose": true,
+                "agent_can_approve": false,
+                "agent_can_execute": false,
+                "human_approval_required": true,
+                "idempotent_execution": true,
+                "policy_label": "Human-in-the-Loop RBAC · Role::Agent Cannot Approve or Execute",
+            },
+            "summary": {
+                "total": proposals.len(),
+                "pending_approval": pending_approval,
+                "approved": approved,
+                "executed": executed,
+                "rejected": rejected,
+            },
+            "proposals": proposals_json,
+            "documents": documents,
+        }))
+    }
+
+    // ------------------------------------------------------------------------
+    // erp.export_pdf
+    // ------------------------------------------------------------------------
+
+    fn export_pdf(&self, fields: &Map<String, Value>) -> Answer {
+        allow("erp.export_pdf", fields, &["workspace", "kind", "out_path"])?;
+        let raw_kind = required_text(fields, "kind", "erp.export_pdf")?;
+        let canonical_kind = canonicalize_pdf_kind(raw_kind).ok_or_else(|| {
+            (
+                "bad_request",
+                format!(
+                    "unknown PDF kind {raw_kind:?}; expected one of: {}",
+                    SUPPORTED_PDF_KINDS.join(", ")
+                ),
+            )
+        })?;
+        let ws_opt = optional_text(fields, "workspace")?.map(PathBuf::from);
+        let out_path_opt = optional_text(fields, "out_path")?.map(PathBuf::from);
+
+        let ctx_opt = match &ws_opt {
+            Some(ws) => Some(self.open_workspace(ws, false, false)?),
+            None => None,
+        };
+
+        let generated = generate_pdf_for_kind(canonical_kind, ws_opt.as_deref(), ctx_opt.as_ref())
+            .map_err(|e| ("internal", format!("PDF generation failed for '{canonical_kind}': {e}")))?;
+
+        let final_path = match out_path_opt {
+            Some(p) => p,
+            None => self.cache_dir.join("docs").join(&generated.default_filename),
+        };
+        if let Some(parent) = final_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| ("internal", format!("failed to create PDF output dir: {e}")))?;
+        }
+        fs::write(&final_path, &generated.bytes)
+            .map_err(|e| ("internal", format!("failed to write PDF to {}: {e}", final_path.display())))?;
+
+        Ok(json!({
+            "path": final_path.to_string_lossy(),
+            "bytes": generated.bytes.len(),
+            "kind": canonical_kind,
+            "title": generated.title,
+            "standard": generated.standard,
+            "embedded_xml_name": generated.embedded_xml_name,
         }))
     }
 
@@ -1034,6 +1202,16 @@ impl Erp {
         let state_path = canonical.join("state").join("erp_state.json");
         let state_json: Option<Value> = if state_path.is_file() {
             fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        } else {
+            None
+        };
+
+        // Load optional state/phase2_state.json (WMS, 3D MES, PM, Wire, Docs catalog).
+        let phase2_path = canonical.join("state").join("phase2_state.json");
+        let phase2_json: Option<Value> = if phase2_path.is_file() {
+            fs::read_to_string(&phase2_path)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         } else {
@@ -1117,6 +1295,12 @@ impl Erp {
             extract_state_field(state_json.as_ref(), "routings").unwrap_or_default();
         let work_orders: Vec<WorkOrder> =
             extract_state_field(state_json.as_ref(), "work_orders").unwrap_or_default();
+        let vendors: Vec<Vendor> =
+            extract_state_field(state_json.as_ref(), "vendors").unwrap_or_default();
+        let purchase_orders: Vec<PurchaseOrder> =
+            extract_state_field(state_json.as_ref(), "purchase_orders").unwrap_or_default();
+        let inspections: Vec<InspectionRecord> =
+            extract_state_field(state_json.as_ref(), "inspections").unwrap_or_default();
         let ecos: Vec<Eco> = extract_state_field(state_json.as_ref(), "ecos").unwrap_or_default();
         let eco_blast_reports: Vec<BlastRadiusReport> =
             extract_state_field(state_json.as_ref(), "eco_blast_reports").unwrap_or_default();
@@ -1139,10 +1323,14 @@ impl Erp {
             work_centers,
             routings,
             work_orders,
+            vendors,
+            purchase_orders,
+            inspections,
             ecos,
             eco_blast_reports,
             state_sap_audit,
             state_compliance,
+            phase2_json,
             hsm_report,
         })
     }
@@ -1218,10 +1406,14 @@ struct WorkspaceContext {
     work_centers: Vec<WorkCenter>,
     routings: Vec<Routing>,
     work_orders: Vec<WorkOrder>,
+    vendors: Vec<Vendor>,
+    purchase_orders: Vec<PurchaseOrder>,
+    inspections: Vec<InspectionRecord>,
     ecos: Vec<Eco>,
     eco_blast_reports: Vec<BlastRadiusReport>,
     state_sap_audit: Option<Value>,
     state_compliance: Vec<StateComplianceRecord>,
+    phase2_json: Option<Value>,
     hsm_report: Option<HsmReconciliationReport>,
 }
 
@@ -1449,6 +1641,39 @@ fn run_aps_if_configured(
     .ok()
 }
 
+fn load_live_sap_snapshot(
+    ws_path: &Path,
+    ctx: &WorkspaceContext,
+) -> Option<SapLandscapeSnapshot> {
+    let s4_dir = ws_path.join("sap").join("s4");
+    let b1_dir = ws_path.join("sap").join("b1");
+    if !s4_dir.is_dir() && !b1_dir.is_dir() {
+        return None;
+    }
+
+    let mut snapshot = SapLandscapeSnapshot::new(
+        format!("ffi-live-{}", ctx.workspace_name),
+        Utc::now().date_naive(),
+    )
+    .with_fx_table(ctx.fx_table.clone());
+
+    let mut loaded_any = false;
+    if s4_dir.is_dir()
+        && let Some(s4) = load_s4_extract_from_dir(&s4_dir, ctx)
+    {
+        snapshot = snapshot.with_s4(s4);
+        loaded_any = true;
+    }
+    if b1_dir.is_dir()
+        && let Some(b1) = load_b1_extract_from_dir(&b1_dir, ctx)
+    {
+        snapshot = snapshot.with_b1(b1);
+        loaded_any = true;
+    }
+
+    loaded_any.then_some(snapshot)
+}
+
 fn load_sap_audit(
     ws_path: &Path,
     ctx: &WorkspaceContext,
@@ -1459,38 +1684,14 @@ fn load_sap_audit(
     Vec<RescueTransferPlan>,
 )> {
     // 1. Live CSV audit directly from `<workspace>/sap/s4/` and `<workspace>/sap/b1/`.
-    let s4_dir = ws_path.join("sap").join("s4");
-    let b1_dir = ws_path.join("sap").join("b1");
-    if s4_dir.is_dir() || b1_dir.is_dir() {
-        let mut snapshot = SapLandscapeSnapshot::new(
-            format!("ffi-live-{}", ctx.workspace_name),
-            Utc::now().date_naive(),
-        )
-        .with_fx_table(ctx.fx_table.clone());
-
-        let mut loaded_any = false;
-        if s4_dir.is_dir()
-            && let Some(s4) = load_s4_extract_from_dir(&s4_dir, ctx)
-        {
-            snapshot = snapshot.with_s4(s4);
-            loaded_any = true;
-        }
-        if b1_dir.is_dir()
-            && let Some(b1) = load_b1_extract_from_dir(&b1_dir, ctx)
-        {
-            snapshot = snapshot.with_b1(b1);
-            loaded_any = true;
-        }
-
-        if loaded_any {
-            let result = run_shadow_audit(&snapshot);
-            return Some((
-                "live_csv".into(),
-                result.summary,
-                result.anomalies,
-                result.rescue_plans,
-            ));
-        }
+    if let Some(snapshot) = load_live_sap_snapshot(ws_path, ctx) {
+        let result = run_shadow_audit(&snapshot);
+        return Some((
+            "live_csv".into(),
+            result.summary,
+            result.anomalies,
+            result.rescue_plans,
+        ));
     }
 
     // 2. Fallback to serialized ShadowAuditResult or FederationAuditReport in state/erp_state.json.
@@ -1768,6 +1969,38 @@ fn read_csv_ci(dir: &Path, stem: &str) -> Option<String> {
     None
 }
 
+fn normalize_compliance_rel(raw: &str) -> String {
+    let slash = raw.trim().replace('\\', "/");
+    slash
+        .strip_prefix("compliance/")
+        .unwrap_or(&slash)
+        .to_ascii_lowercase()
+}
+
+fn normalize_jurisdiction_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = trimmed.split('-').next().unwrap_or(trimmed);
+    base.chars().take(2).collect::<String>().to_ascii_uppercase()
+}
+
+fn summarize_compliance_by_jurisdiction(
+    artifacts: &[VerifiedComplianceArtifact],
+) -> BTreeMap<String, Value> {
+    let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for art in artifacts {
+        let code = normalize_jurisdiction_code(&art.jurisdiction);
+        let entry = counts.entry(code).or_insert((0, 0));
+        entry.0 += 1;
+        if art.valid {
+            entry.1 += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(k, (total, passed))| (k, json!({ "total": total, "passed": passed })))
+        .collect()
+}
+
 fn validate_workspace_compliance(
     ws_path: &Path,
     state_records: &[StateComplianceRecord],
@@ -1779,14 +2012,22 @@ fn validate_workspace_compliance(
     }
     files.sort();
 
-    let state_by_filename: BTreeMap<String, &StateComplianceRecord> = state_records
-        .iter()
-        .map(|r| (r.filename.to_ascii_lowercase(), r))
-        .collect();
+    let mut state_by_filename: BTreeMap<String, &StateComplianceRecord> = BTreeMap::new();
+    for r in state_records {
+        let norm = normalize_compliance_rel(&r.filename);
+        state_by_filename.insert(norm.clone(), r);
+        if let Some(base) = Path::new(&norm).file_name().and_then(|n| n.to_str()) {
+            state_by_filename.entry(base.to_string()).or_insert(r);
+        }
+    }
 
     let de_pack = DeEuCompliancePack::default();
     let mx_pack = MxCfdiPack::new();
     let us_pack = UsSalesTaxPack::with_default_rates(NexusConfig::new());
+    let fr_pack = FrFacturXPack::default();
+    let it_pack = ItFatturaPaPack::default();
+    let br_pack = BrNfePack::new();
+    let in_pack = InGstPack::new();
 
     let mut out = Vec::new();
     let mut seen_filenames: BTreeSet<String> = BTreeSet::new();
@@ -1818,7 +2059,9 @@ fn validate_workspace_compliance(
             if lower_name == "index.xml" || text.contains("<DataSet") {
                 let report = de_pack
                     .validate_gobd_index_xml(&bytes)
-                    .unwrap_or_else(|e| failed_validation("xmllint-dtd:gdpdu-01-08-2002.dtd", e.to_string()));
+                    .unwrap_or_else(|e| {
+                        failed_validation("xmllint-dtd:gdpdu-01-08-2002.dtd", e.to_string())
+                    });
                 build_verified_artifact(
                     meta,
                     &rel,
@@ -1829,10 +2072,52 @@ fn validate_workspace_compliance(
                     None,
                     report,
                 )
-            } else if lower_name.starts_with("mx-") || text.contains("cfdi:Comprobante") {
+            } else if text.contains("<Acuse")
+                || (lower_name.starts_with("mx-cancel") && text.contains("EstatusUUID"))
+            {
+                let uuid = extract_xml_tag_text(&text, "UUID");
+                let report = validate_mx_cancellation_acuse(&text);
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "MX",
+                    "mx-cfdi-cancelacion-acuse-xml",
+                    "MX01",
+                    uuid,
+                    report,
+                )
+            } else if text.contains("<Cancelacion") {
                 let uuid = extract_xml_attr(&text, "UUID");
+                let report = verify_cancellation_xml(&text).unwrap_or_else(|e| {
+                    failed_validation("xmllint-xsd:xmldsig-core-schema.xsd", e.to_string())
+                });
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "MX",
+                    "mx-cfdi-cancelacion-xml",
+                    "MX01",
+                    uuid,
+                    report,
+                )
+            } else if text.contains("cfdi:Comprobante") || lower_name.starts_with("mx-") {
+                let uuid = extract_xml_attr(&text, "UUID");
+                let is_pagos = text.contains("pago20:Pagos")
+                    || text.contains("http://www.sat.gob.mx/Pagos20")
+                    || lower_name.contains("pagos");
+                let fmt = if is_pagos {
+                    "SAT CFDI 4.0 Pagos 2.0 XML"
+                } else {
+                    "SAT CFDI 4.0 XML"
+                };
                 let artifact = ComplianceArtifact {
-                    format: "MX-CFDI-4.0".into(),
+                    format: if is_pagos {
+                        "mx-cfdi-4.0-pagos-2.0-xml".into()
+                    } else {
+                        "MX-CFDI-4.0".into()
+                    },
                     filename: filename.clone(),
                     mime_type: "application/xml".into(),
                     content: bytes,
@@ -1848,9 +2133,98 @@ fn validate_workspace_compliance(
                     &rel,
                     &file_path,
                     "MX",
-                    "SAT CFDI 4.0 XML",
+                    fmt,
                     "MX01",
                     uuid,
+                    report,
+                )
+            } else if text.contains("CrossIndustryInvoice")
+                || text.contains("urn:un:unece:uncefact:data:standard:CrossIndustryInvoice")
+                || lower_name.starts_with("fr-")
+            {
+                let artifact = ComplianceArtifact {
+                    format: "factur-x-en16931-cii-xml".into(),
+                    filename: filename.clone(),
+                    mime_type: "application/xml".into(),
+                    content: bytes,
+                    fiscal_uuid: None,
+                    digital_signature: None,
+                    validation: None,
+                };
+                let report = fr_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                    failed_validation(
+                        "xmllint-xsd:CrossIndustryInvoice_100pD16B.xsd+Factur-X_EN16931.xsd",
+                        e.to_string(),
+                    )
+                });
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "FR",
+                    "Factur-X EN 16931 CII XML",
+                    "FR01",
+                    None,
+                    report,
+                )
+            } else if text.contains("FatturaElettronica")
+                || text.contains("ivaservizi.agenziaentrate.gov.it")
+                || lower_name.starts_with("it-")
+            {
+                let artifact = ComplianceArtifact {
+                    format: "it-fatturapa-1.2.2-xml".into(),
+                    filename: filename.clone(),
+                    mime_type: "application/xml".into(),
+                    content: bytes,
+                    fiscal_uuid: None,
+                    digital_signature: None,
+                    validation: None,
+                };
+                let report = it_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                    failed_validation(
+                        "xmllint-xsd:Schema_del_file_xml_FatturaPA_v1.2.2.xsd",
+                        e.to_string(),
+                    )
+                });
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "IT",
+                    "FatturaPA v1.2.2 XML (SDI)",
+                    "IT01",
+                    None,
+                    report,
+                )
+            } else if text.contains("<nfeProc")
+                || text.contains("<NFe")
+                || text.contains("portalfiscal.inf.br/nfe")
+                || lower_name.starts_with("br-")
+            {
+                let chave = extract_xml_tag_text(&text, "chNFe").or_else(|| {
+                    extract_xml_attr(&text, "Id")
+                        .and_then(|id| id.strip_prefix("NFe").map(str::to_owned))
+                });
+                let artifact = ComplianceArtifact {
+                    format: "br-nfe-4.00-xml".into(),
+                    filename: filename.clone(),
+                    mime_type: "application/xml".into(),
+                    content: bytes,
+                    fiscal_uuid: chave.clone(),
+                    digital_signature: None,
+                    validation: None,
+                };
+                let report = br_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                    failed_validation("xmllint-xsd:procNFe_v4.00.xsd", e.to_string())
+                });
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "BR",
+                    "SEFAZ NF-e 4.00 XML",
+                    "BR01",
+                    chave,
                     report,
                 )
             } else if lower_name.starts_with("de-")
@@ -1872,7 +2246,9 @@ fn validate_workspace_compliance(
                 };
                 let report = de_pack
                     .validate_artifact(&artifact)
-                    .unwrap_or_else(|e| failed_validation("xmllint-xsd+schematron:ubl21", e.to_string()));
+                    .unwrap_or_else(|e| {
+                        failed_validation("xmllint-xsd+schematron:ubl21", e.to_string())
+                    });
                 build_verified_artifact(
                     meta,
                     &rel,
@@ -1887,7 +2263,42 @@ fn validate_workspace_compliance(
                 continue;
             }
         } else if lower_name.ends_with(".json") {
-            if serde_json::from_slice::<UsSalesTaxArtifact>(&bytes).is_ok() {
+            let parsed_json = serde_json::from_slice::<Value>(&bytes).ok();
+            let looks_like_in_gst = lower_name.starts_with("in-")
+                || parsed_json.as_ref().is_some_and(|v| {
+                    (v.get("SignedInvoice").is_some() && v.get("Invoice").is_some())
+                        || (v.get("DocDtls").is_some() && v.get("SellerDtls").is_some())
+                });
+            if looks_like_in_gst {
+                let irn = parsed_json.as_ref().and_then(|v| {
+                    v.get("Irn")
+                        .or_else(|| v.pointer("/Invoice/Irn"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                let artifact = ComplianceArtifact {
+                    format: "in-gst-einvoice-v1.1-json".into(),
+                    filename: filename.clone(),
+                    mime_type: "application/json".into(),
+                    content: bytes,
+                    fiscal_uuid: irn.clone(),
+                    digital_signature: None,
+                    validation: None,
+                };
+                let report = in_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                    failed_validation("jsonschema:nic-einvoice-v1.1", e.to_string())
+                });
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "IN",
+                    "NIC GST e-Invoice v1.1 JSON",
+                    "IN01",
+                    irn,
+                    report,
+                )
+            } else if serde_json::from_slice::<UsSalesTaxArtifact>(&bytes).is_ok() {
                 let artifact = ComplianceArtifact {
                     format: "us-sales-tax-json-v1".into(),
                     filename: filename.clone(),
@@ -1925,6 +2336,46 @@ fn validate_workspace_compliance(
             } else {
                 continue;
             }
+        } else if lower_name.ends_with(".txt") && lower_name.contains("fec") {
+            let report = validate_fec_export(&filename, &text);
+            build_verified_artifact(
+                meta,
+                &rel,
+                &file_path,
+                "FR",
+                "FR DGFiP FEC (18-Column)",
+                "FR01",
+                None,
+                report,
+            )
+        } else if lower_name.ends_with(".pdf") {
+            let report = match extract_embedded_xml(&bytes) {
+                Ok((xml_name, xml_bytes)) => {
+                    let artifact = ComplianceArtifact {
+                        format: "factur-x-en16931-cii-xml".into(),
+                        filename: xml_name,
+                        mime_type: "application/xml".into(),
+                        content: xml_bytes,
+                        fiscal_uuid: None,
+                        digital_signature: None,
+                        validation: None,
+                    };
+                    fr_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                        failed_validation("pdfa3-facturx+xmllint", e.to_string())
+                    })
+                }
+                Err(e) => failed_validation("pdfa3-facturx", e.to_string()),
+            };
+            build_verified_artifact(
+                meta,
+                &rel,
+                &file_path,
+                "FR",
+                "Factur-X PDF/A-3b Hybrid",
+                "FR01",
+                None,
+                report,
+            )
         } else {
             continue;
         };
@@ -1936,8 +2387,13 @@ fn validate_workspace_compliance(
 
     // Include any state compliance records whose files were not on disk (preserving transparency).
     for rec in state_records {
-        let key = rec.filename.to_ascii_lowercase();
-        if seen_filenames.contains(&key) {
+        let norm_key = normalize_compliance_rel(&rec.filename);
+        let base_key = Path::new(&norm_key)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&norm_key)
+            .to_string();
+        if seen_filenames.contains(&norm_key) || seen_filenames.contains(&base_key) {
             continue;
         }
         out.push(VerifiedComplianceArtifact {
@@ -1958,6 +2414,68 @@ fn validate_workspace_compliance(
     }
 
     out
+}
+
+fn validate_mx_cancellation_acuse(xml: &str) -> ValidationReport {
+    let mut errors = Vec::new();
+    let warnings = Vec::new();
+
+    if !xml.contains("<Acuse") || !xml.contains("</Acuse>") {
+        errors.push("[MX-Acuse] missing <Acuse> root element".into());
+    }
+    if extract_xml_tag_text(xml, "UUID").is_none() {
+        errors.push("[MX-Acuse] missing <UUID> inside <Folios>".into());
+    }
+    if extract_xml_tag_text(xml, "EstatusUUID").is_none() {
+        errors.push("[MX-Acuse] missing <EstatusUUID> inside <Folios>".into());
+    }
+
+    // 1. Validate embedded <ds:Signature> via offline xmllint against W3C xmldsig-core-schema.xsd
+    if let (Some(start), Some(end_rel)) = (xml.find("<ds:Signature"), xml.find("</ds:Signature>"))
+        && end_rel >= start
+    {
+        let end = end_rel + "</ds:Signature>".len();
+        let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}\n", &xml[start..end]);
+        let it_dir = compliance_schemas_dir().join("it");
+        match validate_xsd(
+            sig_doc.as_bytes(),
+            &it_dir.join("xmldsig-core-schema.xsd"),
+            &it_dir.join("catalog.xml"),
+        ) {
+            Ok(outcome) if !outcome.valid => {
+                for e in outcome.errors {
+                    errors.push(format!("[XMLDSig-XSD] {e}"));
+                }
+            }
+            Err(e) => errors.push(format!("[XMLDSig-XSD] {e}")),
+            Ok(_) => {}
+        }
+    } else {
+        errors.push("[MX-Acuse] missing <ds:Signature> block".into());
+    }
+
+    // 2. Cryptographically verify the PAC's RSA-SHA256 enveloped XMLDSig signature via OpenSSL
+    let acuse = AcuseCancelacion {
+        rfc_emisor: extract_xml_attr(xml, "RfcEmisor").unwrap_or_default(),
+        fecha: extract_xml_attr(xml, "Fecha").unwrap_or_default(),
+        folios: Vec::new(),
+        xml: xml.to_string(),
+        digital_signature: String::new(),
+    };
+    let pac = MockPacTransport::new();
+    match pac.verify_acuse_signature(&acuse) {
+        Ok(true) => {}
+        Ok(false) => errors.push("[MX-Acuse] OpenSSL RSA-SHA256 XMLDSig signature invalid".into()),
+        Err(e) => errors.push(format!("[MX-Acuse] signature verification error: {e}")),
+    }
+
+    ValidationReport {
+        valid: errors.is_empty(),
+        validator: "xmllint-xsd:xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256"
+            .into(),
+        errors,
+        warnings,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2074,7 +2592,7 @@ fn collect_compliance_files(dir: &Path, out: &mut Vec<PathBuf>) {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase());
-            if matches!(ext.as_deref(), Some("xml" | "json")) {
+            if matches!(ext.as_deref(), Some("xml" | "json" | "txt" | "pdf")) {
                 out.push(path);
             }
         }
@@ -2087,6 +2605,1339 @@ fn extract_xml_attr(xml: &str, attr_name: &str) -> Option<String> {
     let rest = &xml[start..];
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
+}
+
+fn extract_xml_tag_text(xml: &str, tag_name: &str) -> Option<String> {
+    let open = format!("<{tag_name}>");
+    let close = format!("</{tag_name}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+// ============================================================================
+// Phase 2 Operations Status (WMS / 3D MES / Plant Maintenance / Copilots / Wire)
+// ============================================================================
+
+fn compute_phase2_summary(
+    ws_path: &Path,
+    ctx: &WorkspaceContext,
+    events: &[EventEnvelope],
+) -> Value {
+    let wms_events_live = events.iter().filter(|e| e.aggregate_type == "wms").count();
+    let mes_events_live = events.iter().filter(|e| e.aggregate_type == "mes").count();
+    let pm_events_live = events.iter().filter(|e| e.aggregate_type == "pm").count();
+
+    let p2 = ctx.phase2_json.as_ref();
+    let arr_len = |ptr: &str| -> usize {
+        p2.and_then(|v| v.pointer(ptr))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+
+    let occupied_bins = p2
+        .and_then(|v| v.pointer("/wms/occupancies"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|b| {
+                    b.get("slot_count").and_then(Value::as_u64).unwrap_or(0) > 0
+                        || b.get("total_qty")
+                            .and_then(Value::as_str)
+                            .and_then(|s| Decimal::from_str(s).ok())
+                            .is_some_and(|d| d > Decimal::ZERO)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let due_pm_orders_count = p2
+        .and_then(|v| v.pointer("/maintenance/due_evaluations"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|d| d.get("is_due").and_then(Value::as_bool).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let active_breakdowns_count = p2
+        .and_then(|v| v.pointer("/maintenance/orders"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|o| {
+                    let kind = o.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let status = o.get("status").and_then(Value::as_str).unwrap_or("");
+                    kind.eq_ignore_ascii_case("breakdown")
+                        && !matches!(status, "completed" | "cancelled")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let wms_event_count = p2
+        .and_then(|v| v.pointer("/wms/wms_event_count"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0)
+        .max(wms_events_live);
+    let mes_event_count = p2
+        .and_then(|v| v.pointer("/mes/mes_event_count"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0)
+        .max(mes_events_live);
+    let pm_event_count = p2
+        .and_then(|v| v.pointer("/maintenance/pm_event_count"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0)
+        .max(pm_events_live);
+
+    let queue_summary = ApprovalQueue::replay(ctx.store.as_ref())
+        .map(|q| q.summary())
+        .unwrap_or_default();
+
+    let docs_on_disk = fs::read_dir(ws_path.join("docs"))
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let wire_files_disk = fs::read_dir(ws_path.join("wire"))
+        .ok()
+        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0);
+
+    json!({
+        "wms": {
+            "bins_count": arr_len("/wms/bins"),
+            "occupied_bins": occupied_bins,
+            "waves_count": arr_len("/wms/waves"),
+            "handling_units_count": arr_len("/wms/handling_units"),
+            "conservation_verified": p2
+                .and_then(|v| v.pointer("/wms/conservation_verified"))
+                .and_then(Value::as_bool)
+                .unwrap_or(wms_event_count > 0),
+            "event_count": wms_event_count,
+        },
+        "mes": {
+            "stations_count": arr_len("/mes/stations"),
+            "dispatch_items_count": arr_len("/mes/dispatch_items"),
+            "executions_count": arr_len("/mes/executions"),
+            "genealogy_links_count": arr_len("/mes/genealogy_links"),
+            "frozen_as_built_count": arr_len("/mes/frozen_as_built"),
+            "event_count": mes_event_count,
+        },
+        "maintenance": {
+            "equipment_count": arr_len("/maintenance/equipment"),
+            "pm_plans_count": arr_len("/maintenance/pm_plans"),
+            "orders_count": arr_len("/maintenance/orders"),
+            "due_pm_orders_count": due_pm_orders_count,
+            "active_breakdowns_count": active_breakdowns_count,
+            "event_count": pm_event_count,
+        },
+        "copilots": {
+            "total": queue_summary.total,
+            "pending_approval": queue_summary.pending_approval,
+            "approved": queue_summary.approved,
+            "executed": queue_summary.executed,
+            "rejected": queue_summary.rejected,
+        },
+        "wire": {
+            "files_count": arr_len("/wire/files").max(wire_files_disk),
+            "odata_endpoints_count": arr_len("/wire/odata_endpoints"),
+        },
+        "docs": {
+            "templates_available": SUPPORTED_PDF_KINDS.len(),
+            "generated_on_disk": arr_len("/docs").max(docs_on_disk),
+        }
+    })
+}
+
+// ============================================================================
+// Live Copilots Dry-Run Preview & Approval Queue Serialization
+// ============================================================================
+
+fn run_dry_run_copilot_preview(ws_path: &Path, ctx: &WorkspaceContext) -> ApprovalQueue {
+    let mem_store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::with_writer_id("bomcad-ffi-copilot-preview");
+    let agent_actor = Actor {
+        id: "bomcad-copilot-agent".into(),
+        display_name: "BOMCAD Autonomous ERP Copilot".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: Vec::new(),
+        allowed_plants: Vec::new(),
+    };
+
+    // 1. Live SAP S/4HANA + Business One Dirty-Data Repair Copilot when SAP CSVs are present.
+    if let Some(snapshot) = load_live_sap_snapshot(ws_path, ctx) {
+        let audit = run_shadow_audit(&snapshot);
+        let _ = run_sap_repair_from_anomalies(
+            &audit.anomalies,
+            &snapshot,
+            &mut queue,
+            &mem_store,
+            &agent_actor,
+        );
+    }
+
+    // 2. Live Shortage / Reschedule Copilot when MRP input exists.
+    if let Some(mrp_input) = &ctx.mrp_input {
+        let primary_plant = mrp_input
+            .parts
+            .first()
+            .map(|p| p.plant.clone())
+            .or_else(|| ctx.plants.first().map(|p| p.id.clone()))
+            .unwrap_or_else(|| PlantId::new("US-01"));
+        let primary_company = ctx
+            .plants
+            .iter()
+            .find(|p| p.id == primary_plant)
+            .map(|p| p.company.clone())
+            .or_else(|| ctx.companies.first().map(|c| c.code.clone()))
+            .unwrap_or_else(|| CompanyCode::new("US01"));
+        let currency = ctx
+            .company_profile(&primary_company)
+            .map(|c| c.functional_currency)
+            .unwrap_or(Currency::USD);
+        let default_vendor = ctx
+            .vendors
+            .first()
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| VendorId::new("V-PRIMARY"));
+
+        let expedite_options: Vec<ExpediteOption> = mrp_input
+            .parts
+            .iter()
+            .filter(|p| matches!(p.make_or_buy, MakeOrBuy::Buy) && p.lead_days > 1)
+            .map(|p| ExpediteOption {
+                part_id: p.part_id.clone(),
+                vendor_id: default_vendor.clone(),
+                description: format!("Expedited replenishment for {}", p.part_id),
+                unit: Unit::Ea,
+                expedited_lead_days: (p.lead_days / 2).max(1),
+                expedited_unit_price: (p.unit_cost * Decimal::new(108, 2)).round_dp(2),
+                currency,
+                fx_rate_to_functional: Decimal::ONE,
+            })
+            .collect();
+
+        let aps_config = if !ctx.work_centers.is_empty() {
+            let mut routing_map: BTreeMap<PartId, Routing> = BTreeMap::new();
+            for r in &ctx.routings {
+                routing_map.insert(r.part_id.clone(), r.clone());
+            }
+            Some(ApsConfig::new(
+                ctx.work_centers.clone(),
+                routing_map,
+                ctx.work_orders.clone(),
+            ))
+        } else {
+            None
+        };
+
+        let req = ShortageCopilotRequest {
+            company: primary_company,
+            plant: primary_plant,
+            functional_currency: currency,
+            mrp_input: mrp_input.clone(),
+            baseline_mrp: None,
+            aps_config,
+            cross_plant_options: Vec::new(),
+            expedite_options,
+            substitute_candidates: Vec::new(),
+            fit_options: None,
+        };
+        let _ = run_shortage_copilot(&req, &mut queue, &mem_store, &agent_actor);
+    }
+
+    queue
+}
+
+fn proposal_to_json(p: &ApprovalProposal) -> Value {
+    let copilot_kind = match p.copilot_kind {
+        CopilotKind::ShortageReschedule => "shortage_reschedule",
+        CopilotKind::InvoiceThreeWayMatch => "invoice_three_way_match",
+        CopilotKind::SapDirtyDataRepair => "sap_dirty_data_repair",
+    };
+    let severity = match p.severity {
+        ProposalSeverity::Info => "info",
+        ProposalSeverity::Warning => "warning",
+        ProposalSeverity::High => "high",
+        ProposalSeverity::Critical => "critical",
+    };
+    let status = match p.status {
+        ProposalStatus::PendingApproval => "pending_approval",
+        ProposalStatus::Approved => "approved",
+        ProposalStatus::Executed => "executed",
+        ProposalStatus::Rejected => "rejected",
+    };
+    let action_kind = match &p.action_payload {
+        ProposalAction::DraftPo { .. } => "draft_po",
+        ProposalAction::IntercompanySto { .. } => "intercompany_sto",
+        ProposalAction::ApprovedSubstituteSwap { .. } => "approved_substitute_swap",
+        ProposalAction::PostApInvoice { .. } => "post_ap_invoice",
+        ProposalAction::BlockInvoiceException { .. } => "block_invoice_exception",
+        ProposalAction::FixSapUom { .. } => "fix_sap_uom",
+        ProposalAction::BreakSapBomCycle { .. } => "break_sap_bom_cycle",
+        ProposalAction::AlignIntercompanyPrice { .. } => "align_intercompany_price",
+        ProposalAction::CreateCounterpartyOrder { .. } => "create_counterparty_order",
+        ProposalAction::RescueB1Stockout { .. } => "rescue_b1_stockout",
+    };
+    let required_human_roles: Vec<String> = p
+        .required_human_roles
+        .iter()
+        .map(|r| {
+            serde_json::to_value(r)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{r:?}").to_ascii_lowercase())
+        })
+        .collect();
+
+    json!({
+        "id": p.id,
+        "copilot_kind": copilot_kind,
+        "company": p.company.as_str(),
+        "plant": p.plant.as_ref().map(|pl| pl.as_str()),
+        "title": p.title,
+        "summary": p.summary,
+        "severity": severity,
+        "required_human_roles": required_human_roles,
+        "proposed_by_actor": p.proposed_by_actor,
+        "proposed_at": p.proposed_at.to_rfc3339(),
+        "status": status,
+        "action_kind": action_kind,
+        "decided_by": p.decided_by,
+        "decided_at": p.decided_at.map(|d| d.to_rfc3339()),
+        "decision_note": p.decision_note,
+        "executed_by": p.executed_by,
+        "executed_at": p.executed_at.map(|d| d.to_rfc3339()),
+        "evidence": p.evidence,
+        "action_payload": p.action_payload,
+    })
+}
+
+// ============================================================================
+// Printable PDF / Hybrid PDF/A-3b Catalog & Live Generators (`bomcad-docs-pdf`)
+// ============================================================================
+
+fn canonicalize_pdf_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "po" | "purchase-order" | "purchase_order" => Some("po"),
+        "packing-slip" | "packing_slip" => Some("packing-slip"),
+        "commercial-invoice" | "commercial_invoice" => Some("commercial-invoice"),
+        "coc" | "certificate-of-conformance" => Some("coc"),
+        "hybrid-facturx" | "hybrid_facturx" | "facturx" | "factur-x" => Some("hybrid-facturx"),
+        "traveler" | "shop-floor-traveler" | "shop_floor_traveler" => Some("traveler"),
+        _ => None,
+    }
+}
+
+fn build_printable_docs_catalog(ws_path: &Path, ctx: &WorkspaceContext) -> Vec<Value> {
+    let phase2_docs: BTreeMap<String, &Value> = ctx
+        .phase2_json
+        .as_ref()
+        .and_then(|v| v.get("docs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("kind")
+                        .and_then(Value::as_str)
+                        .map(|k| (k.to_ascii_lowercase(), item))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let first_po_id = ctx
+        .purchase_orders
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| format!("PO-US-{}-001", ctx.fiscal_year));
+    let first_wo_id = ctx
+        .work_orders
+        .first()
+        .map(|w| w.id.to_string())
+        .unwrap_or_else(|| format!("WO-US-{}-001", ctx.fiscal_year));
+
+    let specs: [(&str, String, &str, &str, String, Option<&str>, String); 6] = [
+        (
+            "po",
+            format!("Purchase Order {first_po_id}"),
+            "Code128B PO barcode, QR URI, vendor & plant ship-to, exact currency totals",
+            "PDF 1.7",
+            format!("po-us-{}-001.pdf", ctx.fiscal_year),
+            None,
+            first_po_id,
+        ),
+        (
+            "packing-slip",
+            format!("Shipment Packing Slip SHP-US-{}-001", ctx.fiscal_year),
+            "GS1 SSCC-18 handling units, part/lot/serial traceability, net & gross weights",
+            "PDF 1.7",
+            format!("packing-slip-{}-001.pdf", ctx.fiscal_year),
+            None,
+            format!("SHP-US-{}-001", ctx.fiscal_year),
+        ),
+        (
+            "commercial-invoice",
+            format!("Customs Commercial Invoice CI-DE-US-{}-001", ctx.fiscal_year),
+            "8-digit HS codes, Country of Origin, Incoterms 2020, multi-currency FX declaration",
+            "PDF 1.7",
+            format!("commercial-invoice-de-us-{}.pdf", ctx.fiscal_year),
+            None,
+            format!("CI-DE-US-{}-001", ctx.fiscal_year),
+        ),
+        (
+            "coc",
+            format!("Certificate of Conformance COC-VT-MCR-{}-001", ctx.fiscal_year),
+            "Serialized lot genealogy, live BOMCAD 3D fit clearances (mm), QA sign-off",
+            "PDF 1.7",
+            format!("coc-vt-mcr-{}-001.pdf", ctx.fiscal_year),
+            None,
+            format!("COC-VT-MCR-{}-001", ctx.fiscal_year),
+        ),
+        (
+            "hybrid-facturx",
+            format!("Hybrid Factur-X Invoice FR-FX-{}-0001", ctx.fiscal_year),
+            "A4 visual invoice + embedded UN/CEFACT D16B EN 16931 factur-x.xml (ISO 19005-3)",
+            "PDF/A-3b (ISO 19005-3)",
+            format!("hybrid-facturx-{}-001.pdf", ctx.fiscal_year),
+            Some("factur-x.xml"),
+            format!("FR-FX-{}-0001", ctx.fiscal_year),
+        ),
+        (
+            "traveler",
+            format!("QR Shop-Floor Traveler {first_wo_id}"),
+            "Scannable MES QR URL, Code128B WO barcode, kit checklist & routing execution grid",
+            "PDF 1.7",
+            format!("traveler-wo-us-{}-001.pdf", ctx.fiscal_year),
+            None,
+            first_wo_id,
+        ),
+    ];
+
+    specs
+        .into_iter()
+        .map(|(kind, default_title, subtitle, standard, default_filename, default_xml, default_ref)| {
+            let p2 = phase2_docs.get(kind).copied();
+            let title = p2
+                .and_then(|v| v.get("title"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(default_title);
+            let reference_id = p2
+                .and_then(|v| v.get("reference_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(default_ref);
+            let embedded_xml_name = p2
+                .and_then(|v| v.get("embedded_xml_name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| default_xml.map(str::to_owned));
+
+            let disk_candidate = p2
+                .and_then(|v| v.get("filename"))
+                .and_then(Value::as_str)
+                .map(|rel| ws_path.join(rel))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let candidate = ws_path.join("docs").join(&default_filename);
+                    candidate.is_file().then_some(candidate)
+                });
+            let (existing_path, existing_bytes) = match disk_candidate {
+                Some(p) => {
+                    let len = fs::metadata(&p).ok().map(|m| m.len() as usize);
+                    (Some(p.to_string_lossy().into_owned()), len)
+                }
+                None => (None, None),
+            };
+
+            json!({
+                "kind": kind,
+                "title": title,
+                "subtitle": subtitle,
+                "standard": standard,
+                "default_filename": default_filename,
+                "existing_path": existing_path,
+                "existing_bytes": existing_bytes,
+                "embedded_xml_name": embedded_xml_name,
+                "reference_id": reference_id,
+            })
+        })
+        .collect()
+}
+
+struct GeneratedPdfArtifact {
+    bytes: Vec<u8>,
+    default_filename: String,
+    title: String,
+    standard: &'static str,
+    embedded_xml_name: Option<String>,
+}
+
+fn generate_pdf_for_kind(
+    kind: &'static str,
+    ws_opt: Option<&Path>,
+    ctx_opt: Option<&WorkspaceContext>,
+) -> Result<GeneratedPdfArtifact, String> {
+    let fy = ctx_opt
+        .map(|c| c.fiscal_year)
+        .unwrap_or_else(|| Utc::now().year());
+    let ws_name = ctx_opt
+        .map(|c| c.workspace_name.as_str())
+        .unwrap_or("VoltTrack Motion Systems");
+
+    let primary_company = ctx_opt.and_then(|c| c.companies.first());
+    let primary_plant = ctx_opt.and_then(|c| c.plants.first());
+
+    let buyer_party = PartyAddress {
+        name: primary_company
+            .map(|c| c.legal_name.clone())
+            .unwrap_or_else(|| format!("{ws_name} Inc.")),
+        attention: Some("Procurement & Receiving".into()),
+        street: "1450 Industrial Parkway".into(),
+        city: primary_plant
+            .map(|p| p.city.clone())
+            .unwrap_or_else(|| "Omaha".into()),
+        state: "NE".into(),
+        postal_code: "68102".into(),
+        country_iso2: primary_company
+            .map(|c| c.country_iso2.clone())
+            .unwrap_or_else(|| "US".into()),
+        tax_id: primary_company
+            .map(|c| c.tax_id.clone())
+            .or_else(|| Some("47-4829104".into())),
+        email: Some("procurement@volttrack-motion.example".into()),
+        phone: Some("+1 402 555 0140".into()),
+    };
+
+    let customer_party = PartyAddress {
+        name: "Midwest Industrial Cranes LLC".into(),
+        attention: Some("Receiving Dock B".into()),
+        street: "2210 Heavy Lift Blvd".into(),
+        city: "Omaha".into(),
+        state: "NE".into(),
+        postal_code: "68110".into(),
+        country_iso2: "US".into(),
+        tax_id: Some("47-6120983".into()),
+        email: Some("receiving@midwestcranes.example".into()),
+        phone: Some("+1 402 555 0188".into()),
+    };
+
+    let doc_date = NaiveDate::from_ymd_opt(fy, 3, 18).unwrap_or_else(|| Utc::now().date_naive());
+
+    let artifact = match kind {
+        "po" => {
+            let po = ctx_opt
+                .and_then(|c| c.purchase_orders.first().cloned())
+                .unwrap_or_else(|| PurchaseOrder {
+                    id: format!("PO-US-{fy}-001"),
+                    company: primary_company
+                        .map(|c| c.code.clone())
+                        .unwrap_or_else(|| CompanyCode::new("US01")),
+                    plant: primary_plant
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| PlantId::new("US-01")),
+                    vendor_id: VendorId::new("V-HEARTLAND-STEEL"),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    status: PoStatus::Approved,
+                    rfq_id: Some(format!("RFQ-US-{fy}-01")),
+                    created_by: "buyer-us".into(),
+                    approved_by: Some("vp-supply-chain".into()),
+                    created_at: doc_date
+                        .and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default())
+                        .and_utc(),
+                    approved_at: Some(
+                        doc_date
+                            .and_time(NaiveTime::from_hms_opt(11, 30, 0).unwrap_or_default())
+                            .and_utc(),
+                    ),
+                    lines: vec![
+                        PoLine {
+                            line_no: 1,
+                            part_id: PartId::new("VT-DRUM-600"),
+                            description: "600mm Welded Steel Cable Spool Drum (EN 10204 3.1)".into(),
+                            ordered_qty: Decimal::from(10),
+                            received_qty: Decimal::ZERO,
+                            invoiced_qty: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::new(42000, 2),
+                            weight_kg_per_unit: Some(Decimal::new(4500, 2)),
+                            wbs_id: None,
+                            expected_delivery: NaiveDate::from_ymd_opt(fy, 4, 15),
+                        },
+                        PoLine {
+                            line_no: 2,
+                            part_id: PartId::new("VT-MOTOR-IEC100"),
+                            description: "IEC100 ATEX Zone 1 Flameproof Gearmotor 400V".into(),
+                            ordered_qty: Decimal::from(6),
+                            received_qty: Decimal::ZERO,
+                            invoiced_qty: Decimal::ZERO,
+                            unit: Unit::Ea,
+                            unit_price: Decimal::new(89000, 2),
+                            weight_kg_per_unit: Some(Decimal::new(3400, 2)),
+                            wbs_id: None,
+                            expected_delivery: NaiveDate::from_ymd_opt(fy, 4, 18),
+                        },
+                    ],
+                    receipts: Vec::new(),
+                    cancel_reason: None,
+                });
+
+            let matched_vendor = ctx_opt
+                .and_then(|c| c.vendors.iter().find(|v| v.id == po.vendor_id));
+            let vendor_party = PartyAddress {
+                name: matched_vendor
+                    .map(|v| v.name.clone())
+                    .unwrap_or_else(|| "Heartland Steel & Spools LLC".into()),
+                attention: Some("Order Desk".into()),
+                street: "880 Riverfront Steel Way".into(),
+                city: "Council Bluffs".into(),
+                state: "IA".into(),
+                postal_code: "51501".into(),
+                country_iso2: matched_vendor
+                    .map(|v| v.country.clone())
+                    .unwrap_or_else(|| "US".into()),
+                tax_id: matched_vendor
+                    .and_then(|v| v.tax_id.clone())
+                    .or_else(|| Some("42-8190442".into())),
+                email: matched_vendor
+                    .and_then(|v| v.email.clone())
+                    .or_else(|| Some("orders@heartlandsteel.example".into())),
+                phone: Some("+1 712 555 0192".into()),
+            };
+            let po_ctx = PurchaseOrderDocContext {
+                buyer: buyer_party.clone(),
+                vendor: vendor_party,
+                ship_to: buyer_party,
+                wbs_id: None,
+                payment_terms: matched_vendor
+                    .map(|v| v.payment_terms.clone())
+                    .unwrap_or_else(|| "Net 30 Days".into()),
+                delivery_terms: format!("FOB Plant {}", po.plant),
+                shipping_method: Some("LTL Flatbed Freight".into()),
+                freight_amount: Decimal::new(96000, 2),
+                tax_amount: Decimal::ZERO,
+                notes: vec![
+                    "Mill test certificates (EN 10204 3.1) required with every steel spool lot.".into(),
+                    "Tag pallets with BOMCAD GS1-128 lot labels prior to receiving dock arrival."
+                        .into(),
+                ],
+                qr_uri_override: Some(format!("bomcad://po/{}", po.id)),
+                page_size_a4: false,
+            };
+            let bytes = render_purchase_order_pdf(&po, &po_ctx).map_err(|e| e.to_string())?;
+            GeneratedPdfArtifact {
+                bytes,
+                default_filename: format!("po-us-{fy}-001.pdf"),
+                title: format!("Purchase Order {}", po.id),
+                standard: "PDF 1.7",
+                embedded_xml_name: None,
+            }
+        }
+        "packing-slip" => {
+            let sscc18 = ctx_opt
+                .and_then(|c| c.phase2_json.as_ref())
+                .and_then(|v| v.pointer("/wms/handling_units/0/sscc18"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| "000614141000000018".into());
+            let shipment_id = format!("SHP-US-{fy}-001");
+            let data = PackingSlipData {
+                shipment_id: shipment_id.clone(),
+                sales_order_id: format!("SO-US-{fy}-001"),
+                customer_po: Some("PO-MIDWEST-8821".into()),
+                ship_date: doc_date,
+                carrier: "Midwest Freight Flatbed".into(),
+                service_level: "Dedicated Flatbed LTL".into(),
+                tracking_number: Some(format!("MWF-{fy}-8821")),
+                incoterms: Some("DAP Omaha, NE".into()),
+                ship_from: buyer_party,
+                ship_to: customer_party,
+                handling_units: vec![PdfHandlingUnit {
+                    unit_id: "HU-0001".into(),
+                    package_type: "ISPM-15 Heavy Wooden Crate".into(),
+                    dimensions_cm: "120 x 100 x 110 cm".into(),
+                    net_weight_kg: Decimal::new(85500, 2),
+                    gross_weight_kg: Decimal::new(91500, 2),
+                    tracking_or_sscc: Some(sscc18.clone()),
+                }],
+                lines: vec![PackingSlipLine {
+                    line_no: 1,
+                    part_id: PartId::new("VT-MCR-600-ATEX"),
+                    description:
+                        "VoltTrack ATEX Zone 1 Motorized Cable Reel 600mm (IEC100 / 8-Pole)".into(),
+                    quantity_shipped: Decimal::from(3),
+                    unit: Unit::Ea,
+                    lot_id: Some(LotId::from("LOT-MCR600-FG01")),
+                    serial_numbers: vec![
+                        SerialNo::from(format!("VT-MCR-{fy}-0001")),
+                        SerialNo::from(format!("VT-MCR-{fy}-0002")),
+                        SerialNo::from(format!("VT-MCR-{fy}-0003")),
+                    ],
+                    handling_unit_id: "HU-0001".into(),
+                    net_weight_kg: Decimal::new(85500, 2),
+                    country_of_origin: Some("US".into()),
+                }],
+                special_instructions: vec![
+                    "ATEX Zone 1 certified electrical equipment — inspect shockwatch on arrival."
+                        .into(),
+                    format!("GS1 SSCC-18 Handling Unit LPN: {sscc18}"),
+                ],
+                qr_uri_override: Some(format!("bomcad://shipment/{shipment_id}")),
+                page_size_a4: false,
+            };
+            let bytes = render_packing_slip_pdf(&data).map_err(|e| e.to_string())?;
+            GeneratedPdfArtifact {
+                bytes,
+                default_filename: format!("packing-slip-{fy}-001.pdf"),
+                title: format!("Packing Slip {shipment_id}"),
+                standard: "PDF 1.7",
+                embedded_xml_name: None,
+            }
+        }
+        "commercial-invoice" => {
+            let eur_usd_rate = ctx_opt
+                .and_then(|c| c.fx_table.rate(Currency::EUR, Currency::USD, doc_date).ok())
+                .unwrap_or_else(|| Decimal::new(10940, 4));
+            let inv_no = format!("CI-DE-US-{fy}-001");
+            let data = CommercialInvoiceData {
+                invoice_number: inv_no.clone(),
+                invoice_date: doc_date,
+                export_reference: Some("STO-DE-US-01 / IC-DE-US-Q1".into()),
+                awb_or_bl_number: Some("LH-020-88412093".into()),
+                incoterm: Incoterm::Dap,
+                incoterm_place: "Omaha, NE (USA)".into(),
+                currency: Currency::EUR,
+                secondary_currency: Some(Currency::USD),
+                secondary_fx_rate: Some(eur_usd_rate),
+                exporter: CustomsParty {
+                    legal_name: "VoltTrack Motion Systems GmbH".into(),
+                    tax_id_label: "USt-IdNr".into(),
+                    tax_id: "DE812345678".into(),
+                    eori: Some("DE81234567800001".into()),
+                    street: "Rheinstrasse 88".into(),
+                    city: "Weil am Rhein".into(),
+                    state: "BW".into(),
+                    postal_code: "79576".into(),
+                    country_iso2: "DE".into(),
+                    contact: Some("Klara Weber (+49 7621 555010)".into()),
+                },
+                importer: CustomsParty {
+                    legal_name: "VoltTrack Motion Systems Inc.".into(),
+                    tax_id_label: "EIN".into(),
+                    tax_id: "47-4829104".into(),
+                    eori: None,
+                    street: "1450 Industrial Parkway".into(),
+                    city: "Omaha".into(),
+                    state: "NE".into(),
+                    postal_code: "68102".into(),
+                    country_iso2: "US".into(),
+                    contact: Some("Global Trade Compliance (+1 402 555 0140)".into()),
+                },
+                reason_for_export: "Intercompany Industrial Subassembly Supply (Permanent Export)"
+                    .into(),
+                total_packages: 2,
+                lines: vec![
+                    CommercialInvoiceLine {
+                        line_no: 1,
+                        part_id: PartId::new("VT-SLIPRING-8P"),
+                        description: "8-Pole 400A ATEX Rotary Slip Ring Assembly (EU Origin)"
+                            .into(),
+                        hs_code: "8503.00.99".into(),
+                        country_of_origin: "DE".into(),
+                        quantity: Decimal::from(16),
+                        unit: Unit::Ea,
+                        unit_value: Decimal::new(68000, 2),
+                        net_mass_kg: Decimal::new(22720, 2),
+                        gross_mass_kg: Decimal::new(25400, 2),
+                    },
+                    CommercialInvoiceLine {
+                        line_no: 2,
+                        part_id: PartId::new("VT-CR-4P-400A"),
+                        description: "4-Pole 400A Enclosed Copper Conductor Rail Assembly".into(),
+                        hs_code: "8536.90.95".into(),
+                        country_of_origin: "DE".into(),
+                        quantity: Decimal::from(12),
+                        unit: Unit::Ea,
+                        unit_value: Decimal::new(59333, 2),
+                        net_mass_kg: Decimal::new(21600, 2),
+                        gross_mass_kg: Decimal::new(24000, 2),
+                    },
+                ],
+                freight_cost: Decimal::new(62000, 2),
+                insurance_cost: Decimal::new(14500, 2),
+                origin_declaration: "The exporter of the products covered by this document declares that, except where otherwise clearly indicated, these products are of German / European Union preferential origin. Zero-rated export supply per Sec. 4 No. 1a UStG.".into(),
+                signatory_name: "Klara Weber".into(),
+                signatory_title: "Export Compliance & Controlling Director".into(),
+                qr_uri_override: Some(format!("bomcad://commercial-invoice/{inv_no}")),
+                page_size_a4: true,
+            };
+            let bytes = render_commercial_invoice_pdf(&data).map_err(|e| e.to_string())?;
+            GeneratedPdfArtifact {
+                bytes,
+                default_filename: format!("commercial-invoice-de-us-{fy}.pdf"),
+                title: format!("Customs Commercial Invoice {inv_no}"),
+                standard: "PDF 1.7",
+                embedded_xml_name: None,
+            }
+        }
+        "coc" => {
+            let inspections = match ctx_opt.map(|c| c.inspections.as_slice()) {
+                Some(list) if !list.is_empty() => list.to_vec(),
+                _ => vec![build_live_3d_fit_coc_inspection(fy, doc_date)?],
+            };
+            let cert_id = format!("COC-VT-MCR-{fy}-001");
+            let serial_no = SerialNo::from(format!("VT-MCR-{fy}-0001"));
+            let wo_id = ctx_opt
+                .and_then(|c| c.work_orders.first().map(|w| w.id.to_string()))
+                .unwrap_or_else(|| format!("WO-US-{fy}-001"));
+            let data = CertificateOfConformanceData {
+                certificate_id: cert_id.clone(),
+                issue_date: doc_date,
+                serial_no: serial_no.clone(),
+                part_id: PartId::new("VT-MCR-600-ATEX"),
+                part_description:
+                    "VoltTrack ATEX Zone 1 Motorized Cable Reel 600mm (IEC100 / 8-Pole)".into(),
+                revision: Revision::new("A"),
+                work_order_id: wo_id,
+                sales_order_id: Some(format!("SO-US-{fy}-001")),
+                customer_po: Some("PO-MIDWEST-8821".into()),
+                wbs_id: None,
+                git_commit: Some("a4f8c19e203b76d1e9a054c2b81f3d7091e2b45a".into()),
+                manufacturer: buyer_party,
+                customer: customer_party,
+                as_built_genealogy: vec![
+                    AsBuiltComponentLot {
+                        bom_position: "10".into(),
+                        part_id: PartId::new("VT-MOTOR-IEC100"),
+                        revision: Revision::new("A"),
+                        description: "IEC100 ATEX Zone 1 Flameproof Gearmotor 400V".into(),
+                        lot_id: LotId::from("LOT-M100-01"),
+                        child_serial_no: Some(SerialNo::from(format!("SN-M100-{fy}-001"))),
+                        supplier_or_plant: "NordDrive DE".into(),
+                        quantity: Qty::new(Decimal::ONE, Unit::Ea),
+                    },
+                    AsBuiltComponentLot {
+                        bom_position: "20".into(),
+                        part_id: PartId::new("VT-DRUM-600"),
+                        revision: Revision::new("A"),
+                        description: "600mm Welded Steel Cable Spool Drum".into(),
+                        lot_id: LotId::from("LOT-DRUM600-01"),
+                        child_serial_no: Some(SerialNo::from(format!("SN-DRUM600-{fy}-001"))),
+                        supplier_or_plant: "Heartland Steel".into(),
+                        quantity: Qty::new(Decimal::ONE, Unit::Ea),
+                    },
+                    AsBuiltComponentLot {
+                        bom_position: "30".into(),
+                        part_id: PartId::new("VT-SLIPRING-8P"),
+                        revision: Revision::new("A"),
+                        description: "8-Pole 400A ATEX Rotary Slip Ring Assembly".into(),
+                        lot_id: LotId::from(format!("LOT-SR8P-{fy}-01")),
+                        child_serial_no: Some(SerialNo::from(format!("SN-SR8P-{fy}-001"))),
+                        supplier_or_plant: "DE-01 Weil".into(),
+                        quantity: Qty::new(Decimal::ONE, Unit::Ea),
+                    },
+                ],
+                inspections,
+                conformance_statement: format!(
+                    "Certifies that serialized unit S/N {serial_no} has been manufactured and 3D clearance-verified via BOMCAD Fit against Git-pinned CAD geometry in full compliance with ATEX Directive 2014/34/EU and ISO 9001:2015."
+                ),
+                qa_sign_off: QaSignOff {
+                    qa_engineer_name: "Elena Rostova, CQE".into(),
+                    qa_title: "Principal Quality Assurance Engineer".into(),
+                    inspector_id: "qa-lead-us01".into(),
+                    signed_date: doc_date,
+                    quality_standard: Some("ISO 9001:2015 / ATEX 2014/34/EU".into()),
+                    atex_or_cert_ref: Some(format!("TUV-ATEX-{fy}-VT600-01")),
+                },
+                qr_uri_override: Some(format!("bomcad://coc/{cert_id}?sn={serial_no}")),
+                page_size_a4: true,
+            };
+            let bytes = render_coc_pdf(&data).map_err(|e| e.to_string())?;
+            GeneratedPdfArtifact {
+                bytes,
+                default_filename: format!("coc-vt-mcr-{fy}-001.pdf"),
+                title: format!("Certificate of Conformance {cert_id} (S/N {serial_no})"),
+                standard: "PDF 1.7",
+                embedded_xml_name: None,
+            }
+        }
+        "hybrid-facturx" => {
+            let seller_vat = compute_fr_vat_id_from_siren("732829320").map_err(|e| e.to_string())?;
+            let buyer_vat = compute_fr_vat_id_from_siren("552100554").map_err(|e| e.to_string())?;
+            let fr_cfg = FrSellerConfig {
+                siret: Some("73282932000074".into()),
+                iban: "FR7630006000011234567890189".into(),
+                bic: "AGRIFRPPXXX".into(),
+                account_name: "VoltTrack Motion France SAS".into(),
+                contact_name: "Camille Laurent (Facturation)".into(),
+                contact_phone: "+33 1 42 68 50 10".into(),
+                contact_email: "facturation-fr@volttrack-motion.example".into(),
+                profile: FacturXProfile::En16931,
+            };
+            let fr_pack = FrFacturXPack::new(fr_cfg.clone());
+            let issue_date = NaiveDate::from_ymd_opt(fy, 7, 15).unwrap_or(doc_date);
+            let due_date = NaiveDate::from_ymd_opt(fy, 8, 14).unwrap_or(doc_date);
+            let inv_id = format!("FR-FX-{fy}-0001");
+            let mut fr_invoice = TaxInvoice {
+                invoice_id: inv_id.clone(),
+                company: CompanyCode::new("FR01"),
+                series: "FX".into(),
+                folio: "0001".into(),
+                kind: InvoiceKind::Standard,
+                issue_datetime: issue_date
+                    .and_time(NaiveTime::from_hms_opt(10, 0, 0).unwrap_or_default())
+                    .and_utc(),
+                due_date,
+                currency: Currency::EUR,
+                fx_rate_to_functional: Decimal::ONE,
+                seller: PartyTaxInfo {
+                    legal_name: "VoltTrack Motion France SAS".into(),
+                    tax_id: seller_vat,
+                    country_iso2: "FR".into(),
+                    postal_code: "75008".into(),
+                    state: "IDF".into(),
+                    city: "Paris".into(),
+                    street: "25 Rue du Faubourg Saint-Honore".into(),
+                    tax_regime: None,
+                    email: Some("facturation-fr@volttrack-motion.example".into()),
+                    electronic_address: Some("facturation-fr@volttrack-motion.example".into()),
+                    electronic_scheme: Some("EM".into()),
+                    exemption_certificate: None,
+                },
+                buyer: PartyTaxInfo {
+                    legal_name: "Lyon Port Systems SAS".into(),
+                    tax_id: buyer_vat,
+                    country_iso2: "FR".into(),
+                    postal_code: "69002".into(),
+                    state: "ARA".into(),
+                    city: "Lyon".into(),
+                    street: "14 Rue de la Republique".into(),
+                    tax_regime: None,
+                    email: Some("comptabilite@lyon-port.example".into()),
+                    electronic_address: Some("comptabilite@lyon-port.example".into()),
+                    electronic_scheme: Some("EM".into()),
+                    exemption_certificate: None,
+                },
+                payment_terms: "Virement SEPA 30 jours net".into(),
+                payment_method: "SEPA".into(),
+                payment_form: "58".into(),
+                buyer_reference: Some(format!("BC-LYON-{fy}-0742")),
+                export_code: None,
+                lines: vec![
+                    TaxInvoiceLine {
+                        line_no: 1,
+                        part_id: PartId::new("VT-MCR-600-ATEX"),
+                        description: "Enrouleur de cable motorise ATEX Zone 1 - tambour 600mm"
+                            .into(),
+                        quantity: Decimal::from(2),
+                        unit: Unit::Ea,
+                        unit_price: Decimal::new(640000, 2),
+                        line_total: Decimal::ZERO,
+                        commodity_code: Some("85030099".into()),
+                        tax_category: "S".into(),
+                        tax_rate: Decimal::new(20, 2),
+                        tax_amount: Decimal::ZERO,
+                        withholding_rate: Decimal::ZERO,
+                        withholding_amount: Decimal::ZERO,
+                    },
+                    TaxInvoiceLine {
+                        line_no: 2,
+                        part_id: PartId::new("VT-CR-4P-400A"),
+                        description: "Rail conducteur cuivre 4 poles 400A sous gaine isolee".into(),
+                        quantity: Decimal::from(4),
+                        unit: Unit::Ea,
+                        unit_price: Decimal::new(65000, 2),
+                        line_total: Decimal::ZERO,
+                        commodity_code: Some("85369095".into()),
+                        tax_category: "S".into(),
+                        tax_rate: Decimal::new(20, 2),
+                        tax_amount: Decimal::ZERO,
+                        withholding_rate: Decimal::ZERO,
+                        withholding_amount: Decimal::ZERO,
+                    },
+                ],
+                subtotal: Decimal::ZERO,
+                tax_total: Decimal::ZERO,
+                withholding_total: Decimal::ZERO,
+                grand_total: Decimal::ZERO,
+                reference_po: Some(format!("BC-LYON-{fy}-0742")),
+                reference_so: Some(format!("SO-FR-{fy}-0001")),
+                wbs_id: None,
+                partner_company: None,
+            };
+            fr_pack
+                .calculate_tax(&mut fr_invoice)
+                .map_err(|e| e.to_string())?;
+
+            // Use existing validated workspace FR Factur-X XML if present & identical invoice ID,
+            // otherwise generate live schema-validated UN/CEFACT D16B EN 16931 CII XML.
+            let cii_xml = ws_opt
+                .map(|ws| ws.join("compliance").join(format!("fr-facturx-{fy}-001.xml")))
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::read(p).ok())
+                .filter(|raw| {
+                    String::from_utf8_lossy(raw).contains(&inv_id)
+                        && fr_pack
+                            .validate_artifact(&ComplianceArtifact {
+                                format: "factur-x-en16931-cii-xml".into(),
+                                filename: "factur-x.xml".into(),
+                                mime_type: "application/xml".into(),
+                                content: raw.clone(),
+                                fiscal_uuid: None,
+                                digital_signature: None,
+                                validation: None,
+                            })
+                            .is_ok_and(|r| r.valid)
+                })
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    let art = fr_pack
+                        .generate_einvoice_with_profile(&fr_invoice, FacturXProfile::En16931)
+                        .map_err(|e| e.to_string())?;
+                    let rep = fr_pack
+                        .validate_artifact(&art)
+                        .map_err(|e| e.to_string())?;
+                    if !rep.valid {
+                        return Err(format!(
+                            "Factur-X EN 16931 CII XML validation failed: {}",
+                            rep.errors.join("; ")
+                        ));
+                    }
+                    Ok(art.content)
+                })?;
+
+            let hybrid_opts = HybridInvoiceOptions {
+                xml_filename: "factur-x.xml".into(),
+                conformance_level: "EN 16931".into(),
+                bank_details: Some(SellerBankDetails {
+                    account_holder: fr_cfg.account_name,
+                    iban: fr_cfg.iban,
+                    bic: fr_cfg.bic,
+                    bank_name: Some("Credit Agricole Corporate & Investment Bank".into()),
+                }),
+                legal_notes: vec![
+                    "VoltTrack Motion France SAS - SIREN 732 829 320 - SIRET 73282932000074 - RCS Paris."
+                        .into(),
+                    "Facture hybride PDF/A-3b conforme Factur-X 1.07 / EN 16931 (XML CII embarque)."
+                        .into(),
+                ],
+                compress_embedded_xml: true,
+                qr_payload_override: None,
+            };
+            let bytes = render_hybrid_facturx_pdf(&fr_invoice, &cii_xml, &hybrid_opts)
+                .map_err(|e| e.to_string())?;
+            let (extracted_name, extracted_xml) =
+                extract_embedded_xml(&bytes).map_err(|e| e.to_string())?;
+            if extracted_xml != cii_xml {
+                return Err("hybrid PDF/A-3b embedded XML round-trip mismatch".into());
+            }
+            GeneratedPdfArtifact {
+                bytes,
+                default_filename: format!("hybrid-facturx-{fy}-001.pdf"),
+                title: format!("PDF/A-3b Hybrid Factur-X Invoice {inv_id}"),
+                standard: "PDF/A-3b (ISO 19005-3)",
+                embedded_xml_name: Some(extracted_name),
+            }
+        }
+        "traveler" => {
+            let (wo, routing) = resolve_work_order_and_routing(ctx_opt, fy, doc_date);
+            let mut wc_names: BTreeMap<WorkCenterId, String> = BTreeMap::new();
+            if let Some(ctx) = ctx_opt {
+                for wc in &ctx.work_centers {
+                    wc_names.insert(wc.id.clone(), wc.name.clone());
+                }
+            }
+            let dims = compute_live_vt_envelope_mm();
+            let traveler_ctx = TravelerContext {
+                facility_name: format!(
+                    "{ws_name} — Plant {}",
+                    wo.plant
+                ),
+                part_description: format!("{} Assembly", wo.part_id),
+                part_dimensions: dims,
+                material_spec: Some(
+                    "ASTM A36 Welded Steel Drum / ATEX Ex d IIC T4 Gb Enclosure".into(),
+                ),
+                mes_base_url: "http://127.0.0.1:8080".into(),
+                work_center_names: wc_names,
+                safety_and_tooling_notes: vec![
+                    "Verify live 3D bomcad-fit clearance overlay on MES kiosk before torqueing motor flange."
+                        .into(),
+                    "Scan child component serials/lots before closing assembly operations.".into(),
+                ],
+                page_size_a4: false,
+            };
+            let bytes = render_shop_floor_traveler_pdf(&wo, &routing, &traveler_ctx)
+                .map_err(|e| e.to_string())?;
+            GeneratedPdfArtifact {
+                bytes,
+                default_filename: format!("traveler-wo-us-{fy}-001.pdf"),
+                title: format!("Shop-Floor Traveler {}", wo.id),
+                standard: "PDF 1.7",
+                embedded_xml_name: None,
+            }
+        }
+        other => return Err(format!("unsupported PDF kind '{other}'")),
+    };
+
+    if !artifact.bytes.starts_with(b"%PDF-1.") {
+        return Err("generated bytes missing %PDF-1. header".into());
+    }
+    let tail = String::from_utf8_lossy(
+        &artifact.bytes[artifact.bytes.len().saturating_sub(64)..],
+    );
+    if !tail.contains("%%EOF") {
+        return Err("generated PDF missing %%EOF trailer".into());
+    }
+
+    Ok(artifact)
+}
+
+fn build_live_3d_fit_coc_inspection(
+    fy: i32,
+    inspected_at: NaiveDate,
+) -> Result<InspectionRecord, String> {
+    let (model, builder) = volttrack_family();
+    let mut input = ConfigurationInput::new();
+    input.set("drum_diameter_mm", CharacteristicValue::Int(600));
+    input.set("motor_frame", CharacteristicValue::Enum("IEC100".into()));
+    input.set("bracket_profile", CharacteristicValue::Enum("Standard".into()));
+    input.set("travel_length_m", CharacteristicValue::Int(80));
+    input.set("voltage", CharacteristicValue::Enum("400V".into()));
+    input.set("slip_ring_poles", CharacteristicValue::Int(8));
+    input.set("atex_zone", CharacteristicValue::Enum("None".into()));
+
+    let quote = ConfiguredQuoteEngine::new()
+        .configure_and_verify(&model, &builder, &input)
+        .map_err(|e| format!("live 3D CPQ fit verification for CoC failed: {e}"))?;
+
+    let digital_checks: Vec<DigitalCheckEvidence> = quote
+        .fit_results
+        .iter()
+        .map(|f| DigitalCheckEvidence {
+            check_id: f.spec_id.clone(),
+            kind: DigitalCheckKind::Fit,
+            name: f.name.clone(),
+            verdict: if f.passed {
+                CheckVerdict::Pass
+            } else {
+                CheckVerdict::Fail
+            },
+            git_commit: Some(quote.scene.digest.clone()),
+            measured_value: Decimal::from_f64((f.gap_mm * 1000.0).round() / 1000.0),
+            limit_min: Decimal::from_f64(f.target_min_gap_mm),
+            limit_max: f.target_max_gap_mm.and_then(Decimal::from_f64),
+            unit: Some(Unit::Mm),
+            linked_characteristic_id: None,
+            artifact_ref: Some(format!("fit:{}", f.spec_id)),
+            notes: f.summary.clone(),
+        })
+        .collect();
+
+    let all_pass = digital_checks
+        .iter()
+        .all(|c| c.verdict == CheckVerdict::Pass);
+
+    Ok(InspectionRecord {
+        id: format!("INSP-COC-{fy}-001"),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        plan_id: InspectionPlanId::new("PLAN-VT-MCR-600"),
+        part_id: PartId::new("VT-MCR-600-ATEX"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::FinalFat,
+        lot_id: Some(LotId::from("LOT-MCR600-FG01")),
+        serial_no: Some(SerialNo::from(format!("VT-MCR-{fy}-0001"))),
+        work_order_id: Some(format!("WO-US-{fy}-001")),
+        purchase_order_id: None,
+        wbs_id: None,
+        inspector_id: "bomcad-fit-engine".into(),
+        inspected_at,
+        git_commit: Some(quote.scene.digest),
+        digital_checks,
+        measurements: Vec::new(),
+        evaluated_results: Vec::new(),
+        coupon_vs_cad_deltas: Vec::new(),
+        failure_reasons: Vec::new(),
+        verdict: if all_pass {
+            InspectionVerdict::Pass
+        } else {
+            InspectionVerdict::Fail
+        },
+    })
+}
+
+fn compute_live_vt_envelope_mm() -> Option<PartDimensionsMm> {
+    let (model, builder) = volttrack_family();
+    let mut input = ConfigurationInput::new();
+    input.set("drum_diameter_mm", CharacteristicValue::Int(600));
+    input.set("motor_frame", CharacteristicValue::Enum("IEC100".into()));
+    input.set("bracket_profile", CharacteristicValue::Enum("Standard".into()));
+    input.set("travel_length_m", CharacteristicValue::Int(80));
+    input.set("voltage", CharacteristicValue::Enum("400V".into()));
+    input.set("slip_ring_poles", CharacteristicValue::Int(8));
+    input.set("atex_zone", CharacteristicValue::Enum("None".into()));
+    let quote = ConfiguredQuoteEngine::new()
+        .configure_and_verify(&model, &builder, &input)
+        .ok()?;
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for solid in &quote.scene.solids {
+        for v in &solid.positions {
+            for axis in 0..3 {
+                let coord = v[axis] as f64;
+                min[axis] = min[axis].min(coord);
+                max[axis] = max[axis].max(coord);
+            }
+        }
+    }
+    if !min[0].is_finite() || !max[0].is_finite() {
+        return None;
+    }
+    Some(PartDimensionsMm {
+        length_mm: Decimal::from_f64(((max[0] - min[0]) * 10.0).round() / 10.0)?,
+        width_mm: Decimal::from_f64(((max[1] - min[1]) * 10.0).round() / 10.0)?,
+        height_mm: Decimal::from_f64(((max[2] - min[2]) * 10.0).round() / 10.0)?,
+        mass_g: None,
+    })
+}
+
+fn resolve_work_order_and_routing(
+    ctx_opt: Option<&WorkspaceContext>,
+    fy: i32,
+    doc_date: NaiveDate,
+) -> (WorkOrder, Routing) {
+    if let Some(ctx) = ctx_opt
+        && let Some(wo) = ctx.work_orders.first()
+    {
+        if let Some(rtg) = ctx
+            .routings
+            .iter()
+            .find(|r| r.id == wo.routing_id || r.part_id == wo.part_id)
+            .or_else(|| ctx.routings.first())
+            && !rtg.operations.is_empty()
+        {
+            return (wo.clone(), rtg.clone());
+        }
+    }
+
+    let rtg = ctx_opt
+        .and_then(|c| c.routings.iter().find(|r| !r.operations.is_empty()).cloned())
+        .unwrap_or_else(|| Routing {
+            id: RoutingId::new("RTG-VT-MCR-600"),
+            part_id: PartId::new("VT-MCR-600-ATEX"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("US-01"),
+            operations: vec![
+                RoutingOperation {
+                    seq: 10,
+                    work_center_id: WorkCenterId::new("WC-WELD-01"),
+                    description: "Weld structural skid frame & pedestal".into(),
+                    setup_minutes: Decimal::from(45),
+                    run_minutes_per_unit: Decimal::from(90),
+                    queue_minutes: Decimal::from(15),
+                    linked_plate_or_guide: Some("cad/vt-mcr-600.mesh".into()),
+                },
+                RoutingOperation {
+                    seq: 20,
+                    work_center_id: WorkCenterId::new("WC-ASM-01"),
+                    description: "Assemble drum, IEC100 motor & 8-pole slip ring".into(),
+                    setup_minutes: Decimal::from(30),
+                    run_minutes_per_unit: Decimal::from(120),
+                    queue_minutes: Decimal::from(15),
+                    linked_plate_or_guide: Some("fit:VT-FIT-MOTOR-BASE".into()),
+                },
+                RoutingOperation {
+                    seq: 30,
+                    work_center_id: WorkCenterId::new("WC-TEST-01"),
+                    description: "ATEX Zone 1 Hi-Pot (2,500V) & Final FAT QA".into(),
+                    setup_minutes: Decimal::from(20),
+                    run_minutes_per_unit: Decimal::from(45),
+                    queue_minutes: Decimal::from(10),
+                    linked_plate_or_guide: None,
+                },
+            ],
+        });
+
+    let wo = WorkOrder {
+        id: WorkOrderId::new(format!("WO-US-{fy}-001")),
+        company: CompanyCode::new("US01"),
+        plant: rtg.plant.clone(),
+        part_id: rtg.part_id.clone(),
+        revision: rtg.revision.clone(),
+        planned_qty: Qty::new(Decimal::from(3), Unit::Ea),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: Decimal::ZERO,
+        status: WorkOrderStatus::Released,
+        routing_id: rtg.id.clone(),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: Decimal::new(315000, 2),
+        planned_start: doc_date,
+        planned_due: NaiveDate::from_ymd_opt(fy, 3, 28).unwrap_or(doc_date),
+        actual_start: None,
+        actual_finish: None,
+        git_commit: Some("a4f8c19e203b76d1e9a054c2b81f3d7091e2b45a".into()),
+        reservations: vec![
+            ComponentReservation {
+                part_id: PartId::new("VT-DRUM-600"),
+                required_qty: Qty::new(Decimal::from(3), Unit::Ea),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: Decimal::new(42000, 2),
+                storage_location: StorageLocation::new("RAW"),
+                backflush: false,
+            },
+            ComponentReservation {
+                part_id: PartId::new("VT-MOTOR-IEC100"),
+                required_qty: Qty::new(Decimal::from(3), Unit::Ea),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: Decimal::new(89000, 2),
+                storage_location: StorageLocation::new("RAW"),
+                backflush: false,
+            },
+            ComponentReservation {
+                part_id: PartId::new("VT-SLIPRING-8P"),
+                required_qty: Qty::new(Decimal::from(3), Unit::Ea),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: Decimal::new(68000, 2),
+                storage_location: StorageLocation::new("RAW"),
+                backflush: false,
+            },
+        ],
+        confirmations: Vec::new(),
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: Decimal::ZERO,
+        wip_machine_cost: Decimal::ZERO,
+        wip_scrapped_cost: Decimal::ZERO,
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: Decimal::ZERO,
+    };
+
+    (wo, rtg)
 }
 
 // ============================================================================

@@ -38,6 +38,10 @@ bomcad-configurator.workspace = true
 bomcad-ecm.workspace = true
 bomcad-sap-bridge.workspace = true
 bomcad-compliance.workspace = true
+bomcad-compliance-global.workspace = true
+bomcad-docs-pdf.workspace = true
+bomcad-copilots.workspace = true
+bomcad-quality.workspace = true
 zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

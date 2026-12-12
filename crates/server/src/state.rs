@@ -4,12 +4,19 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use bomcad_erp_core::{
-    ErpError, ErpResult, EventEnvelope, EventStore, JsonlSqliteStore, SqliteWalServerStore,
+    ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, JsonlSqliteStore, PartId,
+    Revision, SqliteWalServerStore, Unit,
 };
 use bomcad_field::InstalledAsset;
 use bomcad_procure::HsmReconciliationReport;
+use bomcad_quality::{
+    Characteristic, InspectionPlan, InspectionPlanId, InspectionStage, QualityEngine,
+};
+use bomcad_wire::ODataDataset;
+use rust_decimal::Decimal;
 use tokio::sync::broadcast;
 
+use crate::phase2_state::{Phase2StateSnapshot, build_live_odata_dataset};
 use crate::rbac::DefaultActorConfig;
 use crate::workspace::{
     ComplianceRecord, ErpStateSnapshot, locate_web_erp_dir, locate_web_viewer_dir,
@@ -95,6 +102,9 @@ pub struct ServerState {
     pub hsm_path_override: Option<PathBuf>,
     pub active_store: RwLock<ActiveStore>,
     pub snapshot: ErpStateSnapshot,
+    pub phase2_snapshot: Phase2StateSnapshot,
+    pub odata_dataset: Arc<ODataDataset>,
+    pub quality_engine: RwLock<QualityEngine>,
     pub field_assets: RwLock<Vec<InstalledAsset>>,
     pub compliance_records: RwLock<Vec<ComplianceRecord>>,
     pub hsm_cache: RwLock<Option<HsmReconciliationReport>>,
@@ -147,6 +157,9 @@ impl AppState {
         };
 
         let snapshot = ErpStateSnapshot::load_from_workspace(&workspace)?;
+        let phase2_snapshot = Phase2StateSnapshot::load_from_workspace(&workspace)?;
+        let odata_dataset = build_live_odata_dataset(&workspace, &snapshot, &*active_store.store);
+        let quality_engine = hydrate_quality_engine(&*active_store.store, &snapshot);
         let web_erp_dir = locate_web_erp_dir(config.web_dir.as_deref(), &workspace);
         let web_viewer_dir = locate_web_viewer_dir(web_erp_dir.as_deref(), &workspace);
 
@@ -181,6 +194,9 @@ impl AppState {
                 hsm_path_override: config.hsm_path_override,
                 active_store: RwLock::new(active_store),
                 snapshot,
+                phase2_snapshot,
+                odata_dataset,
+                quality_engine: RwLock::new(quality_engine),
                 field_assets: RwLock::new(field_assets),
                 compliance_records: RwLock::new(compliance_records),
                 hsm_cache: RwLock::new(None),
@@ -220,6 +236,22 @@ impl AppState {
     /// Broadcasts an already-appended [`EventEnvelope`] to all live `/api/stream` SSE subscribers.
     pub fn broadcast_event(&self, ev: EventEnvelope) {
         let _ = self.inner.sse_tx.send(ev);
+    }
+
+    /// Queries every newly persisted [`EventEnvelope`] with `seq > since_seq` and broadcasts them
+    /// live to all `/api/stream` SSE subscribers.
+    pub fn broadcast_events_since(&self, since_seq: u64) -> Vec<EventEnvelope> {
+        let store = self.store();
+        let new_events = store
+            .query(&EventFilter {
+                since_seq: Some(since_seq),
+                ..Default::default()
+            })
+            .unwrap_or_default();
+        for ev in &new_events {
+            let _ = self.inner.sse_tx.send(ev.clone());
+        }
+        new_events
     }
 
     /// Executes one-way solo Tier 1 (`JsonlSqliteStore`) -> server (`SqliteWalServerStore`)
@@ -334,4 +366,93 @@ pub struct GraduationOutcome {
     pub source_dir: String,
     pub target_sqlite: String,
     pub mode: String,
+}
+
+fn dec_lit(s: &str) -> Decimal {
+    s.parse::<Decimal>().expect("valid decimal literal")
+}
+
+/// Replays `qm.*` events from `store` and registers default in-process MES inspection plans for
+/// workspace work-order parts so live shop-floor QA tolerance checks work out of the box.
+fn hydrate_quality_engine(store: &dyn EventStore, snapshot: &ErpStateSnapshot) -> QualityEngine {
+    let mut qe = QualityEngine::new("bomcad-server-qm");
+    let _ = qe.replay_from_store(store, None);
+
+    let mut parts_seen: std::collections::BTreeSet<(PartId, Revision)> =
+        std::collections::BTreeSet::new();
+    for wo in &snapshot.work_orders {
+        parts_seen.insert((wo.part_id.clone(), wo.revision.clone()));
+    }
+    if parts_seen.is_empty() {
+        parts_seen.insert((PartId::new("VT-MCR-600-ATEX"), Revision::new("A")));
+    }
+
+    for (part_id, rev) in parts_seen {
+        let plan_id = InspectionPlanId::new(format!("QP-MES-{}", part_id));
+        if qe.plan(&plan_id).is_some() {
+            continue;
+        }
+        let mut ch_gap = Characteristic::bilateral(
+            "CH-MOTOR-GAP",
+            "Motor-to-Drum Radial Clearance (mm)",
+            dec_lit("15.00"),
+            dec_lit("-12.00"),
+            dec_lit("85.00"),
+            Unit::Mm,
+        );
+        ch_gap.critical = true;
+
+        let mut ch_clearance = Characteristic::bilateral(
+            "CH-CLEARANCE-MM",
+            "3D Assembly Mating Clearance (mm)",
+            dec_lit("3.00"),
+            dec_lit("-1.00"),
+            dec_lit("5.00"),
+            Unit::Mm,
+        );
+        ch_clearance.critical = true;
+
+        let mut ch_torque = Characteristic::bilateral(
+            "CH-FLANGE-TORQUE",
+            "Flange Mounting Bolt Torque (Nm)",
+            dec_lit("48.0"),
+            dec_lit("-3.0"),
+            dec_lit("3.0"),
+            Unit::Ea,
+        );
+        ch_torque.critical = true;
+
+        let mut ch_hipot = Characteristic::bilateral(
+            "CH-HIPOT-V",
+            "ATEX Dielectric Hi-Pot Withstand Voltage (V)",
+            dec_lit("2500.0"),
+            dec_lit("-50.0"),
+            dec_lit("100.0"),
+            Unit::Volt,
+        );
+        ch_hipot.critical = true;
+
+        let mut ch_bore = Characteristic::bilateral(
+            "CH-BORE-DIA",
+            "Precision Bearing Bore Diameter (mm)",
+            dec_lit("50.00"),
+            dec_lit("-0.05"),
+            dec_lit("0.05"),
+            Unit::Mm,
+        );
+        ch_bore.critical = true;
+
+        let _ = qe.register_plan(InspectionPlan {
+            id: plan_id,
+            part_id,
+            revision: rev,
+            stage: InspectionStage::InProcess,
+            title: "In-Process Shop-Floor 3D MES QA Plan".into(),
+            characteristics: vec![ch_gap, ch_clearance, ch_torque, ch_hipot, ch_bore],
+            required_digital_checks: Vec::new(),
+            atex_certificate_ref: Some("TUV-ATEX-2026-VT600-01".into()),
+        });
+    }
+
+    qe
 }

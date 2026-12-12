@@ -1056,17 +1056,315 @@ table.data-table tr.row-section td {
 .toast.toast-danger { background: var(--danger); color: #fff; }
 .toast.toast-pass { background: var(--pass); color: #fff; }
 
+/* --- Phase 2: Touch-Friendly Shop-Floor MES Kiosk --- */
+.kiosk-station-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.kiosk-station-btn {
+  min-height: 58px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1.5px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  text-align: left;
+  transition: background 0.14s, border-color 0.14s, box-shadow 0.14s;
+}
+.kiosk-station-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent-border);
+}
+.kiosk-station-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.kiosk-btn {
+  min-height: 44px;
+  padding: 10px 16px;
+  font-size: 13.5px;
+  font-weight: 650;
+  border-radius: var(--radius);
+}
+.kiosk-btn-lg {
+  min-height: 54px;
+  padding: 12px 18px;
+  font-size: 14.5px;
+  font-weight: 700;
+  border-radius: var(--radius);
+}
+.kiosk-btn-pass {
+  background: var(--pass);
+  border-color: var(--pass);
+  color: #ffffff;
+}
+.kiosk-btn-pass:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: var(--pass);
+}
+.kiosk-btn-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.kiosk-btn-warn:hover:not(:disabled) {
+  background: var(--warn);
+  color: #ffffff;
+}
+.kiosk-input, .kiosk-select {
+  min-height: 44px;
+  font-size: 14px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+}
+
+.kiosk-timer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+}
+.kiosk-clock {
+  font: 750 30px/1.1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--fg);
+}
+.kiosk-timer-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(110px, 1fr));
+  gap: 10px;
+}
+
+.kiosk-3d-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.95fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.clearance-card {
+  border-radius: var(--radius);
+  border: 1.5px solid var(--line-strong);
+  padding: 12px 14px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  min-height: 44px;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.clearance-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+.clearance-card.light-green {
+  border-left: 5px solid var(--pass);
+  background: var(--pass-bg);
+}
+.clearance-card.light-amber {
+  border-left: 5px solid var(--warn);
+  background: var(--warn-bg);
+}
+.clearance-card.light-red {
+  border-left: 5px solid var(--danger);
+  background: var(--danger-bg);
+}
+
+.ncr-lock-banner {
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  border: 2px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--fg);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ncr-lock-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--danger);
+  letter-spacing: 0.01em;
+}
+
+/* --- Phase 2: WMS Bin Heatmap & Plant Maintenance --- */
+.wms-zone-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wms-bin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 8px;
+}
+.wms-bin-tile {
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--line-strong);
+  padding: 10px 11px;
+  background: var(--surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+  transition: border-color 0.14s, transform 0.12s;
+}
+.wms-bin-tile:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.wms-bin-tile.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.wms-bin-tile.heat-empty { background: var(--surface-2); }
+.wms-bin-tile.heat-low { background: var(--pass-bg); border-color: var(--pass-border); }
+.wms-bin-tile.heat-med { background: var(--info-bg); border-color: var(--info-border); }
+.wms-bin-tile.heat-high { background: var(--warn-bg); border-color: var(--warn-border); }
+.wms-bin-tile.heat-full { background: var(--danger-bg); border-color: var(--danger-border); }
+
+.pm-equip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+.pm-equip-card {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 13px 14px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pm-equip-card.status-down {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+.pm-equip-card.status-pm {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+}
+
+/* --- Phase 2: Agentic Copilots & Approval Queue --- */
+.copilot-launch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.copilot-launch-card {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-top: 3px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  justify-content: space-between;
+}
+.proposal-card {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.proposal-card.status-pending { border-left: 4px solid var(--warn); }
+.proposal-card.status-approved { border-left: 4px solid var(--info); }
+.proposal-card.status-executed { border-left: 4px solid var(--pass); }
+.proposal-card.status-rejected { border-left: 4px solid var(--danger); }
+
+.evidence-box {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 8px;
+  font-size: 12px;
+}
+.evidence-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.evidence-k {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.evidence-v {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+/* --- Phase 2: Printable PDFs & Wire Explorer --- */
+.pdf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+}
+.pdf-card {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  justify-content: space-between;
+}
+.pdf-frame {
+  width: 100%;
+  height: 76vh;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+}
+.wire-textarea {
+  width: 100%;
+  min-height: 170px;
+  font: 11.5px/1.5 var(--font-mono);
+  resize: vertical;
+}
+
 /* --- Responsive --- */
 .mobile-only { display: none; }
 
 @media (max-width: 1120px) {
-  .grid-split-3d, .grid-split-wide, .grid-3 { grid-template-columns: 1fr; }
+  .grid-split-3d, .grid-split-wide, .grid-3, .kiosk-3d-layout, .copilot-launch-grid { grid-template-columns: 1fr; }
   .topology-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 860px) {
   .mobile-only { display: inline-flex; }
   .grid-2 { grid-template-columns: 1fr; }
+  .kiosk-timer-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .brand-sub, .control-label { display: none; }
   .sidebar {
     position: fixed;

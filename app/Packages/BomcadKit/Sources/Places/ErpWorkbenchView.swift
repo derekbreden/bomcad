@@ -4,12 +4,13 @@ import Engine
 import Observation
 import SwiftUI
 
-/// The four live Horizon 4 Enterprise ERP workspaces inside the native Mac workbench.
+/// The five live Horizon 4 Enterprise ERP workspaces inside the native Mac workbench.
 public enum ErpSection: String, CaseIterable, Identifiable, Sendable {
     case overview
     case configurator
     case ledgerMrp
     case auditCompliance
+    case copilotsDocs
 
     public var id: String { rawValue }
 
@@ -18,7 +19,8 @@ public enum ErpSection: String, CaseIterable, Identifiable, Sendable {
         case .overview: "Overview & Entities"
         case .configurator: "3D Variant CPQ"
         case .ledgerMrp: "Ledger & MRP (MD04)"
-        case .auditCompliance: "SAP Audit & Compliance"
+        case .auditCompliance: "7-Country Audit & Tax"
+        case .copilotsDocs: "Copilots & Printable Docs"
         }
     }
 
@@ -28,6 +30,7 @@ public enum ErpSection: String, CaseIterable, Identifiable, Sendable {
         case .configurator: "3D CPQ"
         case .ledgerMrp: "Ledger & MRP"
         case .auditCompliance: "Audit & Tax"
+        case .copilotsDocs: "Copilots & Docs"
         }
     }
 
@@ -37,6 +40,7 @@ public enum ErpSection: String, CaseIterable, Identifiable, Sendable {
         case .configurator: "cube.transparent"
         case .ledgerMrp: "chart.bar.doc.horizontal"
         case .auditCompliance: "checkmark.shield"
+        case .copilotsDocs: "sparkles"
         }
     }
 }
@@ -54,6 +58,7 @@ public final class ErpWorkbenchModel {
     public private(set) var ledger: Loadable<ErpLedgerReport> = .loading
     public private(set) var mrp: Loadable<ErpMrpReport> = .loading
     public private(set) var audit: Loadable<ErpAuditReport> = .loading
+    public private(set) var copilots: Loadable<ErpCopilotsReport> = .loading
 
     // 3D Variant CPQ state
     public private(set) var families: Loadable<[ErpProductFamily]> = .loading
@@ -62,10 +67,16 @@ public final class ErpWorkbenchModel {
     public private(set) var configuration: Loadable<ErpConfigureResult>? = nil
     public private(set) var isConfiguring = false
 
-    // Sub-selections for Ledger, MRP, and Audit filters
+    // Sub-selections for Ledger, MRP, Audit, and Copilots filters
     public var selectedCompany: String?
     public var selectedMd04Part: String?
     public var auditSeverityFilter: String = "all"
+    public var copilotStatusFilter: String = "all"
+
+    // Printable PDF / Hybrid PDF/A-3b export feedback
+    public private(set) var exportingPdfKind: String? = nil
+    public private(set) var lastExportedPdf: ErpPdfExportResult? = nil
+    public private(set) var pdfExportError: String? = nil
 
     // Browser Workbench launcher feedback
     public var browserLaunchNotice: (url: URL, command: String)?
@@ -101,6 +112,12 @@ public final class ErpWorkbenchModel {
         return list.filter { $0.severity.caseInsensitiveCompare(auditSeverityFilter) == .orderedSame }
     }
 
+    public var filteredCopilotProposals: [ErpCopilotsReport.Proposal] {
+        guard let list = copilots.value?.proposals else { return [] }
+        if copilotStatusFilter == "all" { return list }
+        return list.filter { $0.status.caseInsensitiveCompare(copilotStatusFilter) == .orderedSame }
+    }
+
     // MARK: - Live FFI Loaders
 
     public func loadCurrentSection(refresh: Bool = false) async {
@@ -115,6 +132,8 @@ public final class ErpWorkbenchModel {
             _ = await (l, m)
         case .auditCompliance:
             await loadAudit()
+        case .copilotsDocs:
+            await loadCopilots(refresh: refresh)
         }
     }
 
@@ -169,6 +188,53 @@ public final class ErpWorkbenchModel {
         } catch is CancellationError {
         } catch {
             audit = .failed(EngineError(error))
+        }
+    }
+
+    public func loadCopilots(refresh: Bool = false, dryRunPreview: Bool? = nil) async {
+        if refresh || copilots.value == nil { copilots = .loading }
+        do {
+            var args: [String: JSONValue] = ["workspace": .string(workspacePath)]
+            if let dryRunPreview { args["dry_run_preview"] = .bool(dryRunPreview) }
+            let reply: ErpCopilotsReport = try await requests.call("erp.copilots", args)
+            copilots = .loaded(reply)
+        } catch is CancellationError {
+        } catch {
+            copilots = .failed(EngineError(error))
+        }
+    }
+
+    @discardableResult
+    public func exportPdf(
+        kind: String,
+        outPath: String? = nil,
+        openInPreview: Bool = false,
+        revealInFinder: Bool = false
+    ) async -> ErpPdfExportResult? {
+        exportingPdfKind = kind
+        pdfExportError = nil
+        defer { exportingPdfKind = nil }
+        do {
+            var args: [String: JSONValue] = [
+                "workspace": .string(workspacePath),
+                "kind": .string(kind),
+            ]
+            if let outPath { args["out_path"] = .string(outPath) }
+            let reply: ErpPdfExportResult = try await requests.call("erp.export_pdf", args)
+            lastExportedPdf = reply
+            let fileURL = URL(fileURLWithPath: reply.path)
+            if openInPreview {
+                NSWorkspace.shared.open(fileURL)
+            }
+            if revealInFinder {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            }
+            return reply
+        } catch is CancellationError {
+            return nil
+        } catch {
+            pdfExportError = EngineError(error).localizedDescription
+            return nil
         }
     }
 
@@ -334,7 +400,7 @@ public struct ErpWorkbenchView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 480)
+            .frame(maxWidth: 620)
 
             Button {
                 Task { await model.loadCurrentSection(refresh: true) }
@@ -371,6 +437,8 @@ public struct ErpWorkbenchView: View {
             LedgerMrpSectionView(model: model)
         case .auditCompliance:
             AuditComplianceSectionView(model: model)
+        case .copilotsDocs:
+            CopilotsDocsSectionView(model: model)
         }
     }
 }
@@ -392,6 +460,9 @@ private struct OverviewSectionView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.m) {
                     kpiStrip(ov)
+                    if let p2 = ov.phase2 {
+                        phase2OperationsCard(p2)
+                    }
                     entitiesCard(ov)
                     if let cons = ov.consolidation {
                         consolidationCard(cons)
@@ -447,11 +518,106 @@ private struct OverviewSectionView: View {
                 tint: (ov.sap?.criticalCount ?? 0) > 0 ? Palette.fail : ((ov.sap?.totalAnomalies ?? 0) > 0 ? Palette.warning : Palette.pass)
             )
             KpiCard(
-                title: "Statutory Compliance",
+                title: "7-Country Compliance",
                 value: ov.compliance.total > 0 ? "\(ov.compliance.passed)/\(ov.compliance.total) Valid" : "0 Artifacts",
-                subtitle: ov.compliance.failed == 0 ? "US / DE / MX verified" : "\(ov.compliance.failed) failed validation",
+                subtitle: complianceSubtitle(ov.compliance),
                 tint: ov.compliance.failed == 0 ? Palette.pass : Palette.fail
             )
+        }
+    }
+
+    private func complianceSubtitle(_ comp: ErpOverview.ComplianceOverviewSummary) -> String {
+        if comp.failed > 0 {
+            return "\(comp.failed) failed validation"
+        }
+        let codes = comp.byJurisdiction.keys.sorted()
+        if codes.isEmpty {
+            return "US·DE·MX·FR·IT·BR·IN ready"
+        }
+        return "\(codes.joined(separator: "·")) verified"
+    }
+
+    private func phase2OperationsCard(_ p2: ErpOverview.Phase2OperationsSummary) -> some View {
+        ErpCard(title: "Shop-Floor Execution & Agentic Operations (WMS · 3D MES · Plant PM · Copilots)", systemImage: "gearshape.2.fill") {
+            VStack(alignment: .leading, spacing: Spacing.m) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: Spacing.m)], alignment: .leading, spacing: Spacing.m) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Label("WMS Warehouse", systemImage: "shippingbox.fill")
+                                .font(.callout.weight(.semibold))
+                            BadgePill(
+                                p2.wms.conservationVerified ? "Conservation OK" : "Idle",
+                                tint: p2.wms.conservationVerified ? Palette.pass : .secondary
+                            )
+                        }
+                        Text("\(p2.wms.binsCount) bins (\(p2.wms.occupiedBins) occupied) · \(p2.wms.wavesCount) waves · \(p2.wms.handlingUnitsCount) SSCC-18 HUs")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("\(p2.wms.eventCount) wms.* events")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Label("3D MES Kiosk", systemImage: "cube.transparent.fill")
+                                .font(.callout.weight(.semibold))
+                            BadgePill(
+                                p2.mes.stationsCount > 0 ? "\(p2.mes.stationsCount) Stations" : "Standby",
+                                tint: p2.mes.stationsCount > 0 ? Palette.marine : .secondary
+                            )
+                        }
+                        Text("\(p2.mes.dispatchItemsCount) queued · \(p2.mes.executionsCount) runs · \(p2.mes.genealogyLinksCount) genealogy · \(p2.mes.frozenAsBuiltCount) as-built")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("\(p2.mes.eventCount) mes.* events")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Label("Plant Maintenance", systemImage: "wrench.and.screwdriver.fill")
+                                .font(.callout.weight(.semibold))
+                            BadgePill(
+                                p2.maintenance.activeBreakdownsCount > 0
+                                    ? "\(p2.maintenance.activeBreakdownsCount) Breakdown"
+                                    : (p2.maintenance.duePmOrdersCount > 0 ? "\(p2.maintenance.duePmOrdersCount) PM Due" : "Healthy"),
+                                tint: p2.maintenance.activeBreakdownsCount > 0
+                                    ? Palette.fail
+                                    : (p2.maintenance.duePmOrdersCount > 0 ? Palette.warning : Palette.pass)
+                            )
+                        }
+                        Text("\(p2.maintenance.equipmentCount) equipment · \(p2.maintenance.pmPlansCount) PM plans · \(p2.maintenance.ordersCount) orders")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("\(p2.maintenance.eventCount) pm.* events")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Label("Copilots & PDFs", systemImage: "sparkles")
+                                .font(.callout.weight(.semibold))
+                            BadgePill(
+                                "\(p2.docs.templatesAvailable) PDF / PDF/A-3b",
+                                tint: Palette.marine
+                            )
+                        }
+                        Text("\(p2.copilots.pendingApproval) pending · \(p2.copilots.approved) approved · \(p2.copilots.executed) executed · \(p2.wire.filesCount) EDI/IDoc")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            model.section = .copilotsDocs
+                        } label: {
+                            Label("Open Copilots & Export PDFs", systemImage: "arrow.right.circle")
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption.weight(.medium))
+                    }
+                }
+            }
         }
     }
 
@@ -1406,15 +1572,15 @@ private struct AuditComplianceSectionView: View {
                 tint: Palette.marine
             )
             KpiCard(
-                title: "Statutory Tax & E-Invoice Proof",
+                title: "7-Country Statutory Compliance",
                 value: "\(comp.passedCount)/\(comp.totalCount) Valid",
-                subtitle: comp.failedCount == 0 ? "\(countries.isEmpty ? "DE · MX · US" : countries) verified" : "\(comp.failedCount) failed validation",
+                subtitle: comp.failedCount == 0 ? "\(countries.isEmpty ? "US·DE·MX·FR·IT·BR·IN" : countries) verified" : "\(comp.failedCount) failed validation",
                 tint: comp.failedCount == 0 ? Palette.pass : Palette.fail
             )
             KpiCard(
                 title: "Audit Engine Mode",
                 value: sap.source == "live_csv" ? "Live S/4 + B1 CSVs" : sap.source.capitalized,
-                subtitle: "xmllint XSD + Schematron + OpenSSL",
+                subtitle: "xmllint XSD + jsonschema + OpenSSL",
                 tint: Palette.marine
             )
         }
@@ -1438,8 +1604,16 @@ private struct AuditComplianceSectionView: View {
         let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
         switch cleaned.lowercased() {
         case "mx-cfdi-4.0-xml": return "SAT CFDI 4.0 XML"
+        case "mx-cfdi-4.0-pagos-2.0-xml": return "SAT CFDI 4.0 Pagos 2.0 XML"
+        case "mx-cfdi-cancelacion-acuse-xml": return "MX SAT Cancellation Acuse"
+        case "mx-cfdi-cancelacion-xml": return "MX SAT Cancellation Request"
         case "xrechnung-3.0-ubl-2.1": return "XRechnung 3.0 (UBL 2.1)"
         case "peppol-bis-3.0-ubl-2.1": return "Peppol BIS 3.0 (UBL 2.1)"
+        case "factur-x-en16931-cii-xml": return "FR Factur-X EN 16931 CII XML"
+        case "fr-fec-txt": return "FR DGFiP FEC (18-Column)"
+        case "it-fatturapa-1.2.2-xml", "it-fatturapa-v1.2.2-fpr12", "it-fatturapa-v1.2.2-fpa12": return "IT FatturaPA v1.2.2 (SDI)"
+        case "br-nfe-4.00-xml", "br-sefaz-nfe-4.00-proc-xml": return "BR SEFAZ NF-e 4.00 XML"
+        case "in-gst-einvoice-v1.1-json", "in-nic-gst-einvoice-v1.1-irp-json": return "IN NIC GST e-Invoice v1.1"
         case "us-sales-tax-json-v1": return "US Sales Tax Invoice JSON"
         case "ussalestaxreturnjson": return "US Sales Tax Return JSON"
         case "gobdgdpdupackage": return "DE GoBD / GDPdU Archive"
@@ -1447,23 +1621,35 @@ private struct AuditComplianceSectionView: View {
         }
     }
 
+    private func fiscalIdentifierLabel(for jurisdiction: String) -> String {
+        switch String(jurisdiction.prefix(2)).uppercased() {
+        case "BR": "Chave de Acesso"
+        case "IN": "NIC IRN"
+        case "MX": "SAT UUID"
+        default: "Fiscal ID"
+        }
+    }
+
     private func prioritizedArtifacts(for comp: ErpAuditReport.ComplianceAudit) -> [ErpAuditReport.ComplianceAudit.Artifact] {
-        // Surface verified on-disk artifacts across all three jurisdictions (MX, DE, US) at the top.
+        // Surface verified on-disk artifacts across all 7 jurisdictions (US, DE, MX, FR, IT, BR, IN).
         let order: (ErpAuditReport.ComplianceAudit.Artifact) -> (Int, Int, String) = { art in
             let hasPathRank = art.path != nil ? 0 : 1
             let name = art.filename.lowercased()
-            let fmt = displayFormat(art.format).lowercased()
+            let jur = String(art.jurisdiction.prefix(2)).uppercased()
             let kindRank: Int
-            if art.fiscalUuid != nil && name.contains("domestic") { kindRank = 0 }
-            else if name.contains("de-xrechnung-2026") { kindRank = 1 }
-            else if name.contains("us-sales-tax-return") { kindRank = 2 }
-            else if name.contains("de-peppol") { kindRank = 3 }
-            else if name.contains("us-invoice-01") { kindRank = 4 }
-            else if art.fiscalUuid != nil { kindRank = 5 }
-            else if fmt.contains("gobd") || name.contains("gobd") { kindRank = 6 }
-            else if fmt.contains("xrechnung") { kindRank = 7 }
-            else if fmt.contains("sales tax") { kindRank = 8 }
-            else { kindRank = 9 }
+            if jur == "FR" && name.contains("facturx") { kindRank = 0 }
+            else if jur == "IT" { kindRank = 1 }
+            else if jur == "BR" { kindRank = 2 }
+            else if jur == "IN" { kindRank = 3 }
+            else if jur == "MX" && name.contains("pagos") { kindRank = 4 }
+            else if jur == "MX" && art.fiscalUuid != nil && name.contains("domestic") { kindRank = 5 }
+            else if jur == "DE" && name.contains("xrechnung") { kindRank = 6 }
+            else if jur == "US" && name.contains("return") { kindRank = 7 }
+            else if jur == "FR" && name.contains("fec") { kindRank = 8 }
+            else if jur == "MX" && name.contains("cancel") { kindRank = 9 }
+            else if jur == "DE" && name.contains("peppol") { kindRank = 10 }
+            else if jur == "DE" && name.contains("gobd") { kindRank = 11 }
+            else { kindRank = 12 }
             return (hasPathRank, kindRank, art.filename)
         }
         return comp.artifacts.sorted { order($0) < order($1) }
@@ -1571,20 +1757,27 @@ private struct AuditComplianceSectionView: View {
     }
 
     private func complianceCard(_ comp: ErpAuditReport.ComplianceAudit) -> some View {
-        let groupedCounts: [(String, Int, Int)] = Dictionary(grouping: comp.artifacts) {
+        let supportedOrder = comp.jurisdictionsSupported ?? ["US", "DE", "MX", "FR", "IT", "BR", "IN"]
+        let groupedMap: [String: (Int, Int)] = Dictionary(grouping: comp.artifacts) {
             String($0.jurisdiction.prefix(2)).uppercased()
-        }
-            .map { key, list in (key, list.filter(\.valid).count, list.count) }
+        }.mapValues { list in (list.filter(\.valid).count, list.count) }
+        let groupedCounts: [(String, Int, Int)] = supportedOrder.compactMap { code in
+            if let pair = groupedMap[code] {
+                return (code, pair.0, pair.1)
+            }
+            return nil
+        } + groupedMap
+            .filter { !supportedOrder.contains($0.key) }
+            .map { ($0.key, $0.value.0, $0.value.1) }
             .sorted { $0.0 < $1.0 }
         let ordered = prioritizedArtifacts(for: comp)
 
-        return ErpCard(title: "Statutory Tax & E-Invoice Compliance (US / DE / MX)", systemImage: "doc.badge.checkmark") {
+        return ErpCard(title: "7-Country Statutory Compliance (US · DE · MX · FR · IT · BR · IN)", systemImage: "doc.badge.checkmark") {
             VStack(alignment: .leading, spacing: Spacing.s) {
-                HStack(spacing: Spacing.s) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: Spacing.xs)], alignment: .leading, spacing: Spacing.xs) {
                     ForEach(groupedCounts, id: \.0) { jur, passed, total in
-                        BadgePill("\(jur): \(passed)/\(total) valid", tint: passed == total ? Palette.pass : Palette.fail)
+                        BadgePill("\(jur) \(passed)/\(total)", tint: passed == total ? Palette.pass : Palette.fail)
                     }
-                    Spacer()
                 }
 
                 if ordered.isEmpty {
@@ -1626,7 +1819,7 @@ private struct AuditComplianceSectionView: View {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                         if let uuid = art.fiscalUuid {
-                                            Text("SAT UUID: \(uuid)")
+                                            Text("\(fiscalIdentifierLabel(for: art.jurisdiction)): \(uuid)")
                                                 .font(.caption2.monospaced())
                                                 .foregroundStyle(Palette.marine)
                                                 .textSelection(.enabled)
@@ -1657,6 +1850,311 @@ private struct AuditComplianceSectionView: View {
                 }
             }
             .frame(maxHeight: .infinity, alignment: .top)
+        }
+    }
+}
+
+// MARK: - 5. Agentic Copilots, Human Approval Queue & Printable PDF / PDF/A-3b Export
+
+private struct CopilotsDocsSectionView: View {
+    let model: ErpWorkbenchModel
+
+    var body: some View {
+        switch model.copilots {
+        case .loading:
+            Waiting("Loading ApprovalQueue & Printable PDF / PDF/A-3b catalog…")
+        case .failed(let error):
+            FailureState("Couldn't load Copilots & Printable Docs", error: error) {
+                Task { await model.loadCopilots(refresh: true) }
+            }
+        case .loaded(let report):
+            VStack(alignment: .leading, spacing: Spacing.m) {
+                copilotsKpiStrip(report)
+                HStack(alignment: .top, spacing: Spacing.l) {
+                    approvalQueueCard(report)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    printableDocsCard(report)
+                        .frame(width: 520, alignment: .top)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(Spacing.l)
+        }
+    }
+
+    private func copilotsKpiStrip(_ report: ErpCopilotsReport) -> some View {
+        let s = report.summary
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Spacing.m), count: 4), spacing: Spacing.m) {
+            KpiCard(
+                title: "Human Approval Queue",
+                value: "\(s.pendingApproval) Pending",
+                subtitle: "\(s.total) total proposals · \(report.sourceDisplayName)",
+                tint: s.pendingApproval > 0 ? Palette.warning : Palette.pass
+            )
+            KpiCard(
+                title: "RBAC Guardrail",
+                value: report.rbac.humanApprovalRequired && !report.rbac.agentCanApprove ? "Human Gated" : "Open",
+                subtitle: "Role::Agent cannot approve or execute",
+                tint: Palette.marine
+            )
+            KpiCard(
+                title: "Queue Lifecycle",
+                value: "\(s.approved) Appr · \(s.executed) Exec",
+                subtitle: "\(s.rejected) rejected · idempotent replay",
+                tint: s.executed > 0 || s.approved > 0 ? Palette.pass : .secondary
+            )
+            KpiCard(
+                title: "Printable PDF / PDF/A-3b",
+                value: "\(report.documents.count) Templates",
+                subtitle: "Pure-Rust PDF 1.7 + Hybrid Factur-X + QR",
+                tint: Palette.marine
+            )
+        }
+    }
+
+    private func approvalQueueCard(_ report: ErpCopilotsReport) -> some View {
+        @Bindable var model = model
+        let items = model.filteredCopilotProposals
+
+        return ErpCard(title: "Agentic Copilots & Human Approval Queue", systemImage: "person.badge.shield.checkmark") {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                HStack(spacing: Spacing.s) {
+                    BadgePill(report.rbac.policyLabel, tint: Palette.marine)
+                    BadgePill(
+                        report.sourceDisplayName,
+                        tint: report.source == "event_store" ? Palette.pass : Palette.warning
+                    )
+                    Spacer()
+                    Button {
+                        Task { await model.loadCopilots(refresh: true, dryRunPreview: true) }
+                    } label: {
+                        Label("Run Dry-Run Preview", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: Spacing.s) {
+                    Text("\(items.count) of \(report.summary.total) proposals")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Status", selection: $model.copilotStatusFilter) {
+                        Text("All").tag("all")
+                        Text("Pending").tag("pending_approval")
+                        Text("Approved").tag("approved")
+                        Text("Executed").tag("executed")
+                        Text("Rejected").tag("rejected")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 320)
+                }
+
+                if items.isEmpty {
+                    Text("No copilot proposals match this filter. Click Run Dry-Run Preview or run copilots via bomcad serve to inspect live proposals.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, Spacing.xs)
+                } else {
+                    Divider()
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: Spacing.s) {
+                            ForEach(items) { prop in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        BadgePill(prop.severity.uppercased(), tint: severityTint(prop.severity))
+                                        BadgePill(prop.statusDisplayName, tint: statusTint(prop.status))
+                                        BadgePill(prop.copilotDisplayName, tint: Palette.marine)
+                                        Spacer()
+                                        Text([prop.company, prop.plant].compactMap { $0 }.joined(separator: " / "))
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(prop.title)
+                                        .font(.callout.weight(.semibold))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(prop.summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HStack(spacing: Spacing.s) {
+                                        Label("Action: \(prop.actionDisplayName)", systemImage: "bolt.shield")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        Text("·")
+                                            .foregroundStyle(.tertiary)
+                                        Label(
+                                            "Human Role: \(prop.requiredHumanRoles.map(\.capitalized).joined(separator: " / "))",
+                                            systemImage: "person.fill.checkmark"
+                                        )
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Palette.marine)
+                                        Spacer()
+                                        Text(prop.id)
+                                            .idRole(beside: .caption2)
+                                            .lineLimit(1)
+                                    }
+                                    if let decider = prop.decidedBy {
+                                        Text("Decided by \(decider)\(prop.decisionNote.map { " — \($0)" } ?? "")")
+                                            .font(.caption2)
+                                            .foregroundStyle(prop.status == "rejected" ? Palette.fail : Palette.pass)
+                                    }
+                                    if let execBy = prop.executedBy {
+                                        Text("Executed idempotently by \(execBy)")
+                                            .font(.caption2)
+                                            .foregroundStyle(Palette.pass)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                                if prop.id != items.last?.id { Divider() }
+                            }
+                        }
+                        .padding(.trailing, Spacing.xs)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+    }
+
+    private func printableDocsCard(_ report: ErpCopilotsReport) -> some View {
+        ErpCard(title: "Printable PDF / Hybrid PDF/A-3b / QR Traveler", systemImage: "doc.richtext") {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                if let exported = model.lastExportedPdf {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: Spacing.s) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(Palette.pass)
+                            Text(exported.title ?? exported.kind)
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer()
+                            BadgePill("\(ByteCountFormatter.string(fromByteCount: Int64(exported.bytes), countStyle: .file))", tint: Palette.pass)
+                        }
+                        HStack(spacing: Spacing.s) {
+                            if let xml = exported.embeddedXmlName {
+                                BadgePill("PDF/A-3b · \(xml)", tint: Palette.marine)
+                            }
+                            Text(URL(fileURLWithPath: exported.path).lastPathComponent)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Preview") {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: exported.path))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Palette.marine)
+                            .controlSize(.mini)
+                            Button("Reveal") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: exported.path)])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(Spacing.s)
+                    .background(Palette.pass.opacity(0.09), in: .rect(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Palette.pass.opacity(0.30), lineWidth: 1)
+                    )
+                }
+
+                if let exportErr = model.pdfExportError {
+                    Label(exportErr, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Palette.fail)
+                }
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Spacing.s) {
+                        ForEach(report.documents) { doc in
+                            let isExporting = model.exportingPdfKind == doc.kind
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: doc.isHybridPdfA3 ? "doc.badge.gearshape.fill" : (doc.kind == "traveler" ? "qrcode" : "doc.fill"))
+                                        .foregroundStyle(doc.isHybridPdfA3 ? Palette.pass : Palette.marine)
+                                    Text(doc.title)
+                                        .font(.callout.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    BadgePill(
+                                        doc.isHybridPdfA3 ? "PDF/A-3b" : "PDF 1.7",
+                                        tint: doc.isHybridPdfA3 ? Palette.pass : Palette.marine
+                                    )
+                                }
+                                Text(doc.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                HStack(spacing: Spacing.s) {
+                                    Text(doc.referenceId)
+                                        .idRole(beside: .caption2)
+                                        .lineLimit(1)
+                                    if let xml = doc.embeddedXmlName {
+                                        BadgePill("XML: \(xml)", tint: Palette.pass)
+                                    }
+                                    Spacer()
+                                    if isExporting {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Button {
+                                            Task {
+                                                await model.exportPdf(kind: doc.kind, openInPreview: true, revealInFinder: false)
+                                            }
+                                        } label: {
+                                            Label(doc.isHybridPdfA3 ? "Export PDF/A-3b" : (doc.kind == "traveler" ? "QR Traveler" : "Generate & Open"), systemImage: "doc.viewfinder")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(doc.isHybridPdfA3 ? Palette.pass : Palette.marine)
+                                        .controlSize(.small)
+
+                                        Button {
+                                            Task {
+                                                await model.exportPdf(kind: doc.kind, openInPreview: false, revealInFinder: true)
+                                            }
+                                        } label: {
+                                            Label("Reveal", systemImage: "folder")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 3)
+                            if doc.id != report.documents.last?.id { Divider() }
+                        }
+                    }
+                    .padding(.trailing, Spacing.xs)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+    }
+
+    private func severityTint(_ severity: String) -> Color {
+        switch severity.lowercased() {
+        case "critical": Palette.fail
+        case "high": Palette.warning
+        case "warning": Palette.warning
+        default: .secondary
+        }
+    }
+
+    private func statusTint(_ status: String) -> Color {
+        switch status.lowercased() {
+        case "pending_approval": Palette.warning
+        case "approved": Palette.marine
+        case "executed": Palette.pass
+        case "rejected": Palette.fail
+        default: .secondary
         }
     }
 }

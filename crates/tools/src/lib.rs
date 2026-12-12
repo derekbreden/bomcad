@@ -116,6 +116,10 @@ impl ToolSet for Tools {
             "erp_atp" => erp::atp(self, arguments),
             "erp_pick_spare" => erp::pick_spare(self, arguments),
             "erp_reconcile_hsm" => erp::reconcile_hsm(self, arguments),
+            "erp_copilot_shortage" => erp::copilot_shortage(self, arguments),
+            "erp_copilot_invoice_match" => erp::copilot_invoice_match(self, arguments),
+            "erp_copilot_sap_repair" => erp::copilot_sap_repair(self, arguments),
+            "erp_approval_queue" => erp::approval_queue(self, arguments),
             other => Err(ToolResult::error(format!("no tool named {other}"), "Call tools/list for the tools.")),
         };
         answer.unwrap_or_else(|refused| refused)

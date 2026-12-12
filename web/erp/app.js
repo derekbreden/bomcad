@@ -14,6 +14,9 @@ import { renderEtoEcm } from "./views/eto_ecm.js";
 import { renderSapAtp } from "./views/sap_atp.js";
 import { renderCompliance } from "./views/compliance.js";
 import { renderField } from "./views/field.js";
+import { renderMes } from "./views/mes.js";
+import { renderWmsPm } from "./views/wms_pm.js";
+import { renderCopilots } from "./views/copilots.js";
 
 const ROUTES = {
   overview: { title: "Executive Overview", render: renderOverview },
@@ -22,9 +25,12 @@ const ROUTES = {
   ledger: { title: "Stock Ledger, Procurement & HSM", render: renderLedger },
   finance: { title: "Universal Journal & Financials", render: renderFinance },
   "eto-ecm": { title: "ETO Projects & 3D ECO Blast Radius", render: renderEtoEcm },
-  "sap-atp": { title: "SAP S/4 + B1 Audit & Multi-Plant ATP", render: renderSapAtp },
-  compliance: { title: "Statutory Compliance Center", render: renderCompliance },
+  "sap-atp": { title: "SAP Audit, Multi-ATP & Wire Protocols", render: renderSapAtp },
+  compliance: { title: "7-Country Compliance & Printable PDFs", render: renderCompliance },
   field: { title: "As-Built 3D Field Digital Twin", render: renderField },
+  mes: { title: "3D Shop-Floor MES Kiosk", render: renderMes },
+  "wms-pm": { title: "WMS Barcode & Plant Maintenance", render: renderWmsPm },
+  copilots: { title: "Agentic Copilots & Human Approval Queue", render: renderCopilots },
 };
 
 const state = {

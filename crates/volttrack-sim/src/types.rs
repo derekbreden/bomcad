@@ -179,6 +179,18 @@ pub struct SimulationReport {
     pub quality_ncr_id: String,
     pub quality_capa_id: String,
     pub mrp_planned_orders_count: usize,
+    #[serde(default)]
+    pub pdf_docs: Vec<String>,
+    #[serde(default)]
+    pub wire_files: Vec<String>,
+    #[serde(default)]
+    pub wms_bins_count: usize,
+    #[serde(default)]
+    pub mes_stations_count: usize,
+    #[serde(default)]
+    pub pm_equipment_count: usize,
+    #[serde(default)]
+    pub pm_due_orders_count: usize,
 }
 
 // ============================================================================

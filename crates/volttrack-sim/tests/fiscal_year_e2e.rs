@@ -1,16 +1,25 @@
 use std::fs;
 
+use bomcad_compliance::xml_util::{schemas_dir, validate_xsd};
+use bomcad_docs_pdf::extract_embedded_xml;
 use bomcad_ecm::EcoStatus;
 use bomcad_erp_core::{
-    CompanyCode, Currency, EventStore, FiscalPeriod, PeriodStatus, SqliteWalServerStore, accounts,
+    CompanyCode, Currency, EventStore, FiscalPeriod, PeriodStatus, PlantId, SqliteWalServerStore,
+    accounts,
 };
 use bomcad_eto::MilestoneStatus;
 use bomcad_finance::{FinanceEngine, IntercompanyCategory};
 use bomcad_io::LoadOptions;
 use bomcad_ledger::StockLedger;
+use bomcad_maintenance::{EquipmentId, MaintenanceRegistry};
+use bomcad_mes::{MesEngine, StationId};
 use bomcad_mrp::run_mrp;
 use bomcad_sap_bridge::AnomalyCategory;
-use bomcad_volttrack_sim::{ErpStateSnapshot, SimulationConfig, run_simulation};
+use bomcad_volttrack_sim::{
+    ErpStateSnapshot, Phase2StateSnapshot, SimulationConfig, run_simulation,
+};
+use bomcad_wire::{Edi810, Edi850, Edi855, Edi856, SapIdoc};
+use bomcad_wms::WmsProjection;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use tempfile::TempDir;
@@ -232,12 +241,10 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
         "expected RevenueCogs intercompany eliminations"
     );
 
-    // 7. Verify 100% of statutory compliance artifacts exist & passed real xmllint/OpenSSL/US validators!
-    assert!(state.compliance_records.len() >= 9);
-    assert_eq!(
-        state.fiscal_year_summary.compliance_passed,
-        state.fiscal_year_summary.compliance_total
-    );
+    // 7. Verify 100% (17/17!) of 7-country statutory compliance artifacts exist & passed real validators!
+    assert_eq!(state.compliance_records.len(), 17, "expected 17 7-country compliance records");
+    assert_eq!(state.fiscal_year_summary.compliance_passed, 17);
+    assert_eq!(state.fiscal_year_summary.compliance_total, 17);
     for rec in &state.compliance_records {
         assert!(rec.valid, "compliance record {} failed: {:?}", rec.id, rec.errors);
         assert!(rec.errors.is_empty());
@@ -245,6 +252,20 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
             out_dir.join(&rec.filename).exists(),
             "missing compliance artifact file {}",
             rec.filename
+        );
+    }
+    for required_comp in [
+        "compliance/mx-pagos20-2026-001.xml",
+        "compliance/mx-cancel-2026-001.xml",
+        "compliance/fr-facturx-2026-001.xml",
+        "compliance/fr-fec-2026.txt",
+        "compliance/it-fatturapa-2026-001.xml",
+        "compliance/br-nfe-2026-001.xml",
+        "compliance/in-gst-einvoice-2026-001.json",
+    ] {
+        assert!(
+            out_dir.join(required_comp).exists(),
+            "missing Wave 5 global compliance artifact {required_comp}"
         );
     }
     // Check GoBD CSVs + MX TimbreFiscalDigital UUIDs
@@ -261,6 +282,117 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
         .collect();
     assert_eq!(mx_cfdis.len(), 2);
     assert!(mx_cfdis.iter().all(|r| r.fiscal_uuid.is_some()));
+
+    // Verify FR FEC has exact 18 columns
+    let fr_fec_text = fs::read_to_string(out_dir.join("compliance/fr-fec-2026.txt")).unwrap();
+    let fr_fec_header = fr_fec_text.lines().next().expect("non-empty FR FEC");
+    assert_eq!(fr_fec_header.split('|').count(), 18);
+
+    // 7B. Verify ALL 6 Real Printable PDFs & Hybrid PDF/A-3b (`docs/*.pdf`)!
+    for pdf_rel in [
+        "docs/po-us-2026-001.pdf",
+        "docs/packing-slip-2026-001.pdf",
+        "docs/commercial-invoice-de-us-2026.pdf",
+        "docs/coc-vt-mcr-2026-001.pdf",
+        "docs/hybrid-facturx-2026-001.pdf",
+        "docs/traveler-wo-us-2026-001.pdf",
+    ] {
+        let p = out_dir.join(pdf_rel);
+        assert!(p.exists(), "missing generated PDF {pdf_rel}");
+        let bytes = fs::read(&p).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1."), "{pdf_rel} invalid PDF header");
+        assert!(bytes.len() > 1500, "{pdf_rel} unexpectedly small ({} bytes)", bytes.len());
+    }
+    // Verify `extract_embedded_xml` on `hybrid-facturx-2026-001.pdf` passes REAL `xmllint` UN/CEFACT D16B CII XSD!
+    let hybrid_bytes = fs::read(out_dir.join("docs/hybrid-facturx-2026-001.pdf")).unwrap();
+    let (embedded_name, embedded_xml) = extract_embedded_xml(&hybrid_bytes)
+        .expect("extract_embedded_xml from hybrid-facturx-2026-001.pdf");
+    assert_eq!(embedded_name, "factur-x.xml");
+    let fr_disk_xml = fs::read(out_dir.join("compliance/fr-facturx-2026-001.xml")).unwrap();
+    assert_eq!(embedded_xml, fr_disk_xml);
+    let fr_dir = schemas_dir().join("fr");
+    let d16b_check = validate_xsd(
+        &embedded_xml,
+        &fr_dir.join("cii/CrossIndustryInvoice_100pD16B.xsd"),
+        &fr_dir.join("catalog.xml"),
+    )
+    .expect("xmllint UN/CEFACT D16B CII XSD");
+    assert!(
+        d16b_check.valid,
+        "extracted hybrid Factur-X XML failed UN/CEFACT D16B XSD: {:?}",
+        d16b_check.errors
+    );
+
+    // 7C. Verify `state/phase2_state.json`, live `wms.*`, `mes.*`, `pm.*` replay from `server.sqlite`, & `wire/*`!
+    let p2_path = out_dir.join("state/phase2_state.json");
+    assert!(p2_path.exists(), "missing state/phase2_state.json");
+    let p2_text = fs::read_to_string(&p2_path).unwrap();
+    let p2: Phase2StateSnapshot =
+        serde_json::from_str(&p2_text).expect("deserialize state/phase2_state.json");
+    assert_eq!(p2.docs.len(), 6);
+    assert!(p2.wms.conservation_verified);
+    assert!(p2.wms.bins.len() >= 10);
+    assert!(p2.wms.waves.len() >= 2);
+    assert!(p2.wms.handling_units.len() >= 2);
+    assert!(p2.wms.wms_event_count > 10);
+
+    // Replay WMS live from reopened `server.sqlite`
+    let wms_us = WmsProjection::replay(&reloaded, &PlantId::from("US-01"))
+        .expect("replay US-01 WMS from server.sqlite");
+    assert!(wms_us.verify_conservation().is_conserved);
+    assert!(wms_us.bins.len() >= 8);
+    assert!(wms_us.waves.contains_key("WAVE-US-2026-001"));
+    assert!(!wms_us.handling_units.is_empty());
+
+    // Replay 3D MES live from reopened `server.sqlite`
+    let mut mes_replayed = MesEngine::new("e2e-mes-replay");
+    mes_replayed
+        .replay_from_store(&reloaded, None)
+        .expect("replay MesEngine from server.sqlite");
+    for stn in ["STN-US-ASSY-01", "STN-DE-WIND-01", "STN-MX-HARN-01"] {
+        assert!(
+            mes_replayed.station(&StationId::new(stn)).is_some(),
+            "missing MES station {stn} in server.sqlite replay"
+        );
+    }
+    assert_eq!(p2.mes.clearance_overlays.len(), 3);
+    assert!(p2.mes.clearance_overlays.iter().all(|o| !o.overlay.has_red()));
+    assert!(!p2.mes.genealogy_links.is_empty());
+    assert!(!p2.mes.frozen_as_built.is_empty());
+
+    // Replay Plant Maintenance live from reopened `server.sqlite`
+    let pm_us = MaintenanceRegistry::replay(&reloaded, &PlantId::from("US-01"))
+        .expect("replay US-01 PM from server.sqlite");
+    let pm_de = MaintenanceRegistry::replay(&reloaded, &PlantId::from("DE-01"))
+        .expect("replay DE-01 PM from server.sqlite");
+    assert!(pm_us.equipment(&EquipmentId::new("EQ-CNC-US01")).is_some());
+    assert!(pm_us.equipment(&EquipmentId::new("EQ-PRINT-H2C-01")).is_some());
+    assert!(pm_de.equipment(&EquipmentId::new("EQ-WIND-DE01")).is_some());
+    assert!(!pm_us.orders().is_empty());
+    assert!(!pm_de.orders().is_empty());
+
+    // Verify ALL 8 Enterprise Wire files (EDI X12 850/855/856/810 + SAP IDoc MATMAS05/BOMMAT04/ORDERS05/INVOIC02)
+    assert_eq!(p2.wire.files.len(), 8);
+    let raw_850 = fs::read_to_string(out_dir.join("wire/x12-850-po-us-2026-001.edi")).unwrap();
+    assert_eq!(Edi850::parse(&raw_850).expect("parse X12 850").1.len(), 1);
+    let raw_855 = fs::read_to_string(out_dir.join("wire/x12-855-po-ack-2026-001.edi")).unwrap();
+    assert_eq!(Edi855::parse(&raw_855).expect("parse X12 855").1.len(), 1);
+    let raw_856 = fs::read_to_string(out_dir.join("wire/x12-856-asn-2026-001.edi")).unwrap();
+    assert_eq!(Edi856::parse(&raw_856).expect("parse X12 856").1.len(), 1);
+    let raw_810 = fs::read_to_string(out_dir.join("wire/x12-810-invoice-2026-001.edi")).unwrap();
+    assert_eq!(Edi810::parse(&raw_810).expect("parse X12 810").1.len(), 1);
+
+    for (idoc_file, expected_type) in [
+        ("wire/idoc-matmas05.xml", "MATMAS05"),
+        ("wire/idoc-bommat04.xml", "BOMMAT04"),
+        ("wire/idoc-orders05.xml", "ORDERS05"),
+        ("wire/idoc-invoic02.xml", "INVOIC02"),
+    ] {
+        let raw_idoc = fs::read_to_string(out_dir.join(idoc_file)).unwrap();
+        let parsed = SapIdoc::parse_auto(&raw_idoc)
+            .unwrap_or_else(|e| panic!("SapIdoc::parse_auto failed on {idoc_file}: {e}"));
+        assert_eq!(parsed.control().idoctyp, expected_type);
+    }
 
     // 8. Verify SAP S/4 + B1 CSV extracts & ALL 6 enterprise anomaly categories + rescue plans!
     for s4_file in ["MARA.csv", "MARC.csv", "MARD.csv", "STKO.csv", "STPO.csv", "EKKO.csv", "EKPO.csv", "AFKO.csv", "VBAK.csv", "VBAP.csv", "MB51.csv", "ACDOCA.csv"] {
@@ -387,7 +519,7 @@ fn cli_binary_generates_human_and_json_reports_idempotently() {
     println!("\n{stdout_human}");
     assert!(stdout_human.contains("VoltTrack Motion Systems"));
     assert!(stdout_human.contains("BALANCED"));
-    assert!(stdout_human.contains("10/10 PASSED"));
+    assert!(stdout_human.contains("17/17 PASSED"));
 
     // 2. Idempotent re-run into SAME output directory with --json
     let out_json = std::process::Command::new(bin)

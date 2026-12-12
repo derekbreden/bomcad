@@ -1,19 +1,23 @@
 //! Horizon 4 ERP Agent Operator MCP tools (`erp_overview`, `erp_configure`, `erp_what_if`,
-//! `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`).
+//! `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`, `erp_copilot_shortage`,
+//! `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`).
 //!
-//! Every tool is strictly read-only / non-mutating: simulations fork in-memory event snapshots,
-//! 3D spare picks preview without mutating history, and `homesodamachine` reconciliation ingests
-//! into an isolated temporary store.
+//! Every tool is strictly read-only / non-mutating: simulations and copilots fork in-memory event
+//! snapshots, 3D spare picks preview without mutating history, and `homesodamachine` reconciliation
+//! ingests into an isolated temporary store.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use bomcad_erp_core::{Actor, InMemoryEventStore, Role};
 use bomcad_field::preview_spare_from_3d_pick;
 use bomcad_mcp::ToolResult;
 use bomcad_server::{
-    AppState, AtpRequest, DEFAULT_HSM_PATH, ServerConfig, WhatIfRequest, compute_overview,
-    run_cpq_configure, run_hsm_reconciliation, run_multi_plant_atp, run_what_if,
+    AppState, AtpRequest, DEFAULT_HSM_PATH, RunInvoiceMatchInput, RunShortageCopilotInput,
+    ServerConfig, WhatIfRequest, compute_overview, inspect_approval_queue, run_cpq_configure,
+    run_hsm_reconciliation, run_invoice_match_copilot_live, run_multi_plant_atp,
+    run_sap_repair_copilot_live, run_shortage_copilot_live, run_what_if,
 };
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -361,4 +365,160 @@ pub(crate) fn reconcile_hsm(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         obj.insert("is_clean".into(), json!(report.is_clean()));
     }
     Ok(ToolResult::Json(val))
+}
+
+fn mcp_agent_actor() -> Actor {
+    Actor {
+        id: "mcp-erp-copilot".to_string(),
+        display_name: "BOMCAD MCP ERP Copilot".to_string(),
+        roles: vec![Role::Agent],
+        allowed_companies: Vec::new(),
+        allowed_plants: Vec::new(),
+    }
+}
+
+fn fork_workspace_store(state: &AppState) -> Out<InMemoryEventStore> {
+    let live = state.store();
+    InMemoryEventStore::fork_from(&*live).map_err(|e| {
+        ToolResult::error(
+            format!("failed forking workspace EventStore: {e}"),
+            "Ensure the workspace store is readable.",
+        )
+    })
+}
+
+/// `erp_copilot_shortage`: Runs live Shortage / Reschedule + Real 3D Substitute Fit Copilot in an
+/// isolated in-memory fork, returning synthesized proposals and real `bomcad-fit` 3D evidence.
+pub(crate) fn copilot_shortage(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
+    let workspace = require_abs_dir(tools, arguments, "workspace")?;
+    let state = open_workspace(&workspace)?;
+    let forked = fork_workspace_store(&state)?;
+    let agent = mcp_agent_actor();
+
+    let input = RunShortageCopilotInput {
+        company: arguments
+            .get("company")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        plant: arguments
+            .get("plant")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        rush_part_id: arguments
+            .get("rush_part_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        rush_qty: parse_opt_decimal(arguments, "rush_qty")?,
+        rush_due_date: parse_opt_date(arguments, "rush_due_date")?,
+        lead_time_delta_days: arguments
+            .get("lead_time_delta_days")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32),
+        include_3d_substitutes: arguments
+            .get("include_3d_substitutes")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+
+    let report = run_shortage_copilot_live(&state, &forked, &agent, &input).map_err(|e| {
+        ToolResult::error(
+            format!("shortage copilot failed: {e}"),
+            "Ensure the workspace contains state/erp_state.json with mrp_input.",
+        )
+    })?;
+    to_json_result(&report)
+}
+
+/// `erp_copilot_invoice_match`: Validates & 3-way-matches a raw XML / EDI X12 `810` / SAP IDoc
+/// `INVOIC02` supplier invoice against workspace Purchase Orders in an isolated fork.
+pub(crate) fn copilot_invoice_match(
+    tools: &Tools,
+    arguments: &Map<String, Value>,
+) -> Out<ToolResult> {
+    let workspace = require_abs_dir(tools, arguments, "workspace")?;
+    let state = open_workspace(&workspace)?;
+    let forked = fork_workspace_store(&state)?;
+    let agent = mcp_agent_actor();
+
+    let input = RunInvoiceMatchInput {
+        format: arguments
+            .get("format")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        payload: arguments
+            .get("payload")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        sample_filename: arguments
+            .get("sample_filename")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        company: arguments
+            .get("company")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        plant: arguments
+            .get("plant")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        po_id_hint: arguments
+            .get("po_id_hint")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        vendor_id: arguments
+            .get("vendor_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        posting_date: parse_opt_date(arguments, "posting_date")?,
+        price_tolerance_pct: parse_opt_decimal(arguments, "price_tolerance_pct")?,
+        qty_tolerance_pct: parse_opt_decimal(arguments, "qty_tolerance_pct")?,
+        purchase_orders: None,
+    };
+
+    let report = run_invoice_match_copilot_live(&state, &forked, &agent, &input).map_err(|e| {
+        ToolResult::error(
+            format!("invoice 3-way match copilot failed: {e}"),
+            "Pass a raw XRechnung XML, CFDI 4.0 XML, EDI X12 810, or SAP IDoc INVOIC02 payload (or sample_filename).",
+        )
+    })?;
+    to_json_result(&report)
+}
+
+/// `erp_copilot_sap_repair`: Synthesizes SAP S/4HANA + Business One dirty-data repair proposals
+/// from workspace SAP extracts or shadow audit anomalies in an isolated fork.
+pub(crate) fn copilot_sap_repair(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
+    let workspace = require_abs_dir(tools, arguments, "workspace")?;
+    let state = open_workspace(&workspace)?;
+    let forked = fork_workspace_store(&state)?;
+    let agent = mcp_agent_actor();
+
+    let report = run_sap_repair_copilot_live(&state, &forked, &agent).map_err(|e| {
+        ToolResult::error(
+            format!("SAP dirty-data repair copilot failed: {e}"),
+            "Ensure the workspace contains sap/s4/*.csv, sap/b1/*.csv, or state/erp_state.json sap_audit.",
+        )
+    })?;
+    to_json_result(&report)
+}
+
+/// `erp_approval_queue`: Inspects pending, approved, executed, and rejected copilot proposals
+/// replayed live from a workspace's EventStore.
+pub(crate) fn approval_queue(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
+    let workspace = require_abs_dir(tools, arguments, "workspace")?;
+    let state = open_workspace(&workspace)?;
+    let store = state.store();
+
+    let view = inspect_approval_queue(
+        &*store,
+        arguments.get("status").and_then(Value::as_str),
+        arguments.get("copilot").and_then(Value::as_str),
+        arguments.get("company").and_then(Value::as_str),
+    )
+    .map_err(|e| {
+        ToolResult::error(
+            format!("failed inspecting ERP approval queue: {e}"),
+            "Check status/copilot/company filters and workspace EventStore.",
+        )
+    })?;
+    to_json_result(&view)
 }

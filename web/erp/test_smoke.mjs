@@ -112,8 +112,8 @@ await test("ES module import/export graph has zero broken imports or undefined s
   }
 });
 
-// 3. Verify HTML shell structure, <bomcad-viewer> mount, RBAC role switcher, SSE ticker, and all 9 routes
-await test("index.html mounts /viewer/bomcad-viewer.js, RBAC role switcher, SSE ticker, and all 9 routes", () => {
+// 3. Verify HTML shell structure, <bomcad-viewer> mount, RBAC role switcher, SSE ticker, and all 12 routes
+await test("index.html mounts /viewer/bomcad-viewer.js, RBAC role switcher, SSE ticker, and all 12 routes", () => {
   const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
   assert.match(html, /src="\/viewer\/bomcad-viewer\.js"/, "Missing /viewer/bomcad-viewer.js script tag");
   assert.match(html, /id="role-select"/, "Missing RBAC role switcher");
@@ -121,28 +121,29 @@ await test("index.html mounts /viewer/bomcad-viewer.js, RBAC role switcher, SSE 
   assert.match(html, /id="theme-toggle"/, "Missing light/dark theme toggle");
   assert.match(html, /id="sse-feed"/, "Missing live SSE event ticker");
 
-  for (const role of ["admin", "engineer", "planner", "buyer", "accountant", "sales", "agent"]) {
+  for (const role of ["admin", "engineer", "planner", "buyer", "accountant", "sales", "warehouse", "shop_floor", "quality", "agent"]) {
     assert.match(html, new RegExp(`value="${role}"`), `Missing role option '${role}'`);
   }
 
-  for (const route of ["overview", "configurator", "mrp", "ledger", "finance", "eto-ecm", "sap-atp", "compliance", "field"]) {
+  for (const route of ["overview", "configurator", "mrp", "ledger", "finance", "eto-ecm", "sap-atp", "compliance", "field", "mes", "wms-pm", "copilots"]) {
     assert.match(html, new RegExp(`data-route="${route}"`), `Missing navigation link for route '${route}'`);
   }
 });
 
-// 4. Verify CSS design tokens (light/dark, #007A76 accent, tabular-nums, balanced braces)
-await test("styles.css defines light/dark tokens, #007A76 accent, tabular-nums, and balanced braces", () => {
+// 4. Verify CSS design tokens (light/dark, #007A76 accent, tabular-nums, touch targets >= 44px, balanced braces)
+await test("styles.css defines light/dark tokens, #007A76 accent, tabular-nums, 44px kiosk touch targets, and balanced braces", () => {
   const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
   assert.match(css, /#007a76/i, "Missing #007A76 active accent token");
   assert.match(css, /\[data-theme="dark"\]/, "Missing dark theme token block");
   assert.match(css, /font-variant-numeric:\s*tabular-nums/, "Missing tabular-nums monospace rule");
+  assert.match(css, /min-height:\s*44px/, "Missing >=44px touch-friendly kiosk target rule");
   const opens = (css.match(/\{/g) || []).length;
   const closes = (css.match(/\}/g) || []).length;
   assert.equal(opens, closes, `Unbalanced CSS braces: ${opens} '{' vs ${closes} '}'`);
 });
 
-// 5. Verify full SERVER-API-CONTRACT endpoint coverage across web/erp/
-await test("All required SERVER-API-CONTRACT endpoints are wired to live fetch/SSE calls", () => {
+// 5. Verify full SERVER-API-CONTRACT (§2 & §4) endpoint coverage across web/erp/
+await test("All required SERVER-API-CONTRACT (§2 & §4) endpoints are wired to live fetch/SSE calls", () => {
   const apiSrc = fs.readFileSync(path.join(ERP_ROOT, "lib/api.js"), "utf8");
   const requiredEndpoints = [
     "/api/health",
@@ -170,6 +171,27 @@ await test("All required SERVER-API-CONTRACT endpoints are wired to live fetch/S
     "/api/compliance/artifacts",
     "/api/compliance/artifact/",
     "/api/compliance/validate",
+    // Phase 2 endpoints (§4)
+    "/api/docs/catalog",
+    "/api/docs/pdf/",
+    "/api/wms/overview",
+    "/api/wms/putaway",
+    "/api/wms/scan",
+    "/api/mes/stations",
+    "/api/mes/operation",
+    "/api/mes/genealogy",
+    "/api/mes/qa",
+    "/api/maintenance/overview",
+    "/api/maintenance/meter",
+    "/api/maintenance/breakdown",
+    "/api/wire/samples",
+    "/api/wire/parse",
+    "/sap/opu/odata4/bomcad",
+    "/api/copilots/queue",
+    "/api/copilots/run/shortage",
+    "/api/copilots/run/invoice-match",
+    "/api/copilots/run/sap-repair",
+    "/api/copilots/proposals/",
   ];
   for (const ep of requiredEndpoints) {
     assert.ok(apiSrc.includes(ep), `Missing live API endpoint '${ep}' in lib/api.js`);
@@ -178,7 +200,7 @@ await test("All required SERVER-API-CONTRACT endpoints are wired to live fetch/S
   assert.ok(apiSrc.includes("X-Bomcad-Actor"), "Missing X-Bomcad-Actor header in lib/api.js");
 });
 
-// 6. Verify all 9 view modules import cleanly in Node ESM and export their render functions
+// 6. Verify all 12 view modules import cleanly in Node ESM and export their render functions
 const expectedViews = [
   ["views/overview.js", "renderOverview"],
   ["views/configurator.js", "renderConfigurator"],
@@ -189,6 +211,9 @@ const expectedViews = [
   ["views/sap_atp.js", "renderSapAtp"],
   ["views/compliance.js", "renderCompliance"],
   ["views/field.js", "renderField"],
+  ["views/mes.js", "renderMes"],
+  ["views/wms_pm.js", "renderWmsPm"],
+  ["views/copilots.js", "renderCopilots"],
 ];
 
 for (const [relPath, exportName] of expectedViews) {
@@ -270,9 +295,9 @@ await test("lib/api.js builds X-Bomcad-Role headers, unwraps {ok:true,data}, and
   }
 });
 
-// 8. Verify 3D views reference <bomcad-viewer> properly (CPQ, ECO Before/After, Field Digital Twin)
-await test("CPQ, ECO Blast Radius, and Field Digital Twin all embed live <bomcad-viewer>", () => {
-  for (const rel of ["views/configurator.js", "views/eto_ecm.js", "views/field.js"]) {
+// 8. Verify 3D views reference <bomcad-viewer> properly (CPQ, ECO Before/After, Field Digital Twin, 3D MES Kiosk)
+await test("CPQ, ECO Blast Radius, Field Digital Twin, and 3D MES Kiosk all embed live <bomcad-viewer>", () => {
+  for (const rel of ["views/configurator.js", "views/eto_ecm.js", "views/field.js", "views/mes.js"]) {
     const src = fs.readFileSync(path.join(ERP_ROOT, rel), "utf8");
     assert.ok(src.includes("viewerHostHtml"), `${rel} must embed <bomcad-viewer> via viewerHostHtml`);
     assert.ok(src.includes("bindViewerTelemetry"), `${rel} must wire viewer telemetry`);
@@ -282,7 +307,7 @@ await test("CPQ, ECO Blast Radius, and Field Digital Twin all embed live <bomcad
   assert.ok(fieldSrc.includes("onPick"), "views/field.js must listen for <bomcad-viewer> pick events");
 });
 
-// 9. Execute all 9 view renderers in Node against exact `crates/server/src/routes.rs` shapes to prove zero runtime ReferenceErrors/TypeErrors
+// 9. Execute all 12 view renderers in Node against exact `crates/server` + Phase 2 shapes to prove zero runtime ReferenceErrors/TypeErrors
 function makeStageStub() {
   let html = "";
   const children = new Map();
@@ -515,11 +540,177 @@ const serverShapedApi = {
     },
   }),
   complianceArtifacts: async () => ({
-    passed: 1,
-    total: 1,
-    artifacts: [{ id: "mx-cfdi-1", jurisdiction: "MX", format: "CFDI 4.0", filename: "mx-cfdi-1.xml", company: "MX01", invoice_id: "INV-MX-1", fiscal_uuid: "550e8400-e29b-41d4-a716-446655440000", valid: true, validator: "xmllint + OpenSSL", errors: [], warnings: [] }],
+    passed: 7,
+    total: 7,
+    artifacts: [
+      { id: "us-tax-1", jurisdiction: "US", format: "US Nexus Sales Tax JSON", filename: "us-sales-tax-return.json", company: "US01", invoice_id: "INV-US-1", valid: true, validator: "us-tax-engine", errors: [], warnings: [] },
+      { id: "de-xr-1", jurisdiction: "DE", format: "XRechnung 3.0 UBL 2.1", filename: "de-xrechnung-1.xml", company: "DE01", invoice_id: "INV-DE-1", valid: true, validator: "xmllint UBL 2.1 + EN16931", errors: [], warnings: [] },
+      { id: "mx-cfdi-1", jurisdiction: "MX", format: "CFDI 4.0", filename: "mx-cfdi-1.xml", company: "MX01", invoice_id: "INV-MX-1", fiscal_uuid: "550e8400-e29b-41d4-a716-446655440000", valid: true, validator: "xmllint + OpenSSL", errors: [], warnings: [] },
+      { id: "fr-fx-1", jurisdiction: "FR", format: "Factur-X 1.07 CII", filename: "fr-facturx-1.xml", company: "FR01", invoice_id: "INV-FR-1", valid: true, validator: "xmllint CII D16B", errors: [], warnings: [] },
+      { id: "it-fp-1", jurisdiction: "IT", format: "FatturaPA v1.2.2", filename: "it-fatturapa-1.xml", company: "IT01", invoice_id: "INV-IT-1", valid: true, validator: "xmllint SDI v1.2.2", errors: [], warnings: [] },
+      { id: "br-nfe-1", jurisdiction: "BR", format: "Brazil NF-e 4.00", filename: "br-nfe-1.xml", company: "BR01", invoice_id: "NFE-BR-1", fiscal_uuid: "35260612345678000195550010000000011000000019", valid: true, validator: "xmllint SEFAZ nfe_v4.00", errors: [], warnings: [] },
+      { id: "in-gst-1", jurisdiction: "IN", format: "India GST e-Invoice v1.1", filename: "in-gst-1.json", company: "IN01", invoice_id: "GST-IN-1", fiscal_uuid: "a1b2c3d4e5f60718293a4b5c6d7e8f90", valid: true, validator: "NIC v1.1 JSON Schema + RS256", errors: [], warnings: [] },
+    ],
   }),
   complianceArtifactXml: async () => ({ content: `<cfdi:Comprobante Version="4.0"/>`, contentType: "application/xml" }),
+  docsCatalog: async () => ({
+    docs: [
+      { kind: "po", filename: "po-us-001.pdf", title: "Purchase Order PO-US-001", bytes: 18420, reference_id: "PO-US-001", verified: true },
+      { kind: "packing-slip", filename: "packing-slip-001.pdf", title: "Packing Slip SHP-001", bytes: 14210, reference_id: "SHP-001", verified: true },
+      { kind: "commercial-invoice", filename: "commercial-invoice-001.pdf", title: "Commercial Invoice CI-001", bytes: 16500, reference_id: "CI-001", verified: true },
+      { kind: "coc", filename: "coc-vt-mcr-001.pdf", title: "Certificate of Conformance", bytes: 22100, reference_id: "SN-VT-MCR-001", verified: true },
+      { kind: "hybrid-facturx", filename: "hybrid-facturx-2026-001.pdf", title: "Hybrid PDF/A-3b Factur-X", bytes: 41800, reference_id: "INV-FR-001", embedded_xml_name: "factur-x.xml", verified: true },
+      { kind: "traveler", filename: "traveler-wo-us-001.pdf", title: "QR Shop-Floor Traveler", bytes: 19300, reference_id: "WO-US-001", verified: true },
+    ],
+  }),
+  docPdfUrl: (kind) => `/api/docs/pdf/${encodeURIComponent(kind)}`,
+  wireSamples: async () => ({
+    samples: [
+      { protocol: "x12", message_type: "850", filename: "edi-850-po.edi", bytes: 540, roundtrip_verified: true, summary: "PO 850", payload: "ISA*00*          *00*          *ZZ*VOLTTRACK      *ZZ*HEARTLAND      *260615*1200*U*00401*000000001*0*P*:~" },
+      { protocol: "x12", message_type: "855", filename: "edi-855-ack.edi", bytes: 420, roundtrip_verified: true, summary: "PO Ack 855", payload: "ISA*00*...~" },
+      { protocol: "x12", message_type: "856", filename: "edi-856-asn.edi", bytes: 680, roundtrip_verified: true, summary: "ASN 856 SSCC-18", payload: "ISA*00*...~" },
+      { protocol: "x12", message_type: "810", filename: "edi-810-inv.edi", bytes: 510, roundtrip_verified: true, summary: "Invoice 810", payload: "ISA*00*...~" },
+      { protocol: "idoc", message_type: "MATMAS05", filename: "idoc-matmas05.txt", bytes: 610, roundtrip_verified: true, summary: "Material Master", payload: "EDI_DC40|MATMAS05" },
+      { protocol: "idoc", message_type: "BOMMAT04", filename: "idoc-bommat04.txt", bytes: 590, roundtrip_verified: true, summary: "BOM Master", payload: "EDI_DC40|BOMMAT04" },
+      { protocol: "idoc", message_type: "ORDERS05", filename: "idoc-orders05.txt", bytes: 640, roundtrip_verified: true, summary: "Sales/PO Order", payload: "EDI_DC40|ORDERS05" },
+      { protocol: "idoc", message_type: "INVOIC02", filename: "idoc-invoic02.txt", bytes: 620, roundtrip_verified: true, summary: "SAP Invoice", payload: "EDI_DC40|INVOIC02" },
+    ],
+    odata_endpoints: [
+      "/sap/opu/odata4/bomcad/$metadata",
+      "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product",
+      "/sap/opu/odata4/bomcad/API_BILL_OF_MATERIAL_SRV/MaterialBOM",
+      "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder",
+      "/sap/opu/odata4/bomcad/API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder",
+      "/sap/opu/odata4/bomcad/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader",
+    ],
+  }),
+  wireParse: async () => ({ valid: true, message_type: "850", segments: 12 }),
+  odataQuery: async (path) => ({ status: 200, ok: true, url: path, contentType: "application/json", odataVersion: "4.0", data: { "@odata.count": 1, value: [{ Product: "VT-MCR-600", Plant: "US-01", BaseUnit: "EA" }] }, rawText: "{}" }),
+  mesStations: async () => ({
+    stations: [
+      {
+        station: { station_id: "STN-US-ASSY-01", company: "US01", plant: "US-01", work_center_id: "WC-US-ASM", display_name: "Omaha Cable Reel Final Assembly", active_operator: "op-us-01", active_work_order: "WO-US-001", active_operation_seq: 20, touch_kiosk_mode: true },
+        dispatch_queue: [
+          {
+            item: {
+              work_order_id: "WO-US-001", part_id: "VT-MCR-600", revision: "A", qty: { value: "2", unit: "Ea" }, priority: "high", due_date: "2026-06-22", routing_step_seq: 20, operation_description: "Mount IEC100 Drive Motor to Reel Frame", work_center_id: "WC-US-ASM", setup_target_minutes: "15", run_target_minutes: "45", scene_mesh_path: "cad/vt-mcr-600.mesh", highlight_solids: ["drive_motor", "frame_base"], fit_overlay_targets: [], status: "in_progress",
+            },
+            mesh_url: "/cad/vt-mcr-600.mesh",
+            clearance_overlay: {
+              scene_digest: "abc1234567",
+              overall_status: "amber",
+              items: [
+                { fit_id: "FIT-MTR-01", label: "Drive Motor ↔ Frame Base", kind: "clear", moving_solids: ["drive_motor"], mating_solids: ["frame_base"], target_min_mm: 5.0, target_max_mm: null, least_clearance_mm: 18.4, interference_mm3: 0, meeting_area_a_mm2: 0, fit_state: "fits", traffic_light: "green", amber_margin_mm: 1.0, reasons: [], summary: "Clearance 18.40 mm comfortably inside spec" },
+                { fit_id: "FIT-SLIP-02", label: "Slip Ring ↔ Guard Flange", kind: "clear", moving_solids: ["slip_ring"], mating_solids: ["guard_flange"], target_min_mm: 3.0, target_max_mm: null, least_clearance_mm: 3.4, interference_mm3: 0, meeting_area_a_mm2: 0, fit_state: "tight", traffic_light: "amber", amber_margin_mm: 0.5, reasons: ["Within amber guard band"], summary: "Borderline tight clearance 3.40 mm" },
+              ],
+            },
+          },
+        ],
+        executions: [
+          {
+            work_order_id: "WO-US-001", company: "US01", plant: "US-01", station_id: "STN-US-ASSY-01", work_center_id: "WC-US-ASM", routing_step_seq: 20, parent_serial: "SN-VT-MCR-2026-001", operator_id: "op-us-01", qty: { value: "2", unit: "Ea" }, setup_target_minutes: "15", run_target_minutes: "45", machine_ratio: "1", status: "paused", started_at: "2026-06-15T10:00:00Z", intervals: [{ started_at: "2026-06-15T10:00:00Z", ended_at: "2026-06-15T10:30:00Z", operator_id: "op-us-01" }], pauses: [], actual_setup_minutes: "10", actual_run_minutes: "20", actual_labor_minutes: "30", actual_machine_minutes: "30", labor_efficiency_pct: "105.0", good_qty: "0", scrap_qty: "0", gate: "pending",
+          },
+        ],
+      },
+      {
+        station: { station_id: "STN-DE-WIND-01", company: "DE01", plant: "DE-01", work_center_id: "WC-DE-CNC", display_name: "Weil am Rhein Slip-Ring Winding", touch_kiosk_mode: true },
+        dispatch_queue: [],
+        executions: [],
+      },
+      {
+        station: { station_id: "STN-MX-HARN-01", company: "MX01", plant: "MX-01", work_center_id: "WC-MX-ASM", display_name: "Monterrey Festoon Harness Cell", touch_kiosk_mode: true },
+        dispatch_queue: [],
+        executions: [],
+      },
+    ],
+    executions: [],
+    gates: [],
+    genealogy_links: [
+      { work_order_id: "WO-US-001", company: "US01", plant: "US-01", parent_serial: "SN-VT-MCR-2026-001", component_part: "VT-MOTOR-IEC100", component_revision: "A", component_description: "IEC100 Drive Motor", child_lot_or_serial: { kind: "serial", serial_no: "SN-MTR-2026-991" }, qty: { value: "1", unit: "Ea" }, solid_name: "drive_motor", bound_by: "op-us-01", bound_at: "2026-06-15T10:15:00Z" },
+    ],
+    frozen_as_built: [],
+    clearance_overlays: [],
+  }),
+  mesOperation: async () => ({ status: "running" }),
+  mesGenealogy: async () => ({ ok: true }),
+  mesQa: async () => ({ verdict: "fail", gate: { blocked_by_ncr: "NCR-2026-042" }, ncr: { id: "NCR-2026-042", description: "Bore diameter out of tolerance" }, quarantine_intent: { sap_movement_code: "322", storage_location: "QUAR", reason: "Auto quarantine on OOT" } }),
+  wmsOverview: async () => ({
+    bins: [
+      { bin_id: "A01-R01-L1", plant: "US-01", storage_location: "RAW", zone: "forward_pick", aisle: "A01", rack: 1, level: 1, max_weight_kg: "500", max_volume_m3: "2.0", abc_class: "A", hazmat_allowed: false, dedicated_part: "VT-MOTOR-IEC100", active: true, barcode: "BOMCAD:BIN:US-01:A01-R01-L1" },
+      { bin_id: "Q01-R01-L1", plant: "US-01", storage_location: "QSTK", zone: "project_q_zone", aisle: "Q01", rack: 1, level: 1, max_weight_kg: "800", max_volume_m3: "3.0", abc_class: "B", hazmat_allowed: false, active: true, barcode: "BOMCAD:BIN:US-01:Q01-R01-L1" },
+    ],
+    slots: [
+      { key: { bin_id: "A01-R01-L1", part_id: "VT-MOTOR-IEC100", bucket: { kind: "unrestricted" }, lot_id: "LOT-MTR-01" }, unit: "Ea", qty: "12", reserved_qty: "2", weight_kg: "240", volume_m3: "0.8", received_at: "2026-06-01T00:00:00Z" },
+    ],
+    occupancies: [
+      { bin_id: "A01-R01-L1", used_weight_kg: "240", remaining_weight_kg: "260", used_volume_m3: "0.8", remaining_volume_m3: "1.2", total_qty: "12", active_slot_count: 1, distinct_parts: ["VT-MOTOR-IEC100"] },
+    ],
+    waves: [
+      {
+        wave_id: "WAVE-2026-001", company: "US01", plant: "US-01", status: "picking", allocation_strategy: "fifo", planning_date: "2026-06-15",
+        tasks: [{ task_id: "PICK-001", wave_id: "WAVE-2026-001", sequence: 1, demand_line_id: "L1", source: { kind: "sales_order", order_id: "SO-100" }, bin_id: "A01-R01-L1", bin_barcode: "BOMCAD:BIN:US-01:A01-R01-L1", zone: "forward_pick", aisle: "A01", rack: 1, level: 1, part_id: "VT-MOTOR-IEC100", bucket: { kind: "unrestricted" }, lot_id: "LOT-MTR-01", unit: "Ea", planned_qty: "2", picked_qty: "1", estimated_weight_kg: "40", status: "partially_picked" }],
+        handling_units: ["HU-0001"],
+      },
+    ],
+    handling_units: [
+      { lpn: "HU-0001", sscc18: "006141410000000018", company: "US01", plant: "US-01", kind: "pallet", status: "open", dimensions_cm: { length_cm: "120", width_cm: "100", height_cm: "80" }, tare_weight_kg: "22", max_gross_weight_kg: "600", net_weight_kg: "40", gross_weight_kg: "62", wave_ids: ["WAVE-2026-001"], items: [{ part_id: "VT-MOTOR-IEC100", qty: "2" }] },
+    ],
+    conservation_verified: true,
+    wms_event_count: 18,
+  }),
+  wmsPutaway: async () => ({ recommended_bin: { bin_id: "A01-R01-L1", zone: "forward_pick", barcode: "BOMCAD:BIN:US-01:A01-R01-L1", aisle: "A01", rack: 1, level: 1, abc_class: "A" }, score: 1650, breakdown: { dedicated_part: 1000, zone_affinity: 300, abc_affinity: 200, consolidation: 150, hazmat: 0, capacity: 0, total: 1650 }, candidates: [], rejected: [] }),
+  wmsScan: async () => ({ summary: "Scan committed" }),
+  maintenanceOverview: async () => ({
+    equipment: [
+      { equipment_id: "EQ-CNC-US01", company: "US01", plant: "US-01", work_center_id: "WC-US-FAB", name: "Omaha 5-Axis CNC Mill-Turn", category: "cnc_mill", serial_no: "DMG-2024-881", manufacturer: "DMG MORI", commission_date: "2024-01-10", criticality: "critical", status: "operational", runtime_hours: "512.5", cycle_count: 4200, last_meter_date: "2026-06-15", work_center_capacity_share: "1" },
+      { equipment_id: "EQ-PRINT-H2C-01", company: "US01", plant: "US-01", work_center_id: "WC-US-ASM", name: "Bambu Lab H2C Fixture Printer", category: "printer3d", serial_no: "H2C-2025-102", manufacturer: "Bambu Lab", commission_date: "2025-02-01", criticality: "standard", status: "scheduled_pm", runtime_hours: "260.0", cycle_count: 520, last_meter_date: "2026-06-15", work_center_capacity_share: "1" },
+    ],
+    pm_plans: [
+      { plan_id: "PM-CNC-500H", equipment_id: "EQ-CNC-US01", name: "500h Spindle Calibration", order_kind: "preventive", trigger: { runtime_hours_interval: "500" }, estimated_downtime_minutes: 180, last_completed_date: "2026-01-10", last_completed_hours: "0", last_completed_cycles: 0, active: true },
+    ],
+    orders: [
+      { order_id: "MO-PM-0001", company: "US01", plant: "US-01", equipment_id: "EQ-CNC-US01", work_center_id: "WC-US-FAB", kind: "preventive", status: "scheduled", description: "500h spindle calibration", currency: "USD", estimated_downtime_minutes: 180, scheduled_start: "2026-06-18", scheduled_end: "2026-06-18", total_maintenance_cost: "420.00" },
+    ],
+    due_evaluations: [],
+    pm_event_count: 9,
+  }),
+  maintenanceMeter: async () => ({ equipment: { runtime_hours: "552.5" }, spawned_orders: [] }),
+  maintenanceBreakdown: async () => ({
+    planning_date: "2026-06-15",
+    applied_outages: [{ order_id: "MO-BRK-0009", equipment_id: "EQ-CNC-US01", work_center_id: "WC-US-FAB", start_date: "2026-06-16", end_date: "2026-06-18" }],
+    delayed_orders: [{ order_id: "WO-US-001", is_firm_work_order: true, part_id: "VT-MCR-600", requested_due_date: "2026-06-22", baseline_ctp_date: "2026-06-21", revised_ctp_date: "2026-06-24", slip_days: 3, revised_delay_days: 2, was_on_time: true, still_on_time: false, bottleneck_work_center: "WC-US-FAB", causing_maintenance_orders: ["MO-BRK-0009"] }],
+    outage_exceptions: [],
+    max_slip_days: 3,
+    newly_late_orders: 1,
+  }),
+  copilotsQueue: async () => ({
+    summary: { total: 3, pending_approval: 1, approved: 1, executed: 1, rejected: 0 },
+    proposals: [
+      {
+        id: "PROP-SHORT-01", copilot_kind: "shortage_reschedule", company: "US01", plant: "US-01", title: "Approve 3D-Verified Substitute Motor VT-MOTOR-IEC100B", summary: "Replaces backordered IEC100 motor; verified clear (+14.20 mm gap, 0.0 mm³ clash) and recovers 6 delivery days.", severity: "high", required_human_roles: ["planner", "engineer", "buyer"], proposed_by_actor: "copilot-shortage", proposed_at: "2026-06-15T12:00:00Z", status: "pending_approval",
+        evidence: { mrp_diff: { resolved_exceptions: 2, spend_delta: "+120.00 USD" }, disqualified_clashing_substitutes: [{ part_id: "VT-MOTOR-IEC132", gap_mm: -12.4 }] },
+        action_payload: { action: "approved_substitute_swap", parent_part_id: "VT-MCR-600", original_part_id: "VT-MOTOR-IEC100", substitute_part_id: "VT-MOTOR-IEC100B", plant: "US-01", qty_per: "1", measured_min_gap_mm: 14.2, measured_interference_mm3: 0.0, cost_delta: "120.00", delivery_recovery_days: 6 },
+      },
+      {
+        id: "PROP-INV-02", copilot_kind: "invoice_three_way_match", company: "DE01", plant: "DE-01", title: "Post Matched XRechnung Invoice INV-DE-901", summary: "UBL 2.1 XSD + EN 16931 Schematron valid; exact 3-way PO/GR/Invoice match.", severity: "info", required_human_roles: ["accountant"], proposed_by_actor: "copilot-invoice", proposed_at: "2026-06-15T12:05:00Z", status: "approved",
+        evidence: { schema_proof: "xmllint UBL 2.1 + EN16931 PASS" },
+        action_payload: { action: "post_ap_invoice", invoice_id: "INV-DE-901", po_id: "PO-DE-001", vendor_id: "V-DE-01", format: "xrechnung-ubl-2.1", total_invoice_amount: { amount: "4200.00", currency: "EUR" }, total_gr_ir_amount: { amount: "4200.00", currency: "EUR" }, total_ppv: { amount: "0.00", currency: "EUR" } },
+        decided_by: "workbench-accountant", decided_at: "2026-06-15T12:08:00Z",
+      },
+      {
+        id: "PROP-SAP-03", copilot_kind: "sap_dirty_data_repair", company: "MX01", plant: "MX-01", title: "Standardize Invalid SAP B1 UoM 'PCS' → 'Ea'", summary: "Repairs MD-INVALID-UOM anomaly in OITM.", severity: "warning", required_human_roles: ["planner", "admin"], proposed_by_actor: "copilot-sap-repair", proposed_at: "2026-06-15T12:10:00Z", status: "executed",
+        evidence: { anomaly_code: "MD-INVALID-UOM", record_id: "OITM:MX-SR08" },
+        action_payload: { action: "fix_sap_uom", target_system: "business_one", company: "MX01", table: "OITM", record_key: "MX-SR08", part_id: "VT-SR-08", field: "InvntryUom", invalid_uom: "PCS", standardized_uom: "Ea" },
+        executed_by: "workbench-admin", executed_at: "2026-06-15T12:12:00Z",
+      },
+    ],
+  }),
+  copilotRunShortage: async () => ({ report: { proposals: [] }, queue_summary: { total: 3 }, events_emitted: 0 }),
+  copilotRunInvoiceMatch: async () => ({ report: { approved_for_posting_proposal: true }, queue_summary: { total: 3 }, events_emitted: 0 }),
+  copilotRunSapRepair: async () => ({ report: { total_anomalies_scanned: 4, actionable_proposals_enqueued: 2, proposals: [] }, queue_summary: { total: 3 }, events_emitted: 0 }),
+  copilotApprove: async () => ({ ok: true }),
+  copilotReject: async () => ({ ok: true }),
+  copilotExecute: async () => ({ ok: true }),
   fieldAssets: async () => ({
     assets: [{
       mesh_url: "/cad/vt-mcr-2014.mesh",
@@ -563,6 +754,76 @@ for (const [relPath, exportName] of expectedViews) {
     if (typeof cleanup === "function") cleanup();
   });
 }
+
+// 10. Deep Phase 2 feature assertions across Views 7, 8, 10, 11, and 12
+await test("Phase 2 MES Kiosk renders stations, <bomcad-viewer>, Green/Amber clearances, timer controls, and traveler PDF", async () => {
+  const { renderMes } = await import(pathToFileURL(path.join(ERP_ROOT, "views/mes.js")).href);
+  const stage = makeStageStub();
+  const cleanup = await renderMes(stage, makeCtxStub(serverShapedApi), () => false);
+  const html = stage.allRenderedHtml;
+  for (const stn of ["STN-US-ASSY-01", "STN-DE-WIND-01", "STN-MX-HARN-01"]) {
+    assert.ok(html.includes(stn), `MES Kiosk missing station '${stn}'`);
+  }
+  assert.ok(html.includes("<bomcad-viewer"), "MES Kiosk missing <bomcad-viewer>");
+  assert.ok(html.includes("light-green") && html.includes("light-amber"), "MES Kiosk missing traffic-light clearance overlay cards");
+  assert.ok(html.includes("/api/docs/pdf/traveler"), "MES Kiosk missing traveler PDF download link");
+  assert.ok(html.includes('data-mes-op="start"') && html.includes('data-mes-op="complete"'), "MES Kiosk missing timer controls");
+  assert.ok(html.includes("mes-genealogy-form") && html.includes("mes-qa-form"), "MES Kiosk missing genealogy or QA forms");
+  if (typeof cleanup === "function") cleanup();
+});
+
+await test("Phase 2 WMS & PM renders bin heatmap, directed putaway, SSCC-18 Handling Units, and barcode scan commands", async () => {
+  const { renderWmsPm } = await import(pathToFileURL(path.join(ERP_ROOT, "views/wms_pm.js")).href);
+  const stage = makeStageStub();
+  await renderWmsPm(stage, makeCtxStub(serverShapedApi), () => false);
+  const html = stage.allRenderedHtml;
+  assert.ok(html.includes("A01-R01-L1") && html.includes("wms-bin-tile"), "WMS view missing bin occupancy heatmap");
+  assert.ok(html.includes("wms-putaway-form") && html.includes("wms-scan-form"), "WMS view missing putaway or scan form");
+  assert.ok(html.includes("(00)006141410000000018") && html.includes("HU-0001"), "WMS view missing SSCC-18 Handling Unit");
+  for (const cmd of ["ConfirmPutaway", "ConfirmPick", "CycleCountScan", "PackToHandlingUnit", "ShipHandlingUnit"]) {
+    assert.ok(html.includes(cmd), `WMS barcode scanner missing command '${cmd}'`);
+  }
+  assert.ok(html.includes('data-wmspm-tab="pm"'), "WMS & PM view missing Plant Maintenance sub-tab");
+});
+
+await test("Phase 2 Copilots renders all 3 launch cards, evidence cards, approval controls, and Agent 403 RBAC callout", async () => {
+  const { renderCopilots } = await import(pathToFileURL(path.join(ERP_ROOT, "views/copilots.js")).href);
+  const stage = makeStageStub();
+  const agentCtx = { ...makeCtxStub(serverShapedApi), role: "agent" };
+  await renderCopilots(stage, agentCtx, () => false);
+  const html = stage.allRenderedHtml;
+  assert.ok(html.includes('data-launch-copilot="shortage"'), "Copilots missing Shortage launch card");
+  assert.ok(html.includes('data-launch-copilot="invoiceMatch"'), "Copilots missing Invoice Match launch card");
+  assert.ok(html.includes('data-launch-copilot="sapRepair"'), "Copilots missing SAP Repair launch card");
+  assert.ok(html.includes("HTTP 403"), "Copilots under Agent role must display HTTP 403 RBAC refusal explanation");
+  assert.ok(html.includes("+14.20 mm") && html.includes("PROP-SHORT-01"), "Copilots missing 3D clearance evidence card");
+  assert.ok(html.includes('data-prop-action="approve"') && html.includes('data-prop-action="execute"'), "Copilots missing Approve/Execute buttons");
+});
+
+await test("Phase 2 Compliance renders all 7 country filter chips (US/DE/MX/FR/IT/BR/IN) and all 6 real PDF download URLs", async () => {
+  const { renderCompliance } = await import(pathToFileURL(path.join(ERP_ROOT, "views/compliance.js")).href);
+  const stage = makeStageStub();
+  await renderCompliance(stage, makeCtxStub(serverShapedApi), () => false);
+  const html = stage.allRenderedHtml;
+  for (const jur of ["ALL", "US", "DE", "MX", "FR", "IT", "BR", "IN"]) {
+    assert.ok(html.includes(`data-jur="${jur}"`), `Compliance view missing jurisdiction filter chip '${jur}'`);
+  }
+  for (const pdfKind of ["po", "packing-slip", "commercial-invoice", "coc", "hybrid-facturx", "traveler"]) {
+    assert.ok(html.includes(`/api/docs/pdf/${pdfKind}`), `Compliance view missing PDF endpoint '/api/docs/pdf/${pdfKind}'`);
+  }
+});
+
+await test("Phase 2 SAP Audit & ATP exposes Enterprise Wire tab (EDI X12, SAP IDoc, live S/4 OData v4)", async () => {
+  const { renderSapAtp } = await import(pathToFileURL(path.join(ERP_ROOT, "views/sap_atp.js")).href);
+  const stage = makeStageStub();
+  await renderSapAtp(stage, makeCtxStub(serverShapedApi), () => false);
+  const html = stage.allRenderedHtml;
+  assert.ok(html.includes('data-sap-tab="wire"'), "SAP Audit view missing Enterprise Wire sub-tab");
+  const sapSrc = fs.readFileSync(path.join(ERP_ROOT, "views/sap_atp.js"), "utf8");
+  for (const marker of ["/sap/opu/odata4/bomcad/$metadata", "API_PRODUCT_SRV/A_Product", "API_BILL_OF_MATERIAL_SRV/MaterialBOM", "wireParse", "odataQuery"]) {
+    assert.ok(sapSrc.includes(marker), `views/sap_atp.js missing Wire/OData integration '${marker}'`);
+  }
+});
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

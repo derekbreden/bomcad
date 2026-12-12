@@ -6,16 +6,25 @@
 //! - Watertight parametric 3D `.mesh` assemblies (`cad/*.mesh`), `bomcad.toml`, and `parts.json`
 //! - Full 12-month ACID `SqliteWalServerStore` (`server.sqlite`) with zero-variance subledger-to-GL
 //!   and multi-currency USD consolidated statements + automatic intercompany eliminations
-//! - Real `xmllint` + OpenSSL CSD validated compliance packages (`compliance/*`)
+//! - Real `xmllint` + `jsonschema` + OpenSSL validated 7-country compliance packages (`compliance/*`)
+//! - Real printable PDFs & PDF/A-3b Hybrid Factur-X invoice (`docs/*.pdf`)
+//! - Real WMS (`wms.*`), 3D MES (`mes.*`), Plant Maintenance (`pm.*`), and EDI X12 / SAP IDoc (`wire/*`)
 //! - Real SAP S/4HANA + SAP Business One CSV extracts & 6-category shadow anomaly audit (`sap/*`)
-//! - Canonical operational state snapshot (`state/erp_state.json`) matching `SERVER-API-CONTRACT.md` §3
+//! - Canonical operational snapshots (`state/erp_state.json` & `state/phase2_state.json`)
 
 pub mod cad;
 pub mod compliance_gen;
+pub mod docs_gen;
+pub mod phase2_gen;
 pub mod sap;
 pub mod sim;
 pub mod types;
 
+pub use docs_gen::GeneratedPdfDoc;
+pub use phase2_gen::{
+    GeneratedWireFile, MaintenancePhase2Snapshot, MesDispatchedItemView, MesPhase2Snapshot,
+    MesStationOverlayRecord, Phase2StateSnapshot, WirePhase2Snapshot, WmsPhase2Snapshot,
+};
 pub use sim::run_simulation;
 pub use types::{
     ComplianceRecord, EcoMeshPair, EntityCloseSummary, ErpStateSnapshot, FieldPickSummary,

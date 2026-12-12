@@ -85,8 +85,17 @@ fn main() -> Result<()> {
         report.consolidation_report.balance_sheet.intercompany_arap_eliminated,
     );
     println!(
-        "Compliance Validators: {}/{} PASSED (US Sales Tax, DE XRechnung 3.0, DE->FR Peppol BIS 3.0, DE GoBD DTD, MX CFDI 4.0 + TFD 1.1)",
+        "Compliance Validators: {}/{} PASSED (7 Countries: US, DE, MX+Pagos20+Cancel, FR Factur-X+FEC, IT FatturaPA, BR NF-e, IN GST)",
         report.summary.compliance_passed, report.summary.compliance_total
+    );
+    println!(
+        "Phase 2 Artifacts: {} PDFs (incl. PDF/A-3b Hybrid) | {} Wire EDI/IDocs | {} WMS bins | {} 3D MES stations | {} PM assets ({} due orders)",
+        report.pdf_docs.len(),
+        report.wire_files.len(),
+        report.wms_bins_count,
+        report.mes_stations_count,
+        report.pm_equipment_count,
+        report.pm_due_orders_count,
     );
     println!(
         "SAP S/4 + B1 Shadow Audit: {} anomalies across {} categories | {} cross-plant rescue plan(s)",

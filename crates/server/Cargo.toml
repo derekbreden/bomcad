@@ -43,6 +43,13 @@ bomcad-eto.workspace = true
 bomcad-sales.workspace = true
 bomcad-field.workspace = true
 bomcad-sap-bridge.workspace = true
+bomcad-compliance-global.workspace = true
+bomcad-docs-pdf.workspace = true
+bomcad-wms.workspace = true
+bomcad-mes.workspace = true
+bomcad-maintenance.workspace = true
+bomcad-wire.workspace = true
+bomcad-copilots.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -128,16 +128,16 @@ export function bindViewerTelemetry(viewerEl, factsEl, { onLoad, onPick, onSelec
 
 export function statusTone(status) {
   const s = String(status || "").toLowerCase();
-  if (/(verified|pass|valid|balanced|reconciled|clean|complete|closed|approved|implemented|in_service|commissioned|local_stock|drop_in|keep|use_as_is|ok)/.test(s)) {
+  if (/(verified|pass|valid|balanced|reconciled|clean|complete|closed|approved|executed|implemented|in_service|commissioned|operational|unlocked|green|fits|shipped|packed|picked|local_stock|drop_in|keep|use_as_is|ok)/.test(s)) {
     return "pass";
   }
-  if (/(blocked|clash|error|critical|fail|invalid|shortage|past_due|scrap|cancel|rejected|unbalanced|non_interchangeable|overload)/.test(s)) {
+  if (/(blocked|clash|error|critical|fail|invalid|shortage|past_due|scrap|cancel|rejected|unbalanced|non_interchangeable|overload|breakdown|red|cuts|ncr|decommissioned)/.test(s)) {
     return "danger";
   }
-  if (/(warn|expedite|defer|provisional|pending|quarantine|rework|adapter|partial|draft|in_transit|split|intercompany)/.test(s)) {
+  if (/(warn|expedite|defer|provisional|pending|quarantine|rework|adapter|partial|draft|in_transit|split|intercompany|amber|paused|tight|loose|high|waiting|scheduled_pm|urgent)/.test(s)) {
     return "warn";
   }
-  if (/(frozen|engineered|released|active|open|in_progress|make|buy|transfer|info)/.test(s)) {
+  if (/(frozen|engineered|released|active|open|in_progress|running|queued|make|buy|transfer|info|picking|preventive|calibration)/.test(s)) {
     return "info";
   }
   return "neutral";

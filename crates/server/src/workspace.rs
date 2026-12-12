@@ -567,8 +567,11 @@ pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<Complianc
             continue;
         }
         let lower = rel.to_ascii_lowercase();
-        let (jurisdiction, format, company) = if lower.contains("cfdi") || lower.starts_with("mx-")
-        {
+        let (jurisdiction, format, company) = if lower.contains("pagos") {
+            ("MX", "mx-cfdi-4.0-pagos20-xml", "MX01")
+        } else if lower.contains("cancel") && (lower.contains("mx") || lower.contains("cfdi")) {
+            ("MX", "mx-cfdi-cancelacion-acuse-xml", "MX01")
+        } else if lower.contains("cfdi") || lower.starts_with("mx-") {
             ("MX", "cfdi-4.0", "MX01")
         } else if lower.contains("gobd") || lower.ends_with("index.xml") {
             ("DE", "gobd-gdpdu-index", "DE01")
@@ -576,6 +579,21 @@ pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<Complianc
             ("DE", "peppol-bis-3.0-ubl-2.1", "DE01")
         } else if lower.contains("xrechnung") || lower.starts_with("de-") {
             ("DE", "xrechnung-3.0-ubl-2.1", "DE01")
+        } else if lower.contains("fec") && lower.ends_with(".txt") {
+            ("FR", "fr-fec-txt", "FR01")
+        } else if lower.contains("facturx") || lower.contains("factur-x") || lower.starts_with("fr-")
+        {
+            if lower.ends_with(".pdf") {
+                ("FR", "factur-x-pdfa3b-hybrid", "FR01")
+            } else {
+                ("FR", "factur-x-en16931-cii-xml", "FR01")
+            }
+        } else if lower.contains("fatturapa") || lower.starts_with("it-") {
+            ("IT", "it-fatturapa-v1.2.2-fpr12", "IT01")
+        } else if lower.contains("nfe") || lower.starts_with("br-") {
+            ("BR", "br-nfe-4.00-xml", "BR01")
+        } else if (lower.contains("gst") || lower.starts_with("in-")) && lower.ends_with(".json") {
+            ("IN", "in-gst-einvoice-v1.1-json", "IN01")
         } else if lower.contains("us-") && lower.ends_with(".json") {
             ("US", "us-sales-tax-json-v1", "US01")
         } else {
@@ -616,7 +634,7 @@ fn collect_compliance_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
             collect_compliance_files(base, &path, out);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_ascii_lowercase();
-            if ext_lower == "xml" || ext_lower == "json" {
+            if matches!(ext_lower.as_str(), "xml" | "json" | "txt" | "pdf") {
                 if let Ok(rel) = path.strip_prefix(base) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }

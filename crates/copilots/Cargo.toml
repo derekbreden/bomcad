@@ -1,0 +1,35 @@
+[package]
+name = "bomcad-copilots"
+description = "Autonomous agentic ERP copilots with event-sourced RBAC human approval queues: Shortage+3D Substitute Fit, XML/EDI Invoice 3-Way Match, and SAP S/4+B1 Dirty-Data Repair."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+quick-xml.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-scene.workspace = true
+bomcad-query.workspace = true
+bomcad-fit.workspace = true
+bomcad-ledger.workspace = true
+bomcad-finance.workspace = true
+bomcad-procure.workspace = true
+bomcad-ops.workspace = true
+bomcad-mrp.workspace = true
+bomcad-compliance.workspace = true
+bomcad-configurator.workspace = true
+bomcad-sales.workspace = true
+bomcad-sap-bridge.workspace = true
+bomcad-wire.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

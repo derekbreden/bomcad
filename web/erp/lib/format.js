@@ -5,6 +5,8 @@ const CURRENCY_SYMBOLS = {
   USD: "$",
   EUR: "€",
   MXN: "MX$",
+  BRL: "R$",
+  INR: "₹",
   GBP: "£",
   CAD: "CA$",
   CHF: "CHF ",
@@ -159,6 +161,22 @@ export function fmtRelativeTime(val) {
   return new Date(ts).toISOString().slice(11, 19) + "Z";
 }
 
+export function fmtBytes(bytes) {
+  const n = toNum(bytes);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function fmtClockSeconds(totalSeconds) {
+  const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  return [hrs, mins, secs].map((v) => String(v).padStart(2, "0")).join(":");
+}
+
 /**
  * Formats Rust snake_case or tagged-enum serde values into readable labels.
  */
@@ -270,8 +288,13 @@ export function highlightArtifact(text, contentType = "application/xml") {
       .replace(/(:\s*)(-?\d+(?:\.\d+)?|\btrue\b|\bfalse\b|\bnull\b)/g, '$1<span class="xml-tag">$2</span>');
   }
 
-  // XML highlight
+  // Plain text / EDI / FEC / CSV fallback
   const escaped = esc(raw);
+  if (!contentType.includes("xml") && !trimmed.startsWith("<")) {
+    return escaped;
+  }
+
+  // XML highlight
   return escaped
     .replace(/(&lt;!--[\s\S]*?--&gt;)/g, '<span class="xml-comment">$1</span>')
     .replace(/(&lt;\?[\s\S]*?\?&gt;)/g, '<span class="xml-pi">$1</span>')

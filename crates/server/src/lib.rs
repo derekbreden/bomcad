@@ -6,6 +6,9 @@
 //! browser workbench & 3D `<bomcad-viewer>` assets.
 
 pub mod ops_api;
+pub mod phase2_ops;
+pub mod phase2_routes;
+pub mod phase2_state;
 pub mod rbac;
 pub mod routes;
 pub mod state;
@@ -20,6 +23,18 @@ pub use ops_api::{
     AtpRequest, ConfiguratorFamilyInfo, CpqConfigureResponse, OverviewPayload, WhatIfRequest,
     WhatIfResponse, compute_overview, list_configurator_families, run_cpq_configure,
     run_hsm_reconciliation, run_multi_plant_atp, run_what_if, validate_compliance_bytes,
+    validate_compliance_bytes_with_hint,
+};
+pub use phase2_ops::{
+    ApprovalQueueView, PdfCatalogEntry, RunInvoiceMatchInput, RunShortageCopilotInput,
+    WireSampleView, WireSamplesResponse, build_docs_catalog, collect_wire_samples,
+    inspect_approval_queue, load_or_generate_pdf, parse_wire_payload,
+    run_invoice_match_copilot_live, run_sap_repair_copilot_live, run_shortage_copilot_live,
+};
+pub use phase2_state::{
+    GeneratedPdfDoc, GeneratedWireFile, MaintenancePhase2Snapshot, MesDispatchedItemView,
+    MesPhase2Snapshot, MesStationOverlayRecord, Phase2StateSnapshot, WirePhase2Snapshot,
+    WmsPhase2Snapshot, build_live_odata_dataset, load_sap_landscape_from_workspace,
 };
 pub use rbac::{DefaultActorConfig, authorize, extract_actor, parse_role};
 pub use routes::build_router;

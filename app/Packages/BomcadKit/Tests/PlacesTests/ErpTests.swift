@@ -526,6 +526,153 @@ private let configureClashFixture = #"""
 }
 """#
 
+private let copilotsFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "workspace": "/tmp/volttrack",
+    "source": "event_store",
+    "rbac": {
+      "agent_can_propose": true,
+      "agent_can_approve": false,
+      "agent_can_execute": false,
+      "human_approval_required": true,
+      "idempotent_execution": true,
+      "policy_label": "Human-in-the-Loop RBAC · Role::Agent Cannot Approve or Execute"
+    },
+    "summary": {
+      "total": 2,
+      "pending_approval": 1,
+      "approved": 1,
+      "executed": 0,
+      "rejected": 0
+    },
+    "proposals": [
+      {
+        "id": "PROP-001",
+        "copilot_kind": "shortage_reschedule",
+        "company": "US01",
+        "plant": "US-01",
+        "title": "Expedite 5 EA VT-DRUM-600 for SO-2026-010",
+        "summary": "Expedited PO closes April 14 shortage.",
+        "severity": "high",
+        "required_human_roles": ["buyer", "planner"],
+        "proposed_by_actor": "bomcad-copilot-agent",
+        "proposed_at": "2026-04-01T12:00:00Z",
+        "status": "pending_approval",
+        "action_kind": "draft_po",
+        "decided_by": null,
+        "decided_at": null,
+        "decision_note": null,
+        "executed_by": null,
+        "executed_at": null
+      },
+      {
+        "id": "PROP-002",
+        "copilot_kind": "sap_dirty_data_repair",
+        "company": "MX01",
+        "plant": "MX-01",
+        "title": "Rescue B1 stockout via US-01 transfer",
+        "summary": "Transfer 5 EA from US-01 to Monterrey.",
+        "severity": "critical",
+        "required_human_roles": ["planner", "buyer"],
+        "proposed_by_actor": "bomcad-copilot-agent",
+        "proposed_at": "2026-04-01T12:05:00Z",
+        "status": "approved",
+        "action_kind": "rescue_b1_stockout",
+        "decided_by": "human-planner-us",
+        "decided_at": "2026-04-01T12:15:00Z",
+        "decision_note": "Verified available stock in US-01",
+        "executed_by": null,
+        "executed_at": null
+      }
+    ],
+    "documents": [
+      {
+        "kind": "po",
+        "title": "Purchase Order PO-US-2026-001",
+        "subtitle": "Code128B PO barcode + QR URI",
+        "standard": "PDF 1.7",
+        "default_filename": "po-us-2026-001.pdf",
+        "existing_path": null,
+        "existing_bytes": null,
+        "embedded_xml_name": null,
+        "reference_id": "PO-US-2026-001"
+      },
+      {
+        "kind": "packing-slip",
+        "title": "Shipment Packing Slip SHP-US-2026-001",
+        "subtitle": "SSCC-18 handling units + lot/serials",
+        "standard": "PDF 1.7",
+        "default_filename": "packing-slip-2026-001.pdf",
+        "existing_path": null,
+        "existing_bytes": null,
+        "embedded_xml_name": null,
+        "reference_id": "SHP-US-2026-001"
+      },
+      {
+        "kind": "commercial-invoice",
+        "title": "Customs Commercial Invoice CI-DE-US-2026-001",
+        "subtitle": "8-digit HS codes + Incoterms 2020",
+        "standard": "PDF 1.7",
+        "default_filename": "commercial-invoice-de-us-2026.pdf",
+        "existing_path": null,
+        "existing_bytes": null,
+        "embedded_xml_name": null,
+        "reference_id": "CI-DE-US-2026-001"
+      },
+      {
+        "kind": "coc",
+        "title": "Certificate of Conformance COC-VT-MCR-2026-001",
+        "subtitle": "Genealogy + 3D bomcad-fit clearances",
+        "standard": "PDF 1.7",
+        "default_filename": "coc-vt-mcr-2026-001.pdf",
+        "existing_path": null,
+        "existing_bytes": null,
+        "embedded_xml_name": null,
+        "reference_id": "COC-VT-MCR-2026-001"
+      },
+      {
+        "kind": "hybrid-facturx",
+        "title": "Hybrid Factur-X Invoice FR-FX-2026-0001",
+        "subtitle": "A4 invoice + embedded factur-x.xml",
+        "standard": "PDF/A-3b (ISO 19005-3)",
+        "default_filename": "hybrid-facturx-2026-001.pdf",
+        "existing_path": null,
+        "existing_bytes": null,
+        "embedded_xml_name": "factur-x.xml",
+        "reference_id": "FR-FX-2026-0001"
+      },
+      {
+        "kind": "traveler",
+        "title": "QR Shop-Floor Traveler WO-US-2026-001",
+        "subtitle": "MES QR URL + Code128B WO barcode",
+        "standard": "PDF 1.7",
+        "default_filename": "traveler-wo-us-2026-001.pdf",
+        "existing_path": null,
+        "existing_bytes": null,
+        "embedded_xml_name": null,
+        "reference_id": "WO-US-2026-001"
+      }
+    ]
+  }
+}
+"""#
+
+private let exportPdfFixture = #"""
+{
+  "ok": true,
+  "result": {
+    "path": "/tmp/volttrack/docs/hybrid-facturx-2026-001.pdf",
+    "bytes": 18420,
+    "kind": "hybrid-facturx",
+    "title": "PDF/A-3b Hybrid Factur-X Invoice FR-FX-2026-0001",
+    "standard": "PDF/A-3b (ISO 19005-3)",
+    "embedded_xml_name": "factur-x.xml"
+  }
+}
+"""#
+
 private func scriptedRequests(_ replies: [String: String]) -> Requests {
     Requests { op, _ in
         Data((replies[op] ?? #"{"ok":false,"error":{"code":"not_found","message":"no fixture"}}"#).utf8)
@@ -544,8 +691,13 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
             "erp.mrp": mrpFixture,
             "erp.audit": auditFixture,
             "erp.configure": configureClashFixture,
+            "erp.copilots": copilotsFixture,
+            "erp.export_pdf": exportPdfFixture,
         ])
     )
+
+    #expect(ErpSection.allCases.count == 5)
+    #expect(ErpSection.allCases.contains(.copilotsDocs))
 
     // 1. Overview & Entities + homesodamachine reconciliation
     await model.loadCurrentSection()
@@ -597,6 +749,29 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     let stageView = try #require(ErpWorkbenchModel.stageViewSpec(for: cfg))
     #expect(stageView.view == "3d")
     #expect(stageView.options["file"] == .string("/tmp/cache/cpq/vt-mcr-deadbeef1234.mesh"))
+
+    // 5. Copilots & Printable Docs section decoding + filtering + PDF/A-3b export
+    model.section = .copilotsDocs
+    await model.loadCurrentSection()
+    let copilots = try #require(model.copilots.value)
+    #expect(copilots.source == "event_store")
+    #expect(copilots.rbac.humanApprovalRequired)
+    #expect(!copilots.rbac.agentCanApprove)
+    #expect(!copilots.rbac.agentCanExecute)
+    #expect(copilots.summary.total == 2)
+    #expect(copilots.summary.pendingApproval == 1)
+    #expect(copilots.documents.count == 6)
+    #expect(copilots.documents.first { $0.kind == "hybrid-facturx" }?.isHybridPdfA3 == true)
+    model.copilotStatusFilter = "pending_approval"
+    #expect(model.filteredCopilotProposals.map(\.id) == ["PROP-001"])
+    model.copilotStatusFilter = "approved"
+    #expect(model.filteredCopilotProposals.map(\.id) == ["PROP-002"])
+
+    let exported = try #require(await model.exportPdf(kind: "hybrid-facturx"))
+    #expect(exported.kind == "hybrid-facturx")
+    #expect(exported.bytes == 18420)
+    #expect(exported.embeddedXmlName == "factur-x.xml")
+    #expect(model.lastExportedPdf == exported)
 }
 
 // MARK: - Live Rust FFI Round-Trip Test (Zero Mocks)
@@ -686,6 +861,30 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     await model.loadAudit()
     let audit = try #require(model.audit.value)
     #expect(audit.compliance.failedCount == 0)
+    #expect(audit.compliance.jurisdictionsSupported == ["US", "DE", "MX", "FR", "IT", "BR", "IN"])
+
+    // Live erp.copilots + erp.export_pdf (real PDF/A-3b Hybrid Factur-X + QR Traveler) via C ABI!
+    await model.loadCopilots()
+    let copilots = try #require(model.copilots.value)
+    #expect(copilots.rbac.humanApprovalRequired)
+    #expect(!copilots.rbac.agentCanApprove)
+    #expect(!copilots.rbac.agentCanExecute)
+    #expect(copilots.documents.map(\.kind) == ["po", "packing-slip", "commercial-invoice", "coc", "hybrid-facturx", "traveler"])
+
+    let hybridOut = tmp.appending(path: "swift-hybrid-facturx.pdf").path
+    let hybridExport = try #require(await model.exportPdf(kind: "hybrid-facturx", outPath: hybridOut))
+    #expect(hybridExport.kind == "hybrid-facturx")
+    #expect(hybridExport.bytes > 1500)
+    #expect(hybridExport.embeddedXmlName == "factur-x.xml")
+    #expect(FileManager.default.fileExists(atPath: hybridExport.path))
+    let hybridBytes = try Data(contentsOf: URL(fileURLWithPath: hybridExport.path))
+    #expect(hybridBytes.starts(with: Data("%PDF-1.".utf8)))
+
+    let travelerOut = tmp.appending(path: "swift-traveler.pdf").path
+    let travelerExport = try #require(await model.exportPdf(kind: "traveler", outPath: travelerOut))
+    #expect(travelerExport.kind == "traveler")
+    #expect(travelerExport.bytes > 1500)
+    #expect(FileManager.default.fileExists(atPath: travelerExport.path))
 
     if hasVolttrack {
         #expect(ov.mode == "enterprise_server")

@@ -68,7 +68,12 @@ use rust_decimal::RoundingStrategy;
 use crate::cad::generate_cad_and_project_files;
 use crate::compliance_gen::{
     FiscalYearComplianceInput, build_de_eu_pack, build_us_tax_pack, de_seller_tax_info,
-    generate_and_validate_compliance_artifacts, mx_seller_tax_info, us_seller_tax_info,
+    generate_and_validate_compliance_bundle, mx_seller_tax_info, us_seller_tax_info,
+};
+use crate::docs_gen::{DocsGenerationInput, generate_and_verify_pdf_docs};
+use crate::phase2_gen::{
+    Phase2GenerationInput, Phase2StateSnapshot, populate_wms_mes_pm_and_wire,
+    write_phase2_state_snapshot,
 };
 use crate::sap::generate_sap_federation_and_audit;
 use crate::types::{
@@ -4368,9 +4373,14 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
     );
 
     // =========================================================================
-    // PHASE 5: Statutory Compliance Artifacts (Real `xmllint` + OpenSSL CSD + GoBD)
+    // PHASE 5: 7-Country Statutory Compliance Artifacts (17/17 Real Validators)
     // =========================================================================
-    let compliance_records = generate_and_validate_compliance_artifacts(
+    let us_inv_001_for_wire = us_invoices_for_return
+        .first()
+        .cloned()
+        .context("missing US-INV-2026-0001 for EDI X12 810")?;
+    let de_dom_inv_for_wire = de_domestic_invoice.clone();
+    let compliance_bundle = generate_and_validate_compliance_bundle(
         out_dir,
         &store,
         &FiscalYearComplianceInput {
@@ -4383,11 +4393,92 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
             fiscal_year: fy,
         },
     )?;
+    let compliance_records = compliance_bundle.records;
 
     // =========================================================================
     // PHASE 6: SAP S/4HANA + SAP Business One Federation & 6-Category Shadow Audit
     // =========================================================================
     let sap_audit = generate_sap_federation_and_audit(out_dir, &fx_table)?;
+
+    // =========================================================================
+    // PHASE 6B: Wave 5 & Wave 6 Expansion — WMS, 3D MES, Plant Maintenance,
+    //           Enterprise Wire (EDI X12 + SAP IDocs) & 6 Real Printable PDFs
+    // =========================================================================
+    let work_centers_vec: Vec<WorkCenter> = ops.work_centers().values().cloned().collect();
+    let routings_vec: Vec<Routing> = ops.routings().values().cloned().collect();
+    let po_us_001 = all_pos
+        .iter()
+        .find(|p| p.id == "PO-US-2026-001")
+        .context("missing PO-US-2026-001 for docs & wire generation")?;
+    let wo_us_001 = all_wos
+        .iter()
+        .find(|w| w.id.as_str() == "WO-US-2026-001")
+        .context("missing WO-US-2026-001 for traveler PDF")?;
+    let rtg_us_mcr600 = routings_vec
+        .iter()
+        .find(|r| r.id == RoutingId::new("RTG-US-MCR600"))
+        .context("missing RTG-US-MCR600 for traveler PDF")?;
+
+    let phase2_core = populate_wms_mes_pm_and_wire(
+        out_dir,
+        &store,
+        &actor,
+        &Phase2GenerationInput {
+            fiscal_year: fy,
+            po_us_001,
+            us_invoice_001: &us_inv_001_for_wire,
+            de_domestic_invoice: &de_dom_inv_for_wire,
+            work_orders: &all_wos,
+            routings: &routings_vec,
+            vt_valid_quote: &cad.vt_valid_quote,
+            conductor_rail_scene: &cad.conductor_rail_scene,
+            festoon_trolley_scene: &cad.festoon_trolley_scene,
+        },
+    )?;
+
+    let generated_pdfs = generate_and_verify_pdf_docs(
+        out_dir,
+        &store,
+        &mut quality,
+        &actor,
+        &DocsGenerationInput {
+            fiscal_year: fy,
+            po_us_001,
+            wo_us_001,
+            rtg_us_mcr600,
+            work_centers: &work_centers_vec,
+            vt_valid_quote: &cad.vt_valid_quote,
+            fx_table: &fx_table,
+            fr_facturx_invoice: &compliance_bundle.fr_facturx_invoice,
+            fr_facturx_xml: &compliance_bundle.fr_facturx_xml,
+            fr_seller_config: &compliance_bundle.fr_seller_config,
+            wms_sscc18: &phase2_core.primary_sscc18,
+        },
+    )?;
+
+    let phase2_snapshot = Phase2StateSnapshot {
+        schema_version: 1,
+        workspace_name: "VoltTrack Motion Systems".into(),
+        fiscal_year: fy,
+        docs: generated_pdfs.clone(),
+        wms: phase2_core.wms,
+        mes: phase2_core.mes,
+        maintenance: phase2_core.maintenance,
+        wire: phase2_core.wire,
+    };
+    write_phase2_state_snapshot(out_dir, &phase2_snapshot)?;
+
+    let pdf_docs_list: Vec<String> = generated_pdfs.iter().map(|d| d.filename.clone()).collect();
+    let wire_files_list: Vec<String> = phase2_snapshot
+        .wire
+        .files
+        .iter()
+        .map(|f| f.filename.clone())
+        .collect();
+    let wms_bins_count = phase2_snapshot.wms.bins.len();
+    let mes_stations_count = phase2_snapshot.mes.stations.len();
+    let pm_equipment_count = phase2_snapshot.maintenance.equipment.len();
+    let pm_due_orders_count = phase2_snapshot.maintenance.orders.len();
 
     // =========================================================================
     // PHASE 7: Persist Canonical `<out>/state/erp_state.json` (SERVER-API-CONTRACT §3)
@@ -4438,8 +4529,8 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         plants,
         fx_table,
         valuation_policies,
-        work_centers: ops.work_centers().values().cloned().collect(),
-        routings: ops.routings().values().cloned().collect(),
+        work_centers: work_centers_vec,
+        routings: routings_vec,
         work_orders: all_wos,
         vendors: sourcing.vendors.values().cloned().collect(),
         purchase_orders: all_pos,
@@ -4483,6 +4574,12 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         quality_ncr_id,
         quality_capa_id,
         mrp_planned_orders_count: mrp_output.planned_orders.len(),
+        pdf_docs: pdf_docs_list,
+        wire_files: wire_files_list,
+        wms_bins_count,
+        mes_stations_count,
+        pm_equipment_count,
+        pm_due_orders_count,
     })
 }
 

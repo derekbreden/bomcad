@@ -18,6 +18,8 @@ pub struct CadWorkspaceArtifacts {
     pub vt_clash_quote: ConfiguredQuote,
     pub hsm_valid_quote: ConfiguredQuote,
     pub hsm_clash_quote: ConfiguredQuote,
+    pub conductor_rail_scene: Scene,
+    pub festoon_trolley_scene: Scene,
     pub eco_bracket_before: Scene,
     pub eco_bracket_after: Scene,
     pub cpq_verified_quotes: usize,
@@ -171,6 +173,8 @@ pub fn generate_cad_and_project_files(out_dir: &Path) -> Result<CadWorkspaceArti
         vt_clash_quote,
         hsm_valid_quote,
         hsm_clash_quote,
+        conductor_rail_scene,
+        festoon_trolley_scene,
         eco_bracket_before,
         eco_bracket_after,
         cpq_verified_quotes: 3, // vt_valid + vt_heavy + hsm_valid

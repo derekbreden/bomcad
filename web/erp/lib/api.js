@@ -8,6 +8,9 @@ export const ROLES = [
   { id: "buyer", label: "Buyer", actor: "workbench-buyer" },
   { id: "accountant", label: "Accountant", actor: "workbench-accountant" },
   { id: "sales", label: "Sales", actor: "workbench-sales" },
+  { id: "warehouse", label: "Warehouse", actor: "workbench-warehouse" },
+  { id: "shop_floor", label: "Shop Floor", actor: "workbench-operator" },
+  { id: "quality", label: "Quality", actor: "workbench-quality" },
   { id: "agent", label: "Agent", actor: "workbench-agent" },
 ];
 
@@ -207,6 +210,101 @@ export class BomcadApiClient {
   complianceArtifacts() { return this.get("/api/compliance/artifacts"); }
   complianceArtifactXml(id) { return this.getArtifactText(`/api/compliance/artifact/${encodeURIComponent(id)}/xml`); }
   complianceValidate(payload = {}) { return this.post("/api/compliance/validate", payload); }
+
+  // --- Phase 2 Expansion Endpoints (SERVER-API-CONTRACT.md §4) ---
+
+  // Printable PDFs & Hybrid PDF/A-3b
+  docsCatalog() { return this.get("/api/docs/catalog"); }
+  docPdfUrl(kind) { return this.buildUrl(`/api/docs/pdf/${encodeURIComponent(kind)}`); }
+
+  // Warehouse Management System (WMS)
+  wmsOverview(plant = "") { return this.get("/api/wms/overview", plant ? { plant } : null); }
+  wmsPutaway(payload) { return this.post("/api/wms/putaway", payload); }
+  wmsScan(payload) { return this.post("/api/wms/scan", payload); }
+
+  // 3D Shop-Floor MES Kiosk
+  mesStations(plant = "") { return this.get("/api/mes/stations", plant ? { plant } : null); }
+  mesOperation(payload) { return this.post("/api/mes/operation", payload); }
+  mesGenealogy(payload) { return this.post("/api/mes/genealogy", payload); }
+  mesQa(payload) { return this.post("/api/mes/qa", payload); }
+
+  // Plant Maintenance (PM) & APS Outage Simulation
+  maintenanceOverview(plant = "") { return this.get("/api/maintenance/overview", plant ? { plant } : null); }
+  maintenanceMeter(payload) { return this.post("/api/maintenance/meter", payload); }
+  maintenanceBreakdown(payload) { return this.post("/api/maintenance/breakdown", payload); }
+
+  // Enterprise Wire Protocols (EDI X12, SAP IDoc, Live S/4HANA OData v4)
+  wireSamples() { return this.get("/api/wire/samples"); }
+  wireParse(payload) { return this.post("/api/wire/parse", payload); }
+
+  async odataQuery(path, query = null) {
+    const cleanPath = String(path || "").startsWith("/sap/opu/odata4/bomcad")
+      ? String(path)
+      : `/sap/opu/odata4/bomcad/${String(path || "").replace(/^\/+/, "")}`;
+    const url = this.buildUrl(cleanPath, query);
+    const role = this.getRole() || "admin";
+    let res;
+    try {
+      res = await fetch(url, {
+        method: "GET",
+        headers: this.headers({ Accept: "application/json, application/xml, text/xml, */*" }),
+      });
+    } catch (networkErr) {
+      throw new ApiError(
+        `Unable to reach OData endpoint ${url}: ${networkErr?.message || networkErr}`,
+        { status: 0, endpoint: cleanPath, role },
+      );
+    }
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    const odataVersion = res.headers.get("odata-version") || res.headers.get("OData-Version") || "";
+    const rawText = await res.text();
+    let data = null;
+    if (contentType.includes("json") || rawText.trim().startsWith("{") || rawText.trim().startsWith("[")) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        // Keep rawText fallback.
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        data?.error?.message ||
+        data?.error ||
+        rawText.trim().slice(0, 280) ||
+        `HTTP ${res.status} on ${cleanPath}`;
+      throw new ApiError(String(errMsg), {
+        status: res.status,
+        endpoint: cleanPath,
+        role,
+        isUnauthorized: res.status === 401 || res.status === 403,
+        raw: data ?? rawText,
+      });
+    }
+    return {
+      status: res.status,
+      ok: true,
+      url,
+      contentType: contentType || (data ? "application/json" : "application/xml"),
+      odataVersion,
+      data,
+      rawText,
+    };
+  }
+
+  // Agentic Copilots & Human Approval Queue
+  copilotsQueue(status = "") { return this.get("/api/copilots/queue", status ? { status } : null); }
+  copilotRunShortage(payload = {}) { return this.post("/api/copilots/run/shortage", payload); }
+  copilotRunInvoiceMatch(payload = {}) { return this.post("/api/copilots/run/invoice-match", payload); }
+  copilotRunSapRepair(payload = {}) { return this.post("/api/copilots/run/sap-repair", payload); }
+  copilotApprove(id, payload = {}) {
+    return this.post(`/api/copilots/proposals/${encodeURIComponent(id)}/approve`, payload);
+  }
+  copilotReject(id, payload = {}) {
+    return this.post(`/api/copilots/proposals/${encodeURIComponent(id)}/reject`, payload);
+  }
+  copilotExecute(id, payload = {}) {
+    return this.post(`/api/copilots/proposals/${encodeURIComponent(id)}/execute`, payload);
+  }
 }
 
 /**

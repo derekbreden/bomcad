@@ -37,6 +37,10 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `erp_atp` | Live multi-plant Available-to-Promise / Capable-to-Promise (`evaluate_atp_ctp`) across all plants, live StockLedger unrestricted stock, scheduled receipts, and intercompany STO transfer lanes. |
 | `erp_pick_spare` | Read-only 3D-solid-pick spare-parts resolver walking multi-hop ECO supersession chains and required retrofit adapter kits on a shipped `InstalledAsset` to build a priced spare-parts quote (`4200`). |
 | `erp_reconcile_hsm` | Live strictly read-only reconciliation of a `homesodamachine` hardware ledger into an isolated temporary event store verifying acyclic BOM integrity and exact-cent spend reconciliation. |
+| `erp_copilot_shortage` | Live read-only Shortage / Reschedule + 3D Substitute Fit Copilot running branchable MRP What-If simulations and real `bomcad-fit` 3D clearance/interference checks in an isolated fork to return draft proposals and 3D fit evidence. |
+| `erp_copilot_invoice_match` | Live read-only XML / EDI / IDoc Supplier Invoice 3-Way Match Copilot validating XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 `810`, or SAP IDoc `INVOIC02` payloads against workspace Purchase Orders and Goods Receipts in an isolated fork. |
+| `erp_copilot_sap_repair` | Live read-only SAP S/4HANA + Business One Dirty-Data Repair Copilot auditing workspace SAP extracts and synthesizing human-approval-gated repair proposals in an isolated fork. |
+| `erp_approval_queue` | Inspects all `pending_approval`, `approved`, `executed`, and `rejected` autonomous ERP copilot proposals replayed live from a workspace's `EventStore` with RBAC metadata and evidence. |
 
 A failed call is a tool error whose first line says what happened and whose second says what to
 do, with the nearest names when a name found nothing. An argument a tool does not take, or of

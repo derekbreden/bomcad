@@ -30,8 +30,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::ops_api::{
     AtpRequest, WhatIfRequest, compute_overview, list_configurator_families, run_cpq_configure,
     run_hsm_reconciliation, run_multi_plant_atp, run_what_if, safe_join_under,
-    validate_compliance_bytes,
+    validate_compliance_bytes_with_hint,
 };
+use crate::phase2_routes::attach_phase2_routes;
 use crate::rbac::{authorize, extract_actor, write_permission_for_aggregate};
 use crate::state::AppState;
 use crate::workspace::{detect_hsm_root, normalize_compliance_rel};
@@ -123,25 +124,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/migrate/graduate", post(api_migrate_graduate))
         .route("/cad/{file}", get(serve_cad_file));
 
-    if let Some(viewer_dir) = &state.inner.web_viewer_dir {
-        router = router.nest_service("/viewer", ServeDir::new(viewer_dir));
-    }
+    router = attach_phase2_routes(router);
 
-    if let Some(erp_dir) = &state.inner.web_erp_dir {
-        let index_path = erp_dir.join("index.html");
-        if index_path.is_file() {
-            router = router
-                .fallback_service(ServeDir::new(erp_dir).fallback(ServeFile::new(index_path)));
-        } else {
-            router = router.fallback_service(ServeDir::new(erp_dir));
-        }
-    } else {
+    let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone());
+    let web_viewer_dir = state.inner.web_viewer_dir.clone();
+    let web_erp_dir = state.inner.web_erp_dir.clone();
+
+    if web_erp_dir.is_none() {
         router = router.route("/", get(fallback_status_page));
     }
 
-    router
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+    let mut app = router.with_state(state).merge(odata);
+
+    if let Some(viewer_dir) = web_viewer_dir {
+        app = app.nest_service("/viewer", ServeDir::new(viewer_dir));
+    }
+
+    if let Some(erp_dir) = web_erp_dir {
+        let index_path = erp_dir.join("index.html");
+        if index_path.is_file() {
+            app = app
+                .fallback_service(ServeDir::new(erp_dir).fallback(ServeFile::new(index_path)));
+        } else {
+            app = app.fallback_service(ServeDir::new(erp_dir));
+        }
+    }
+
+    app.layer(CorsLayer::permissive())
 }
 
 async fn fallback_status_page(State(state): State<AppState>) -> Html<String> {
@@ -1264,9 +1273,31 @@ async fn api_compliance_artifacts(State(state): State<AppState>, headers: Header
         .collect();
 
     let passed = recs.iter().filter(|r| r.valid).count();
+    let mut jurisdictions: BTreeSet<String> = BTreeSet::new();
+    let mut by_jurisdiction: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for r in recs.iter() {
+        let base_jur = r
+            .jurisdiction
+            .split('-')
+            .next()
+            .unwrap_or(&r.jurisdiction)
+            .to_ascii_uppercase();
+        jurisdictions.insert(base_jur.clone());
+        let entry = by_jurisdiction.entry(base_jur).or_insert((0, 0));
+        entry.1 += 1;
+        if r.valid {
+            entry.0 += 1;
+        }
+    }
+    let by_jur_json: BTreeMap<String, Value> = by_jurisdiction
+        .into_iter()
+        .map(|(k, (p, t))| (k, json!({ "passed": p, "total": t })))
+        .collect();
     ok_json(json!({
         "passed": passed,
         "total": recs.len(),
+        "jurisdictions": jurisdictions.into_iter().collect::<Vec<_>>(),
+        "by_jurisdiction": by_jur_json,
         "artifacts": items,
     }))
 }
@@ -1304,7 +1335,12 @@ async fn api_compliance_artifact_xml(
             .unwrap_or_else(|| id.clone())
     };
 
-    let Some(file_path) = safe_join_under(&comp_dir, normalize_compliance_rel(&filename)) else {
+    let file_path_opt = if let Some(rel_doc) = filename.strip_prefix("docs/") {
+        safe_join_under(&state.inner.workspace.join("docs"), rel_doc)
+    } else {
+        safe_join_under(&comp_dir, normalize_compliance_rel(&filename))
+    };
+    let Some(file_path) = file_path_opt else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "invalid compliance artifact path" })),
@@ -1321,8 +1357,13 @@ async fn api_compliance_artifact_xml(
 
     match fs::read(&file_path) {
         Ok(bytes) => {
-            let mime = if filename.to_ascii_lowercase().ends_with(".json") {
+            let lower = filename.to_ascii_lowercase();
+            let mime = if lower.ends_with(".json") {
                 "application/json; charset=utf-8"
+            } else if lower.ends_with(".txt") {
+                "text/plain; charset=utf-8"
+            } else if lower.ends_with(".pdf") {
+                "application/pdf"
             } else {
                 "application/xml; charset=utf-8"
             };
@@ -1343,6 +1384,16 @@ async fn api_compliance_artifact_xml(
 struct ValidateComplianceRequest {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    jurisdiction: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    invoice_id: Option<String>,
+    #[serde(default, alias = "payload")]
+    content: Option<String>,
 }
 
 async fn api_compliance_validate(
@@ -1355,7 +1406,30 @@ async fn api_compliance_validate(
     let default_co = state.inner.snapshot.default_company(&*store);
     authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
 
-    let filter_id = body.and_then(|b| b.0.id);
+    let req = body.map(|b| b.0).unwrap_or_default();
+
+    // Ad-hoc 7-country inline payload validation mode when `content` is provided directly.
+    if let Some(raw_content) = req.content.as_deref() {
+        let jur = req.jurisdiction.as_deref().unwrap_or("");
+        let fmt = req.format.as_deref().unwrap_or("");
+        let fname = req.filename.as_deref().unwrap_or("inline.xml");
+        let report = validate_compliance_bytes_with_hint(
+            jur,
+            fmt,
+            fname,
+            req.invoice_id.as_deref(),
+            raw_content.as_bytes(),
+        )
+        .map_err(map_erp_err)?;
+        return ok_json(json!({
+            "validated_count": 1,
+            "passed_count": usize::from(report.valid),
+            "failed_count": usize::from(!report.valid),
+            "report": report,
+        }));
+    }
+
+    let filter_id = req.id;
     let comp_dir = state.inner.workspace.join("compliance");
 
     let mut recs = state
@@ -1374,7 +1448,12 @@ async fn api_compliance_validate(
                 continue;
             }
         }
-        let Some(path) = safe_join_under(&comp_dir, normalize_compliance_rel(&rec.filename)) else {
+        let path_opt = if let Some(rel_doc) = rec.filename.strip_prefix("docs/") {
+            safe_join_under(&state.inner.workspace.join("docs"), rel_doc)
+        } else {
+            safe_join_under(&comp_dir, normalize_compliance_rel(&rec.filename))
+        };
+        let Some(path) = path_opt else {
             rec.valid = false;
             rec.errors = vec![format!("invalid artifact path '{}'", rec.filename)];
             failed_count += 1;
@@ -1392,9 +1471,14 @@ async fn api_compliance_validate(
             }
         };
 
-        let report =
-            validate_compliance_bytes(&rec.jurisdiction, &rec.format, &rec.filename, &bytes)
-                .map_err(map_erp_err)?;
+        let report = validate_compliance_bytes_with_hint(
+            &rec.jurisdiction,
+            &rec.format,
+            &rec.filename,
+            Some(&rec.invoice_id),
+            &bytes,
+        )
+        .map_err(map_erp_err)?;
         rec.valid = report.valid;
         rec.validator = report.validator;
         rec.errors = report.errors;

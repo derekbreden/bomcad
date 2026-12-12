@@ -580,5 +580,83 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
         )
         .title("Reconcile homesodamachine ledger")
         .annotations(reads),
+        Tool::new(
+            "erp_copilot_shortage",
+            "Run the live Shortage / Reschedule + 3D Substitute Fit Copilot (`bomcad-copilots`) in an isolated \
+             in-memory fork without mutating the workspace: evaluates MRP shortages via branchable What-If scenarios, \
+             checks cross-plant STO stock & vendor expedites, verifies candidate 3D substitutes via real `bomcad-fit` \
+             clearance/interference math, and returns draft proposals plus verified/rejected 3D fit evidence. \
+             Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"rush_part_id\": \"VT-MCR-600\", \"rush_qty\": 6}.",
+            object(
+                vec![
+                    ("workspace", workspace()),
+                    ("company", text("Optional legal entity company code (defaults to workspace primary company).")),
+                    ("plant", text("Optional plant code (defaults to primary plant for the company).")),
+                    ("rush_part_id", text("Optional part ID for an injected rush demand to analyze shortages for.")),
+                    ("rush_qty", positive("Optional rush demand quantity.")),
+                    ("rush_due_date", text("Optional rush due date in ISO YYYY-MM-DD format.")),
+                    ("lead_time_delta_days", json!({ "type": "integer", "minimum": 0, "description": "Optional extra supplier lead-time working days to simulate." })),
+                    ("include_3d_substitutes", json!({ "type": "boolean", "description": "Evaluate real watertight 3D substitute candidates via bomcad-fit (default true)." })),
+                ],
+                &["workspace"],
+            ),
+        )
+        .title("Run shortage and 3D substitute copilot")
+        .annotations(reads),
+        Tool::new(
+            "erp_copilot_invoice_match",
+            "Run the live XML / EDI Invoice 3-Way Match Copilot (`bomcad-copilots`) in an isolated in-memory fork \
+             without mutating the workspace: validates an incoming XRechnung UBL 2.1 XML, SAT CFDI 4.0 XML, ANSI X12 \
+             810, or SAP IDoc INVOIC02 supplier invoice, performs real PO <-> GR <-> Invoice 3-way matching, and \
+             returns either a balanced AP posting proposal or a blocked exception proposal with line discrepancies. \
+             Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"format\": \"x12_810\", \"sample_filename\": \"wire/x12-810-invoice-2026-001.edi\"}.",
+            object(
+                vec![
+                    ("workspace", workspace()),
+                    ("format", json!({ "enum": ["auto", "xrechnung", "cfdi", "x12_810", "idoc_invoic02"], "description": "Incoming electronic invoice format (default auto)." })),
+                    ("payload", text("Raw incoming invoice string (XRechnung XML, CFDI 4.0 XML, ANSI X12 810, or SAP IDoc INVOIC02).")),
+                    ("sample_filename", text("Optional workspace-relative path to an invoice file when payload is omitted (e.g. \"wire/x12-810-invoice-2026-001.edi\").")),
+                    ("company", text("Optional legal entity company code.")),
+                    ("plant", text("Optional plant code.")),
+                    ("po_id_hint", text("Optional explicit Purchase Order ID when the invoice format omits an order reference.")),
+                    ("vendor_id", text("Optional explicit vendor ID override.")),
+                    ("posting_date", text("Optional AP posting date in ISO YYYY-MM-DD format.")),
+                    ("price_tolerance_pct", json!({ "type": "number", "minimum": 0, "description": "Maximum allowed fractional unit-price variance (e.g. 0.05 for 5%)." })),
+                    ("qty_tolerance_pct", json!({ "type": "number", "minimum": 0, "description": "Maximum allowed fractional quantity over-billing tolerance (e.g. 0.02 for 2%)." })),
+                ],
+                &["workspace"],
+            ),
+        )
+        .title("Match supplier XML/EDI invoice")
+        .annotations(reads),
+        Tool::new(
+            "erp_copilot_sap_repair",
+            "Run the live SAP S/4HANA + Business One Dirty-Data Repair Copilot (`bomcad-copilots`) in an isolated \
+             in-memory fork without mutating the workspace: audits `<workspace>/sap/s4/*.csv` and `sap/b1/*.csv` (or \
+             state/erp_state.json sap_audit) and synthesizes human-approval-gated repair proposals for UoM defects, \
+             BOM cycles, intercompany price breaks, missing counterparty orders, and blind B1 stockouts. \
+             Example: {\"workspace\": \"/path/to/volttrack-workspace\"}.",
+            object(vec![("workspace", workspace())], &["workspace"]),
+        )
+        .title("Synthesize SAP dirty-data repairs")
+        .annotations(reads),
+        Tool::new(
+            "erp_approval_queue",
+            "Inspect all PendingApproval, Approved, Executed, and Rejected autonomous ERP copilot proposals replayed \
+             live from a workspace's EventStore (`ApprovalQueue::replay`), with RBAC metadata, structured evidence, \
+             and queue status summary counts. \
+             Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"status\": \"pending_approval\"}.",
+            object(
+                vec![
+                    ("workspace", workspace()),
+                    ("status", json!({ "enum": ["pending_approval", "approved", "executed", "rejected"], "description": "Optional proposal lifecycle status filter." })),
+                    ("copilot", json!({ "enum": ["shortage_reschedule", "invoice_three_way_match", "sap_dirty_data_repair"], "description": "Optional copilot kind filter." })),
+                    ("company", text("Optional legal entity company code filter (e.g. \"US01\").")),
+                ],
+                &["workspace"],
+            ),
+        )
+        .title("Inspect ERP approval queue")
+        .annotations(reads),
     ]
 }
