@@ -390,7 +390,13 @@ impl ConfigurationSolver {
                     item.item_no, item.part_id, item.unit_cost.currency, currency
                 )));
             }
-            let extended = item.unit_cost.mul(qty_val).rounded();
+            let ext_amt = item.unit_cost.amount.checked_mul(qty_val).ok_or_else(|| {
+                ConfiguratorError::InvalidModel(format!(
+                    "Super-BOM item {} ('{}') extended cost overflow ({} * {qty_val})",
+                    item.item_no, item.part_id, item.unit_cost.amount
+                ))
+            })?;
+            let extended = Money::new(ext_amt, currency).rounded();
             total_material = total_material.checked_add(extended)?;
             max_procurement_lead_days = max_procurement_lead_days.max(item.lead_time_days);
             bom_lines.push(ExplodedBomLine {
@@ -429,8 +435,41 @@ impl ConfigurationSolver {
                     op.seq, op.work_center_id
                 ))
             })?;
-            let total_op_minutes = setup_minutes + run_minutes + op.queue_minutes;
-            shop_days_acc += total_op_minutes / Decimal::from(wc.daily_capacity_minutes);
+            wc.validate().map_err(|e| {
+                ConfiguratorError::InvalidModel(format!(
+                    "Super-Routing op {} work center '{}' is invalid: {e}",
+                    op.seq, op.work_center_id
+                ))
+            })?;
+            if wc.daily_capacity_minutes == 0 {
+                return Err(ConfiguratorError::InvalidModel(format!(
+                    "Super-Routing op {} work center '{}' has zero daily_capacity_minutes",
+                    op.seq, op.work_center_id
+                )));
+            }
+            let total_op_minutes = setup_minutes
+                .checked_add(run_minutes)
+                .and_then(|v| v.checked_add(op.queue_minutes))
+                .ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "Super-Routing op {} total minutes numeric overflow",
+                        op.seq
+                    ))
+                })?;
+            let op_days = total_op_minutes
+                .checked_div(Decimal::from(wc.daily_capacity_minutes))
+                .ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "Super-Routing op {} shop days division overflow",
+                        op.seq
+                    ))
+                })?;
+            shop_days_acc = shop_days_acc.checked_add(op_days).ok_or_else(|| {
+                ConfiguratorError::InvalidModel(format!(
+                    "Super-Routing op {} cumulative shop days numeric overflow",
+                    op.seq
+                ))
+            })?;
 
             operations.push(RoutingOperation {
                 seq: op.seq,
@@ -476,7 +515,13 @@ impl ConfigurationSolver {
                 } => {
                     if condition.eval_complete(&solved.values) {
                         let line_money = round_money(*amount);
-                        running_subtotal += line_money.amount;
+                        running_subtotal = running_subtotal
+                            .checked_add(line_money.amount)
+                            .ok_or_else(|| {
+                                ConfiguratorError::InvalidModel(format!(
+                                    "pricing OptionAdder '{id}' subtotal numeric overflow"
+                                ))
+                            })?;
                         breakdown.push(PriceBreakdownLine {
                             rule_id: id.clone(),
                             description: description.clone(),
@@ -493,7 +538,13 @@ impl ConfigurationSolver {
                     if condition.eval_complete(&solved.values) {
                         let raw = expr.evaluate(&solved.values)?;
                         let line_money = round_money(raw);
-                        running_subtotal += line_money.amount;
+                        running_subtotal = running_subtotal
+                            .checked_add(line_money.amount)
+                            .ok_or_else(|| {
+                                ConfiguratorError::InvalidModel(format!(
+                                    "pricing FormulaSurcharge '{id}' subtotal numeric overflow"
+                                ))
+                            })?;
                         breakdown.push(PriceBreakdownLine {
                             rule_id: id.clone(),
                             description: description.clone(),
@@ -516,9 +567,27 @@ impl ConfigurationSolver {
 
         let subtotal_before_pct = running_subtotal;
         for (id, description, percent) in percentage_rules {
-            let surcharge = (subtotal_before_pct * percent) / Decimal::from(100);
+            let surcharge = subtotal_before_pct
+                .checked_mul(percent)
+                .and_then(|v| v.checked_div(Decimal::from(100)))
+                .or_else(|| {
+                    subtotal_before_pct
+                        .checked_div(Decimal::from(100))
+                        .and_then(|v| v.checked_mul(percent))
+                })
+                .ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "pricing PercentageSurcharge '{id}' numeric overflow ({subtotal_before_pct} * {percent}%)"
+                    ))
+                })?;
             let line_money = round_money(surcharge);
-            running_subtotal += line_money.amount;
+            running_subtotal = running_subtotal
+                .checked_add(line_money.amount)
+                .ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "pricing PercentageSurcharge '{id}' subtotal numeric overflow"
+                    ))
+                })?;
             breakdown.push(PriceBreakdownLine {
                 rule_id: id,
                 description,
@@ -529,7 +598,22 @@ impl ConfigurationSolver {
         let list_price = round_money(running_subtotal);
         let gross_margin = list_price.checked_sub(total_cost)?.rounded();
         let margin_percent = if list_price.is_positive() {
-            ((gross_margin.amount * Decimal::from(100)) / list_price.amount)
+            gross_margin
+                .amount
+                .checked_mul(Decimal::from(100))
+                .and_then(|v| v.checked_div(list_price.amount))
+                .or_else(|| {
+                    gross_margin
+                        .amount
+                        .checked_div(list_price.amount)
+                        .and_then(|v| v.checked_mul(Decimal::from(100)))
+                })
+                .ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "margin_percent numeric overflow (gross_margin={}, list_price={})",
+                        gross_margin.amount, list_price.amount
+                    ))
+                })?
                 .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
         } else {
             Decimal::ZERO
@@ -552,9 +636,23 @@ impl ConfigurationSolver {
         let shop_lead_days = if routing.operations.is_empty() {
             0
         } else {
-            shop_days_acc.ceil().to_u32().unwrap_or(1).max(1)
+            shop_days_acc
+                .ceil()
+                .to_u32()
+                .ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "shop_lead_days numeric overflow ({shop_days_acc})"
+                    ))
+                })?
+                .max(1)
         };
-        let total_lead_days = max_procurement_lead_days + shop_lead_days;
+        let total_lead_days = max_procurement_lead_days
+            .checked_add(shop_lead_days)
+            .ok_or_else(|| {
+                ConfiguratorError::InvalidModel(format!(
+                    "total_lead_days u32 overflow ({max_procurement_lead_days} + {shop_lead_days})"
+                ))
+            })?;
 
         Ok(ExplodedManufacturing {
             bom,

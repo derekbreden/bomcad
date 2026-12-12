@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
     accounts, Actor, Authorizer, CompanyCode, CostCenter, Currency, ErpError, ErpResult,
@@ -137,6 +137,13 @@ struct WoClosedPayload {
     close_date: NaiveDate,
 }
 
+struct StagedKitIssue {
+    issued_records: Vec<IssuedComponentRecord>,
+    total_tx: Decimal,
+    total_fn: Decimal,
+    je_lines: Vec<JournalLine>,
+}
+
 /// Shop-floor Operations Engine managing work centers, routings, work orders,
 /// balanced WIP/Labor/Overhead/Variance journal entries, and `wo.*` event sourcing.
 #[derive(Debug, Default)]
@@ -203,9 +210,163 @@ impl OpsEngine {
         &self.orders
     }
 
-    fn next_journal_id(&mut self, wo_id: &WorkOrderId, suffix: &str) -> String {
-        self.journal_seq += 1;
-        format!("JE-{}-{}-{:04}", wo_id, suffix, self.journal_seq)
+    fn allocate_journal_id(
+        seq: &mut u64,
+        wo_id: &WorkOrderId,
+        suffix: &str,
+    ) -> ErpResult<String> {
+        let next = seq.checked_add(1).ok_or_else(|| {
+            ErpError::Validation("journal sequence counter overflow".into())
+        })?;
+        *seq = next;
+        Ok(format!("JE-{}-{}-{:04}", wo_id, suffix, next))
+    }
+
+    fn observe_journal_id(seq: &mut u64, journal_entry_id: Option<&str>) {
+        if let Some(id) = journal_entry_id {
+            let parsed = id
+                .rsplit_once('-')
+                .and_then(|(_, suffix)| suffix.parse::<u64>().ok());
+            match parsed {
+                Some(n) => {
+                    *seq = (*seq).max(n);
+                }
+                None => {
+                    *seq = seq.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn stage_kit_issue(
+        updated: &mut WorkOrder,
+        issue_plan: Vec<KitIssueLine>,
+    ) -> ErpResult<StagedKitIssue> {
+        let mut issued_records = Vec::new();
+        let mut cr_lines = Vec::new();
+        let mut total_tx = Decimal::ZERO;
+        let mut total_fn = Decimal::ZERO;
+        let mat_acct = Self::inventory_material_account(&updated.wbs_id);
+
+        for line in issue_plan {
+            if line.qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "kit issue qty for '{}' must be positive",
+                    line.part_id
+                )));
+            }
+            let res = updated
+                .reservations
+                .iter_mut()
+                .find(|r| r.part_id == line.part_id)
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!(
+                        "component '{}' is not reserved on work order '{}'",
+                        line.part_id, updated.id
+                    ))
+                })?;
+            let unit_cost = line.actual_unit_cost.unwrap_or(res.unit_standard_cost);
+            if unit_cost < Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "component unit cost cannot be negative".into(),
+                ));
+            }
+            let new_issued = res.issued_qty.checked_add(line.qty).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' component '{}' issued_qty numeric overflow ({} + {})",
+                    updated.id, line.part_id, res.issued_qty, line.qty
+                ))
+            })?;
+            let raw_tx = line.qty.checked_mul(unit_cost).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' component '{}' kit issue cost numeric overflow ({} * {})",
+                    updated.id, line.part_id, line.qty, unit_cost
+                ))
+            })?;
+            let line_tx = Self::round_ccy(raw_tx, updated.currency);
+            let cr = JournalLine::credit(
+                mat_acct,
+                line_tx,
+                updated.currency,
+                format!("Kit issue {} ({}) to {}", line.part_id, line.qty, updated.id),
+            )
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(line.part_id.clone()), None);
+
+            total_tx = total_tx.checked_add(line_tx).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' kit issue total cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+            total_fn = total_fn.checked_add(cr.functional_credit).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' kit issue total functional cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+            res.issued_qty = new_issued;
+            if line_tx > Decimal::ZERO {
+                cr_lines.push(cr);
+            }
+            issued_records.push(IssuedComponentRecord {
+                part_id: line.part_id,
+                qty: line.qty,
+                unit_cost,
+                line_cost: line_tx,
+            });
+        }
+
+        if updated.status == WorkOrderStatus::Released {
+            updated.status = WorkOrderStatus::Kitted;
+        }
+        updated.wip_material_cost = updated
+            .wip_material_cost
+            .checked_add(total_tx)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_material_cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.wip_functional_balance = updated
+            .wip_functional_balance
+            .checked_add(total_fn)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_functional_balance numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.checked_current_wip_balance()?;
+
+        let je_lines = if total_tx > Decimal::ZERO {
+            let mut dr = JournalLine::debit(
+                accounts::INVENTORY_WIP,
+                total_tx,
+                updated.currency,
+                format!("WIP material kit issue for {}", updated.id),
+            )
+            .with_wbs(updated.wbs_id.clone())
+            .with_part(Some(updated.part_id.clone()), None);
+            dr.functional_currency = updated.functional_currency;
+            dr.functional_debit = total_fn;
+
+            let mut lines = Vec::with_capacity(1 + cr_lines.len());
+            lines.push(dr);
+            lines.extend(cr_lines);
+            lines
+        } else {
+            Vec::new()
+        };
+
+        Ok(StagedKitIssue {
+            issued_records,
+            total_tx,
+            total_fn,
+            je_lines,
+        })
     }
 
     fn round_ccy(amount: Decimal, currency: Currency) -> Decimal {
@@ -250,6 +411,12 @@ impl OpsEngine {
         if input.fx_rate <= Decimal::ZERO {
             return Err(ErpError::Validation("fx_rate must be positive".into()));
         }
+        if input.currency == input.functional_currency && input.fx_rate != Decimal::ONE {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' fx_rate must be 1 when currency == functional_currency ({})",
+                input.id, input.functional_currency
+            )));
+        }
         if input.planned_due < input.planned_start {
             return Err(ErpError::Validation(
                 "planned_due cannot precede planned_start".into(),
@@ -258,6 +425,34 @@ impl OpsEngine {
         let routing = self.routings.get(&input.routing_id).ok_or_else(|| {
             ErpError::NotFound(format!("routing '{}' not found", input.routing_id))
         })?;
+
+        let mut seen_parts = BTreeSet::new();
+        for r in &input.reservations {
+            if r.required_qty.value <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "work order '{}' component reservation '{}' required_qty must be positive",
+                    input.id, r.part_id
+                )));
+            }
+            if !r.issued_qty.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "work order '{}' component reservation '{}' must start with zero issued_qty",
+                    input.id, r.part_id
+                )));
+            }
+            if r.unit_standard_cost < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "work order '{}' component reservation '{}' unit_standard_cost cannot be negative",
+                    input.id, r.part_id
+                )));
+            }
+            if !seen_parts.insert(&r.part_id) {
+                return Err(ErpError::Validation(format!(
+                    "work order '{}' contains duplicate component reservation for part '{}'",
+                    input.id, r.part_id
+                )));
+            }
+        }
 
         let standard_unit_cost = match input.standard_unit_cost {
             Some(c) => {
@@ -269,16 +464,46 @@ impl OpsEngine {
                 c
             }
             None => {
-                let mat_total: Decimal = input.reservations.iter().map(|r| r.planned_cost()).sum();
+                let mut mat_total = Decimal::ZERO;
+                for r in &input.reservations {
+                    let planned = r.checked_planned_cost()?;
+                    mat_total = mat_total.checked_add(planned).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "work order '{}' planned material cost numeric overflow",
+                            input.id
+                        ))
+                    })?;
+                }
                 let (lab_total, mach_total) = routing.planned_conversion_cost(
                     input.planned_qty.value,
                     &self.work_centers,
                     input.currency,
                 )?;
-                let total_std = mat_total + lab_total + mach_total;
-                Self::round_ccy(total_std / input.planned_qty.value, input.currency)
+                let total_std = mat_total
+                    .checked_add(lab_total)
+                    .and_then(|v| v.checked_add(mach_total))
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "work order '{}' total planned standard cost numeric overflow",
+                            input.id
+                        ))
+                    })?;
+                let per_unit = total_std
+                    .checked_div(input.planned_qty.value)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "work order '{}' standard unit cost division overflow ({} / {})",
+                            input.id, total_std, input.planned_qty.value
+                        ))
+                    })?;
+                Self::round_ccy(per_unit, input.currency)
             }
         };
+        if standard_unit_cost < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "standard_unit_cost cannot be negative".into(),
+            ));
+        }
 
         let order = WorkOrder {
             id: input.id.clone(),
@@ -417,96 +642,29 @@ impl OpsEngine {
         let mut updated = order.clone();
         let issue_plan: Vec<KitIssueLine> = match lines {
             Some(explicit) => explicit,
-            None => updated
-                .reservations
-                .iter()
-                .filter(|r| !r.backflush && r.remaining_qty() > Decimal::ZERO)
-                .map(|r| KitIssueLine {
-                    part_id: r.part_id.clone(),
-                    qty: r.remaining_qty(),
-                    actual_unit_cost: None,
-                })
-                .collect(),
+            None => {
+                let mut plan = Vec::new();
+                for r in &updated.reservations {
+                    if !r.backflush {
+                        let rem = r.checked_remaining_qty()?;
+                        if rem > Decimal::ZERO {
+                            plan.push(KitIssueLine {
+                                part_id: r.part_id.clone(),
+                                qty: rem,
+                                actual_unit_cost: None,
+                            });
+                        }
+                    }
+                }
+                plan
+            }
         };
 
-        let mut issued_records = Vec::new();
-        let mut cr_lines = Vec::new();
-        let mut total_tx = Decimal::ZERO;
-        let mut total_fn = Decimal::ZERO;
-        let mat_acct = Self::inventory_material_account(&updated.wbs_id);
-
-        for line in issue_plan {
-            if line.qty <= Decimal::ZERO {
-                return Err(ErpError::Validation(format!(
-                    "kit issue qty for '{}' must be positive",
-                    line.part_id
-                )));
-            }
-            let res = updated
-                .reservations
-                .iter_mut()
-                .find(|r| r.part_id == line.part_id)
-                .ok_or_else(|| {
-                    ErpError::NotFound(format!(
-                        "component '{}' is not reserved on work order '{}'",
-                        line.part_id, updated.id
-                    ))
-                })?;
-            let unit_cost = line.actual_unit_cost.unwrap_or(res.unit_standard_cost);
-            if unit_cost < Decimal::ZERO {
-                return Err(ErpError::Validation(
-                    "component unit cost cannot be negative".into(),
-                ));
-            }
-            res.issued_qty += line.qty;
-            let line_tx = Self::round_ccy(line.qty * unit_cost, updated.currency);
-            let cr = JournalLine::credit(
-                mat_acct,
-                line_tx,
-                updated.currency,
-                format!("Kit issue {} ({}) to {}", line.part_id, line.qty, updated.id),
-            )
-            .with_functional(updated.functional_currency, updated.fx_rate)
-            .with_wbs(updated.wbs_id.clone())
-            .with_part(Some(line.part_id.clone()), None);
-
-            total_tx += line_tx;
-            total_fn += cr.functional_credit;
-            if line_tx > Decimal::ZERO {
-                cr_lines.push(cr);
-            }
-            issued_records.push(IssuedComponentRecord {
-                part_id: line.part_id,
-                qty: line.qty,
-                unit_cost,
-                line_cost: line_tx,
-            });
-        }
-
-        if updated.status == WorkOrderStatus::Released {
-            updated.status = WorkOrderStatus::Kitted;
-        }
-        updated.wip_material_cost += total_tx;
-        updated.wip_functional_balance += total_fn;
-
+        let staged = Self::stage_kit_issue(&mut updated, issue_plan)?;
+        let mut next_seq = self.journal_seq;
         let mut journal_entries = Vec::new();
-        let je_id = if total_tx > Decimal::ZERO {
-            let je_id = self.next_journal_id(&updated.id, "KIT");
-            let mut dr = JournalLine::debit(
-                accounts::INVENTORY_WIP,
-                total_tx,
-                updated.currency,
-                format!("WIP material kit issue for {}", updated.id),
-            )
-            .with_wbs(updated.wbs_id.clone())
-            .with_part(Some(updated.part_id.clone()), None);
-            dr.functional_currency = updated.functional_currency;
-            dr.functional_debit = total_fn;
-
-            let mut je_lines = Vec::with_capacity(1 + cr_lines.len());
-            je_lines.push(dr);
-            je_lines.extend(cr_lines);
-
+        let je_id = if !staged.je_lines.is_empty() {
+            let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "KIT")?;
             let je = JournalEntry {
                 id: je_id.clone(),
                 company: updated.company.clone(),
@@ -516,7 +674,7 @@ impl OpsEngine {
                 reference: updated.id.0.clone(),
                 source_event_id: None,
                 reverses_entry_id: None,
-                lines: je_lines,
+                lines: staged.je_lines,
                 posted_by: actor.id.clone(),
             };
             je.validate_balanced()?;
@@ -537,9 +695,9 @@ impl OpsEngine {
             serde_json::to_value(WoKittedPayload {
                 work_order_id: updated.id.clone(),
                 issue_date,
-                issued_lines: issued_records,
-                total_material_cost: total_tx,
-                total_functional_cost: total_fn,
+                issued_lines: staged.issued_records,
+                total_material_cost: staged.total_tx,
+                total_functional_cost: staged.total_fn,
                 journal_entry_id: je_id,
             })?,
         );
@@ -547,6 +705,7 @@ impl OpsEngine {
             je.source_event_id = Some(ev.id);
         }
         let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
         self.orders.insert(updated.id.clone(), updated.clone());
 
         Ok(WorkOrderOutcome {
@@ -604,18 +763,27 @@ impl OpsEngine {
             ErpError::NotFound(format!("work center '{}' not found", op.work_center_id))
         })?;
 
-        let labor_cost = WorkCenter::cost_for_minutes(
+        let labor_cost = WorkCenter::checked_cost_for_minutes(
             input.actual_labor_minutes,
             wc.labor_rate_per_hr,
             order.currency,
-        );
-        let machine_cost = WorkCenter::cost_for_minutes(
+        )?;
+        let machine_cost = WorkCenter::checked_cost_for_minutes(
             input.actual_machine_minutes,
             wc.machine_rate_per_hr,
             order.currency,
-        );
+        )?;
         let scrap_cost = if input.scrap_qty > Decimal::ZERO {
-            Self::round_ccy(input.scrap_qty * order.standard_unit_cost, order.currency)
+            let raw_scrap = input
+                .scrap_qty
+                .checked_mul(order.standard_unit_cost)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' scrap cost numeric overflow ({} * {})",
+                        order.id, input.scrap_qty, order.standard_unit_cost
+                    ))
+                })?;
+            Self::round_ccy(raw_scrap, order.currency)
         } else {
             Decimal::ZERO
         };
@@ -625,10 +793,42 @@ impl OpsEngine {
         if updated.actual_start.is_none() {
             updated.actual_start = Some(input.confirmed_at);
         }
-        updated.scrapped_qty += input.scrap_qty;
-        updated.wip_labor_cost += labor_cost;
-        updated.wip_machine_cost += machine_cost;
-        updated.wip_scrapped_cost += scrap_cost;
+        updated.scrapped_qty = updated
+            .scrapped_qty
+            .checked_add(input.scrap_qty)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' scrapped_qty numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.wip_labor_cost = updated
+            .wip_labor_cost
+            .checked_add(labor_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_labor_cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.wip_machine_cost = updated
+            .wip_machine_cost
+            .checked_add(machine_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_machine_cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.wip_scrapped_cost = updated
+            .wip_scrapped_cost
+            .checked_add(scrap_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_scrapped_cost numeric overflow",
+                    updated.id
+                ))
+            })?;
 
         let confirmation = OperationConfirmation {
             seq: input.seq,
@@ -659,7 +859,7 @@ impl OpsEngine {
                 updated.currency,
                 format!("Direct labor applied op {} on {}", input.seq, updated.id),
             )
-            .with_functional(updated.functional_currency, updated.fx_rate)
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
             .with_wbs(updated.wbs_id.clone())
             .with_part(Some(updated.part_id.clone()), None);
             let mut cr = JournalLine::credit(
@@ -668,10 +868,17 @@ impl OpsEngine {
                 updated.currency,
                 format!("Direct labor applied ({} min) on {}", input.actual_labor_minutes, wc.id),
             )
-            .with_functional(updated.functional_currency, updated.fx_rate)
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
             .with_wbs(updated.wbs_id.clone());
             cr.cost_center = cc.clone();
-            fn_wip_delta += dr.functional_debit;
+            fn_wip_delta = fn_wip_delta
+                .checked_add(dr.functional_debit)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' functional WIP delta numeric overflow on labor",
+                        updated.id
+                    ))
+                })?;
             je_lines.push(dr);
             je_lines.push(cr);
         }
@@ -683,7 +890,7 @@ impl OpsEngine {
                 updated.currency,
                 format!("Machine overhead applied op {} on {}", input.seq, updated.id),
             )
-            .with_functional(updated.functional_currency, updated.fx_rate)
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
             .with_wbs(updated.wbs_id.clone())
             .with_part(Some(updated.part_id.clone()), None);
             let mut cr = JournalLine::credit(
@@ -695,10 +902,17 @@ impl OpsEngine {
                     input.actual_machine_minutes, wc.id
                 ),
             )
-            .with_functional(updated.functional_currency, updated.fx_rate)
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
             .with_wbs(updated.wbs_id.clone());
             cr.cost_center = cc;
-            fn_wip_delta += dr.functional_debit;
+            fn_wip_delta = fn_wip_delta
+                .checked_add(dr.functional_debit)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' functional WIP delta numeric overflow on machine overhead",
+                        updated.id
+                    ))
+                })?;
             je_lines.push(dr);
             je_lines.push(cr);
         }
@@ -713,7 +927,7 @@ impl OpsEngine {
                     input.scrap_qty, input.seq, updated.id
                 ),
             )
-            .with_functional(updated.functional_currency, updated.fx_rate)
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
             .with_wbs(updated.wbs_id.clone())
             .with_part(Some(updated.part_id.clone()), None);
             let cr = JournalLine::credit(
@@ -722,19 +936,36 @@ impl OpsEngine {
                 updated.currency,
                 format!("Scrap relieved from WIP op {} on {}", input.seq, updated.id),
             )
-            .with_functional(updated.functional_currency, updated.fx_rate)
+            .try_with_functional(updated.functional_currency, updated.fx_rate)?
             .with_wbs(updated.wbs_id.clone())
             .with_part(Some(updated.part_id.clone()), None);
-            fn_wip_delta -= cr.functional_credit;
+            fn_wip_delta = fn_wip_delta
+                .checked_sub(cr.functional_credit)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' functional WIP delta numeric overflow on scrap",
+                        updated.id
+                    ))
+                })?;
             je_lines.push(dr);
             je_lines.push(cr);
         }
 
-        updated.wip_functional_balance += fn_wip_delta;
+        updated.wip_functional_balance = updated
+            .wip_functional_balance
+            .checked_add(fn_wip_delta)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_functional_balance numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.checked_current_wip_balance()?;
 
+        let mut next_seq = self.journal_seq;
         let mut journal_entries = Vec::new();
         let je_id = if !je_lines.is_empty() {
-            let id = self.next_journal_id(&updated.id, &format!("OP{}", input.seq));
+            let id = Self::allocate_journal_id(&mut next_seq, &updated.id, &format!("OP{}", input.seq))?;
             let je = JournalEntry {
                 id: id.clone(),
                 company: updated.company.clone(),
@@ -797,6 +1028,7 @@ impl OpsEngine {
         }
 
         let appended = store.append(&events_to_append)?;
+        self.journal_seq = next_seq;
         self.orders.insert(updated.id.clone(), updated.clone());
 
         Ok(WorkOrderOutcome {
@@ -816,39 +1048,6 @@ impl OpsEngine {
         work_order_id: &WorkOrderId,
         input: CompleteOrderInput,
     ) -> ErpResult<WorkOrderOutcome> {
-        let mut all_journals = Vec::new();
-        let mut all_events = Vec::new();
-
-        // Optional backflush of remaining `backflush: true` components before FG receipt.
-        if input.backflush_remaining {
-            let bf_lines: Vec<KitIssueLine> = {
-                let order = self.orders.get(work_order_id).ok_or_else(|| {
-                    ErpError::NotFound(format!("work order '{work_order_id}' not found"))
-                })?;
-                order
-                    .reservations
-                    .iter()
-                    .filter(|r| r.backflush && r.remaining_qty() > Decimal::ZERO)
-                    .map(|r| KitIssueLine {
-                        part_id: r.part_id.clone(),
-                        qty: r.remaining_qty(),
-                        actual_unit_cost: None,
-                    })
-                    .collect()
-            };
-            if !bf_lines.is_empty() {
-                let bf_out = self.issue_kit(
-                    store,
-                    actor,
-                    work_order_id,
-                    input.completion_date,
-                    Some(bf_lines),
-                )?;
-                all_journals.extend(bf_out.journal_entries);
-                all_events.extend(bf_out.events);
-            }
-        }
-
         let order = self.orders.get(work_order_id).ok_or_else(|| {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
@@ -869,30 +1068,117 @@ impl OpsEngine {
         }
 
         let mut updated = order.clone();
-        let fg_tx = Self::round_ccy(input.good_qty * updated.standard_unit_cost, updated.currency);
-        let fg_fn = Self::round_ccy(fg_tx * updated.fx_rate, updated.functional_currency);
+        let mut next_seq = self.journal_seq;
+        let mut all_journals = Vec::new();
+        let mut events_to_append = Vec::new();
 
-        let wip_tx = updated.current_wip_balance();
+        // Stage optional backflush of remaining `backflush: true` components in memory before
+        // validating and atomically appending both `wo.kitted` and `wo.completed`.
+        if input.backflush_remaining {
+            let mut bf_lines = Vec::new();
+            for r in &updated.reservations {
+                if r.backflush {
+                    let rem = r.checked_remaining_qty()?;
+                    if rem > Decimal::ZERO {
+                        bf_lines.push(KitIssueLine {
+                            part_id: r.part_id.clone(),
+                            qty: rem,
+                            actual_unit_cost: None,
+                        });
+                    }
+                }
+            }
+            if !bf_lines.is_empty() {
+                let staged_bf = Self::stage_kit_issue(&mut updated, bf_lines)?;
+                let mut bf_je = if !staged_bf.je_lines.is_empty() {
+                    let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "KIT")?;
+                    let je = JournalEntry {
+                        id: je_id,
+                        company: updated.company.clone(),
+                        posting_date: input.completion_date,
+                        document_date: input.completion_date,
+                        period: FiscalPeriod::from_date(input.completion_date),
+                        reference: updated.id.0.clone(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines: staged_bf.je_lines,
+                        posted_by: actor.id.clone(),
+                    };
+                    je.validate_balanced()?;
+                    Some(je)
+                } else {
+                    None
+                };
+                let bf_ev = EventEnvelope::new(
+                    updated.company.clone(),
+                    Some(updated.plant.clone()),
+                    actor.id.clone(),
+                    self.writer_id.clone(),
+                    "wo",
+                    updated.id.as_str(),
+                    "wo.kitted",
+                    serde_json::to_value(WoKittedPayload {
+                        work_order_id: updated.id.clone(),
+                        issue_date: input.completion_date,
+                        issued_lines: staged_bf.issued_records,
+                        total_material_cost: staged_bf.total_tx,
+                        total_functional_cost: staged_bf.total_fn,
+                        journal_entry_id: bf_je.as_ref().map(|j| j.id.clone()),
+                    })?,
+                );
+                if let Some(mut je) = bf_je.take() {
+                    je.source_event_id = Some(bf_ev.id);
+                    all_journals.push(je);
+                }
+                events_to_append.push(bf_ev);
+            }
+        }
+
+        let fg_raw = input
+            .good_qty
+            .checked_mul(updated.standard_unit_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' finished goods cost numeric overflow ({} * {})",
+                    updated.id, input.good_qty, updated.standard_unit_cost
+                ))
+            })?;
+        let fg_tx = Self::round_ccy(fg_raw, updated.currency);
+        let fg_acct = Self::inventory_fg_account(&updated.wbs_id);
+        let fg_line = JournalLine::debit(
+            fg_acct,
+            fg_tx,
+            updated.currency,
+            format!(
+                "FG receipt ({} {}) from {}",
+                input.good_qty, updated.planned_qty.unit, updated.id
+            ),
+        )
+        .try_with_functional(updated.functional_currency, updated.fx_rate)?
+        .with_wbs(updated.wbs_id.clone())
+        .with_part(Some(updated.part_id.clone()), None);
+        let fg_fn = fg_line.functional_debit;
+
+        let wip_tx = updated.checked_current_wip_balance()?;
         let wip_fn = updated.wip_functional_balance;
 
-        let variance_tx = wip_tx - fg_tx;
-        let variance_fn = wip_fn - fg_fn;
+        let variance_tx = wip_tx.checked_sub(fg_tx).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "work order '{}' manufacturing variance numeric overflow ({} - {})",
+                updated.id, wip_tx, fg_tx
+            ))
+        })?;
+        let variance_fn = wip_fn.checked_sub(fg_fn).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "work order '{}' functional manufacturing variance numeric overflow ({} - {})",
+                updated.id, wip_fn, fg_fn
+            ))
+        })?;
 
-        let fg_acct = Self::inventory_fg_account(&updated.wbs_id);
         let mut lines = Vec::new();
 
         // 1. Finished Goods receipt (DR 1320 / 1330)
         if fg_tx > Decimal::ZERO || fg_fn > Decimal::ZERO {
-            let mut fg_line = JournalLine::debit(
-                fg_acct,
-                fg_tx,
-                updated.currency,
-                format!("FG receipt ({} {}) from {}", input.good_qty, updated.planned_qty.unit, updated.id),
-            )
-            .with_wbs(updated.wbs_id.clone())
-            .with_part(Some(updated.part_id.clone()), None);
-            fg_line.functional_currency = updated.functional_currency;
-            fg_line.functional_debit = fg_fn;
             lines.push(fg_line);
         }
 
@@ -922,17 +1208,42 @@ impl OpsEngine {
             &format!("Mfg usage/rate variance on {}", updated.id),
         );
 
-        updated.completed_qty += input.good_qty;
+        updated.completed_qty = updated
+            .completed_qty
+            .checked_add(input.good_qty)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' completed_qty numeric overflow",
+                    updated.id
+                ))
+            })?;
         updated.actual_finish = Some(input.completion_date);
         updated.status = WorkOrderStatus::Completed;
-        updated.wip_completed_fg_cost += fg_tx;
-        updated.variance_posted += variance_tx;
+        updated.wip_completed_fg_cost = updated
+            .wip_completed_fg_cost
+            .checked_add(fg_tx)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' wip_completed_fg_cost numeric overflow",
+                    updated.id
+                ))
+            })?;
+        updated.variance_posted = updated
+            .variance_posted
+            .checked_add(variance_tx)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' variance_posted numeric overflow",
+                    updated.id
+                ))
+            })?;
         updated.wip_functional_balance = Decimal::ZERO;
+        updated.checked_current_wip_balance()?;
 
-        let je_id = if !lines.is_empty() {
-            let id = self.next_journal_id(&updated.id, "CMP");
+        let mut cmp_je = if !lines.is_empty() {
+            let id = Self::allocate_journal_id(&mut next_seq, &updated.id, "CMP")?;
             let je = JournalEntry {
-                id: id.clone(),
+                id,
                 company: updated.company.clone(),
                 posting_date: input.completion_date,
                 document_date: input.completion_date,
@@ -944,13 +1255,12 @@ impl OpsEngine {
                 posted_by: actor.id.clone(),
             };
             je.validate_balanced()?;
-            all_journals.push(je);
-            Some(id)
+            Some(je)
         } else {
             None
         };
 
-        let ev = EventEnvelope::new(
+        let cmp_ev = EventEnvelope::new(
             updated.company.clone(),
             Some(updated.plant.clone()),
             actor.id.clone(),
@@ -964,16 +1274,17 @@ impl OpsEngine {
                 completion_date: input.completion_date,
                 fg_value: fg_tx,
                 usage_variance: variance_tx,
-                journal_entry_id: je_id,
+                journal_entry_id: cmp_je.as_ref().map(|j| j.id.clone()),
             })?,
         );
-        if let Some(je) = all_journals.last_mut() {
-            if je.source_event_id.is_none() {
-                je.source_event_id = Some(ev.id);
-            }
+        if let Some(mut je) = cmp_je.take() {
+            je.source_event_id = Some(cmp_ev.id);
+            all_journals.push(je);
         }
-        let appended = store.append(&[ev])?;
-        all_events.extend(appended);
+        events_to_append.push(cmp_ev);
+
+        let all_events = store.append(&events_to_append)?;
+        self.journal_seq = next_seq;
         self.orders.insert(updated.id.clone(), updated.clone());
 
         Ok(WorkOrderOutcome {
@@ -1006,10 +1317,10 @@ impl OpsEngine {
                 order.status
             )));
         }
-        if !order.current_wip_balance().is_zero() || !order.wip_functional_balance.is_zero() {
+        let wip_tx = order.checked_current_wip_balance()?;
+        if !wip_tx.is_zero() || !order.wip_functional_balance.is_zero() {
             return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' has unsettled WIP balance ({} tx / {} fn)",
-                order.current_wip_balance(),
+                "work order '{work_order_id}' has unsettled WIP balance ({wip_tx} tx / {} fn)",
                 order.wip_functional_balance
             )));
         }
@@ -1051,49 +1362,121 @@ impl OpsEngine {
             aggregate_type: Some("wo".into()),
             ..Default::default()
         })?;
-        self.orders.clear();
+        let mut replayed_orders: BTreeMap<WorkOrderId, WorkOrder> = BTreeMap::new();
+        let mut replayed_journal_seq: u64 = 0;
+
         for ev in &events {
             match ev.event_type.as_str() {
                 "wo.created" => {
                     let p: WoCreatedPayload = serde_json::from_value(ev.payload.clone())?;
-                    self.orders.insert(p.order.id.clone(), p.order);
+                    replayed_orders.insert(p.order.id.clone(), p.order);
                 }
                 "wo.released" => {
                     let p: WoReleasedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(o) = self.orders.get_mut(&p.work_order_id) {
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
                         o.status = WorkOrderStatus::Released;
                     }
                 }
                 "wo.kitted" => {
                     let p: WoKittedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(o) = self.orders.get_mut(&p.work_order_id) {
+                    Self::observe_journal_id(
+                        &mut replayed_journal_seq,
+                        p.journal_entry_id.as_deref(),
+                    );
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
                         for line in p.issued_lines {
                             if let Some(res) =
                                 o.reservations.iter_mut().find(|r| r.part_id == line.part_id)
                             {
-                                res.issued_qty += line.qty;
+                                res.issued_qty =
+                                    res.issued_qty.checked_add(line.qty).ok_or_else(|| {
+                                        ErpError::Validation(format!(
+                                            "replay overflow on work order '{}' issued_qty for '{}'",
+                                            o.id, line.part_id
+                                        ))
+                                    })?;
                             }
                         }
                         if o.status == WorkOrderStatus::Released {
                             o.status = WorkOrderStatus::Kitted;
                         }
-                        o.wip_material_cost += p.total_material_cost;
-                        o.wip_functional_balance += p.total_functional_cost;
+                        o.wip_material_cost = o
+                            .wip_material_cost
+                            .checked_add(p.total_material_cost)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_material_cost",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_functional_balance = o
+                            .wip_functional_balance
+                            .checked_add(p.total_functional_cost)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_functional_balance",
+                                    o.id
+                                ))
+                            })?;
                     }
                 }
                 "wo.operation_confirmed" => {
                     let p: WoOperationConfirmedPayload =
                         serde_json::from_value(ev.payload.clone())?;
-                    if let Some(o) = self.orders.get_mut(&p.work_order_id) {
+                    Self::observe_journal_id(
+                        &mut replayed_journal_seq,
+                        p.journal_entry_id.as_deref(),
+                    );
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
                         o.status = WorkOrderStatus::InProgress;
                         if o.actual_start.is_none() {
                             o.actual_start = Some(p.confirmation.confirmed_at);
                         }
-                        o.scrapped_qty += p.confirmation.scrap_qty;
-                        o.wip_labor_cost += p.confirmation.labor_cost;
-                        o.wip_machine_cost += p.confirmation.machine_cost;
-                        o.wip_scrapped_cost += p.confirmation.scrap_cost;
-                        o.wip_functional_balance += p.functional_wip_delta;
+                        o.scrapped_qty = o
+                            .scrapped_qty
+                            .checked_add(p.confirmation.scrap_qty)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' scrapped_qty",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_labor_cost = o
+                            .wip_labor_cost
+                            .checked_add(p.confirmation.labor_cost)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_labor_cost",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_machine_cost = o
+                            .wip_machine_cost
+                            .checked_add(p.confirmation.machine_cost)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_machine_cost",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_scrapped_cost = o
+                            .wip_scrapped_cost
+                            .checked_add(p.confirmation.scrap_cost)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_scrapped_cost",
+                                    o.id
+                                ))
+                            })?;
+                        o.wip_functional_balance = o
+                            .wip_functional_balance
+                            .checked_add(p.functional_wip_delta)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_functional_balance",
+                                    o.id
+                                ))
+                            })?;
                         o.confirmations.push(p.confirmation);
                     }
                 }
@@ -1102,24 +1485,53 @@ impl OpsEngine {
                 }
                 "wo.completed" => {
                     let p: WoCompletedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(o) = self.orders.get_mut(&p.work_order_id) {
-                        o.completed_qty += p.good_qty;
+                    Self::observe_journal_id(
+                        &mut replayed_journal_seq,
+                        p.journal_entry_id.as_deref(),
+                    );
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        o.completed_qty = o.completed_qty.checked_add(p.good_qty).ok_or_else(
+                            || {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' completed_qty",
+                                    o.id
+                                ))
+                            },
+                        )?;
                         o.actual_finish = Some(p.completion_date);
                         o.status = WorkOrderStatus::Completed;
-                        o.wip_completed_fg_cost += p.fg_value;
-                        o.variance_posted += p.usage_variance;
+                        o.wip_completed_fg_cost = o
+                            .wip_completed_fg_cost
+                            .checked_add(p.fg_value)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' wip_completed_fg_cost",
+                                    o.id
+                                ))
+                            })?;
+                        o.variance_posted = o
+                            .variance_posted
+                            .checked_add(p.usage_variance)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "replay overflow on work order '{}' variance_posted",
+                                    o.id
+                                ))
+                            })?;
                         o.wip_functional_balance = Decimal::ZERO;
                     }
                 }
                 "wo.closed" => {
                     let p: WoClosedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(o) = self.orders.get_mut(&p.work_order_id) {
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
                         o.status = WorkOrderStatus::Closed;
                     }
                 }
                 _ => {}
             }
         }
+        self.orders = replayed_orders;
+        self.journal_seq = replayed_journal_seq;
         Ok(self.orders.len())
     }
 

@@ -901,8 +901,8 @@ impl CompliancePack for MxCfdiPack {
         let mx_dir = schemas_dir().join("mx");
         let catalog = mx_dir.join("catalog.xml");
 
-        let has_tfd = doc_struct.as_ref().is_ok_and(|s| s.has_tfd);
-        let has_pagos = doc_struct.as_ref().is_ok_and(|s| s.has_pagos20);
+        let has_tfd = doc_struct.as_ref().is_ok_and(|s| s.has_tfd());
+        let has_pagos = doc_struct.as_ref().is_ok_and(|s| s.has_pagos20());
         let xsd_path = match (has_pagos, has_tfd) {
             (true, true) => mx_dir.join("cfdv40-pagos20-tfd11.xsd"),
             (true, false) => mx_dir.join("cfdv40-pagos20.xsd"),
@@ -912,6 +912,11 @@ impl CompliancePack for MxCfdiPack {
 
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
+
+        match &doc_struct {
+            Ok(s) => s.validate_complemento_cardinality(&mut errors),
+            Err(e) => errors.push(format!("[CFDI-Structure] {e}")),
+        }
 
         // 1. Official SAT CFDI 4.0 (+ Pagos 2.0 + TFD 1.1 if present) XSD validation via xmllint --nonet
         let xsd_outcome = validate_xsd(&artifact.content, &xsd_path, &catalog)?;
@@ -1256,13 +1261,21 @@ impl EInvoiceTransport for MockPacTransport {
             .map_err(|e| ErpError::Validation(format!("CFDI XML is not valid UTF-8: {e}")))?;
 
         let doc_struct = inspect_cfdi_structure(xml_str)?;
-        if doc_struct.has_tfd {
+        let mut struct_errors = Vec::new();
+        doc_struct.validate_complemento_cardinality(&mut struct_errors);
+        if !struct_errors.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PAC rejected CFDI 4.0 structural violation: {}",
+                struct_errors.join("; ")
+            )));
+        }
+        if doc_struct.has_tfd() {
             return Err(ErpError::Validation(
                 "CFDI 4.0 artifact already contains a TimbreFiscalDigital complemento".into(),
             ));
         }
 
-        let has_pagos = doc_struct.has_pagos20;
+        let has_pagos = doc_struct.has_pagos20();
 
         // 1. Parse and verify CSD RSA-SHA256 signature.
         let parsed = parse_cfdi_xml(xml_str)?;
@@ -2529,6 +2542,8 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
     let mut current_concepto: Option<CfdiConceptoData> = None;
     let mut current_pago: Option<CfdiPagos20Pago> = None;
     let mut current_dr: Option<CfdiPagos20DoctoRelacionado> = None;
+    let mut complemento_count: usize = 0;
+    let mut tfd_count: usize = 0;
     let mut buf = Vec::new();
 
     loop {
@@ -2544,7 +2559,9 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
                     &mut current_concepto,
                     &mut current_pago,
                     &mut current_dr,
-                );
+                    &mut complemento_count,
+                    &mut tfd_count,
+                )?;
             }
             Ok(Event::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
@@ -2557,7 +2574,9 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
                     &mut current_concepto,
                     &mut current_pago,
                     &mut current_dr,
-                );
+                    &mut complemento_count,
+                    &mut tfd_count,
+                )?;
                 if local == "Concepto" {
                     if let Some(con) = current_concepto.take() {
                         data.conceptos.push(con);
@@ -2610,6 +2629,7 @@ fn parse_cfdi_xml(xml: &str) -> ErpResult<CfdiParsedData> {
     Ok(data)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_cfdi_element(
     path: &[String],
     attrs: &BTreeMap<String, String>,
@@ -2617,8 +2637,30 @@ fn apply_cfdi_element(
     current_concepto: &mut Option<CfdiConceptoData>,
     current_pago: &mut Option<CfdiPagos20Pago>,
     current_dr: &mut Option<CfdiPagos20DoctoRelacionado>,
-) {
+    complemento_count: &mut usize,
+    tfd_count: &mut usize,
+) -> ErpResult<()> {
     let joined = path.join("/");
+    if let Some(local) = path.last().map(String::as_str) {
+        match local {
+            "Complemento" if joined != "Comprobante/Complemento" => {
+                return Err(ErpError::Validation(format!(
+                    "misplaced <Complemento> element at '{joined}' (must be under Comprobante)"
+                )));
+            }
+            "Pagos" if joined != "Comprobante/Complemento/Pagos" => {
+                return Err(ErpError::Validation(format!(
+                    "misplaced <pago20:Pagos> element at '{joined}' (must be under Comprobante/Complemento)"
+                )));
+            }
+            "TimbreFiscalDigital" if joined != "Comprobante/Complemento/TimbreFiscalDigital" => {
+                return Err(ErpError::Validation(format!(
+                    "misplaced <tfd:TimbreFiscalDigital> element at '{joined}' (must be under Comprobante/Complemento)"
+                )));
+            }
+            _ => {}
+        }
+    }
     match joined.as_str() {
         "Comprobante" => {
             data.version = attrs.get("Version").cloned().unwrap_or_default();
@@ -2719,7 +2761,30 @@ fn apply_cfdi_element(
                 importe: attrs.get("Importe").cloned(),
             });
         }
+        "Comprobante/Complemento" => {
+            *complemento_count += 1;
+            if *complemento_count > 1 {
+                return Err(ErpError::Validation(
+                    "duplicate <cfdi:Complemento> element in CFDI 4.0 XML (maximum 1 allowed)"
+                        .into(),
+                ));
+            }
+        }
+        "Comprobante/Complemento/TimbreFiscalDigital" => {
+            *tfd_count += 1;
+            if *tfd_count > 1 {
+                return Err(ErpError::Validation(
+                    "duplicate <tfd:TimbreFiscalDigital> element in CFDI 4.0 XML (maximum 1 allowed)"
+                        .into(),
+                ));
+            }
+        }
         "Comprobante/Complemento/Pagos" => {
+            if data.pagos.is_some() {
+                return Err(ErpError::Validation(
+                    "duplicate <pago20:Pagos> element in CFDI 4.0 XML (maximum 1 allowed)".into(),
+                ));
+            }
             data.pagos = Some(CfdiPagos20Data {
                 version: attrs.get("Version").cloned().unwrap_or_default(),
                 totales: CfdiPagos20Totales::default(),
@@ -2830,60 +2895,65 @@ fn apply_cfdi_element(
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn record_tfd_element(
+    path: &[String],
+    e: &quick_xml::events::BytesStart<'_>,
+    found: &mut Option<TfdAttrs>,
+) -> ErpResult<()> {
+    if path.last().map(String::as_str) != Some("TimbreFiscalDigital") {
+        return Ok(());
+    }
+    let is_valid_path = path.len() == 3
+        && path[0] == "Comprobante"
+        && path[1] == "Complemento"
+        && path[2] == "TimbreFiscalDigital";
+    if !is_valid_path {
+        return Err(ErpError::Validation(format!(
+            "misplaced <tfd:TimbreFiscalDigital> element at '{}' (must be under Comprobante/Complemento)",
+            path.join("/")
+        )));
+    }
+    if found.is_some() {
+        return Err(ErpError::Validation(
+            "duplicate <tfd:TimbreFiscalDigital> element in CFDI XML (maximum 1 allowed)".into(),
+        ));
+    }
+    let attrs = collect_attrs(e);
+    *found = Some(TfdAttrs {
+        version: attrs.get("Version").cloned().unwrap_or_default(),
+        uuid: attrs.get("UUID").cloned().unwrap_or_default(),
+        fecha_timbrado: attrs.get("FechaTimbrado").cloned().unwrap_or_default(),
+        rfc_prov_certif: attrs.get("RfcProvCertif").cloned().unwrap_or_default(),
+        sello_cfd: attrs.get("SelloCFD").cloned().unwrap_or_default(),
+        no_certificado_sat: attrs
+            .get("NoCertificadoSAT")
+            .cloned()
+            .unwrap_or_default(),
+        sello_sat: attrs.get("SelloSAT").cloned().unwrap_or_default(),
+    });
+    Ok(())
 }
 
 fn parse_tfd_attrs(xml: &str) -> ErpResult<TfdAttrs> {
     let mut reader = Reader::from_str(xml);
     let mut path: Vec<String> = Vec::new();
     let mut buf = Vec::new();
+    let mut found: Option<TfdAttrs> = None;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 path.push(local);
-                let is_tfd = path.len() == 1 && path[0] == "TimbreFiscalDigital"
-                    || path.len() == 3
-                        && path[0] == "Comprobante"
-                        && path[1] == "Complemento"
-                        && path[2] == "TimbreFiscalDigital";
-                if is_tfd {
-                    let attrs = collect_attrs(&e);
-                    return Ok(TfdAttrs {
-                        version: attrs.get("Version").cloned().unwrap_or_default(),
-                        uuid: attrs.get("UUID").cloned().unwrap_or_default(),
-                        fecha_timbrado: attrs.get("FechaTimbrado").cloned().unwrap_or_default(),
-                        rfc_prov_certif: attrs.get("RfcProvCertif").cloned().unwrap_or_default(),
-                        sello_cfd: attrs.get("SelloCFD").cloned().unwrap_or_default(),
-                        no_certificado_sat: attrs
-                            .get("NoCertificadoSAT")
-                            .cloned()
-                            .unwrap_or_default(),
-                        sello_sat: attrs.get("SelloSAT").cloned().unwrap_or_default(),
-                    });
-                }
+                record_tfd_element(&path, &e, &mut found)?;
             }
             Ok(Event::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                let is_tfd = (path.is_empty() && local == "TimbreFiscalDigital")
-                    || (path.len() == 2
-                        && path[0] == "Comprobante"
-                        && path[1] == "Complemento"
-                        && local == "TimbreFiscalDigital");
-                if is_tfd {
-                    let attrs = collect_attrs(&e);
-                    return Ok(TfdAttrs {
-                        version: attrs.get("Version").cloned().unwrap_or_default(),
-                        uuid: attrs.get("UUID").cloned().unwrap_or_default(),
-                        fecha_timbrado: attrs.get("FechaTimbrado").cloned().unwrap_or_default(),
-                        rfc_prov_certif: attrs.get("RfcProvCertif").cloned().unwrap_or_default(),
-                        sello_cfd: attrs.get("SelloCFD").cloned().unwrap_or_default(),
-                        no_certificado_sat: attrs
-                            .get("NoCertificadoSAT")
-                            .cloned()
-                            .unwrap_or_default(),
-                        sello_sat: attrs.get("SelloSAT").cloned().unwrap_or_default(),
-                    });
-                }
+                path.push(local);
+                record_tfd_element(&path, &e, &mut found)?;
+                path.pop();
             }
             Ok(Event::End(_)) => {
                 path.pop();
@@ -2898,9 +2968,9 @@ fn parse_tfd_attrs(xml: &str) -> ErpResult<TfdAttrs> {
         }
         buf.clear();
     }
-    Err(ErpError::NotFound(
-        "TimbreFiscalDigital element not found in CFDI XML".into(),
-    ))
+    found.ok_or_else(|| {
+        ErpError::NotFound("TimbreFiscalDigital element not found in CFDI XML".into())
+    })
 }
 
 fn extract_tfd_element_xml(xml: &str) -> Option<String> {
@@ -4682,8 +4752,89 @@ fn validate_cancellation_request(req: &CfdiCancellationRequest) -> ErpResult<()>
 #[derive(Debug, Default)]
 struct CfdiDocStructure {
     root_local_name: Option<String>,
-    has_tfd: bool,
-    has_pagos20: bool,
+    complemento_count: usize,
+    misplaced_complemento_count: usize,
+    pagos_count: usize,
+    misplaced_pagos_count: usize,
+    tfd_count: usize,
+    misplaced_tfd_count: usize,
+}
+
+impl CfdiDocStructure {
+    fn has_tfd(&self) -> bool {
+        self.tfd_count > 0
+    }
+
+    fn has_pagos20(&self) -> bool {
+        self.pagos_count > 0
+    }
+
+    fn validate_complemento_cardinality(&self, errors: &mut Vec<String>) {
+        if self.complemento_count > 1 {
+            errors.push(format!(
+                "[CFDI-Structure] duplicate <cfdi:Complemento> elements detected (found {}, maximum 1 allowed)",
+                self.complemento_count
+            ));
+        }
+        if self.misplaced_complemento_count > 0 {
+            errors.push(format!(
+                "[CFDI-Structure] misplaced <Complemento> element outside <Comprobante> (found {})",
+                self.misplaced_complemento_count
+            ));
+        }
+        if self.pagos_count > 1 {
+            errors.push(format!(
+                "[CFDI-Structure] duplicate <pago20:Pagos> elements detected (found {}, maximum 1 allowed)",
+                self.pagos_count
+            ));
+        }
+        if self.misplaced_pagos_count > 0 {
+            errors.push(format!(
+                "[CFDI-Structure] misplaced <pago20:Pagos> element outside <Comprobante>/<Complemento> (found {})",
+                self.misplaced_pagos_count
+            ));
+        }
+        if self.tfd_count > 1 {
+            errors.push(format!(
+                "[CFDI-Structure] duplicate <tfd:TimbreFiscalDigital> elements detected (found {}, maximum 1 allowed)",
+                self.tfd_count
+            ));
+        }
+        if self.misplaced_tfd_count > 0 {
+            errors.push(format!(
+                "[CFDI-Structure] misplaced <tfd:TimbreFiscalDigital> element outside <Comprobante>/<Complemento> (found {})",
+                self.misplaced_tfd_count
+            ));
+        }
+    }
+}
+
+fn record_cfdi_structure_node(path: &[String], out: &mut CfdiDocStructure) {
+    let Some(local) = path.last().map(String::as_str) else {
+        return;
+    };
+    match local {
+        "Complemento" => {
+            if path.len() == 2 && path[0] == "Comprobante" {
+                out.complemento_count += 1;
+            } else {
+                out.misplaced_complemento_count += 1;
+            }
+        }
+        "Pagos" => {
+            out.pagos_count += 1;
+            if !(path.len() == 3 && path[0] == "Comprobante" && path[1] == "Complemento") {
+                out.misplaced_pagos_count += 1;
+            }
+        }
+        "TimbreFiscalDigital" => {
+            out.tfd_count += 1;
+            if !(path.len() == 3 && path[0] == "Comprobante" && path[1] == "Complemento") {
+                out.misplaced_tfd_count += 1;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Structurally inspects a CFDI / Cancelacion XML document via `quick_xml`, ignoring XML comments,
@@ -4701,26 +4852,16 @@ fn inspect_cfdi_structure(xml: &str) -> ErpResult<CfdiDocStructure> {
                     out.root_local_name = Some(local.clone());
                 }
                 path.push(local);
-                if path.len() == 3 && path[0] == "Comprobante" && path[1] == "Complemento" {
-                    if path[2] == "TimbreFiscalDigital" {
-                        out.has_tfd = true;
-                    } else if path[2] == "Pagos" {
-                        out.has_pagos20 = true;
-                    }
-                }
+                record_cfdi_structure_node(&path, &mut out);
             }
             Ok(Event::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if path.is_empty() && out.root_local_name.is_none() {
                     out.root_local_name = Some(local.clone());
                 }
-                if path.len() == 2 && path[0] == "Comprobante" && path[1] == "Complemento" {
-                    if local == "TimbreFiscalDigital" {
-                        out.has_tfd = true;
-                    } else if local == "Pagos" {
-                        out.has_pagos20 = true;
-                    }
-                }
+                path.push(local);
+                record_cfdi_structure_node(&path, &mut out);
+                path.pop();
             }
             Ok(Event::End(_)) => {
                 path.pop();
@@ -4744,36 +4885,39 @@ fn inspect_cfdi_structure(xml: &str) -> ErpResult<CfdiDocStructure> {
     Ok(out)
 }
 
-/// Finds the exact byte span `(start, end)` of the first child `<target_local>` under
-/// `<Comprobante>/<Complemento>`, ignoring XML comments/CDATA/PI/attributes/text.
+/// Finds the exact byte span `(start, end)` of the unique child `<target_local>` under
+/// `<Comprobante>/<Complemento>`, ignoring XML comments/CDATA/PI/attributes/text and returning
+/// `None` if `<target_local>` is missing, duplicated, or misplaced outside `Comprobante/Complemento`.
 fn find_complemento_child_span(xml: &str, target_local: &str) -> Option<(usize, usize)> {
     let mut reader = Reader::from_str(xml);
     let mut path: Vec<String> = Vec::new();
     let mut open_start: Option<usize> = None;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut misplaced: usize = 0;
 
     loop {
         let pos_before = reader.buffer_position() as usize;
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if path.len() == 2
-                    && path[0] == "Comprobante"
-                    && path[1] == "Complemento"
-                    && local == target_local
-                {
-                    open_start = Some(pos_before);
+                if local == target_local {
+                    if path.len() == 2 && path[0] == "Comprobante" && path[1] == "Complemento" {
+                        open_start = Some(pos_before);
+                    } else {
+                        misplaced += 1;
+                    }
                 }
                 path.push(local);
             }
             Ok(Event::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if path.len() == 2
-                    && path[0] == "Comprobante"
-                    && path[1] == "Complemento"
-                    && local == target_local
-                {
-                    let end_pos = reader.buffer_position() as usize;
-                    return Some((pos_before, end_pos));
+                if local == target_local {
+                    if path.len() == 2 && path[0] == "Comprobante" && path[1] == "Complemento" {
+                        let end_pos = reader.buffer_position() as usize;
+                        spans.push((pos_before, end_pos));
+                    } else {
+                        misplaced += 1;
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -4786,10 +4930,11 @@ fn find_complemento_child_span(xml: &str, target_local: &str) -> Option<(usize, 
                     && let Some(s) = open_start.take()
                 {
                     let end_pos = reader.buffer_position() as usize;
-                    return Some((s, end_pos));
+                    spans.push((s, end_pos));
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
             Ok(Event::Comment(_))
             | Ok(Event::CData(_))
             | Ok(Event::PI(_))
@@ -4798,7 +4943,11 @@ fn find_complemento_child_span(xml: &str, target_local: &str) -> Option<(usize, 
             | Ok(Event::Text(_)) => {}
         }
     }
-    None
+    if spans.len() == 1 && misplaced == 0 {
+        Some(spans[0])
+    } else {
+        None
+    }
 }
 
 /// Finds the exact byte offset of the closing tag `</...>` for an element at `target_path`
@@ -4969,7 +5118,10 @@ fn extract_root_text_xml(fragment: &str) -> Option<String> {
             }
             Ok(Event::Empty(_)) if depth == 0 => return None,
             Ok(Event::Text(t)) if depth == 1 => {
-                collected.push_str(&t.unescape().unwrap_or_default());
+                collected.push_str(&t.unescape().ok()?);
+            }
+            Ok(Event::CData(c)) if depth == 1 => {
+                collected.push_str(std::str::from_utf8(c.as_ref()).ok()?);
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {
@@ -4993,40 +5145,88 @@ fn extract_root_text_xml(fragment: &str) -> Option<String> {
     }
 }
 
-fn ensure_xmldsig_ns_on_signed_info(signed_info_slice: &str) -> String {
-    let Some(open_end) = signed_info_slice.find('>') else {
-        return signed_info_slice.to_string();
-    };
-    let opening = &signed_info_slice[..open_end];
-    if opening.starts_with("<ds:SignedInfo") {
-        if opening.contains("xmlns:ds=") {
-            signed_info_slice.to_string()
-        } else {
-            let mut out = String::with_capacity(signed_info_slice.len() + XMLDSIG_NAMESPACE.len() + 16);
-            out.push_str(&opening.replacen(
-                "<ds:SignedInfo",
-                &format!("<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\""),
-                1,
-            ));
-            out.push_str(&signed_info_slice[open_end..]);
-            out
+fn extract_first_element_xmlns_decls(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut decls = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                for attr in e.attributes().flatten() {
+                    let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    if key == "xmlns" || key.starts_with("xmlns:") {
+                        if let Ok(val) = attr.unescape_value() {
+                            decls.push((key, val.into_owned()));
+                        }
+                    }
+                }
+                break;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
-    } else if opening.starts_with("<SignedInfo") {
-        if opening.contains("xmlns=") {
-            signed_info_slice.to_string()
-        } else {
-            let mut out = String::with_capacity(signed_info_slice.len() + XMLDSIG_NAMESPACE.len() + 16);
-            out.push_str(&opening.replacen(
-                "<SignedInfo",
-                &format!("<SignedInfo xmlns=\"{XMLDSIG_NAMESPACE}\""),
-                1,
-            ));
-            out.push_str(&signed_info_slice[open_end..]);
-            out
-        }
-    } else {
-        signed_info_slice.to_string()
+        buf.clear();
     }
+    decls
+}
+
+fn ensure_inherited_xmlns_on_element(
+    elem_slice: &str,
+    inherited_decls: &[(String, String)],
+    fallback_default_ns: Option<&str>,
+) -> String {
+    let Some(open_end) = elem_slice.find('>') else {
+        return elem_slice.to_string();
+    };
+    let opening = &elem_slice[..open_end];
+    let Some(after_lt) = opening.strip_prefix('<') else {
+        return elem_slice.to_string();
+    };
+    let qname_end = after_lt
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(after_lt.len());
+    let qname = &after_lt[..qname_end];
+    if qname.is_empty() {
+        return elem_slice.to_string();
+    }
+
+    let mut insertions = String::new();
+    if let Some((prefix, _)) = qname.split_once(':') {
+        let xmlns_attr = format!("xmlns:{prefix}");
+        if !opening.contains(&format!("{xmlns_attr}=")) {
+            if let Some((_, uri)) = inherited_decls.iter().find(|(k, _)| k == &xmlns_attr) {
+                let _ = write!(insertions, " {xmlns_attr}=\"{}\"", escape_xml(uri));
+            } else if let Some(fb) = fallback_default_ns {
+                let _ = write!(insertions, " {xmlns_attr}=\"{}\"", escape_xml(fb));
+            }
+        }
+    } else if !opening.contains("xmlns=") {
+        if let Some((_, uri)) = inherited_decls
+            .iter()
+            .find(|(k, u)| k == "xmlns" && u == XMLDSIG_NAMESPACE)
+        {
+            let _ = write!(insertions, " xmlns=\"{}\"", escape_xml(uri));
+        } else if let Some(fb) = fallback_default_ns {
+            let _ = write!(insertions, " xmlns=\"{}\"", escape_xml(fb));
+        }
+    }
+
+    if insertions.is_empty() {
+        return elem_slice.to_string();
+    }
+    let insert_at = 1 + qname_end;
+    let mut out = String::with_capacity(elem_slice.len() + insertions.len());
+    out.push_str(&elem_slice[..insert_at]);
+    out.push_str(&insertions);
+    out.push_str(&elem_slice[insert_at..]);
+    out
+}
+
+fn ensure_xmldsig_ns_on_signed_info(
+    signed_info_slice: &str,
+    inherited_decls: &[(String, String)],
+) -> String {
+    ensure_inherited_xmlns_on_element(signed_info_slice, inherited_decls, Some(XMLDSIG_NAMESPACE))
 }
 
 fn sign_enveloped_xmldsig(
@@ -5146,14 +5346,16 @@ fn verify_enveloped_xmldsig(xml: &str, expected_root_local: &str) -> ErpResult<b
         return Ok(false);
     }
 
+    let root_ns_decls = extract_first_element_xmlns_decls(xml);
     let Ok((sig_start, sig_end)) =
         find_single_direct_child_span(xml, expected_root_local, "Signature")
     else {
         return Ok(false);
     };
     let sig_slice = &xml[sig_start..sig_end];
+    let sig_with_ns = ensure_inherited_xmlns_on_element(sig_slice, &root_ns_decls, None);
 
-    let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+    let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_with_ns}\n");
     let it_dir = schemas_dir().join("it");
     if !validate_xsd(
         sig_doc.as_bytes(),
@@ -5235,7 +5437,9 @@ fn verify_enveloped_xmldsig(xml: &str, expected_root_local: &str) -> ErpResult<b
         return Ok(false);
     }
 
-    let signed_info_with_ns = ensure_xmldsig_ns_on_signed_info(signed_info_slice);
+    let mut inherited_for_si = extract_first_element_xmlns_decls(sig_slice);
+    inherited_for_si.extend(root_ns_decls);
+    let signed_info_with_ns = ensure_xmldsig_ns_on_signed_info(signed_info_slice, &inherited_for_si);
     let Ok(c14n_si) = canonicalize_xml_c14n(&signed_info_with_ns) else {
         return Ok(false);
     };
@@ -5502,11 +5706,13 @@ pub fn verify_cancellation_xml(xml: &str) -> ErpResult<ValidationReport> {
         }
     }
 
-    // Validate exact direct-child <ds:Signature> against official vendored W3C xmldsig-core-schema.xsd via xmllint --nonet
+    // Validate exact direct-child <Signature> against official vendored W3C xmldsig-core-schema.xsd via xmllint --nonet
+    let root_ns_decls = extract_first_element_xmlns_decls(xml);
     match find_single_direct_child_span(xml, "Cancelacion", "Signature") {
         Ok((sig_start, sig_end)) => {
             let sig_slice = &xml[sig_start..sig_end];
-            let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+            let sig_with_ns = ensure_inherited_xmlns_on_element(sig_slice, &root_ns_decls, None);
+            let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_with_ns}\n");
             let it_dir = schemas_dir().join("it");
             let xsd_outcome = validate_xsd(
                 sig_doc.as_bytes(),

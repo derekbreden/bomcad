@@ -1986,17 +1986,34 @@ impl MesEngine {
             match ev.event_type.as_str() {
                 "mes.station_registered" => {
                     let p: StationRegisteredPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.station.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.station.plant)
+                    {
+                        continue;
+                    }
+                    if let Some(existing) = self.stations.get(&p.station.station_id)
+                        && (existing.company != ev.company
+                            || ev.plant.as_ref() != Some(&existing.plant))
+                    {
+                        continue;
+                    }
                     self.stations.insert(p.station.station_id.clone(), p.station);
                 }
                 "mes.station_logged_in" => {
                     let p: StationLoginPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(st) = self.stations.get_mut(&p.station_id) {
+                    if let Some(st) = self.stations.get_mut(&p.station_id)
+                        && st.company == ev.company
+                        && ev.plant.as_ref() == Some(&st.plant)
+                    {
                         st.active_operator = Some(p.operator_id);
                     }
                 }
                 "mes.station_logged_out" => {
                     let p: StationLogoutPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(st) = self.stations.get_mut(&p.station_id) {
+                    if let Some(st) = self.stations.get_mut(&p.station_id)
+                        && st.company == ev.company
+                        && ev.plant.as_ref() == Some(&st.plant)
+                    {
                         st.active_operator = None;
                         st.active_work_order = None;
                         st.active_operation_seq = None;
@@ -2005,6 +2022,15 @@ impl MesEngine {
                 "mes.work_order_registered" => {
                     let p: WorkOrderRegisteredPayload =
                         serde_json::from_value(ev.payload.clone())?;
+                    if p.order.company != ev.company || ev.plant.as_ref() != Some(&p.order.plant) {
+                        continue;
+                    }
+                    if let Some(existing) = self.work_orders.get(&p.order.id)
+                        && (existing.company != ev.company
+                            || ev.plant.as_ref() != Some(&existing.plant))
+                    {
+                        continue;
+                    }
                     if let Some(rtg) = p.routing {
                         self.routings.insert(rtg.id.clone(), rtg);
                     }
@@ -2012,11 +2038,33 @@ impl MesEngine {
                 }
                 "mes.work_dispatched" => {
                     let p: WorkDispatchedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                    });
+                    let order_ok = self
+                        .work_orders
+                        .get(&p.item.work_order_id)
+                        .is_none_or(|wo| {
+                            wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        });
+                    if !station_ok || !order_ok {
+                        continue;
+                    }
                     self.dispatch_queue.enqueue(&p.station_id, p.item)?;
                 }
                 "mes.operation_started" => {
                     let p: OperationStartedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
+                    let order_ok = self.work_orders.get(&key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    let station_ok =
+                        self.stations.get(&p.execution.station_id).is_some_and(|st| {
+                            st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                        });
+                    if !order_ok || !station_ok {
+                        continue;
+                    }
                     let blocked = self
                         .ensure_not_blocked_by_ncr(
                             &key.work_order_id,
@@ -2044,6 +2092,15 @@ impl MesEngine {
                 }
                 "mes.operation_paused" => {
                     let p: OperationPausedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                    });
+                    if !order_ok || !station_ok {
+                        continue;
+                    }
                     let is_ncr_blocked = self
                         .executions
                         .get(&p.key)
@@ -2080,6 +2137,15 @@ impl MesEngine {
                 }
                 "mes.operation_resumed" => {
                     let p: OperationResumedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                    });
+                    if !order_ok || !station_ok {
+                        continue;
+                    }
                     // Never allow a replayed `mes.operation_resumed` to bypass an active NCR lock,
                     // permanent MRB rejection, already-completed execution, or busy station.
                     let blocked = self.executions.get(&p.key).is_some_and(|ex| {
@@ -2128,6 +2194,16 @@ impl MesEngine {
                 "mes.operation_completed" => {
                     let p: OperationCompletedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
+                    let order_ok = self.work_orders.get(&key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    let station_ok =
+                        self.stations.get(&p.execution.station_id).is_some_and(|st| {
+                            st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                        });
+                    if !order_ok || !station_ok {
+                        continue;
+                    }
                     // Never allow a replayed `mes.operation_completed` to overwrite an execution
                     // currently in `BlockedByNcr`, already completed, or blocked by an active NCR / MRB rejection.
                     let blocked = self.executions.get(&key).is_some_and(|ex| {
@@ -2167,10 +2243,25 @@ impl MesEngine {
                 }
                 "mes.genealogy_bound" => {
                     let p: GenealogyBoundPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.link.company != ev.company || ev.plant.as_ref() != Some(&p.link.plant) {
+                        continue;
+                    }
+                    let order_ok = self.work_orders.get(&p.link.work_order_id).is_none_or(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    if !order_ok {
+                        continue;
+                    }
                     self.genealogy.apply_replayed_link(p.link);
                 }
                 "mes.qa_passed" => {
                     let p: QaPassedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    if !order_ok {
+                        continue;
+                    }
                     // Never allow a replayed `mes.qa_passed` event to overwrite an active NCR lock
                     // or a permanent MRB rejection (Scrap / ReturnToVendor).
                     let locked_or_rejected = matches!(
@@ -2189,6 +2280,15 @@ impl MesEngine {
                 }
                 "mes.qa_failed_ncr_locked" => {
                     let p: QaFailedNcrLockedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    let station_ok = self.stations.get(&p.station_id).is_some_and(|st| {
+                        st.company == ev.company && ev.plant.as_ref() == Some(&st.plant)
+                    });
+                    if !order_ok || !station_ok {
+                        continue;
+                    }
                     self.ncr_seq += 1;
                     self.gates.insert(p.key.clone(), p.gate.clone());
                     let prev_status = p
@@ -2220,10 +2320,30 @@ impl MesEngine {
                 }
                 "mes.mrb_gate_unlocked" | "mes.mrb_gate_rejected" => {
                     let p: MrbGateDecisionPayload = serde_json::from_value(ev.payload.clone())?;
+                    let order_ok = self.work_orders.get(&p.key.work_order_id).is_some_and(|wo| {
+                        wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                    });
+                    if !order_ok {
+                        continue;
+                    }
                     self.apply_mrb_gate_decision(p.key, p.gate);
                 }
                 "mes.as_built_frozen" => {
                     let p: AsBuiltFrozenPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.handoff.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.handoff.plant)
+                    {
+                        continue;
+                    }
+                    let order_ok = self
+                        .work_orders
+                        .get(&p.handoff.work_order_id)
+                        .is_some_and(|wo| {
+                            wo.company == ev.company && ev.plant.as_ref() == Some(&wo.plant)
+                        });
+                    if !order_ok {
+                        continue;
+                    }
                     self.frozen_as_built
                         .insert(p.handoff.parent_serial.clone(), p.handoff);
                 }

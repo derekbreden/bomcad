@@ -38,8 +38,8 @@ impl FastPart {
         is_make: bool,
     ) -> Self {
         Self {
-            initial_stock_milli: initial_stock_units * MILLI_SCALE,
-            safety_stock_milli: safety_stock_units * MILLI_SCALE,
+            initial_stock_milli: initial_stock_units.saturating_mul(MILLI_SCALE),
+            safety_stock_milli: safety_stock_units.saturating_mul(MILLI_SCALE),
             unit_cost_cents,
             lot_sizing,
             lead_buckets,
@@ -201,7 +201,23 @@ impl FastMrpEngine {
             let eff = if e.scrap_bps == 0 {
                 e.qty_per_milli
             } else {
-                ((e.qty_per_milli as i128 * (10_000 + e.scrap_bps as i128) + 9_999) / 10_000) as i64
+                let num = (e.qty_per_milli as i128)
+                    .checked_mul(10_000i128 + e.scrap_bps as i128)
+                    .and_then(|v| v.checked_add(9_999))
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "FastMrpEngine BOM edge {} -> {} effective qty_per_milli overflows i128",
+                            e.parent, e.child
+                        ))
+                    })?;
+                i64::try_from(num / 10_000).map_err(|_| {
+                    ErpError::Validation(format!(
+                        "FastMrpEngine BOM edge {} -> {} effective qty_per_milli ({}) exceeds i64 range",
+                        e.parent,
+                        e.child,
+                        num / 10_000
+                    ))
+                })?
             };
             rev_eff_milli[rs] = eff;
         }
@@ -298,6 +314,11 @@ impl FastMrpEngine {
         horizon_buckets: usize,
     ) -> ErpResult<(Self, Vec<bomcad_erp_core::PartId>)> {
         use std::collections::HashMap;
+        if horizon_buckets == 0 {
+            return Err(ErpError::Validation(
+                "FastMrpEngine horizon_buckets must be >= 1".into(),
+            ));
+        }
         let mut part_to_idx: HashMap<bomcad_erp_core::PartId, u32> =
             HashMap::with_capacity(input.parts.len());
         let mut idx_to_part = Vec::with_capacity(input.parts.len());
@@ -308,45 +329,114 @@ impl FastMrpEngine {
             part_to_idx.insert(p.part_id.clone(), idx);
             idx_to_part.push(p.part_id.clone());
 
-            let init_milli = decimal_to_milli(
+            if p.safety_stock < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "part '{}' has negative safety_stock ({})",
+                    p.part_id, p.safety_stock
+                )));
+            }
+            let init_milli = checked_decimal_to_milli(
                 input
                     .initial_stock
                     .get(&p.part_id)
                     .copied()
                     .unwrap_or(Decimal::ZERO),
-            );
-            let ss_milli = decimal_to_milli(p.safety_stock);
-            let cost_cents = (p.unit_cost * Decimal::from(100)).round().to_i64().unwrap_or(0);
+                &format!("initial_stock for part '{}'", p.part_id),
+            )?;
+            let ss_milli = checked_decimal_to_milli(
+                p.safety_stock,
+                &format!("safety_stock for part '{}'", p.part_id),
+            )?;
+            let cost_cents = p
+                .unit_cost
+                .checked_mul(Decimal::from(100))
+                .and_then(|v| v.round().to_i64())
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "FastMrpEngine unit_cost {} for part '{}' exceeds i64 cents range",
+                        p.unit_cost, p.part_id
+                    ))
+                })?;
             let lot = match p.lot_sizing {
                 LotSizingRule::LotForLot => FastLotSizing::LotForLot,
-                LotSizingRule::FixedOrderQty(q) => FastLotSizing::FixedOrderQty(decimal_to_milli(q)),
-                LotSizingRule::PackMultiple(q) => FastLotSizing::PackMultiple(decimal_to_milli(q)),
-                LotSizingRule::PeriodOfSupply(d) => FastLotSizing::PeriodOfSupply(d as u16),
+                LotSizingRule::FixedOrderQty(q) => {
+                    if q <= Decimal::ZERO {
+                        return Err(ErpError::Validation(format!(
+                            "FixedOrderQty for part '{}' must be strictly positive, got {q}",
+                            p.part_id
+                        )));
+                    }
+                    let q_milli = checked_decimal_to_milli(
+                        q,
+                        &format!("FixedOrderQty for part '{}'", p.part_id),
+                    )?;
+                    if q_milli <= 0 {
+                        return Err(ErpError::Validation(format!(
+                            "FixedOrderQty for part '{}' rounds to non-positive milli-units ({q})",
+                            p.part_id
+                        )));
+                    }
+                    FastLotSizing::FixedOrderQty(q_milli)
+                }
+                LotSizingRule::PackMultiple(q) => {
+                    if q <= Decimal::ZERO {
+                        return Err(ErpError::Validation(format!(
+                            "PackMultiple for part '{}' must be strictly positive, got {q}",
+                            p.part_id
+                        )));
+                    }
+                    let q_milli = checked_decimal_to_milli(
+                        q,
+                        &format!("PackMultiple for part '{}'", p.part_id),
+                    )?;
+                    if q_milli <= 0 {
+                        return Err(ErpError::Validation(format!(
+                            "PackMultiple for part '{}' rounds to non-positive milli-units ({q})",
+                            p.part_id
+                        )));
+                    }
+                    FastLotSizing::PackMultiple(q_milli)
+                }
+                LotSizingRule::PeriodOfSupply(d) => FastLotSizing::PeriodOfSupply(
+                    u16::try_from(d).map_err(|_| {
+                        ErpError::Validation(format!(
+                            "FastMrpEngine PeriodOfSupply({d}) for part '{}' exceeds u16 range",
+                            p.part_id
+                        ))
+                    })?,
+                ),
             };
+            let lead_buckets = u16::try_from(p.lead_days).map_err(|_| {
+                ErpError::Validation(format!(
+                    "FastMrpEngine lead_days({}) for part '{}' exceeds u16 range",
+                    p.lead_days, p.part_id
+                ))
+            })?;
             fast_parts.push(FastPart {
                 initial_stock_milli: init_milli,
                 safety_stock_milli: ss_milli,
                 unit_cost_cents: cost_cents,
                 lot_sizing: lot,
-                lead_buckets: p.lead_days as u16,
+                lead_buckets,
                 is_make: matches!(p.make_or_buy, MakeOrBuy::Make),
             });
         }
 
-        let mut intern = |part_id: &bomcad_erp_core::PartId| -> u32 {
+        let mut intern = |part_id: &bomcad_erp_core::PartId| -> ErpResult<u32> {
             if let Some(&idx) = part_to_idx.get(part_id) {
-                idx
+                Ok(idx)
             } else {
                 let idx = idx_to_part.len() as u32;
                 part_to_idx.insert(part_id.clone(), idx);
                 idx_to_part.push(part_id.clone());
-                let init_milli = decimal_to_milli(
+                let init_milli = checked_decimal_to_milli(
                     input
                         .initial_stock
                         .get(part_id)
                         .copied()
                         .unwrap_or(Decimal::ZERO),
-                );
+                    &format!("initial_stock for part '{part_id}'"),
+                )?;
                 fast_parts.push(FastPart {
                     initial_stock_milli: init_milli,
                     safety_stock_milli: 0,
@@ -355,7 +445,7 @@ impl FastMrpEngine {
                     lead_buckets: 0,
                     is_make: false,
                 });
-                idx
+                Ok(idx)
             }
         };
 
@@ -373,22 +463,38 @@ impl FastMrpEngine {
                     e.parent, e.child, e.scrap_rate
                 )));
             }
-            let p_idx = intern(&e.parent);
-            let c_idx = intern(&e.child);
-            let bps = (e.scrap_rate * Decimal::from(10_000))
-                .round()
-                .to_u16()
-                .unwrap_or(0);
+            let p_idx = intern(&e.parent)?;
+            let c_idx = intern(&e.child)?;
+            let bps = e
+                .scrap_rate
+                .checked_mul(Decimal::from(10_000))
+                .and_then(|v| v.round().to_u16())
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "FastMrpEngine BOM edge {} -> {} scrap_rate {} exceeds u16 basis points",
+                        e.parent, e.child, e.scrap_rate
+                    ))
+                })?;
+            let qty_per_milli = checked_decimal_to_milli(
+                e.qty_per,
+                &format!("BOM edge {} -> {} qty_per", e.parent, e.child),
+            )?;
             fast_edges.push(FastBomEdge {
                 parent: p_idx,
                 child: c_idx,
-                qty_per_milli: decimal_to_milli(e.qty_per),
+                qty_per_milli,
                 scrap_bps: bps,
             });
         }
 
         let mut indep = Vec::with_capacity(input.independent_demands.len());
         for d in &input.independent_demands {
+            if d.qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "independent demand '{}' has non-positive qty ({})",
+                    d.id, d.qty
+                )));
+            }
             if let Some(&idx) = part_to_idx.get(&d.part_id) {
                 let wd = input
                     .calendar
@@ -397,13 +503,22 @@ impl FastMrpEngine {
                 indep.push(FastBucketEvent {
                     part_idx: idx,
                     bucket: wd,
-                    qty_milli: decimal_to_milli(d.qty),
+                    qty_milli: checked_decimal_to_milli(
+                        d.qty,
+                        &format!("independent demand '{}' for '{}'", d.id, d.part_id),
+                    )?,
                 });
             }
         }
 
         let mut sched = Vec::with_capacity(input.scheduled_receipts.len());
         for r in &input.scheduled_receipts {
+            if r.qty <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "scheduled receipt '{}' has non-positive qty ({})",
+                    r.id, r.qty
+                )));
+            }
             if let Some(&idx) = part_to_idx.get(&r.part_id) {
                 let wd = input
                     .calendar
@@ -412,7 +527,10 @@ impl FastMrpEngine {
                 sched.push(FastBucketEvent {
                     part_idx: idx,
                     bucket: wd,
-                    qty_milli: decimal_to_milli(r.qty),
+                    qty_milli: checked_decimal_to_milli(
+                        r.qty,
+                        &format!("scheduled receipt '{}' for '{}'", r.id, r.part_id),
+                    )?,
                 });
             }
         }
@@ -422,7 +540,21 @@ impl FastMrpEngine {
     }
 
     /// Executes lock-free parallel time-phased MRP explosion level-by-level across `0..=max_llc`.
+    /// Uses widening `i128` saturating arithmetic and clamps planned-order `qty_milli` to
+    /// `0..=i64::MAX` so extreme BOM explosions or same-bucket sums never wrap negative or panic.
     pub fn run(&self) -> FastMrpResult {
+        self.run_internal(false)
+            .expect("saturating FastMrpEngine::run never fails")
+    }
+
+    /// Fallible variant of [`Self::run`] that returns `Err(ErpError::Validation)` if any bucket
+    /// gross requirement, dependent explosion, netting deficit, or lot-sized order quantity
+    /// exceeds `i64::MAX` milli-units.
+    pub fn try_run(&self) -> ErpResult<FastMrpResult> {
+        self.run_internal(true)
+    }
+
+    fn run_internal(&self, fail_on_overflow: bool) -> ErpResult<FastMrpResult> {
         let n = self.num_parts;
         let h = self.horizon_buckets;
         let mut all_orders: Vec<FastPlannedOrder> = Vec::with_capacity(n.saturating_mul(2));
@@ -447,11 +579,11 @@ impl FastMrpEngine {
             let prev_orders = &all_orders;
             let prev_ranges = &order_ranges;
 
-            let chunk_outputs: Vec<ChunkOutput> = slice
+            let chunk_results: Vec<ErpResult<ChunkOutput>> = slice
                 .par_chunks(CHUNK_SIZE)
                 .map(|chunk| {
-                    let mut gross = vec![0i64; h];
-                    let mut receipts = vec![0i64; h];
+                    let mut gross = vec![0i128; h];
+                    let mut receipts = vec![0i128; h];
                     let mut local_orders: Vec<FastPlannedOrder> =
                         Vec::with_capacity(chunk.len() * 2);
                     let mut local_meta: Vec<(u32, u32, u32)> = Vec::with_capacity(chunk.len());
@@ -476,7 +608,13 @@ impl FastMrpEngine {
                             has_activity = true;
                             for k in is..ie {
                                 let b = self.indep_buckets[k] as usize;
-                                gross[b] += self.indep_qtys[k];
+                                gross[b] = gross[b].saturating_add(self.indep_qtys[k] as i128);
+                                if fail_on_overflow && gross[b] > i64::MAX as i128 {
+                                    return Err(ErpError::Validation(format!(
+                                        "FastMrpEngine part index {c} bucket {b} gross demand overflow ({})",
+                                        gross[b]
+                                    )));
+                                }
                                 if b < first_bucket {
                                     first_bucket = b;
                                 }
@@ -504,10 +642,26 @@ impl FastMrpEngine {
                             has_activity = true;
                             for ord in parent_slice {
                                 let dep_b = (ord.start_bucket.max(0) as usize).min(h - 1);
-                                let dep_qty =
-                                    ((ord.qty_milli as i128 * eff as i128) / MILLI_SCALE as i128)
-                                        as i64;
-                                gross[dep_b] += dep_qty;
+                                let prod = (ord.qty_milli as i128).checked_mul(eff as i128);
+                                let dep_qty: i128 = match prod {
+                                    Some(v) => v / (MILLI_SCALE as i128),
+                                    None if fail_on_overflow => {
+                                        return Err(ErpError::Validation(format!(
+                                            "FastMrpEngine BOM explosion overflow for part index {c} from parent {p}"
+                                        )));
+                                    }
+                                    None => i128::MAX / (MILLI_SCALE as i128),
+                                };
+                                gross[dep_b] = gross[dep_b].saturating_add(dep_qty);
+                                if fail_on_overflow
+                                    && (dep_qty > i64::MAX as i128
+                                        || gross[dep_b] > i64::MAX as i128)
+                                {
+                                    return Err(ErpError::Validation(format!(
+                                        "FastMrpEngine dependent demand overflow for part index {c} bucket {dep_b} ({})",
+                                        gross[dep_b]
+                                    )));
+                                }
                                 if dep_b < first_bucket {
                                     first_bucket = dep_b;
                                 }
@@ -530,7 +684,13 @@ impl FastMrpEngine {
                         let se = self.sched_offsets[c + 1] as usize;
                         for k in ss..se {
                             let b = self.sched_buckets[k] as usize;
-                            receipts[b] += self.sched_qtys[k];
+                            receipts[b] = receipts[b].saturating_add(self.sched_qtys[k] as i128);
+                            if fail_on_overflow && receipts[b] > i64::MAX as i128 {
+                                return Err(ErpError::Validation(format!(
+                                    "FastMrpEngine scheduled receipts overflow for part index {c} bucket {b} ({})",
+                                    receipts[b]
+                                )));
+                            }
                             if b < first_bucket {
                                 first_bucket = b;
                             }
@@ -544,43 +704,60 @@ impl FastMrpEngine {
                             last_bucket = 0;
                         }
 
-                        // 4. Time-phased netting + lot sizing across [first_bucket..=last_bucket].
+                        // 4. Time-phased netting + lot sizing across [first_bucket..=last_bucket] in i128.
                         let local_start = local_orders.len() as u32;
-                        let mut projected = part.initial_stock_milli;
-                        let safety = part.safety_stock_milli;
+                        let mut projected: i128 = part.initial_stock_milli as i128;
+                        let safety: i128 = part.safety_stock_milli as i128;
 
                         for b in first_bucket..=last_bucket {
-                            let delta = receipts[b] - gross[b];
-                            projected += delta;
+                            let delta = receipts[b].saturating_sub(gross[b]);
+                            projected = projected.saturating_add(delta);
 
                             if projected < safety {
-                                let net_req = safety - projected;
+                                let net_req = safety.saturating_sub(projected);
                                 if safety > 0 {
                                     local_ss += 1;
                                 }
 
-                                let order_qty = match part.lot_sizing {
+                                let order_qty_128 = match part.lot_sizing {
                                     FastLotSizing::LotForLot => net_req,
                                     FastLotSizing::FixedOrderQty(foq) if foq > 0 => {
-                                        ((net_req + foq - 1) / foq) * foq
+                                        let f = foq as i128;
+                                        net_req
+                                            .saturating_add(f - 1)
+                                            .div_euclid(f)
+                                            .saturating_mul(f)
                                     }
                                     FastLotSizing::PackMultiple(pack) if pack > 0 => {
-                                        ((net_req + pack - 1) / pack) * pack
+                                        let p = pack as i128;
+                                        net_req
+                                            .saturating_add(p - 1)
+                                            .div_euclid(p)
+                                            .saturating_mul(p)
                                     }
                                     FastLotSizing::PeriodOfSupply(days) if days > 1 => {
                                         let end_b = (b + days as usize - 1).min(last_bucket);
-                                        let mut running = 0i64;
-                                        let mut extra = 0i64;
+                                        let mut running: i128 = 0;
+                                        let mut extra: i128 = 0;
                                         for fb in (b + 1)..=end_b {
-                                            running += receipts[fb] - gross[fb];
-                                            if running < -extra {
-                                                extra = -running;
+                                            running = running.saturating_add(
+                                                receipts[fb].saturating_sub(gross[fb]),
+                                            );
+                                            if running < extra.saturating_neg() {
+                                                extra = running.saturating_neg();
                                             }
                                         }
-                                        net_req + extra
+                                        net_req.saturating_add(extra)
                                     }
                                     _ => net_req,
                                 };
+
+                                if fail_on_overflow && order_qty_128 > i64::MAX as i128 {
+                                    return Err(ErpError::Validation(format!(
+                                        "FastMrpEngine planned order quantity overflow for part index {c} bucket {b} ({order_qty_128})"
+                                    )));
+                                }
+                                let order_qty = order_qty_128.clamp(0, i64::MAX as i128) as i64;
 
                                 let start_b = (b as i32) - (part.lead_buckets as i32);
                                 if start_b < 0 {
@@ -595,10 +772,13 @@ impl FastMrpEngine {
                                     due_bucket: b as u16,
                                     qty_milli: order_qty,
                                 });
-                                local_qty += order_qty as i128;
-                                local_spend += (order_qty as i128 * part.unit_cost_cents as i128)
-                                    / MILLI_SCALE as i128;
-                                projected += order_qty;
+                                local_qty = local_qty.saturating_add(order_qty as i128);
+                                local_spend = local_spend.saturating_add(
+                                    (order_qty as i128)
+                                        .saturating_mul(part.unit_cost_cents as i128)
+                                        / (MILLI_SCALE as i128),
+                                );
+                                projected = projected.saturating_add(order_qty as i128);
                             }
 
                             // Clear only touched slots so next part starts clean in L1!
@@ -612,7 +792,7 @@ impl FastMrpEngine {
                         }
                     }
 
-                    ChunkOutput {
+                    Ok(ChunkOutput {
                         orders: local_orders,
                         meta: local_meta,
                         total_qty: local_qty,
@@ -620,26 +800,27 @@ impl FastMrpEngine {
                         past_due: local_pd,
                         shortage: local_sh,
                         ss_breach: local_ss,
-                    }
+                    })
                 })
                 .collect();
 
             // Merge parallel chunk outputs into flat `all_orders` and `order_ranges`.
-            for out in chunk_outputs {
+            for res in chunk_results {
+                let out = res?;
                 let base_offset = all_orders.len() as u32;
                 all_orders.extend_from_slice(&out.orders);
                 for (part_idx, local_start, len) in out.meta {
                     order_ranges[part_idx as usize] = (base_offset + local_start, len);
                 }
-                total_planned_qty_milli += out.total_qty;
-                total_spend_cents += out.total_spend;
+                total_planned_qty_milli = total_planned_qty_milli.saturating_add(out.total_qty);
+                total_spend_cents = total_spend_cents.saturating_add(out.total_spend);
                 past_due_count += out.past_due;
                 shortage_count += out.shortage;
                 safety_stock_breach_count += out.ss_breach;
             }
         }
 
-        FastMrpResult {
+        Ok(FastMrpResult {
             num_parts: n,
             num_bom_edges: self.fwd_children.len(),
             max_llc: self.max_llc,
@@ -651,7 +832,7 @@ impl FastMrpEngine {
             past_due_count,
             shortage_count,
             safety_stock_breach_count,
-        }
+        })
     }
 }
 
@@ -704,9 +885,15 @@ fn index_bucket_events(
     Ok((offsets, buckets, qtys))
 }
 
-fn decimal_to_milli(d: Decimal) -> i64 {
-    (d * Decimal::from(MILLI_SCALE))
-        .round()
-        .to_i64()
-        .unwrap_or(0)
+fn checked_decimal_to_milli(d: Decimal, ctx: &str) -> ErpResult<i64> {
+    let scaled = d.checked_mul(Decimal::from(MILLI_SCALE)).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "FastMrpEngine {ctx}: quantity {d} overflows Decimal when scaled to milli-units"
+        ))
+    })?;
+    scaled.round().to_i64().ok_or_else(|| {
+        ErpError::Validation(format!(
+            "FastMrpEngine {ctx}: quantity {d} exceeds i64 milli-unit range"
+        ))
+    })
 }

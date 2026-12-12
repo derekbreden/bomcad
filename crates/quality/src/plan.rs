@@ -138,8 +138,17 @@ impl Characteristic {
         max: Decimal,
         unit: Unit,
     ) -> Self {
-        let nominal = (min + max) / Decimal::from(2);
-        Self::bilateral(id, name, nominal, min - nominal, max - nominal, unit)
+        let two = Decimal::from(2);
+        let nominal = match min.checked_add(max) {
+            Some(sum) => sum / two,
+            None => match max.checked_sub(min) {
+                Some(diff) => min.saturating_add(diff / two),
+                None => (min / two).saturating_add(max / two),
+            },
+        };
+        let lower_tol = min.saturating_sub(nominal);
+        let upper_tol = max.saturating_sub(nominal);
+        Self::bilateral(id, name, nominal, lower_tol, upper_tol, unit)
     }
 
     pub fn with_critical(mut self, critical: bool) -> Self {
@@ -153,11 +162,33 @@ impl Characteristic {
     }
 
     pub fn min_limit(&self) -> Decimal {
-        self.nominal + self.lower_tol
+        self.nominal.saturating_add(self.lower_tol)
     }
 
     pub fn max_limit(&self) -> Decimal {
-        self.nominal + self.upper_tol
+        self.nominal.saturating_add(self.upper_tol)
+    }
+
+    pub fn checked_min_limit(&self) -> ErpResult<Decimal> {
+        self.nominal.checked_add(self.lower_tol).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "characteristic '{}': min_limit numeric overflow ({} + {})",
+                self.id, self.nominal, self.lower_tol
+            ))
+        })
+    }
+
+    pub fn checked_max_limit(&self) -> ErpResult<Decimal> {
+        self.nominal.checked_add(self.upper_tol).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "characteristic '{}': max_limit numeric overflow ({} + {})",
+                self.id, self.nominal, self.upper_tol
+            ))
+        })
+    }
+
+    pub fn checked_limits(&self) -> ErpResult<(Decimal, Decimal)> {
+        Ok((self.checked_min_limit()?, self.checked_max_limit()?))
     }
 
     pub fn validate(&self) -> ErpResult<()> {
@@ -172,15 +203,20 @@ impl Characteristic {
                 self.id, self.lower_tol, self.upper_tol
             )));
         }
+        self.checked_limits()?;
         Ok(())
     }
 
     /// Evaluates a measured [`Qty`] (converting compatible units to `self.unit` first).
     pub fn evaluate(&self, measured: Qty) -> ErpResult<CharacteristicEval> {
         let converted = measured.convert_to(self.unit)?;
-        let min_limit = self.min_limit();
-        let max_limit = self.max_limit();
-        let deviation = converted.value - self.nominal;
+        let (min_limit, max_limit) = self.checked_limits()?;
+        let deviation = converted.value.checked_sub(self.nominal).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "characteristic '{}': deviation numeric overflow ({} - {})",
+                self.id, converted.value, self.nominal
+            ))
+        })?;
         let passed = converted.value >= min_limit && converted.value <= max_limit;
         Ok(CharacteristicEval {
             measured_in_plan_unit: converted,

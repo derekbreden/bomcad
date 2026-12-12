@@ -61,7 +61,8 @@ pub struct RoutingOperation {
 impl RoutingOperation {
     /// Capacity-consuming active work-center time (`setup + run_per_unit * qty`).
     pub fn active_minutes(&self, qty: Decimal) -> Decimal {
-        self.setup_minutes + self.run_minutes_per_unit * qty
+        self.setup_minutes
+            .saturating_add(self.run_minutes_per_unit.saturating_mul(qty))
     }
 
     /// Overflow-checked active work-center time (`setup + run_per_unit * qty`).
@@ -82,7 +83,7 @@ impl RoutingOperation {
 
     /// Total elapsed operation lead time including queue (`setup + run_per_unit * qty + queue`).
     pub fn total_minutes(&self, qty: Decimal) -> Decimal {
-        self.active_minutes(qty) + self.queue_minutes
+        self.active_minutes(qty).saturating_add(self.queue_minutes)
     }
 
     /// Overflow-checked total elapsed operation lead time including queue.
@@ -148,11 +149,15 @@ impl Routing {
     }
 
     pub fn total_active_minutes(&self, qty: Decimal) -> Decimal {
-        self.operations.iter().map(|o| o.active_minutes(qty)).sum()
+        self.operations
+            .iter()
+            .fold(Decimal::ZERO, |acc, o| acc.saturating_add(o.active_minutes(qty)))
     }
 
     pub fn total_lead_minutes(&self, qty: Decimal) -> Decimal {
-        self.operations.iter().map(|o| o.total_minutes(qty)).sum()
+        self.operations
+            .iter()
+            .fold(Decimal::ZERO, |acc, o| acc.saturating_add(o.total_minutes(qty)))
     }
 
     /// Computes planned labor and machine conversion cost across all operations for `qty`.
@@ -171,9 +176,23 @@ impl Routing {
                     op.work_center_id, self.id, op.seq
                 ))
             })?;
-            let active = op.active_minutes(qty);
-            total_labor += WorkCenter::cost_for_minutes(active, wc.labor_rate_per_hr, currency);
-            total_machine += WorkCenter::cost_for_minutes(active, wc.machine_rate_per_hr, currency);
+            let active = op.checked_active_minutes(qty)?;
+            let op_labor =
+                WorkCenter::checked_cost_for_minutes(active, wc.labor_rate_per_hr, currency)?;
+            let op_machine =
+                WorkCenter::checked_cost_for_minutes(active, wc.machine_rate_per_hr, currency)?;
+            total_labor = total_labor.checked_add(op_labor).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "routing '{}' planned labor cost numeric overflow at op {}",
+                    self.id, op.seq
+                ))
+            })?;
+            total_machine = total_machine.checked_add(op_machine).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "routing '{}' planned machine cost numeric overflow at op {}",
+                    self.id, op.seq
+                ))
+            })?;
         }
         Ok((total_labor, total_machine))
     }

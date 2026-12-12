@@ -3534,3 +3534,510 @@ IEA*1*000000103~";
         "zero-line 810 invoice with no IT1 segments must fail"
     );
 }
+
+#[test]
+fn regression_rt4_p5_p1_02_idoc_invoic02_rejects_negative_withholding_mismatches_and_zero_lines() {
+    let co = CompanyCode::new("US01");
+
+    // 1. Valid baseline with matching line E1EDP26(005)=100.00 and summary E1EDS01(012)=100.00.
+    let valid_wh_flat = "\
+EDI_DC40|DOCNUM=0000000000050001|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=VENDOR-WH|RCVPRN=US01|CREDAT=20260415|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-WH-OK|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260415
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=100.00|NETWR=1000.00
+E1EDP19|QUALF=001|IDTNR=PART-WH-1|KTEXT=Machined Bracket
+E1EDP04|MWSKZ=S|MSATZ=10|MWSBT=100.00
+E1EDP26|QUALF=005|BETRG=100.00
+E1EDS01|SUMID=010|SUMME=1000.00|SUNIT=USD
+E1EDS01|SUMID=005|SUMME=100.00|SUNIT=USD
+E1EDS01|SUMID=012|SUMME=100.00|SUNIT=USD
+E1EDS01|SUMID=011|SUMME=1000.00|SUNIT=USD
+";
+    let SapIdoc::Invoic02(ok_idoc) = SapIdoc::parse_auto(valid_wh_flat).unwrap() else {
+        panic!("expected Invoic02");
+    };
+    let ok_inv = ok_idoc
+        .to_tax_invoice(co.clone())
+        .expect("matching line and summary withholding must succeed");
+    assert_eq!(ok_inv.subtotal, dec("1000.00"));
+    assert_eq!(ok_inv.tax_total, dec("100.00"));
+    assert_eq!(ok_inv.withholding_total, dec("100.00"));
+    assert_eq!(ok_inv.grand_total, dec("1000.00"));
+
+    // 2. Negative E1EDS01(012) summary withholding (-250.00) inflating grand_total MUST be rejected.
+    let neg_summary_wh = "\
+EDI_DC40|DOCNUM=0000000000050002|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=VENDOR-WH|RCVPRN=US01|CREDAT=20260415|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-NEG-SUM-WH|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260415
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=100.00|NETWR=1000.00
+E1EDP19|QUALF=001|IDTNR=PART-WH-1|KTEXT=Machined Bracket
+E1EDP04|MWSKZ=S|MSATZ=10|MWSBT=100.00
+E1EDS01|SUMID=010|SUMME=1000.00|SUNIT=USD
+E1EDS01|SUMID=005|SUMME=100.00|SUNIT=USD
+E1EDS01|SUMID=012|SUMME=-250.00|SUNIT=USD
+E1EDS01|SUMID=011|SUMME=1350.00|SUNIT=USD
+";
+    let SapIdoc::Invoic02(neg_sum_idoc) = SapIdoc::parse_auto(neg_summary_wh).unwrap() else {
+        panic!("expected Invoic02");
+    };
+    assert!(
+        matches!(neg_sum_idoc.to_tax_invoice(co.clone()), Err(WireError::IdocParse(_))),
+        "negative E1EDS01(012) summary withholding on standard INVOIC02 must be rejected"
+    );
+
+    // 3. Negative E1EDP26(005) line withholding (-50.00) MUST be rejected.
+    let neg_line_wh = "\
+EDI_DC40|DOCNUM=0000000000050003|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=VENDOR-WH|RCVPRN=US01|CREDAT=20260415|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-NEG-LINE-WH|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260415
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=100.00|NETWR=1000.00
+E1EDP19|QUALF=001|IDTNR=PART-WH-1|KTEXT=Machined Bracket
+E1EDP04|MWSKZ=S|MSATZ=10|MWSBT=100.00
+E1EDP26|QUALF=005|BETRG=-50.00
+E1EDS01|SUMID=010|SUMME=1000.00|SUNIT=USD
+E1EDS01|SUMID=005|SUMME=100.00|SUNIT=USD
+E1EDS01|SUMID=011|SUMME=1150.00|SUNIT=USD
+";
+    let SapIdoc::Invoic02(neg_line_idoc) = SapIdoc::parse_auto(neg_line_wh).unwrap() else {
+        panic!("expected Invoic02");
+    };
+    assert!(
+        matches!(neg_line_idoc.to_tax_invoice(co.clone()), Err(WireError::IdocParse(_))),
+        "negative E1EDP26(005) line withholding on standard INVOIC02 must be rejected"
+    );
+
+    // 4a. Mismatched summary vs line withholding: summary=0.00 vs line=100.00 MUST be rejected.
+    let mismatch_zero_sum = valid_wh_flat
+        .replace("SUMID=012|SUMME=100.00", "SUMID=012|SUMME=0.00")
+        .replace("SUMID=011|SUMME=1000.00", "SUMID=011|SUMME=1100.00");
+    let SapIdoc::Invoic02(mismatch_zero_idoc) = SapIdoc::parse_auto(&mismatch_zero_sum).unwrap()
+    else {
+        panic!("expected Invoic02");
+    };
+    assert!(
+        matches!(mismatch_zero_idoc.to_tax_invoice(co.clone()), Err(WireError::IdocParse(_))),
+        "E1EDS01(012)=0.00 vs E1EDP26(005)=100.00 must be rejected"
+    );
+
+    // 4b. Mismatched summary vs line withholding: summary=500.00 vs line=100.00 MUST be rejected.
+    let mismatch_high_sum = valid_wh_flat
+        .replace("SUMID=012|SUMME=100.00", "SUMID=012|SUMME=500.00")
+        .replace("SUMID=011|SUMME=1000.00", "SUMID=011|SUMME=600.00");
+    let SapIdoc::Invoic02(mismatch_high_idoc) = SapIdoc::parse_auto(&mismatch_high_sum).unwrap()
+    else {
+        panic!("expected Invoic02");
+    };
+    assert!(
+        matches!(mismatch_high_idoc.to_tax_invoice(co.clone()), Err(WireError::IdocParse(_))),
+        "E1EDS01(012)=500.00 vs E1EDP26(005)=100.00 must be rejected"
+    );
+
+    // 5. Zero-line INVOIC02 with no E1EDP01 segments MUST be rejected.
+    let zero_line_idoc_flat = "\
+EDI_DC40|DOCNUM=0000000000050004|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=VENDOR-ZERO|RCVPRN=US01|CREDAT=20260415|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-ZERO-LINES|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260415
+E1EDS01|SUMID=001|SUMME=0
+E1EDS01|SUMID=010|SUMME=0.00|SUNIT=USD
+E1EDS01|SUMID=011|SUMME=0.00|SUNIT=USD
+";
+    let SapIdoc::Invoic02(zero_idoc) = SapIdoc::parse_auto(zero_line_idoc_flat).unwrap() else {
+        panic!("expected Invoic02");
+    };
+    assert!(
+        matches!(zero_idoc.to_tax_invoice(co), Err(WireError::IdocParse(_))),
+        "zero-line INVOIC02 with no E1EDP01 items must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn regression_rt4_p5_p1_03_odata_post_sales_order_u64_max_explicit_id_does_not_poison_sequence() {
+    let ds = Arc::new(ODataDataset::new());
+    let app = odata_router(ds);
+
+    // 1) POST explicit SalesOrder = "SO-18446744073709551615" (u64::MAX) -> 201 Created.
+    let max_id = format!("SO-{}", u64::MAX);
+    let body_max = json!({
+        "SalesOrder": max_id,
+        "SalesOrganization": "US01",
+        "SoldToParty": "CUST-MAX",
+        "TransactionCurrency": "USD",
+        "to_Item": [{
+            "Material": "MAT-MAX",
+            "RequestedQuantity": "1",
+            "UnitPrice": "10.00"
+        }]
+    });
+    let req_max = Request::builder()
+        .method(Method::POST)
+        .uri("/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder")
+        .header("content-type", "application/json")
+        .body(Body::from(body_max.to_string()))
+        .unwrap();
+    let resp_max = app.clone().oneshot(req_max).await.unwrap();
+    assert_eq!(resp_max.status(), StatusCode::CREATED);
+    let bytes_max = to_bytes(resp_max.into_body(), usize::MAX).await.unwrap();
+    let v_max: Value = serde_json::from_slice(&bytes_max).unwrap();
+    assert_eq!(v_max["SalesOrder"].as_str(), Some(max_id.as_str()));
+
+    // 2) Subsequent auto-ID POST calls MUST continue allocating sequential IDs cleanly (no overflow).
+    let mut auto_ids = Vec::new();
+    for idx in 1..=2 {
+        let body_auto = json!({
+            "SalesOrganization": "US01",
+            "SoldToParty": format!("CUST-AUTO-{idx}"),
+            "TransactionCurrency": "USD",
+            "to_Item": [{
+                "Material": format!("MAT-AUTO-{idx}"),
+                "RequestedQuantity": "2",
+                "UnitPrice": "25.00"
+            }]
+        });
+        let req_auto = Request::builder()
+            .method(Method::POST)
+            .uri("/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder")
+            .header("content-type", "application/json")
+            .body(Body::from(body_auto.to_string()))
+            .unwrap();
+        let resp_auto = app.clone().oneshot(req_auto).await.unwrap();
+        assert_eq!(
+            resp_auto.status(),
+            StatusCode::CREATED,
+            "auto-ID SalesOrder POST #{idx} must succeed after u64::MAX explicit ID"
+        );
+        let bytes_auto = to_bytes(resp_auto.into_body(), usize::MAX).await.unwrap();
+        let v_auto: Value = serde_json::from_slice(&bytes_auto).unwrap();
+        auto_ids.push(
+            v_auto["SalesOrder"]
+                .as_str()
+                .expect("SalesOrder string")
+                .to_string(),
+        );
+    }
+    assert_eq!(auto_ids, vec!["SO-100001".to_string(), "SO-100002".to_string()]);
+
+    let (st_list, _, list_body) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder",
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let list_val: Value = serde_json::from_str(&list_body).unwrap();
+    let rows = list_val["value"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn regression_rt4_p6_p1_02_idoc_xml_rejects_multiple_idocs_dup_edi_dc40_and_dup_e1edk01() {
+    use bomcad_wire::{Invoic02Idoc, Orders05Idoc, SapIdoc};
+
+    // 1) Multi-IDoc INVOIC02 XML with two sibling <IDOC> blocks -> MUST be rejected!
+    let multi_invoic_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000001</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>INV-1</BELNR><BSART>INVO</BSART></E1EDK01>
+    <E1EDKA1 SEGMENT="1"><PARVW>RS</PARVW><PARTN>V1</PARTN><NAME1>Vendor1</NAME1></E1EDKA1>
+    <E1EDP01 SEGMENT="1"><POSEX>10</POSEX><MENGE>1</MENGE><MENEE>EA</MENEE><VPREI>100</VPREI><PEINH>1</PEINH>
+      <E1EDP19 SEGMENT="1"><QUALF>001</QUALF><IDTNR>P1</IDTNR><KTEXT>Part</KTEXT></E1EDP19>
+    </E1EDP01>
+  </IDOC>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000002</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V2</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>USD</CURCY><BELNR>INV-2</BELNR><BSART>INVO</BSART></E1EDK01>
+  </IDOC>
+</INVOIC02>"#;
+    assert!(SapIdoc::parse_xml(multi_invoic_xml).is_err());
+    assert!(Invoic02Idoc::parse_xml(multi_invoic_xml).is_err());
+
+    // 2) Multi-IDoc ORDERS05 XML -> MUST be rejected!
+    let multi_orders_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ORDERS05>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000001</DOCNUM><IDOCTYP>ORDERS05</IDOCTYP><MESTYP>ORDERS</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>PO-1</BELNR><BSART>NB</BSART></E1EDK01>
+  </IDOC>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000002</DOCNUM><IDOCTYP>ORDERS05</IDOCTYP><MESTYP>ORDERS</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V2</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>USD</CURCY><BELNR>PO-2</BELNR><BSART>NB</BSART></E1EDK01>
+  </IDOC>
+</ORDERS05>"#;
+    assert!(Orders05Idoc::parse_xml(multi_orders_xml).is_err());
+
+    // 3) Single <IDOC> with duplicate <EDI_DC40> -> MUST be rejected!
+    let dup_ctrl_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000001</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000002</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V2</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>INV-1</BELNR><BSART>INVO</BSART></E1EDK01>
+  </IDOC>
+</INVOIC02>"#;
+    assert!(Invoic02Idoc::parse_xml(dup_ctrl_xml).is_err());
+
+    // 4) Single <IDOC> with duplicate <E1EDK01> header -> MUST be rejected for both INVOIC02 and ORDERS05!
+    let dup_hdr_invoic = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000001</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>INV-1</BELNR><BSART>INVO</BSART></E1EDK01>
+    <E1EDK01 SEGMENT="1"><CURCY>USD</CURCY><BELNR>INV-SPOOF</BELNR><BSART>INVO</BSART></E1EDK01>
+  </IDOC>
+</INVOIC02>"#;
+    assert!(Invoic02Idoc::parse_xml(dup_hdr_invoic).is_err());
+
+    let dup_hdr_orders = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ORDERS05>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000001</DOCNUM><IDOCTYP>ORDERS05</IDOCTYP><MESTYP>ORDERS</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>PO-1</BELNR><BSART>NB</BSART></E1EDK01>
+    <E1EDK01 SEGMENT="1"><CURCY>USD</CURCY><BELNR>PO-SPOOF</BELNR><BSART>NB</BSART></E1EDK01>
+  </IDOC>
+</ORDERS05>"#;
+    assert!(Orders05Idoc::parse_xml(dup_hdr_orders).is_err());
+}
+
+// ============================================================================
+// Wave 8 Pass 7 Permanent Regression Tests (RT4-P7-002, RT4-P7-003)
+// ============================================================================
+
+#[test]
+fn regression_rt4_p7_002_invoic02_e1edp26_e1edp04_conflict_and_duplicate_e1eds01_rejected() {
+    let co = CompanyCode::new("US01");
+
+    // 1. XML INVOIC02: E1EDP04(190.00) + conflicting E1EDP26(004)=0.00 + negative E1EDP26(004)=-500.00 MUST fail!
+    let bad_xml_full = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000099</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+      <CREDAT>20260601</CREDAT><CRETIM>120000</CRETIM>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>INV-CONFLICT</BELNR><BSART>INVO</BSART></E1EDK01>
+    <E1EDKA1 SEGMENT="1"><PARVW>RS</PARVW><PARTN>V1</PARTN><NAME1>Vendor1</NAME1></E1EDKA1>
+    <E1EDP01 SEGMENT="1">
+      <POSEX>10</POSEX><MENGE>10</MENGE><MENEE>EA</MENEE><VPREI>100.00</VPREI><PEINH>1</PEINH><NETWR>1000.00</NETWR>
+      <E1EDP19 SEGMENT="1"><QUALF>001</QUALF><IDTNR>P1</IDTNR><KTEXT>Part 1</KTEXT></E1EDP19>
+      <E1EDP04 SEGMENT="1"><MWSKZ>V1</MWSKZ><MSATZ>19.00</MSATZ><MWSBT>190.00</MWSBT></E1EDP04>
+      <E1EDP26 SEGMENT="1"><QUALF>004</QUALF><BETRG>0.00</BETRG></E1EDP26>
+      <E1EDP26 SEGMENT="1"><QUALF>004</QUALF><BETRG>-500.00</BETRG></E1EDP26>
+    </E1EDP01>
+    <E1EDS01 SEGMENT="1"><SUMID>010</SUMID><SUMME>1000.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+    <E1EDS01 SEGMENT="1"><SUMID>010</SUMID><SUMME>999999.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+    <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>1000.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+    <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>1.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+  </IDOC>
+</INVOIC02>"#;
+    let parsed = Invoic02Idoc::parse_xml(bad_xml_full).unwrap();
+    assert!(
+        parsed.to_tax_invoice(co.clone()).is_err(),
+        "conflicting E1EDP04/E1EDP26(004) + negative E1EDP26(004) + dup E1EDS01 MUST fail"
+    );
+
+    // 2. Single conflicting E1EDP26(004)=0.00 vs E1EDP04(190.00) (XML) -> MUST fail!
+    let conflict_only_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000100</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP>
+      <SNDPOR>SAP1</SNDPOR><SNDPRT>LS</SNDPRT><SNDPRN>V1</SNDPRN>
+      <RCVPOR>BOM1</RCVPOR><RCVPRT>LS</RCVPRT><RCVPRN>US01</RCVPRN>
+      <CREDAT>20260601</CREDAT><CRETIM>120000</CRETIM>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BELNR>INV-C2</BELNR><BSART>INVO</BSART></E1EDK01>
+    <E1EDKA1 SEGMENT="1"><PARVW>RS</PARVW><PARTN>V1</PARTN><NAME1>Vendor1</NAME1></E1EDKA1>
+    <E1EDP01 SEGMENT="1">
+      <POSEX>10</POSEX><MENGE>10</MENGE><MENEE>EA</MENEE><VPREI>100.00</VPREI><PEINH>1</PEINH><NETWR>1000.00</NETWR>
+      <E1EDP19 SEGMENT="1"><QUALF>001</QUALF><IDTNR>P1</IDTNR><KTEXT>Part 1</KTEXT></E1EDP19>
+      <E1EDP04 SEGMENT="1"><MWSKZ>V1</MWSKZ><MSATZ>19.00</MSATZ><MWSBT>190.00</MWSBT></E1EDP04>
+      <E1EDP26 SEGMENT="1"><QUALF>004</QUALF><BETRG>0.00</BETRG></E1EDP26>
+    </E1EDP01>
+    <E1EDS01 SEGMENT="1"><SUMID>010</SUMID><SUMME>1000.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+    <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>1000.00</SUMME><SUNIT>EUR</SUNIT></E1EDS01>
+  </IDOC>
+</INVOIC02>"#;
+    let parsed_c2 = Invoic02Idoc::parse_xml(conflict_only_xml).unwrap();
+    let err_c2 = parsed_c2.to_tax_invoice(co.clone()).unwrap_err();
+    assert!(
+        err_c2.to_string().contains("conflicts with E1EDP04"),
+        "expected E1EDP26/E1EDP04 conflict error, got {err_c2}"
+    );
+
+    // 3. Flat-file INVOIC02: duplicate E1EDS01(010), duplicate E1EDS01(011), and extra negative E1EDP26(004) MUST fail!
+    let flat_base = "\
+EDI_DC40|TABNAM=EDI_DC40|DOCNUM=0000000000000101|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPOR=SAP1|SNDPRT=LS|SNDPRN=V1|RCVPOR=BOM1|RCVPRT=LS|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=EUR|BELNR=INV-FLAT-1|BSART=INVO
+E1EDKA1|PARVW=RS|PARTN=V1|NAME1=Vendor1
+E1EDP01|POSEX=10|MENGE=10|MENEE=EA|VPREI=100.00|PEINH=1|NETWR=1000.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Part 1
+E1EDP04|MWSKZ=V1|MSATZ=19.00|MWSBT=190.00
+E1EDP26|QUALF=004|BETRG=100.00
+E1EDP26|QUALF=004|BETRG=90.00
+E1EDS01|SUMID=001|SUMME=1
+E1EDS01|SUMID=010|SUMME=1000.00|SUNIT=EUR
+E1EDS01|SUMID=005|SUMME=190.00|SUNIT=EUR
+E1EDS01|SUMID=011|SUMME=1190.00|SUNIT=EUR";
+    // Baseline flat file with two positive E1EDP26(004) summing to 190.00 matching E1EDP04(190.00) MUST succeed!
+    let ok_flat = Invoic02Idoc::parse_flat(flat_base)
+        .unwrap()
+        .to_tax_invoice(co.clone())
+        .unwrap();
+    assert_eq!(ok_flat.tax_total, Decimal::new(19000, 2));
+    assert_eq!(ok_flat.grand_total, Decimal::new(119000, 2));
+
+    // Flat file with duplicate conflicting E1EDS01(010) MUST fail!
+    let dup_s10 = format!("{flat_base}\nE1EDS01|SUMID=010|SUMME=999999.00|SUNIT=EUR");
+    assert!(
+        Invoic02Idoc::parse_flat(&dup_s10)
+            .unwrap()
+            .to_tax_invoice(co.clone())
+            .is_err(),
+        "duplicate E1EDS01(010) in flat-file INVOIC02 must fail"
+    );
+
+    // Flat file with duplicate conflicting E1EDS01(011) MUST fail!
+    let dup_s11 = format!("{flat_base}\nE1EDS01|SUMID=011|SUMME=1.00|SUNIT=EUR");
+    assert!(
+        Invoic02Idoc::parse_flat(&dup_s11)
+            .unwrap()
+            .to_tax_invoice(co.clone())
+            .is_err(),
+        "duplicate E1EDS01(011) in flat-file INVOIC02 must fail"
+    );
+
+    // Flat file with second negative E1EDP26(004)=-50.00 MUST fail!
+    let neg_p26 = flat_base.replace(
+        "E1EDP26|QUALF=004|BETRG=90.00",
+        "E1EDP26|QUALF=004|BETRG=-50.00",
+    );
+    assert!(
+        Invoic02Idoc::parse_flat(&neg_p26)
+            .unwrap()
+            .to_tax_invoice(co)
+            .is_err(),
+        "negative second E1EDP26(004) on standard INVOIC02 must fail"
+    );
+}
+
+#[test]
+fn regression_rt4_p7_003_x12_810_multi_jurisdiction_summary_txi_and_nonpositive_cur_fx() {
+    let co = CompanyCode::new("US01");
+
+    let build_810 = |cur_seg: &str, txi_segs: &str| {
+        let mut body_segs: Vec<String> = vec![
+            "ST*810*0001".into(),
+            "BIG*20260601*INV-810-P7**PO-1***DI".into(),
+        ];
+        if !cur_seg.is_empty() {
+            body_segs.push(cur_seg.into());
+        }
+        body_segs.extend([
+            "N1*SE*Canadian Supplier*92*SUP1".into(),
+            "N1*BY*US Buyer*92*BUY1".into(),
+            "IT1*1*1*EA*500.00**VP*P1".into(),
+            "IT1*2*1*EA*500.00**VP*P2".into(),
+            "TDS*112000".into(),
+        ]);
+        for s in txi_segs.split('~').filter(|s| !s.is_empty()) {
+            body_segs.push(s.to_string());
+        }
+        body_segs.push("CTT*2".into());
+        let se_count = body_segs.len() + 1;
+        body_segs.push(format!("SE*{se_count}*0001"));
+        format!(
+            "ISA*00*          *00*          *ZZ*SENDER         *ZZ*RECEIVER       *260601*1200*U*00401*000000001*0*P*:~\
+             GS*IN*SENDER*RECEIVER*20260601*1200*1*X*004010~{}~\
+             GE*1*1~IEA*1*000000001~",
+            body_segs.join("~")
+        )
+    };
+
+    // 1. Negative and zero CUR FX rates MUST be rejected at parse time!
+    for bad_cur in ["CUR*SE*CAD*-1.35", "CUR*SE*CAD*0", "CUR*SE*CAD*0.00"] {
+        let raw = build_810(bad_cur, "TXI*GS*50.00*5~TXI*SP*70.00*7");
+        assert!(
+            Edi810::parse(&raw).is_err(),
+            "810 with non-positive {bad_cur} MUST fail parse"
+        );
+    }
+
+    // 2. Positive CUR FX + multi-jurisdiction summary TXI (5% GST + 7% PST = 12%) MUST allocate 12% ($60/$60)!
+    let good_raw = build_810("CUR*SE*CAD*1.35", "TXI*GS*50.00*5~TXI*SP*70.00*7");
+    let mut parsed = Edi810::parse(&good_raw).unwrap().1.remove(0);
+    let inv = parsed
+        .to_tax_invoice(co.clone())
+        .unwrap();
+    assert_eq!(inv.fx_rate_to_functional, Decimal::new(135, 2));
+    assert_eq!(inv.subtotal, Decimal::new(100000, 2));
+    assert_eq!(inv.tax_total, Decimal::new(12000, 2));
+    assert_eq!(inv.grand_total, Decimal::new(112000, 2));
+    assert_eq!(inv.lines.len(), 2);
+    assert_eq!(inv.lines[0].tax_rate, Decimal::new(12, 2));
+    assert_eq!(inv.lines[0].tax_amount, Decimal::new(6000, 2));
+    assert_eq!(inv.lines[1].tax_rate, Decimal::new(12, 2));
+    assert_eq!(inv.lines[1].tax_amount, Decimal::new(6000, 2));
+
+    // 3. Direct struct construction with non-positive fx_rate MUST also fail in to_tax_invoice!
+    parsed.fx_rate = Some(Decimal::new(-135, 2));
+    assert!(
+        parsed
+            .to_tax_invoice(co.clone())
+            .is_err(),
+        "to_tax_invoice must reject negative fx_rate"
+    );
+    parsed.fx_rate = Some(Decimal::ZERO);
+    assert!(
+        parsed
+            .to_tax_invoice(co.clone())
+            .is_err(),
+        "to_tax_invoice must reject zero fx_rate"
+    );
+
+    // 4. Multi-jurisdiction summary TXI where one TXI omits percent falls back to summary_tax_total / subtotal = 0.12!
+    let mixed_raw = build_810("CUR*SE*CAD*1.35", "TXI*GS*50.00*5~TXI*SP*70.00");
+    let mixed = Edi810::parse(&mixed_raw)
+        .unwrap()
+        .1
+        .remove(0)
+        .to_tax_invoice(co)
+        .unwrap();
+    assert_eq!(mixed.lines[0].tax_rate, Decimal::new(12, 2));
+    assert_eq!(mixed.lines[0].tax_amount, Decimal::new(6000, 2));
+    assert_eq!(mixed.lines[1].tax_rate, Decimal::new(12, 2));
+    assert_eq!(mixed.lines[1].tax_amount, Decimal::new(6000, 2));
+}
+

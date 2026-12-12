@@ -4245,3 +4245,1069 @@ fn rt2_p4_p1_07_mx_pagos20_requires_fx_rates_and_reconciles_impuestos_and_totale
         rep_eq.errors
     );
 }
+
+// ============================================================================
+// Wave 8 Pass 5 Regression Tests (RT2-P5-01, RT2-P5-02, RT2-P5-05, RT2-P5-06)
+// ============================================================================
+
+#[test]
+fn rt2_p5_01_mx_cfdi_rejects_xsw_duplicate_or_misplaced_pagos_and_tfd() {
+    // Regression test for RT2-P5-01:
+    // XML Signature Wrapping (XSW) via duplicate <pago20:Pagos>, duplicate
+    // <tfd:TimbreFiscalDigital>, duplicate <cfdi:Complemento>, or misplaced
+    // Pagos/TimbreFiscalDigital outside Comprobante/Complemento (e.g. inside
+    // <cfdi:Addenda>) MUST be rejected by BOTH MxCfdiPack::validate_artifact
+    // (including with a pinned PAC certificate) AND MockPacTransport::submit.
+    let csd = CsdCredentials::generate_rsa2048(
+        "BOMCAD MEXICO SA DE CV",
+        "BMM200101AB1",
+        "30001000000500003421",
+    )
+    .expect("generate test CSD");
+    let pac = MockPacTransport::new();
+    let pac_cert = pac.pac_cert_der_b64().expect("PAC cert DER b64");
+    let mx_pack = MxCfdiPack::new()
+        .with_csd(csd)
+        .with_trusted_pac_cert(pac_cert);
+
+    let pagos_art = mx_pack
+        .generate_pagos20_cfdi(&CfdiPaymentSupplementRequest {
+            receipt_id: "PAG-P5-01".into(),
+            series: "P".into(),
+            folio: "5001".into(),
+            issue_datetime: dt(2026, 7, 10, 14, 0, 0),
+            seller: mx_seller(),
+            buyer: mx_buyer(),
+            payments: vec![Pagos20PaymentEntry {
+                fecha_pago: dt(2026, 7, 10, 13, 30, 0),
+                forma_de_pago_p: "03".into(),
+                moneda_p: Currency::MXN,
+                tipo_cambio_p: None,
+                monto: dec("1160.00"),
+                num_operacion: Some("SPEI-5001".into()),
+                rfc_emisor_cta_ord: None,
+                nom_banco_ord_ext: None,
+                cta_ordenante: None,
+                rfc_emisor_cta_ben: None,
+                cta_beneficiario: None,
+                doctos_relacionados: vec![Pagos20RelatedDocument {
+                    id_documento: "11111111-2222-3333-4444-555555555555".into(),
+                    serie: Some("A".into()),
+                    folio: Some("1001".into()),
+                    moneda_dr: Currency::MXN,
+                    equivalencia_dr: None,
+                    num_parcialidad: 1,
+                    imp_saldo_ant: dec("1160.00"),
+                    imp_pagado: dec("1160.00"),
+                    objeto_imp_dr: "02".into(),
+                    taxes: Vec::new(),
+                }],
+            }],
+        })
+        .expect("generate valid Pagos 2.0");
+    assert!(
+        pagos_art.validation.as_ref().unwrap().valid,
+        "baseline Pagos 2.0 must validate, got {:?}",
+        pagos_art.validation.as_ref().unwrap().errors
+    );
+    let unstamped_xml = String::from_utf8(pagos_art.content.clone()).unwrap();
+
+    // Stamp a genuine copy with the PAC so CSD Sello AND PAC SelloSAT are both genuine.
+    let stamped_art = pac
+        .submit(pagos_art.clone())
+        .expect("stamp baseline Pagos 2.0");
+    assert!(
+        mx_pack
+            .validate_artifact(&stamped_art)
+            .expect("validate genuine stamped Pagos 2.0")
+            .valid
+    );
+    let stamped_xml = String::from_utf8(stamped_art.content.clone()).unwrap();
+
+    let pagos_start = unstamped_xml
+        .find("<pago20:Pagos")
+        .expect("find <pago20:Pagos");
+    let pagos_end = unstamped_xml
+        .find("</pago20:Pagos>")
+        .expect("find </pago20:Pagos>")
+        + "</pago20:Pagos>".len();
+    let genuine_pagos = &unstamped_xml[pagos_start..pagos_end];
+    let forged_pagos = genuine_pagos
+        .replace("MontoTotalPagos=\"1160.00\"", "MontoTotalPagos=\"999999.00\"")
+        .replace("Monto=\"1160.00\"", "Monto=\"999999.00\"");
+
+    // (a) XSW duplicate <pago20:Pagos> (forged BEFORE genuine so old parser overwrote with genuine)
+    //     on unstamped CFDI -> rejected by BOTH validate_artifact AND MockPacTransport::submit.
+    let dup_pagos_unstamped = format!(
+        "{}{forged_pagos}\n    {genuine_pagos}{}",
+        &unstamped_xml[..pagos_start],
+        &unstamped_xml[pagos_end..]
+    );
+    let rep_dup_unstamped = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: dup_pagos_unstamped.clone().into_bytes(),
+            ..pagos_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_dup_unstamped.valid,
+        "duplicate <pago20:Pagos> on unstamped CFDI MUST be rejected"
+    );
+    assert!(
+        rep_dup_unstamped
+            .errors
+            .iter()
+            .any(|e| e.contains("duplicate") && e.contains("Pagos")),
+        "expected duplicate Pagos error, got {:?}",
+        rep_dup_unstamped.errors
+    );
+    assert!(
+        pac.submit(ComplianceArtifact {
+            content: dup_pagos_unstamped.into_bytes(),
+            ..pagos_art.clone()
+        })
+        .is_err(),
+        "MockPacTransport::submit MUST reject duplicate <pago20:Pagos>"
+    );
+
+    // (b) XSW duplicate <pago20:Pagos> on PAC-stamped CFDI with pinned PAC cert -> MUST be rejected!
+    let stamped_pagos_start = stamped_xml
+        .find("<pago20:Pagos")
+        .expect("find stamped <pago20:Pagos");
+    let stamped_pagos_end = stamped_xml
+        .find("</pago20:Pagos>")
+        .expect("find stamped </pago20:Pagos>")
+        + "</pago20:Pagos>".len();
+    let dup_pagos_stamped = format!(
+        "{}{forged_pagos}\n    {}{}",
+        &stamped_xml[..stamped_pagos_start],
+        &stamped_xml[stamped_pagos_start..stamped_pagos_end],
+        &stamped_xml[stamped_pagos_end..]
+    );
+    let rep_dup_stamped = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: dup_pagos_stamped.into_bytes(),
+            ..stamped_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_dup_stamped.valid,
+        "duplicate <pago20:Pagos> on PAC-stamped CFDI MUST be rejected even with valid CSD & PAC signatures"
+    );
+
+    // (c) XSW duplicate <tfd:TimbreFiscalDigital> (genuine first, forged second) -> MUST be rejected!
+    let tfd_start = stamped_xml
+        .find("<tfd:TimbreFiscalDigital")
+        .expect("find <tfd:TimbreFiscalDigital");
+    let tfd_end = stamped_xml[tfd_start..]
+        .find("/>")
+        .expect("find TFD closing />")
+        + tfd_start
+        + 2;
+    let genuine_tfd = &stamped_xml[tfd_start..tfd_end];
+    let uuid_marker = "UUID=\"";
+    let u_start = genuine_tfd.find(uuid_marker).unwrap() + uuid_marker.len();
+    let u_end = genuine_tfd[u_start..].find('"').unwrap() + u_start;
+    let forged_tfd = format!(
+        "{}DEADBEEF-DEAD-BEEF-DEAD-BEEFDEADBEEF{}",
+        &genuine_tfd[..u_start],
+        &genuine_tfd[u_end..]
+    );
+    let dup_tfd_xml = format!(
+        "{}{genuine_tfd}\n    {forged_tfd}{}",
+        &stamped_xml[..tfd_start],
+        &stamped_xml[tfd_end..]
+    );
+    let rep_dup_tfd = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: dup_tfd_xml.clone().into_bytes(),
+            ..stamped_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_dup_tfd.valid,
+        "duplicate <tfd:TimbreFiscalDigital> MUST be rejected even with pinned PAC cert"
+    );
+    assert!(
+        rep_dup_tfd
+            .errors
+            .iter()
+            .any(|e| e.contains("duplicate") && e.contains("TimbreFiscalDigital")),
+        "expected duplicate TimbreFiscalDigital error, got {:?}",
+        rep_dup_tfd.errors
+    );
+    assert!(
+        pac.verify_timbre_signature(&dup_tfd_xml).is_err(),
+        "verify_timbre_signature MUST reject duplicate <tfd:TimbreFiscalDigital>"
+    );
+
+    // (d) Misplaced <pago20:Pagos> and <tfd:TimbreFiscalDigital> inside <cfdi:Addenda> -> rejected!
+    let misplaced_pagos_xml = unstamped_xml.replacen(
+        "</cfdi:Comprobante>",
+        &format!("  <cfdi:Addenda>\n    {forged_pagos}\n  </cfdi:Addenda>\n</cfdi:Comprobante>"),
+        1,
+    );
+    let rep_misplaced_pagos = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: misplaced_pagos_xml.clone().into_bytes(),
+            ..pagos_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_misplaced_pagos.valid,
+        "misplaced <pago20:Pagos> inside <cfdi:Addenda> MUST be rejected"
+    );
+    assert!(
+        rep_misplaced_pagos
+            .errors
+            .iter()
+            .any(|e| e.contains("misplaced") && e.contains("Pagos")),
+        "expected misplaced Pagos error, got {:?}",
+        rep_misplaced_pagos.errors
+    );
+    assert!(
+        pac.submit(ComplianceArtifact {
+            content: misplaced_pagos_xml.into_bytes(),
+            ..pagos_art.clone()
+        })
+        .is_err(),
+        "MockPacTransport::submit MUST reject misplaced <pago20:Pagos> in Addenda"
+    );
+
+    let misplaced_tfd_xml = unstamped_xml.replacen(
+        "</cfdi:Comprobante>",
+        &format!("  <cfdi:Addenda>\n    {forged_tfd}\n  </cfdi:Addenda>\n</cfdi:Comprobante>"),
+        1,
+    );
+    let rep_misplaced_tfd = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: misplaced_tfd_xml.clone().into_bytes(),
+            ..pagos_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_misplaced_tfd.valid,
+        "misplaced <tfd:TimbreFiscalDigital> inside <cfdi:Addenda> MUST be rejected"
+    );
+    assert!(
+        rep_misplaced_tfd
+            .errors
+            .iter()
+            .any(|e| e.contains("misplaced") && e.contains("TimbreFiscalDigital")),
+        "expected misplaced TimbreFiscalDigital error, got {:?}",
+        rep_misplaced_tfd.errors
+    );
+    assert!(
+        pac.submit(ComplianceArtifact {
+            content: misplaced_tfd_xml.into_bytes(),
+            ..pagos_art.clone()
+        })
+        .is_err(),
+        "MockPacTransport::submit MUST reject misplaced <tfd:TimbreFiscalDigital> in Addenda"
+    );
+
+    // (e) Split across duplicate <cfdi:Complemento> elements -> rejected!
+    let split_comp_xml = unstamped_xml.replacen(
+        "</cfdi:Complemento>",
+        &format!("</cfdi:Complemento>\n  <cfdi:Complemento>\n    {forged_pagos}\n  </cfdi:Complemento>"),
+        1,
+    );
+    let rep_split_comp = mx_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: split_comp_xml.clone().into_bytes(),
+            ..pagos_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_split_comp.valid,
+        "split duplicate <cfdi:Complemento> with second <pago20:Pagos> MUST be rejected"
+    );
+    assert!(
+        pac.submit(ComplianceArtifact {
+            content: split_comp_xml.into_bytes(),
+            ..pagos_art
+        })
+        .is_err(),
+        "MockPacTransport::submit MUST reject split duplicate <cfdi:Complemento>"
+    );
+}
+
+#[test]
+fn rt2_p5_02_de_fr_it_reject_comment_split_and_cdata_tampering() {
+    // Regression test for RT2-P5-02 (DE UBL, FR Factur-X CII, IT FatturaPA):
+    // XML comment splitting (e.g. `999999<!--x-->1190.00`) and `<![CDATA[...]]>` payloads
+    // MUST accumulate full element text and commit strictly once on Event::End so tampered
+    // totals, VAT, and payments can never bypass validation.
+
+    // 1. DE UBL (XRechnung 3.0)
+    let de_pack = DeEuCompliancePack::default();
+    let de_inv = de_domestic_invoice_p3("DE-P5-02-01", "S", dec("1"), dec("1000.00"));
+    let de_art = de_pack.generate_einvoice(&de_inv).expect("generate DE UBL");
+    assert!(de_art.validation.as_ref().unwrap().valid);
+    let de_xml = String::from_utf8(de_art.content.clone()).unwrap();
+
+    let de_comment_payable = de_xml.replace(
+        "<cbc:PayableAmount currencyID=\"EUR\">1190.00</cbc:PayableAmount>",
+        "<cbc:PayableAmount currencyID=\"EUR\">999999<!--x-->1190.00</cbc:PayableAmount>",
+    );
+    let rep_de_comment = de_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: de_comment_payable.into_bytes(),
+            ..de_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_de_comment.valid,
+        "DE UBL comment-split PayableAmount (999999<!--x-->1190.00) MUST be rejected"
+    );
+    assert!(
+        rep_de_comment.errors.iter().any(|e| e.contains("BR-CO-16")),
+        "expected BR-CO-16 error for DE comment-split PayableAmount, got {:?}",
+        rep_de_comment.errors
+    );
+
+    let de_cdata_payable = de_xml.replace(
+        "<cbc:PayableAmount currencyID=\"EUR\">1190.00</cbc:PayableAmount>",
+        "<cbc:PayableAmount currencyID=\"EUR\"><![CDATA[0.01]]></cbc:PayableAmount>",
+    );
+    let rep_de_cdata = de_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: de_cdata_payable.into_bytes(),
+            ..de_art
+        })
+        .unwrap();
+    assert!(
+        !rep_de_cdata.valid,
+        "DE UBL CDATA PayableAmount (<![CDATA[0.01]]>) MUST be rejected"
+    );
+    assert!(
+        rep_de_cdata.errors.iter().any(|e| e.contains("BR-CO-16")),
+        "expected BR-CO-16 error for DE CDATA PayableAmount, got {:?}",
+        rep_de_cdata.errors
+    );
+
+    // 2. FR Factur-X CII
+    let fr_pack = FrFacturXPack::default();
+    let mut fr_inv = de_domestic_invoice_p3("FR-P5-02-01", "S", dec("1"), dec("10000.00"));
+    fr_inv.company = CompanyCode::new("FR01");
+    fr_inv.seller = fr_seller();
+    fr_inv.buyer = fr_buyer();
+    fr_inv.lines[0].tax_rate = dec("0.20");
+    let fr_art = fr_pack.generate_einvoice(&fr_inv).expect("generate FR CII");
+    assert!(fr_art.validation.as_ref().unwrap().valid);
+    let fr_xml = String::from_utf8(fr_art.content.clone()).unwrap();
+
+    let fr_comment_due = fr_xml.replace(
+        "<ram:DuePayableAmount>12000.00</ram:DuePayableAmount>",
+        "<ram:DuePayableAmount>999999<!--x-->12000.00</ram:DuePayableAmount>",
+    );
+    let rep_fr_comment = fr_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: fr_comment_due.into_bytes(),
+            ..fr_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_fr_comment.valid,
+        "FR CII comment-split DuePayableAmount MUST be rejected"
+    );
+    assert!(
+        rep_fr_comment.errors.iter().any(|e| e.contains("BR-CO-16")),
+        "expected BR-CO-16 error for FR comment-split DuePayableAmount, got {:?}",
+        rep_fr_comment.errors
+    );
+
+    let fr_cdata_tax = fr_xml.replace(
+        "<ram:TaxTotalAmount currencyID=\"EUR\">2000.00</ram:TaxTotalAmount>",
+        "<ram:TaxTotalAmount currencyID=\"EUR\"><![CDATA[999999.00]]></ram:TaxTotalAmount>",
+    );
+    let rep_fr_cdata = fr_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: fr_cdata_tax.into_bytes(),
+            ..fr_art
+        })
+        .unwrap();
+    assert!(
+        !rep_fr_cdata.valid,
+        "FR CII CDATA TaxTotalAmount (<![CDATA[999999.00]]>) MUST be rejected"
+    );
+    assert!(
+        rep_fr_cdata.errors.iter().any(|e| e.contains("BR-CO-14")),
+        "expected BR-CO-14 error for FR CDATA TaxTotalAmount, got {:?}",
+        rep_fr_cdata.errors
+    );
+
+    // 3. IT FatturaPA
+    let it_pack = ItFatturaPaPack::default();
+    let it_inv = TaxInvoice {
+        invoice_id: "IT-P5-02-01".into(),
+        company: CompanyCode::new("IT01"),
+        series: "IT".into(),
+        folio: "5002".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: dt(2026, 7, 10, 10, 0, 0),
+        due_date: NaiveDate::from_ymd_opt(2026, 8, 9).unwrap(),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: it_seller(),
+        buyer: it_buyer(),
+        payment_terms: "30 gg".into(),
+        payment_method: "MP05".into(),
+        payment_form: "MP05".into(),
+        buyer_reference: None,
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("IT-P5-02-PART"),
+            description: "Mandrino CNC".into(),
+            quantity: dec("1"),
+            unit: Unit::Ea,
+            unit_price: dec("1000.00"), // 1000 + 22% (220) = 1220.00
+            line_total: Decimal::ZERO,
+            commodity_code: None,
+            tax_category: "S".into(),
+            tax_rate: dec("0.22"),
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: None,
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let it_art = it_pack.generate_einvoice(&it_inv).expect("generate IT FatturaPA");
+    assert!(it_art.validation.as_ref().unwrap().valid);
+    let it_xml = String::from_utf8(it_art.content.clone()).unwrap();
+
+    let it_comment_tot = it_xml.replace(
+        "<ImportoTotaleDocumento>1220.00</ImportoTotaleDocumento>",
+        "<ImportoTotaleDocumento>1000<!--x-->220.00</ImportoTotaleDocumento>",
+    );
+    let rep_it_comment = it_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: it_comment_tot.into_bytes(),
+            ..it_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_it_comment.valid,
+        "IT FatturaPA comment-split ImportoTotaleDocumento (1000<!--x-->220.00) MUST be rejected"
+    );
+    assert!(
+        rep_it_comment.errors.iter().any(|e| e.contains("SDI-Math")),
+        "expected SDI-Math error for IT comment-split ImportoTotaleDocumento, got {:?}",
+        rep_it_comment.errors
+    );
+
+    let it_cdata_tot = it_xml.replace(
+        "<ImportoTotaleDocumento>1220.00</ImportoTotaleDocumento>",
+        "<ImportoTotaleDocumento><![CDATA[0.01]]></ImportoTotaleDocumento>",
+    );
+    let rep_it_cdata = it_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: it_cdata_tot.into_bytes(),
+            ..it_art
+        })
+        .unwrap();
+    assert!(
+        !rep_it_cdata.valid,
+        "IT FatturaPA CDATA ImportoTotaleDocumento (<![CDATA[0.01]]>) MUST be rejected"
+    );
+    assert!(
+        rep_it_cdata.errors.iter().any(|e| e.contains("SDI-Math")),
+        "expected SDI-Math error for IT CDATA ImportoTotaleDocumento, got {:?}",
+        rep_it_cdata.errors
+    );
+}
+
+#[test]
+fn rt2_p5_05_de_ubl_rejects_dup_tax_total_and_de_fr_enforce_vat_vs_fc_schemes() {
+    // Regression test for RT2-P5-05:
+    // (a) DE UBL duplicate <cac:TaxTotal> in DocumentCurrencyCode MUST be rejected (BR-CO-14).
+    // (b) DE UBL valid BT-31 (TaxScheme/ID=VAT) + BT-32 (TaxScheme/ID=FC) MUST pass, while
+    //     invalid BT-31 (VAT) + fake VAT-formatted BT-32 (FC) MUST be rejected.
+    // (c) FR Factur-X CII valid BT-31 (schemeID=VA) + BT-32 (schemeID=FC) MUST pass, while
+    //     invalid BT-31 (VA) + fake VAT-formatted BT-32 (FC) MUST be rejected.
+
+    // --- DE UBL ---
+    let de_pack = DeEuCompliancePack::default();
+    let de_inv = de_domestic_invoice_p3("DE-P5-05-01", "S", dec("1"), dec("1000.00"));
+    let de_art = de_pack.generate_einvoice(&de_inv).expect("generate DE UBL");
+    assert!(de_art.validation.as_ref().unwrap().valid);
+    let de_xml = String::from_utf8(de_art.content.clone()).unwrap();
+
+    // (a) Prepend a tampered <cac:TaxTotal> in EUR before the valid one -> MUST fail BR-CO-14!
+    let dup_tax_total_xml = de_xml.replacen(
+        "  <cac:TaxTotal>\n",
+        "  <cac:TaxTotal>\n    <cbc:TaxAmount currencyID=\"EUR\">999999.00</cbc:TaxAmount>\n  </cac:TaxTotal>\n  <cac:TaxTotal>\n",
+        1,
+    );
+    let rep_dup_tt = de_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: dup_tax_total_xml.into_bytes(),
+            ..de_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_dup_tt.valid,
+        "DE UBL duplicate same-currency <cac:TaxTotal> MUST be rejected"
+    );
+    assert!(
+        rep_dup_tt
+            .errors
+            .iter()
+            .any(|e| e.contains("BR-CO-14") && e.contains("duplicate")),
+        "expected duplicate TaxTotal BR-CO-14 error, got {:?}",
+        rep_dup_tt.errors
+    );
+
+    // (b1) DE UBL valid BT-31 (VAT: DE123456789) + BT-32 (FC: 12/345/67890) -> MUST PASS!
+    let seller_vat_block = "      <cac:PartyTaxScheme>\n        <cbc:CompanyID>DE123456789</cbc:CompanyID>\n        <cac:TaxScheme>\n          <cbc:ID>VAT</cbc:ID>\n        </cac:TaxScheme>\n      </cac:PartyTaxScheme>\n";
+    assert!(de_xml.contains(seller_vat_block));
+    let de_valid_bt32 = de_xml.replacen(
+        seller_vat_block,
+        &format!(
+            "{seller_vat_block}      <cac:PartyTaxScheme>\n        <cbc:CompanyID>12/345/67890</cbc:CompanyID>\n        <cac:TaxScheme>\n          <cbc:ID>FC</cbc:ID>\n        </cac:TaxScheme>\n      </cac:PartyTaxScheme>\n"
+        ),
+        1,
+    );
+    let rep_de_bt32_ok = de_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: de_valid_bt32.into_bytes(),
+            ..de_art.clone()
+        })
+        .unwrap();
+    assert!(
+        rep_de_bt32_ok.valid,
+        "DE UBL with valid BT-31 (VAT) + BT-32 (FC) MUST pass, got {:?}",
+        rep_de_bt32_ok.errors
+    );
+
+    // (b2) DE UBL invalid BT-31 (VAT: INVALID-VAT) + fake VAT-formatted BT-32 (FC: DE123456789) -> MUST REJECT!
+    let de_invalid_vat_fake_fc = de_xml.replacen(
+        seller_vat_block,
+        "      <cac:PartyTaxScheme>\n        <cbc:CompanyID>INVALID-VAT</cbc:CompanyID>\n        <cac:TaxScheme>\n          <cbc:ID>VAT</cbc:ID>\n        </cac:TaxScheme>\n      </cac:PartyTaxScheme>\n      <cac:PartyTaxScheme>\n        <cbc:CompanyID>DE123456789</cbc:CompanyID>\n        <cac:TaxScheme>\n          <cbc:ID>FC</cbc:ID>\n        </cac:TaxScheme>\n      </cac:PartyTaxScheme>\n",
+        1,
+    );
+    let rep_de_fake_fc = de_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: de_invalid_vat_fake_fc.into_bytes(),
+            ..de_art
+        })
+        .unwrap();
+    assert!(
+        !rep_de_fake_fc.valid,
+        "DE UBL invalid BT-31 (VAT) masked by fake VAT-formatted BT-32 (FC) MUST be rejected"
+    );
+    assert!(
+        rep_de_fake_fc
+            .errors
+            .iter()
+            .any(|e| e.contains("BR-SELLER-VAT")),
+        "expected BR-SELLER-VAT error, got {:?}",
+        rep_de_fake_fc.errors
+    );
+
+    // --- FR Factur-X CII ---
+    let fr_pack = FrFacturXPack::default();
+    let mut fr_inv = de_domestic_invoice_p3("FR-P5-05-01", "S", dec("1"), dec("10000.00"));
+    fr_inv.company = CompanyCode::new("FR01");
+    fr_inv.seller = fr_seller();
+    fr_inv.buyer = fr_buyer();
+    fr_inv.lines[0].tax_rate = dec("0.20");
+    let fr_art = fr_pack.generate_einvoice(&fr_inv).expect("generate FR CII");
+    assert!(fr_art.validation.as_ref().unwrap().valid);
+    let fr_xml = String::from_utf8(fr_art.content.clone()).unwrap();
+
+    let fr_seller_va_block = "        <ram:SpecifiedTaxRegistration>\n          <ram:ID schemeID=\"VA\">FR44732829320</ram:ID>\n        </ram:SpecifiedTaxRegistration>\n";
+    assert!(fr_xml.contains(fr_seller_va_block));
+
+    // (c1) FR CII valid BT-31 (schemeID="VA") + BT-32 (schemeID="FC") -> MUST PASS!
+    let fr_valid_bt32 = fr_xml.replacen(
+        fr_seller_va_block,
+        &format!(
+            "{fr_seller_va_block}        <ram:SpecifiedTaxRegistration>\n          <ram:ID schemeID=\"FC\">732829320</ram:ID>\n        </ram:SpecifiedTaxRegistration>\n"
+        ),
+        1,
+    );
+    let rep_fr_bt32_ok = fr_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: fr_valid_bt32.into_bytes(),
+            ..fr_art.clone()
+        })
+        .unwrap();
+    assert!(
+        rep_fr_bt32_ok.valid,
+        "FR CII with valid BT-31 (VA) + BT-32 (FC) MUST pass, got {:?}",
+        rep_fr_bt32_ok.errors
+    );
+
+    // (c2) FR CII invalid BT-31 (schemeID="VA") + fake VAT-formatted BT-32 (schemeID="FC") -> MUST REJECT!
+    let fr_invalid_va_fake_fc = fr_xml.replacen(
+        fr_seller_va_block,
+        "        <ram:SpecifiedTaxRegistration>\n          <ram:ID schemeID=\"VA\">INVALID-FR-VAT</ram:ID>\n        </ram:SpecifiedTaxRegistration>\n        <ram:SpecifiedTaxRegistration>\n          <ram:ID schemeID=\"FC\">FR44732829320</ram:ID>\n        </ram:SpecifiedTaxRegistration>\n",
+        1,
+    );
+    let rep_fr_fake_fc = fr_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: fr_invalid_va_fake_fc.into_bytes(),
+            ..fr_art
+        })
+        .unwrap();
+    assert!(
+        !rep_fr_fake_fc.valid,
+        "FR CII invalid BT-31 (VA) masked by fake VAT-formatted BT-32 (FC) MUST be rejected"
+    );
+    assert!(
+        rep_fr_fake_fc
+            .errors
+            .iter()
+            .any(|e| e.contains("Seller FR VAT ID")),
+        "expected Seller FR VAT ID error, got {:?}",
+        rep_fr_fake_fc.errors
+    );
+}
+
+#[test]
+fn rt2_p5_06_it_fatturapa_validates_each_body_independently() {
+    // Regression test for RT2-P5-06:
+    // Multi-body (<FatturaElettronicaBody>) FatturaPA lot files MUST validate lines,
+    // DatiRiepilogo, ImportoTotaleDocumento, and ImportoPagamento strictly per body.
+    // (a) Body 1 has tampered ImportoTotaleDocumento=999999.00 and Body 2 has 2440.00
+    //     (each body's own lines/riepiloghi/payment = 1220.00) -> MUST be rejected!
+    // (b) Two valid bodies (each with matching lines/riepiloghi/doc total/payment = 1220.00)
+    //     -> MUST pass cleanly!
+    let it_pack = ItFatturaPaPack::default();
+    let inv = TaxInvoice {
+        invoice_id: "IT-P5-06-01".into(),
+        company: CompanyCode::new("IT01"),
+        series: "IT".into(),
+        folio: "5006".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: dt(2026, 7, 10, 10, 0, 0),
+        due_date: NaiveDate::from_ymd_opt(2026, 8, 9).unwrap(),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: it_seller(),
+        buyer: it_buyer(),
+        payment_terms: "30 gg".into(),
+        payment_method: "MP05".into(),
+        payment_form: "MP05".into(),
+        buyer_reference: None,
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("IT-P5-06-PART"),
+            description: "Mandrino CNC".into(),
+            quantity: dec("1"),
+            unit: Unit::Ea,
+            unit_price: dec("1000.00"), // 1000.00 + 220.00 = 1220.00
+            line_total: Decimal::ZERO,
+            commodity_code: None,
+            tax_category: "S".into(),
+            tax_rate: dec("0.22"),
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: None,
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+
+    let art = it_pack.generate_einvoice(&inv).expect("generate IT FatturaPA");
+    assert!(art.validation.as_ref().unwrap().valid);
+    let xml = String::from_utf8(art.content.clone()).unwrap();
+
+    let body_start = xml
+        .find("  <FatturaElettronicaBody>")
+        .expect("find FatturaElettronicaBody start");
+    let body_end = xml
+        .find("  </FatturaElettronicaBody>")
+        .expect("find FatturaElettronicaBody end")
+        + "  </FatturaElettronicaBody>".len();
+    let base_body = &xml[body_start..body_end];
+
+    // (a) Tampered multi-body: Body 1 has ImportoTotaleDocumento=999999.00, Body 2 has 2440.00
+    //     (previously, merged sums = 2440.00 matched Body 2's overwritten ImportoTotaleDocumento!).
+    let body1_bad = base_body.replace(
+        "<ImportoTotaleDocumento>1220.00</ImportoTotaleDocumento>",
+        "<ImportoTotaleDocumento>999999.00</ImportoTotaleDocumento>",
+    );
+    let body2_bad = base_body
+        .replace("<Numero>IT-P5-06-01</Numero>", "<Numero>IT-P5-06-02</Numero>")
+        .replace(
+            "<ImportoTotaleDocumento>1220.00</ImportoTotaleDocumento>",
+            "<ImportoTotaleDocumento>2440.00</ImportoTotaleDocumento>",
+        );
+    let multi_bad_xml = format!(
+        "{}{body1_bad}\n{body2_bad}{}",
+        &xml[..body_start],
+        &xml[body_end..]
+    );
+    let rep_bad = it_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: multi_bad_xml.into_bytes(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_bad.valid,
+        "multi-body FatturaPA with tampered Body 1 (999999.00) and Body 2 (2440.00) MUST be rejected"
+    );
+    assert!(
+        rep_bad.errors.iter().any(|e| e.contains("Body[1]") && e.contains("ImportoTotaleDocumento")),
+        "expected Body[1] ImportoTotaleDocumento error, got {:?}",
+        rep_bad.errors
+    );
+    assert!(
+        rep_bad.errors.iter().any(|e| e.contains("Body[2]") && e.contains("ImportoTotaleDocumento")),
+        "expected Body[2] ImportoTotaleDocumento error, got {:?}",
+        rep_bad.errors
+    );
+
+    // (b) Valid multi-body lot: Body 1 (1220.00) + Body 2 (1220.00) -> MUST PASS!
+    let body2_ok = base_body.replace("<Numero>IT-P5-06-01</Numero>", "<Numero>IT-P5-06-02</Numero>");
+    let multi_ok_xml = format!(
+        "{}{base_body}\n{body2_ok}{}",
+        &xml[..body_start],
+        &xml[body_end..]
+    );
+    let rep_ok = it_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: multi_ok_xml.into_bytes(),
+            ..art
+        })
+        .unwrap();
+    assert!(
+        rep_ok.valid,
+        "valid 2-body FatturaPA lot MUST pass validation, got {:?}",
+        rep_ok.errors
+    );
+}
+
+#[test]
+fn rt2_p6_p1_04_fr_facturx_enforces_br_cl_18_allowlist_and_ae_buyer_eu_vat_format() {
+    let fr_pack = FrFacturXPack::default();
+    let de_buyer = PartyTaxInfo {
+        legal_name: "Berlin Robotics GmbH".into(),
+        tax_id: "DE123456789".into(),
+        country_iso2: "DE".into(),
+        postal_code: "10115".into(),
+        state: "BE".into(),
+        city: "Berlin".into(),
+        street: "Chausseestr 10".into(),
+        tax_regime: None,
+        email: Some("ap@berlin-robotics.de".into()),
+        electronic_address: Some("DE123456789".into()),
+        electronic_scheme: Some("9930".into()),
+        exemption_certificate: None,
+    };
+    let inv = TaxInvoice {
+        invoice_id: "FR-P6-04-01".into(),
+        company: CompanyCode::new("FR01"),
+        series: "FR".into(),
+        folio: "6041".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: dt(2026, 7, 15, 10, 0, 0),
+        due_date: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: fr_seller(),
+        buyer: de_buyer.clone(), // DE EU buyer (valid DE VAT ID)
+        payment_terms: "Net 30".into(),
+        payment_method: "SEPA".into(),
+        payment_form: "30".into(),
+        buyer_reference: Some("FR-P6-REF".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("P-FR-6"),
+            description: "Machined Plate".into(),
+            quantity: Decimal::from(2),
+            unit: Unit::Ea,
+            unit_price: Decimal::new(50000, 2),
+            line_total: Decimal::new(100000, 2),
+            commodity_code: None,
+            tax_category: "AE".into(),
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::new(100000, 2),
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::new(100000, 2),
+        reference_po: None,
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+
+    let art = fr_pack
+        .generate_einvoice(&inv)
+        .expect("generate valid FR->DE AE Factur-X");
+    assert!(
+        art.validation.as_ref().unwrap().valid,
+        "valid FR->DE AE Factur-X must pass, got {:?}",
+        art.validation.as_ref().unwrap().errors
+    );
+    let xml = String::from_utf8(art.content.clone()).unwrap();
+
+    // (1) Replace CategoryCode AE -> BOGUS across both line and header -> MUST be rejected with [BR-CL-18]!
+    let bogus_xml = xml.replace(
+        "<ram:CategoryCode>AE</ram:CategoryCode>",
+        "<ram:CategoryCode>BOGUS</ram:CategoryCode>",
+    );
+    let rep_bogus = fr_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: bogus_xml.into_bytes(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_bogus.valid,
+        "FR Factur-X with CategoryCode='BOGUS' MUST be rejected"
+    );
+    assert!(
+        rep_bogus.errors.iter().any(|e| e.contains("[BR-CL-18]")),
+        "expected [BR-CL-18] error for bogus CategoryCode, got {:?}",
+        rep_bogus.errors
+    );
+
+    // (2) Replace valid buyer DE VAT ID with malformed "NOT-A-VAT" on CategoryCode="AE" -> MUST fail [BR-AE-VAT]!
+    let buyer_vat = de_buyer.tax_id;
+    let bad_vat_xml = xml.replacen(
+        &format!("<ram:ID schemeID=\"VA\">{buyer_vat}</ram:ID>"),
+        "<ram:ID schemeID=\"VA\">NOT-A-VAT</ram:ID>",
+        1,
+    );
+    let rep_bad_vat = fr_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: bad_vat_xml.into_bytes(),
+            ..art
+        })
+        .unwrap();
+    assert!(
+        !rep_bad_vat.valid,
+        "FR Factur-X AE with invalid EU buyer VAT ID 'NOT-A-VAT' MUST be rejected"
+    );
+    assert!(
+        rep_bad_vat.errors.iter().any(|e| e.contains("[BR-AE-VAT]")),
+        "expected [BR-AE-VAT] error for malformed buyer EU VAT, got {:?}",
+        rep_bad_vat.errors
+    );
+}
+
+#[test]
+fn rt2_p6_p1_05_mx_cancelacion_and_acuse_verify_root_declared_xmlns_ds_and_custom_prefix() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use bomcad_compliance::{AcuseCancelacion, CsdCredentials, xml_util::canonicalize_xml_c14n};
+    use sha2::{Digest, Sha256};
+
+    let csd = CsdCredentials::generate_rsa2048("BMM200101AB1", "TEST", "30001000000500003416")
+        .expect("generate test CSD");
+    let uuid = "11111111-2222-3333-4444-555555555555";
+
+    let sign_with_root_prefix = |unsigned: &str, closing_tag: &str, prefix: &str| -> String {
+        let c14n = canonicalize_xml_c14n(unsigned).expect("c14n unsigned");
+        let digest = BASE64.encode(Sha256::digest(&c14n));
+        let si_for_c14n = format!(
+            "<{prefix}:SignedInfo xmlns:{prefix}=\"http://www.w3.org/2000/09/xmldsig#\">\
+             <{prefix}:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>\
+             <{prefix}:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/>\
+             <{prefix}:Reference URI=\"\">\
+             <{prefix}:Transforms>\
+             <{prefix}:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/>\
+             <{prefix}:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>\
+             </{prefix}:Transforms>\
+             <{prefix}:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>\
+             <{prefix}:DigestValue>{digest}</{prefix}:DigestValue>\
+             </{prefix}:Reference>\
+             </{prefix}:SignedInfo>"
+        );
+        let c14n_si = canonicalize_xml_c14n(&si_for_c14n).expect("c14n SignedInfo");
+        let sig_val = csd
+            .sign_sha256_base64(std::str::from_utf8(&c14n_si).unwrap())
+            .expect("sign SignedInfo");
+        let si_inner = si_for_c14n.replacen(
+            &format!("<{prefix}:SignedInfo xmlns:{prefix}=\"http://www.w3.org/2000/09/xmldsig#\">"),
+            &format!("<{prefix}:SignedInfo>"),
+            1,
+        );
+        // NOTE: NO xmlns:{prefix} on <{prefix}:Signature> — it is inherited from the root element!
+        let sig_block = format!(
+            "<{prefix}:Signature>{si_inner}<{prefix}:SignatureValue>{sig_val}</{prefix}:SignatureValue><{prefix}:KeyInfo><{prefix}:X509Data><{prefix}:X509Certificate>{}</{prefix}:X509Certificate></{prefix}:X509Data></{prefix}:KeyInfo></{prefix}:Signature>",
+            csd.cert_der_b64
+        );
+        let pos = unsigned.rfind(closing_tag).unwrap();
+        format!("{}{sig_block}{}", &unsigned[..pos], &unsigned[pos..])
+    };
+
+    let pac = MockPacTransport::new();
+    for prefix in ["ds", "sig"] {
+        // 1. <Cancelacion> with xmlns:{prefix} declared on root element
+        let cancel_unsigned = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Cancelacion xmlns=\"http://cancelacfd.sat.gob.mx\" xmlns:{prefix}=\"http://www.w3.org/2000/09/xmldsig#\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-10T12:00:00\"><Folios><Folio UUID=\"{uuid}\" Motivo=\"02\"/></Folios></Cancelacion>\n"
+        );
+        let cancel_xml = sign_with_root_prefix(&cancel_unsigned, "</Cancelacion>", prefix);
+        let cancel_rep = verify_cancellation_xml(&cancel_xml).unwrap();
+        assert!(
+            cancel_rep.valid,
+            "<Cancelacion> with root-declared xmlns:{prefix} MUST pass verification, got {:?}",
+            cancel_rep.errors
+        );
+
+        // 2. <Acuse> with xmlns:{prefix} declared on root element
+        let acuse_unsigned = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" xmlns:{prefix}=\"http://www.w3.org/2000/09/xmldsig#\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-10T12:00:00\"><Folios><UUID>{uuid}</UUID><EstatusUUID>201</EstatusUUID></Folios></Acuse>\n"
+        );
+        let acuse_xml = sign_with_root_prefix(&acuse_unsigned, "</Acuse>", prefix);
+        let acuse = AcuseCancelacion {
+            rfc_emisor: "BMM200101AB1".into(),
+            fecha: "2026-07-10T12:00:00".into(),
+            folios: Vec::new(),
+            xml: acuse_xml,
+            digital_signature: String::new(),
+        };
+        assert!(
+            pac.verify_acuse_signature(&acuse).unwrap(),
+            "<Acuse> with root-declared xmlns:{prefix} MUST verify via MockPacTransport"
+        );
+    }
+}
+
+// ============================================================================
+// Wave 8 Pass 7 Security Regression Tests (RT2-P7-P0-01)
+// ============================================================================
+
+#[test]
+fn rt2_p7_p0_01_xxe_doctype_entity_blocked_across_all_eu_mx_xml_validators() {
+    use bomcad_compliance::xml_util::{canonicalize_xml_c14n, validate_well_formed_xml};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = manifest_dir.join("Cargo.toml");
+    assert!(cargo_toml.exists());
+    let file_uri = format!("file://{}", cargo_toml.display());
+
+    // Parameter-entity XXE payload (error-based local file disclosure against libxml2 --nonet).
+    let xxe_param = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE x [<!ENTITY % f SYSTEM \"{file_uri}\">%f;]><x/>"
+    );
+    // General-entity XXE payload (full file expansion in xmllint --c14n).
+    let xxe_general = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE a [<!ENTITY xxe SYSTEM \"{file_uri}\">]><a>&xxe;</a>"
+    );
+    // Billion Laughs entity-expansion DoS payload.
+    let billion_laughs = "<?xml version=\"1.0\"?><!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;&lol;&lol;\">]><lolz>&lol2;</lolz>";
+    // UTF-16LE smuggled DOCTYPE payload.
+    let utf16le_xxe: Vec<u8> = xxe_param
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+
+    let assert_no_leak = |label: &str, valid: bool, errors: &[String]| {
+        assert!(!valid, "{label} MUST reject XXE/DOCTYPE payload");
+        assert!(
+            errors.iter().any(|e| e.contains("[XML-Security]")),
+            "{label} expected [XML-Security] rejection, got {errors:?}"
+        );
+        for err in errors {
+            assert!(
+                !err.contains("[package]") && !err.contains("bomcad-compliance"),
+                "{label} LEAKED local Cargo.toml content in error: {err}"
+            );
+        }
+    };
+
+    // 1. validate_well_formed_xml
+    for (name, bytes) in [
+        ("well_formed param-xxe", xxe_param.as_bytes()),
+        ("well_formed billion-laughs", billion_laughs.as_bytes()),
+        ("well_formed utf16le", utf16le_xxe.as_slice()),
+    ] {
+        let out = validate_well_formed_xml(bytes).unwrap();
+        assert_no_leak(name, out.valid, &out.errors);
+    }
+
+    // 2. canonicalize_xml_c14n MUST reject general-entity XXE and Billion Laughs before spawning xmllint.
+    for (name, payload) in [
+        ("c14n general-xxe", xxe_general.as_str()),
+        ("c14n param-xxe", xxe_param.as_str()),
+        ("c14n billion-laughs", billion_laughs),
+    ] {
+        let err = canonicalize_xml_c14n(payload).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("[XML-Security]"), "{name} expected [XML-Security], got {msg}");
+        assert!(
+            !msg.contains("[package]") && !msg.contains("bomcad-compliance"),
+            "{name} leaked Cargo.toml content: {msg}"
+        );
+    }
+
+    let dummy_artifact = |format: &str, filename: &str, bytes: &[u8]| ComplianceArtifact {
+        format: format.into(),
+        mime_type: "application/xml".into(),
+        filename: filename.into(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+
+    // 3. DE/EU UBL XSD + Schematron
+    let de = DeEuCompliancePack::default();
+    let rep_de = de
+        .validate_artifact(&dummy_artifact("XRechnung-3.0", "x.xml", xxe_param.as_bytes()))
+        .unwrap();
+    assert_no_leak("DE XRechnung", rep_de.valid, &rep_de.errors);
+
+    // 4. DE GoBD DTD: reject internal subset, ENTITY, and non-gdpdu external DOCTYPE.
+    let gobd_internal_subset = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE DataSet SYSTEM \"gdpdu-01-08-2002.dtd\" [<!ENTITY % f SYSTEM \"{file_uri}\">%f;]>\n<DataSet/>"
+    );
+    let gobd_foreign_dtd = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE DataSet SYSTEM \"{file_uri}\">\n<DataSet/>"
+    );
+    for (name, payload) in [
+        ("GoBD internal-subset", gobd_internal_subset.as_bytes()),
+        ("GoBD foreign-dtd", gobd_foreign_dtd.as_bytes()),
+        ("GoBD param-xxe", xxe_param.as_bytes()),
+    ] {
+        let rep = de.validate_gobd_index_xml(payload).unwrap();
+        assert_no_leak(name, rep.valid, &rep.errors);
+    }
+
+    // 5. FR Factur-X CII
+    let fr = FrFacturXPack::default();
+    let rep_fr = fr
+        .validate_artifact(&dummy_artifact("Factur-X-EN16931", "fr.xml", xxe_param.as_bytes()))
+        .unwrap();
+    assert_no_leak("FR Factur-X", rep_fr.valid, &rep_fr.errors);
+
+    // 6. IT FatturaPA
+    let it = ItFatturaPaPack::default();
+    let rep_it = it
+        .validate_artifact(&dummy_artifact("FatturaPA-1.2.2", "it.xml", xxe_param.as_bytes()))
+        .unwrap();
+    assert_no_leak("IT FatturaPA", rep_it.valid, &rep_it.errors);
+
+    // 7. MX CFDI 4.0
+    let mx = MxCfdiPack::default();
+    let rep_mx = mx
+        .validate_artifact(&dummy_artifact("CFDI-4.0", "mx.xml", xxe_param.as_bytes()))
+        .unwrap();
+    assert_no_leak("MX CFDI", rep_mx.valid, &rep_mx.errors);
+}

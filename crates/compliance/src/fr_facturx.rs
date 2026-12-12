@@ -1131,17 +1131,19 @@ fn cii_en16931_category_taxable_rule(category_code: &str) -> &'static str {
 
 fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(), String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
+    let mut text_stack: Vec<String> = Vec::new();
     let mut buf = Vec::new();
 
     let mut guideline_id = String::new();
     let mut doc_id = String::new();
     let mut invoice_currency = String::new();
     let mut seller_country = String::new();
-    let mut seller_vat = String::new();
-    let mut buyer_vat = String::new();
+    let mut buyer_country = String::new();
+    let mut seller_vat_ids: Vec<String> = Vec::new();
+    let mut buyer_vat_ids: Vec<String> = Vec::new();
+    let mut current_tax_reg_scheme: Option<String> = None;
 
     let mut parsed_lines: Vec<ParsedCiiLine> = Vec::new();
     let mut current_line: Option<ParsedCiiLine> = None;
@@ -1166,6 +1168,7 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 path.push(local);
+                text_stack.push(String::new());
                 let joined = path.join("/");
                 match joined.as_str() {
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem" => {
@@ -1177,10 +1180,24 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge" => {
                         current_doc_ac = Some(ParsedCiiAllowanceCharge::default());
                     }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/SpecifiedTaxRegistration/ID"
+                    | "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/BuyerTradeParty/SpecifiedTaxRegistration/ID" => {
+                        current_tax_reg_scheme = e.attributes().flatten().find_map(|attr| {
+                            if attr.key.local_name().as_ref() == b"schemeID" {
+                                attr.unescape_value()
+                                    .ok()
+                                    .map(|v| v.trim().to_ascii_uppercase())
+                            } else {
+                                None
+                            }
+                        });
+                    }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
                         current_tax_total_ccy = e.attributes().flatten().find_map(|attr| {
                             if attr.key.local_name().as_ref() == b"currencyID" {
-                                attr.unescape_value().ok().map(|v| v.trim().to_ascii_uppercase())
+                                attr.unescape_value()
+                                    .ok()
+                                    .map(|v| v.trim().to_ascii_uppercase())
                             } else {
                                 None
                             }
@@ -1189,137 +1206,259 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                     _ => {}
                 }
             }
-            Ok(Event::Text(t)) => {
-                let text = t.unescape().map_err(|e| e.to_string())?.trim().to_string();
-                if text.is_empty() {
-                    buf.clear();
-                    continue;
-                }
-                let joined = path.join("/");
-                match joined.as_str() {
-                    "CrossIndustryInvoice/ExchangedDocumentContext/GuidelineSpecifiedDocumentContextParameter/ID" => {
-                        guideline_id = text;
-                    }
-                    "CrossIndustryInvoice/ExchangedDocument/ID" => {
-                        doc_id = text;
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/PostalTradeAddress/CountryID" => {
-                        seller_country = text;
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/SpecifiedTaxRegistration/ID" => {
-                        seller_vat = text;
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/BuyerTradeParty/SpecifiedTaxRegistration/ID" => {
-                        buyer_vat = text;
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/InvoiceCurrencyCode" => {
-                        invoice_currency = text.to_ascii_uppercase();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/ApplicableTradeTax/CategoryCode" => {
-                        if let Some(line) = current_line.as_mut() {
-                            line.category_code = text;
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
-                        if let Some(line) = current_line.as_mut() {
-                            line.rate_percent = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/SpecifiedTradeSettlementLineMonetarySummation/LineTotalAmount" => {
-                        if let Some(line) = current_line.as_mut() {
-                            if let Ok(d) = text.parse::<Decimal>() {
-                                line.line_total = Some(d);
-                            } else {
-                                errors.push(format!("[CII-Math] non-numeric line LineTotalAmount '{text}'"));
-                            }
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/ChargeIndicator/Indicator" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.charge_indicator = match text.as_str() {
-                                "true" | "1" => Some(true),
-                                "false" | "0" => Some(false),
-                                _ => None,
-                            };
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/ActualAmount" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.actual_amount = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/CategoryTradeTax/CategoryCode" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.category_code = text;
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/CategoryTradeTax/RateApplicablePercent" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.rate_percent = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CalculatedAmount" => {
-                        if let Some(tax) = current_tax.as_mut() {
-                            tax.calculated_amount = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/BasisAmount" => {
-                        if let Some(tax) = current_tax.as_mut() {
-                            tax.basis_amount = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CategoryCode" => {
-                        if let Some(tax) = current_tax.as_mut() {
-                            tax.category_code = text;
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/ExemptionReasonCode" => {
-                        if let Some(tax) = current_tax.as_mut() {
-                            tax.exemption_reason_code = Some(text);
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
-                        if let Some(tax) = current_tax.as_mut() {
-                            tax.rate_percent = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/LineTotalAmount" => {
-                        sum_line_total = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/AllowanceTotalAmount" => {
-                        sum_allowance_total = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/ChargeTotalAmount" => {
-                        sum_charge_total = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxBasisTotalAmount" => {
-                        sum_tax_basis = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
-                        if let Ok(d) = text.parse::<Decimal>() {
-                            tax_total_amounts.push((current_tax_total_ccy.take(), d));
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let joined = if path.is_empty() {
+                    local
+                } else {
+                    format!("{}/{local}", path.join("/"))
+                };
+                if matches!(
+                    joined.as_str(),
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/SpecifiedTaxRegistration/ID"
+                        | "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/BuyerTradeParty/SpecifiedTaxRegistration/ID"
+                ) {
+                    let scheme = e.attributes().flatten().find_map(|attr| {
+                        if attr.key.local_name().as_ref() == b"schemeID" {
+                            attr.unescape_value()
+                                .ok()
+                                .map(|v| v.trim().to_ascii_uppercase())
                         } else {
-                            errors.push(format!("[BR-CO-14] non-numeric TaxTotalAmount '{text}'"));
-                            current_tax_total_ccy = None;
+                            None
+                        }
+                    });
+                    if scheme.as_deref() == Some("VA") {
+                        if joined.contains("/SellerTradeParty/") {
+                            seller_vat_ids.push(String::new());
+                        } else {
+                            buyer_vat_ids.push(String::new());
                         }
                     }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/GrandTotalAmount" => {
-                        sum_grand_total = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TotalPrepaidAmount" => {
-                        sum_prepaid = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/RoundingAmount" => {
-                        sum_rounding = text.parse::<Decimal>().ok();
-                    }
-                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/DuePayableAmount" => {
-                        sum_due_payable = text.parse::<Decimal>().ok();
-                    }
-                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                let chunk = t.unescape().map_err(|e| e.to_string())?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(&chunk);
+                }
+            }
+            Ok(Event::CData(c)) => {
+                let chunk = std::str::from_utf8(c.as_ref())
+                    .map_err(|e| format!("invalid UTF-8 in XML CDATA section: {e}"))?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(chunk);
                 }
             }
             Ok(Event::End(_)) => {
                 let joined = path.join("/");
+                let text = text_stack.pop().unwrap_or_default().trim().to_string();
+                match joined.as_str() {
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/SpecifiedTaxRegistration/ID" => {
+                        if current_tax_reg_scheme.take().as_deref() == Some("VA") {
+                            seller_vat_ids.push(text.clone());
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/BuyerTradeParty/SpecifiedTaxRegistration/ID" => {
+                        if current_tax_reg_scheme.take().as_deref() == Some("VA") {
+                            buyer_vat_ids.push(text.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                if !text.is_empty() {
+                    match joined.as_str() {
+                        "CrossIndustryInvoice/ExchangedDocumentContext/GuidelineSpecifiedDocumentContextParameter/ID" => {
+                            guideline_id = text;
+                        }
+                        "CrossIndustryInvoice/ExchangedDocument/ID" => {
+                            doc_id = text;
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/SellerTradeParty/PostalTradeAddress/CountryID" => {
+                            seller_country = text;
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeAgreement/BuyerTradeParty/PostalTradeAddress/CountryID" => {
+                            buyer_country = text.to_ascii_uppercase();
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/InvoiceCurrencyCode" => {
+                            invoice_currency = text.to_ascii_uppercase();
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/ApplicableTradeTax/CategoryCode" => {
+                            if let Some(line) = current_line.as_mut() {
+                                line.category_code = text;
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
+                            if let Some(line) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => line.rate_percent = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[CII-Math] non-numeric line RateApplicablePercent '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/SpecifiedTradeSettlementLineMonetarySummation/LineTotalAmount" => {
+                            if let Some(line) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => line.line_total = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[CII-Math] non-numeric line LineTotalAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/ChargeIndicator/Indicator" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                ac.charge_indicator = match text.as_str() {
+                                    "true" | "1" => Some(true),
+                                    "false" | "0" => Some(false),
+                                    _ => None,
+                                };
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/ActualAmount" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => ac.actual_amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[CII-Math] non-numeric AllowanceCharge ActualAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/CategoryTradeTax/CategoryCode" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                ac.category_code = text;
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/CategoryTradeTax/RateApplicablePercent" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => ac.rate_percent = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[CII-Math] non-numeric AllowanceCharge RateApplicablePercent '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CalculatedAmount" => {
+                            if let Some(tax) = current_tax.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => tax.calculated_amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-17] non-numeric ApplicableTradeTax/CalculatedAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/BasisAmount" => {
+                            if let Some(tax) = current_tax.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => tax.basis_amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-17] non-numeric ApplicableTradeTax/BasisAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CategoryCode" => {
+                            if let Some(tax) = current_tax.as_mut() {
+                                tax.category_code = text;
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/ExemptionReasonCode" => {
+                            if let Some(tax) = current_tax.as_mut() {
+                                tax.exemption_reason_code = Some(text);
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
+                            if let Some(tax) = current_tax.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => tax.rate_percent = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-17] non-numeric ApplicableTradeTax/RateApplicablePercent '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/LineTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_line_total = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-10] non-numeric Header LineTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/AllowanceTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_allowance_total = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-11] non-numeric Header AllowanceTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/ChargeTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_charge_total = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-12] non-numeric Header ChargeTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxBasisTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_tax_basis = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-13] non-numeric Header TaxBasisTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => tax_total_amounts.push((current_tax_total_ccy.take(), d)),
+                                Err(_) => {
+                                    errors.push(format!(
+                                        "[BR-CO-14] non-numeric TaxTotalAmount '{text}'"
+                                    ));
+                                    current_tax_total_ccy = None;
+                                }
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/GrandTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_grand_total = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-15] non-numeric Header GrandTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TotalPrepaidAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_prepaid = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-16] non-numeric Header TotalPrepaidAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/RoundingAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_rounding = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-16] non-numeric Header RoundingAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/DuePayableAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => sum_due_payable = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-16] non-numeric Header DuePayableAmount '{text}'"
+                                )),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match joined.as_str() {
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem" => {
                         if let Some(line) = current_line.take() {
@@ -1368,8 +1507,29 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
             "[Factur-X] expected Seller CountryID 'FR', got '{seller_country}'"
         ));
     }
-    if let Err(e) = validate_fr_vat_id(&seller_vat) {
-        errors.push(format!("[Factur-X] invalid Seller FR VAT ID: {e}"));
+    if seller_vat_ids.is_empty() {
+        errors.push(
+            "[Factur-X] invalid Seller FR VAT ID: missing SpecifiedTaxRegistration/ID with schemeID='VA'"
+                .into(),
+        );
+    } else {
+        if seller_vat_ids.len() > 1 {
+            errors.push(format!(
+                "[Factur-X] duplicate Seller VAT registration (schemeID='VA', found {}, maximum 1 allowed)",
+                seller_vat_ids.len()
+            ));
+        }
+        for vat in &seller_vat_ids {
+            if let Err(e) = validate_fr_vat_id(vat) {
+                errors.push(format!("[Factur-X] invalid Seller FR VAT ID: {e}"));
+            }
+        }
+    }
+    if buyer_vat_ids.len() > 1 {
+        errors.push(format!(
+            "[Factur-X] duplicate Buyer VAT registration (schemeID='VA', found {}, maximum 1 allowed)",
+            buyer_vat_ids.len()
+        ));
     }
     if parsed_lines.is_empty() {
         errors.push(
@@ -1430,6 +1590,11 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
     let mut header_basis_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
     for (idx, tax) in header_taxes.iter().enumerate() {
         let cat = tax.category_code.as_str();
+        if !matches!(cat, "S" | "Z" | "E" | "AE" | "K" | "G" | "O" | "L" | "M") {
+            errors.push(format!(
+                "[BR-CL-18] ApplicableTradeTax[{idx}] invalid UNCL5305 VAT category code '{cat}'"
+            ));
+        }
         let basis = tax.basis_amount.unwrap_or(Decimal::ZERO);
         let calc = tax.calculated_amount.unwrap_or(Decimal::ZERO);
         tax_basis_sum += basis;
@@ -1509,20 +1674,42 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                 "[BR-CO-17] ApplicableTradeTax[{idx}] CalculatedAmount ({calc}) != BasisAmount ({basis}) * Rate ({rate_pct}%) = {expected_calc}"
             ));
         }
-        if cat == "AE" && buyer_vat.is_empty() {
-            errors.push("[BR-AE-02] Reverse-charge category AE requires Buyer VAT ID".into());
+        if cat == "AE" {
+            if buyer_vat_ids.is_empty() || buyer_vat_ids.iter().any(|v| v.trim().is_empty()) {
+                errors.push("[BR-AE-02] Reverse-charge category AE requires Buyer VAT ID".into());
+            } else if is_eu_member_state(&buyer_country) {
+                for vat in &buyer_vat_ids {
+                    if let Err(e) = validate_eu_vat_id(vat, &buyer_country) {
+                        errors.push(format!("[BR-AE-VAT] {e}"));
+                    }
+                }
+            }
         }
     }
 
     // Reconcile line sums + document charges - document allowances per (CategoryCode, RateApplicablePercent)
-    // against header ApplicableTradeTax/BasisAmount (BR-S/Z/E/AE/K/G/O-08).
+    // against header ApplicableTradeTax/BasisAmount (BR-S/Z/E/AE/K/G/O-08), enforcing BR-CL-18 on all lines/ACs.
     let mut expected_basis_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
-    for line in &parsed_lines {
+    for (idx, line) in parsed_lines.iter().enumerate() {
+        let line_cat = line.category_code.trim();
+        if !matches!(line_cat, "S" | "Z" | "E" | "AE" | "K" | "G" | "O" | "L" | "M") {
+            errors.push(format!(
+                "[BR-CL-18] Line[{}] invalid UNCL5305 VAT category code '{line_cat}'",
+                idx + 1
+            ));
+        }
         let key = cii_en16931_tax_group_key(&line.category_code, line.rate_percent);
         *expected_basis_by_group.entry(key).or_insert(Decimal::ZERO) +=
             line.line_total.unwrap_or(Decimal::ZERO);
     }
-    for ac in &doc_allowance_charges {
+    for (idx, ac) in doc_allowance_charges.iter().enumerate() {
+        let ac_cat = ac.category_code.trim();
+        if !matches!(ac_cat, "S" | "Z" | "E" | "AE" | "K" | "G" | "O" | "L" | "M") {
+            errors.push(format!(
+                "[BR-CL-18] AllowanceCharge[{}] invalid UNCL5305 VAT category code '{ac_cat}'",
+                idx + 1
+            ));
+        }
         let amt = ac.actual_amount.unwrap_or(Decimal::ZERO);
         let key = cii_en16931_tax_group_key(&ac.category_code, ac.rate_percent);
         let entry = expected_basis_by_group.entry(key).or_insert(Decimal::ZERO);

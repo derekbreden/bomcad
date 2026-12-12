@@ -756,23 +756,57 @@ impl QualityEngine {
             match ev.event_type.as_str() {
                 "qm.inspection_recorded" => {
                     let p: InspectionRecordedPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.record.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.record.plant)
+                    {
+                        continue;
+                    }
+                    if let Some(existing) = self.inspections.get(&p.record.id)
+                        && (existing.company != ev.company
+                            || ev.plant.as_ref() != Some(&existing.plant))
+                    {
+                        continue;
+                    }
                     self.inspections.insert(p.record.id.clone(), p.record);
                 }
                 "ncr.opened" => {
                     let p: NcrOpenedPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.ncr.company != ev.company || ev.plant.as_ref() != Some(&p.ncr.plant) {
+                        continue;
+                    }
+                    if let Some(existing) = self.ncrs.get(&p.ncr.id)
+                        && (existing.company != ev.company
+                            || ev.plant.as_ref() != Some(&existing.plant))
+                    {
+                        continue;
+                    }
                     self.ncrs.insert(p.ncr.id.clone(), p.ncr);
                 }
                 "ncr.dispositioned" => {
                     let p: NcrDispositionedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(ncr) = self.ncrs.get_mut(&p.ncr_id) {
+                    if let Some(ncr) = self.ncrs.get_mut(&p.ncr_id)
+                        && ncr.company == ev.company
+                        && ev.plant.as_ref() == Some(&ncr.plant)
+                    {
                         ncr.status = NcrStatus::Dispositioned;
                         ncr.disposition = Some(p.decision);
                     }
                 }
                 "capa.opened" => {
                     let p: CapaOpenedPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.capa.company != ev.company || ev.plant.as_ref() != Some(&p.capa.plant) {
+                        continue;
+                    }
+                    if let Some(existing) = self.capas.get(&p.capa.id)
+                        && (existing.company != ev.company
+                            || ev.plant.as_ref() != Some(&existing.plant))
+                    {
+                        continue;
+                    }
                     for nid in &p.capa.ncr_ids {
-                        if let Some(ncr) = self.ncrs.get_mut(nid) {
+                        if let Some(ncr) = self.ncrs.get_mut(nid)
+                            && ncr.company == ev.company
+                        {
                             ncr.capa_id = Some(p.capa.id.clone());
                         }
                     }
@@ -780,7 +814,10 @@ impl QualityEngine {
                 }
                 "capa.action_completed" => {
                     let p: CapaActionCompletedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(capa) = self.capas.get_mut(&p.capa_id) {
+                    if let Some(capa) = self.capas.get_mut(&p.capa_id)
+                        && capa.company == ev.company
+                        && ev.plant.as_ref() == Some(&capa.plant)
+                    {
                         if let Some(action) = capa
                             .corrective_actions
                             .iter_mut()
@@ -795,13 +832,26 @@ impl QualityEngine {
                 }
                 "capa.closed" => {
                     let p: CapaClosedPayload = serde_json::from_value(ev.payload.clone())?;
+                    if p.capa.company != ev.company || ev.plant.as_ref() != Some(&p.capa.plant) {
+                        continue;
+                    }
+                    if let Some(existing) = self.capas.get(&p.capa.id)
+                        && (existing.company != ev.company
+                            || ev.plant.as_ref() != Some(&existing.plant))
+                    {
+                        continue;
+                    }
                     for nid in &p.capa.ncr_ids {
-                        if let Some(ncr) = self.ncrs.get_mut(nid) {
+                        if let Some(ncr) = self.ncrs.get_mut(nid)
+                            && ncr.company == ev.company
+                        {
                             ncr.capa_id = Some(p.capa.id.clone());
                         }
                     }
                     for nid in &p.closed_ncrs {
-                        if let Some(ncr) = self.ncrs.get_mut(nid) {
+                        if let Some(ncr) = self.ncrs.get_mut(nid)
+                            && ncr.company == ev.company
+                        {
                             ncr.status = NcrStatus::Closed;
                         }
                     }

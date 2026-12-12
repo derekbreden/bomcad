@@ -3407,3 +3407,1283 @@ fn rt1_p4_p1_05_standard_cost_policy_drift_blocked_and_post_mr21_wo_issue_zero_v
     // Note: MR21 itself booked -$50.00 credit to 5110 (favorable revaluation variance); WO issue added 0.00!
     assert_eq!(ledger_b.gl_balance(accounts::MFG_USAGE_VARIANCE), dec(-5000, 2));
 }
+
+#[test]
+fn rt1_p5_p1_02_mr21_updates_zero_delta_positions_and_prevents_standard_cost_deadlock() {
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+    let part = PartId::from("PART-STD");
+    let old_std = dec(10000, 3); // 10.000
+    let new_std = dec(10004, 3); // 10.004
+
+    // Case A: Mixed non-zero delta (100 EA in P1/RAW1: +$0.40) + zero-delta rounding (1 EA in P1/RAW2: $0.00).
+    // Both positions MUST update valuation_method to 10.004 so subsequent receipts never deadlock!
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "PART-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: old_std,
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "RAW1",
+                "PART-STD",
+                Qty::each(100),
+                old_std,
+                d(2026, 1, 10),
+                "PO-RAW1-1",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "RAW2",
+                "PART-STD",
+                Qty::each(1),
+                old_std,
+                d(2026, 1, 10),
+                "PO-RAW2-1",
+            ),
+        )
+        .unwrap();
+
+        let reval = LedgerService::revalue_standard_cost(
+            &store,
+            &admin,
+            &policy,
+            StandardCostRevaluationCommand {
+                company: us01.clone(),
+                part_id: part.clone(),
+                posting_date: d(2026, 1, 15),
+                new_standard_cost: new_std,
+                reference: "MR21-FRAC-1".into(),
+                variance_account: None,
+                cost_center: None,
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reval.total_value.amount, dec(40, 2));
+        assert!(reval.journal_entry.is_some());
+
+        let ledger = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&ledger);
+        for loc in ["RAW1", "RAW2"] {
+            let pos = ledger
+                .positions()
+                .find(|p| {
+                    p.key.part_id == part
+                        && p.key.plant == PlantId::from("P1")
+                        && p.key.storage_location == StorageLocation::from(loc)
+                })
+                .unwrap();
+            assert_eq!(
+                pos.valuation_method,
+                ValuationMethod::StandardCost {
+                    standard_unit_cost: new_std,
+                },
+                "location {loc} must be updated to new standard cost 10.004"
+            );
+        }
+
+        // Update policy to 10.004 and post subsequent receipts into BOTH RAW1 and RAW2 -> must succeed!
+        policy.register_part(PartValuationConfig::new(
+            "PART-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: new_std,
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "RAW1",
+                "PART-STD",
+                Qty::each(50),
+                new_std,
+                d(2026, 1, 20),
+                "PO-RAW1-2",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "RAW2",
+                "PART-STD",
+                Qty::each(10),
+                new_std,
+                d(2026, 1, 20),
+                "PO-RAW2-2",
+            ),
+        )
+        .unwrap();
+
+        let final_ledger = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&final_ledger);
+    }
+
+    // Case B: Pure zero-delta MR21 (only 1 EA in P1/RAW2, delta rounds to 0.00):
+    // emits stock.revalued with no GL journal, updates valuation_method to 10.004, unblocks receipts,
+    // and cleanly supports reversal back to 10.000!
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "PART-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: old_std,
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "RAW2",
+                "PART-STD",
+                Qty::each(1),
+                old_std,
+                d(2026, 1, 10),
+                "PO-ONLY-RAW2",
+            ),
+        )
+        .unwrap();
+
+        let reval = LedgerService::revalue_standard_cost(
+            &store,
+            &admin,
+            &policy,
+            StandardCostRevaluationCommand {
+                company: us01.clone(),
+                part_id: part.clone(),
+                posting_date: d(2026, 1, 15),
+                new_standard_cost: new_std,
+                reference: "MR21-ZERO-DELTA".into(),
+                variance_account: None,
+                cost_center: None,
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reval.stock_events.len(), 1);
+        assert!(reval.journal_events.is_empty());
+        assert!(reval.journal_entry.is_none());
+        assert!(reval.variance.is_none());
+        assert_eq!(reval.total_value.amount, Decimal::ZERO);
+
+        let after_mr21 = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&after_mr21);
+        let pos = after_mr21
+            .positions()
+            .find(|p| p.key.part_id == part)
+            .unwrap();
+        assert_eq!(
+            pos.valuation_method,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: new_std,
+            }
+        );
+
+        // Receipt at 10.004 succeeds without deadlock.
+        policy.register_part(PartValuationConfig::new(
+            "PART-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: new_std,
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        let gr2 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "RAW2",
+                "PART-STD",
+                Qty::each(100),
+                new_std,
+                d(2026, 1, 20),
+                "PO-RAW2-NEWSTD",
+            ),
+        )
+        .unwrap();
+        assert_fully_reconciled(&StockLedger::project(&store, &us01).unwrap());
+
+        // Unwind gr2 and then reverse the zero-delta MR21 -> restores valuation_method to 10.000!
+        LedgerService::reverse_movement(&store, &admin, gr2.stock_event_id, "undo gr2", d(2026, 1, 21))
+            .unwrap();
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            reval.stock_event_id,
+            "undo zero-delta mr21",
+            d(2026, 1, 22),
+        )
+        .unwrap();
+
+        let restored = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&restored);
+        let pos_restored = restored
+            .positions()
+            .find(|p| p.key.part_id == part)
+            .unwrap();
+        assert_eq!(
+            pos_restored.valuation_method,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: old_std,
+            }
+        );
+    }
+}
+
+#[test]
+fn rt1_p6_p0_02_backdated_depletion_and_backdated_mr21_rejected() {
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // (2A) Backdated SalesDelivery on Jan 25 must NOT consume Feb 5's FIFO receipt into Jan.
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "PART-FIFO",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-FIFO",
+                Qty::each(10),
+                dec(1000, 2),
+                d(2026, 1, 10),
+                "PO-JAN",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-FIFO",
+                Qty::each(10),
+                d(2026, 1, 20),
+                "SO-JAN",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-FIFO",
+                Qty::each(10),
+                dec(2000, 2),
+                d(2026, 2, 5),
+                "PO-FEB",
+            ),
+        )
+        .unwrap();
+
+        let err = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-FIFO",
+                Qty::each(5),
+                d(2026, 1, 25),
+                "SO-BACKDATED",
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ErpError::Validation(_)),
+            "backdated SalesDelivery before Feb 5 GR must be rejected, got {err:?}"
+        );
+
+        let ledger = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&ledger);
+        assert_eq!(ledger.part_summary(&PartId::new("PART-FIFO")).total_on_hand, dec(10, 0));
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), dec(20000, 2));
+    }
+
+    // (2B) Backdated MR21 on Jan 20 must NOT revalue Feb 5's receipt into January.
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "PART-STD",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(1000, 2),
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-STD",
+                Qty::each(10),
+                dec(1000, 2),
+                d(2026, 1, 10),
+                "PO-JAN-STD",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-STD",
+                Qty::each(90),
+                dec(1000, 2),
+                d(2026, 2, 5),
+                "PO-FEB-STD",
+            ),
+        )
+        .unwrap();
+
+        let err = LedgerService::revalue_standard_cost(
+            &store,
+            &admin,
+            &policy,
+            StandardCostRevaluationCommand {
+                company: us01.clone(),
+                part_id: PartId::new("PART-STD"),
+                posting_date: d(2026, 1, 20),
+                new_standard_cost: dec(500, 2),
+                reference: "MR21-BACKDATED".into(),
+                variance_account: None,
+                cost_center: None,
+                wbs_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ErpError::Validation(_)),
+            "backdated MR21 before Feb 5 GR must be rejected, got {err:?}"
+        );
+
+        // Posting MR21 on Feb 5 (on or after latest movement) succeeds and reconciles cleanly.
+        LedgerService::revalue_standard_cost(
+            &store,
+            &admin,
+            &policy,
+            StandardCostRevaluationCommand {
+                company: us01.clone(),
+                part_id: PartId::new("PART-STD"),
+                posting_date: d(2026, 2, 5),
+                new_standard_cost: dec(500, 2),
+                reference: "MR21-FEB5".into(),
+                variance_account: None,
+                cost_center: None,
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+        let ledger = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&ledger);
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_RAW), dec(50000, 2));
+    }
+}
+
+#[test]
+fn rt1_p6_p0_03_reverse_261_after_101_wo_and_601_rejected_wip_non_negative() {
+    use bomcad_erp_core::{EventEnvelope, EventStore};
+
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // Case 1: Reversing 261 after 101-WO completion and 601 sale must be rejected (WIP would go -1000).
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "RAW-A",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        policy.register_part(PartValuationConfig::new(
+            "FG-A",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::FinishedGoods,
+            Currency::USD,
+        ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "RAW-A",
+                Qty::each(10),
+                dec(10000, 2),
+                d(2026, 1, 5),
+                "PO-RAW",
+            ),
+        )
+        .unwrap();
+        let gi261 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "P1",
+                "MAIN",
+                "RAW-A",
+                Qty::each(10),
+                d(2026, 1, 10),
+                "WO-1",
+            ),
+        )
+        .unwrap();
+        let gr101 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_from_order(
+                "US01",
+                "P1",
+                "MAIN",
+                "FG-A",
+                Qty::each(1),
+                dec(100000, 2),
+                d(2026, 1, 12),
+                "WO-1",
+            ),
+        )
+        .unwrap();
+        let sd601 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery(
+                "US01",
+                "P1",
+                "MAIN",
+                "FG-A",
+                Qty::each(1),
+                d(2026, 1, 15),
+                "SO-1",
+            ),
+        )
+        .unwrap();
+
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            gi261.stock_event_id,
+            "attempt illegal 261 reversal",
+            d(2026, 1, 20),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ErpError::Validation(_)),
+            "reversing 261 after 101-WO completion must be rejected, got {err:?}"
+        );
+
+        let ledger = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&ledger);
+        assert_eq!(ledger.wip_balance_for_order("WO-1"), Decimal::ZERO);
+        assert_eq!(ledger.gl_balance(accounts::INVENTORY_WIP), Decimal::ZERO);
+
+        // Properly reversing downstream 601 -> 101-WO first unblocks reversing 261.
+        LedgerService::reverse_movement(&store, &admin, sd601.stock_event_id, "rev 601", d(2026, 1, 21))
+            .unwrap();
+        LedgerService::reverse_movement(&store, &admin, gr101.stock_event_id, "rev 101", d(2026, 1, 22))
+            .unwrap();
+        LedgerService::reverse_movement(&store, &admin, gi261.stock_event_id, "rev 261", d(2026, 1, 23))
+            .unwrap();
+        let after = StockLedger::project(&store, &us01).unwrap();
+        assert_fully_reconciled(&after);
+        assert_eq!(after.wip_balance_for_order("WO-1"), Decimal::ZERO);
+        assert_eq!(after.gl_balance(accounts::INVENTORY_RAW), dec(100000, 2));
+    }
+
+    // Case 2: Timeline WIP check + sticky PeriodStatus::Closed in ledger.
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "RAW-B",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        policy.register_part(PartValuationConfig::new(
+            "FG-B",
+            Unit::Ea,
+            ValuationMethod::Fifo,
+            InventoryClass::FinishedGoods,
+            Currency::USD,
+        ));
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "RAW-B",
+                Qty::each(20),
+                dec(10000, 2),
+                d(2026, 1, 5),
+                "PO-RAW-B",
+            ),
+        )
+        .unwrap();
+        let gi1 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "P1",
+                "MAIN",
+                "RAW-B",
+                Qty::each(10),
+                d(2026, 1, 10),
+                "WO-2",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_from_order(
+                "US01",
+                "P1",
+                "MAIN",
+                "FG-B",
+                Qty::each(1),
+                dec(100000, 2),
+                d(2026, 1, 12),
+                "WO-2",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_issue_to_order(
+                "US01",
+                "P1",
+                "MAIN",
+                "RAW-B",
+                Qty::each(10),
+                d(2026, 1, 15),
+                "WO-2",
+            ),
+        )
+        .unwrap();
+
+        // Cumulative WIP is +1000, but reversing gi1 on Jan 11 would leave WIP = -1000 on Jan 12..14!
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            gi1.stock_event_id,
+            "backdated rev before 101-WO",
+            d(2026, 1, 11),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+
+        // Reversing gi1 on Jan 15 keeps WIP >= 0 at every date.
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            gi1.stock_event_id,
+            "rev on Jan 15",
+            d(2026, 1, 15),
+        )
+        .unwrap();
+
+        // Sticky PeriodStatus::Closed: raw period.opened after period.closed cannot unlock stock posting.
+        store
+            .append(&[
+                EventEnvelope::new(
+                    us01.clone(),
+                    None,
+                    "admin",
+                    "test",
+                    "period",
+                    "2026-01",
+                    "period.closed",
+                    serde_json::json!({}),
+                ),
+                EventEnvelope::new(
+                    us01.clone(),
+                    None,
+                    "rogue",
+                    "test",
+                    "period",
+                    "2026-01",
+                    "period.opened",
+                    serde_json::json!({}),
+                ),
+            ])
+            .unwrap();
+        let closed_err = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "RAW-B",
+                Qty::each(1),
+                dec(10000, 2),
+                d(2026, 1, 20),
+                "PO-CLOSED",
+            ),
+        )
+        .unwrap_err();
+        assert!(matches!(closed_err, ErpError::ClosedPeriod { .. }));
+    }
+}
+
+// ============================================================================
+// Wave 8 Pass 7 Permanent Regression Tests (RT1-P7-P0-02, RT1-P7-P1-02)
+// ============================================================================
+
+#[test]
+fn rt1_p7_p0_02_temporal_reversal_paradox_blocked_for_stock_mr21_reservations_and_serials() {
+    use bomcad_erp_core::{EventFilter, EventStore, JournalEntry};
+
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::from("US01");
+
+    let project_as_of = |store: &InMemoryEventStore, as_of: NaiveDate| -> StockLedger {
+        let all = store
+            .query(&EventFilter {
+                company: Some(us01.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let filtered: Vec<_> = all
+            .into_iter()
+            .filter(|ev| {
+                if ev.aggregate_type == "stock" {
+                    serde_json::from_value::<StockEventPayload>(ev.payload.clone())
+                        .map(|p| p.posting_date <= as_of)
+                        .unwrap_or(false)
+                } else if ev.aggregate_type == "journal" {
+                    serde_json::from_value::<JournalEntry>(ev.payload.clone())
+                        .map(|je| je.posting_date <= as_of)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            })
+            .collect();
+        StockLedger::project_events(&us01, &filtered).unwrap()
+    };
+
+    // Case A: GR-1 (Jan 10) -> SD-1 (Jan 15) -> REV-SD-1 (Feb 10) -> REV-GR-1 on Jan 20 MUST FAIL.
+    {
+        let store = InMemoryEventStore::new();
+        let policy = LedgerPolicy::new(Currency::USD);
+        let gr1 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-A",
+                Qty::each(10),
+                dec(10000, 2),
+                d(2026, 1, 10),
+                "GR-1",
+            ),
+        )
+        .unwrap();
+        let sd1 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-A",
+                Qty::each(10),
+                d(2026, 1, 15),
+                "SD-1",
+            ),
+        )
+        .unwrap();
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            sd1.stock_event_id,
+            "return",
+            d(2026, 2, 10),
+        )
+        .unwrap();
+
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            gr1.stock_event_id,
+            "backdated GR undo",
+            d(2026, 1, 20),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+
+        // Period-end Jan 31 GL 1300 and stock must remain >= 0 (exact 0).
+        let jan31 = project_as_of(&store, d(2026, 1, 31));
+        assert_fully_reconciled(&jan31);
+        assert_eq!(jan31.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        let key = StockKey::new("US01", "P1", "MAIN", "PART-A", StockBucket::Unrestricted, None, None);
+        assert_eq!(jan31.on_hand(&key), Decimal::ZERO);
+
+        // Reversing GR-1 on Feb 10 (when SD-1 reversal takes effect) succeeds cleanly.
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            gr1.stock_event_id,
+            "valid Feb 10 GR undo",
+            d(2026, 2, 10),
+        )
+        .unwrap();
+        assert_fully_reconciled(&StockLedger::project(&store, &us01).unwrap());
+    }
+
+    // Case B: MR21 StandardCostRevaluation temporal reversal paradox.
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "STD-P7",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(1000, 2),
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "STD-P7",
+                Qty::each(10),
+                dec(1000, 2),
+                d(2026, 1, 10),
+                "GR-STD-1",
+            ),
+        )
+        .unwrap();
+        let mr21 = LedgerService::revalue_standard_cost(
+            &store,
+            &admin,
+            &policy,
+            StandardCostRevaluationCommand {
+                company: us01.clone(),
+                part_id: PartId::from("STD-P7"),
+                posting_date: d(2026, 1, 15),
+                new_standard_cost: dec(2000, 2),
+                reference: "MR21-P7".into(),
+                variance_account: None,
+                cost_center: None,
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+        policy.register_part(PartValuationConfig::new(
+            "STD-P7",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: dec(2000, 2),
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        let sd1 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery(
+                "US01",
+                "P1",
+                "MAIN",
+                "STD-P7",
+                Qty::each(10),
+                d(2026, 1, 20),
+                "SD-STD-1",
+            ),
+        )
+        .unwrap();
+        LedgerService::reverse_movement(
+            &store,
+            &admin,
+            sd1.stock_event_id,
+            "return",
+            d(2026, 2, 10),
+        )
+        .unwrap();
+
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            mr21.stock_event_id,
+            "backdated MR21 undo",
+            d(2026, 1, 25),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+
+        let jan31 = project_as_of(&store, d(2026, 1, 31));
+        assert_fully_reconciled(&jan31);
+        assert_eq!(jan31.gl_balance(accounts::INVENTORY_RAW), Decimal::ZERO);
+        let key = StockKey::new("US01", "P1", "MAIN", "STD-P7", StockBucket::Unrestricted, None, None);
+        assert_eq!(jan31.on_hand(&key), Decimal::ZERO);
+    }
+
+    // Case C: Reservation temporal paradox (GR -> Reserve Jan 15 -> Unreserve Feb 10 -> GR undo Jan 20 MUST FAIL).
+    {
+        let store = InMemoryEventStore::new();
+        let policy = LedgerPolicy::new(Currency::USD);
+        let gr1 = LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-RES",
+                Qty::each(10),
+                dec(5000, 2),
+                d(2026, 1, 10),
+                "GR-RES",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::reserve(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-RES",
+                Qty::each(10),
+                d(2026, 1, 15),
+                "SO-RES",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::unreserve(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-RES",
+                Qty::each(10),
+                d(2026, 2, 10),
+                "SO-RES",
+            ),
+        )
+        .unwrap();
+
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            gr1.stock_event_id,
+            "backdated GR undo while reserved",
+            d(2026, 1, 20),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+    }
+
+    // Case D: Serialized temporal paradox (GR SN-1 P1 Jan 10 -> SD Jan 15 -> GR SN-1 P2 Jan 20 -> SD Jan 30 -> undo SD Jan 18 MUST FAIL).
+    {
+        let store = InMemoryEventStore::new();
+        let policy = LedgerPolicy::new(Currency::USD);
+        let sn = SerialNo::new("SN-TEMPORAL-1");
+        let mut gr1 = MovementRequest::goods_receipt_po(
+            "US01",
+            "P1",
+            "MAIN",
+            "PART-SN",
+            Qty::each(1),
+            dec(10000, 2),
+            d(2026, 1, 10),
+            "GR-SN-1",
+        );
+        gr1.serial_no = Some(sn.clone());
+        LedgerService::post_movement(&store, &admin, &policy, gr1).unwrap();
+
+        let mut sd1 = MovementRequest::sales_delivery(
+            "US01",
+            "P1",
+            "MAIN",
+            "PART-SN",
+            Qty::each(1),
+            d(2026, 1, 15),
+            "SD-SN-1",
+        );
+        sd1.serial_no = Some(sn.clone());
+        let sd1_res = LedgerService::post_movement(&store, &admin, &policy, sd1).unwrap();
+
+        let mut gr2 = MovementRequest::goods_receipt_po(
+            "US01",
+            "P2",
+            "MAIN",
+            "PART-SN",
+            Qty::each(1),
+            dec(10000, 2),
+            d(2026, 1, 20),
+            "GR-SN-2",
+        );
+        gr2.serial_no = Some(sn.clone());
+        LedgerService::post_movement(&store, &admin, &policy, gr2).unwrap();
+
+        let mut sd2 = MovementRequest::sales_delivery(
+            "US01",
+            "P2",
+            "MAIN",
+            "PART-SN",
+            Qty::each(1),
+            d(2026, 2, 10),
+            "SD-SN-2",
+        );
+        sd2.serial_no = Some(sn.clone());
+        LedgerService::post_movement(&store, &admin, &policy, sd2).unwrap();
+
+        // At HEAD serial total is 0, but reversing sd1 on Jan 18 would cause SN-1 qty == 2 on Jan 20..Feb 9!
+        let err = LedgerService::reverse_movement(
+            &store,
+            &admin,
+            sd1_res.stock_event_id,
+            "duplicate serial timeline",
+            d(2026, 1, 18),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+    }
+}
+
+#[test]
+fn rt1_p7_p1_02_unchecked_decimal_overflow_returns_validation_error_never_panics() {
+    let admin = Actor::system_admin("admin");
+    let big = Decimal::from(1_000_000_000_000_000i64); // 1e15; big * big = 1e30 > Decimal::MAX
+
+    // 1. GoodsReceiptPo qty * unit_cost overflow
+    {
+        let store = InMemoryEventStore::new();
+        let policy = LedgerPolicy::new(Currency::USD);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(
+                &store,
+                &admin,
+                &policy,
+                MovementRequest::goods_receipt_po(
+                    "US01",
+                    "P1",
+                    "MAIN",
+                    "PART-OVF-1",
+                    Qty::each(1_000_000_000_000_000i64),
+                    big,
+                    d(2026, 1, 10),
+                    "PO-OVF-1",
+                ),
+            )
+        }));
+        assert!(res.is_ok(), "GoodsReceiptPo overflow must not panic");
+        assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
+    }
+
+    // 2. Foreign-currency GoodsReceiptPo fx_rate overflow
+    {
+        let store = InMemoryEventStore::new();
+        let policy = LedgerPolicy::new(Currency::USD);
+        let mut req = MovementRequest::goods_receipt_po(
+            "US01",
+            "P1",
+            "MAIN",
+            "PART-OVF-FX",
+            Qty::each(1_000_000_000i64),
+            Decimal::from(1_000_000_000i64),
+            d(2026, 1, 10),
+            "PO-OVF-FX",
+        );
+        req.currency = Some(Currency::EUR);
+        req.fx_rate = Some(big);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(&store, &admin, &policy, req)
+        }));
+        assert!(res.is_ok(), "FX receipt overflow must not panic");
+        assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
+    }
+
+    // 3. StandardCost GoodsReceiptPo and GoodsReceiptFromOrder overflow
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_part(PartValuationConfig::new(
+            "STD-OVF",
+            Unit::Ea,
+            ValuationMethod::StandardCost {
+                standard_unit_cost: big,
+            },
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(
+                &store,
+                &admin,
+                &policy,
+                MovementRequest::goods_receipt_po(
+                    "US01",
+                    "P1",
+                    "MAIN",
+                    "STD-OVF",
+                    Qty::each(1_000_000_000_000_000i64),
+                    Decimal::ONE,
+                    d(2026, 1, 10),
+                    "PO-STD-OVF",
+                ),
+            )
+        }));
+        assert!(res1.is_ok(), "StandardCost PO receipt overflow must not panic");
+        assert!(matches!(res1.unwrap(), Err(ErpError::Validation(_))));
+
+        let mut wo_gr = MovementRequest::goods_receipt_from_order(
+            "US01",
+            "P1",
+            "MAIN",
+            "STD-OVF",
+            Qty::each(1_000_000_000_000_000i64),
+            Decimal::ONE,
+            d(2026, 1, 10),
+            "WO-OVF",
+        );
+        wo_gr.unit_cost = None;
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(&store, &admin, &policy, wo_gr)
+        }));
+        assert!(res2.is_ok(), "GoodsReceiptFromOrder StandardCost overflow must not panic");
+        assert!(matches!(res2.unwrap(), Err(ErpError::Validation(_))));
+    }
+
+    // 4. FIFO proportional depletion & GoodsIssueToOrder planned_qty overflow
+    {
+        let store = InMemoryEventStore::new();
+        let policy = LedgerPolicy::new(Currency::USD);
+        // Receipt 1e14 @ 1e8 = 1e22 (fits easily inside Decimal::MAX ~ 7.9e28)
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P1",
+                "MAIN",
+                "PART-DEP-OVF",
+                Qty::each(100_000_000_000_000i64),
+                Decimal::from(100_000_000i64),
+                d(2026, 1, 10),
+                "GR-BIG",
+            ),
+        )
+        .unwrap();
+
+        // Partial depletion of 5e13: remaining_value (1e22) * take (5e13) = 5e35 > Decimal::MAX!
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(
+                &store,
+                &admin,
+                &policy,
+                MovementRequest::sales_delivery(
+                    "US01",
+                    "P1",
+                    "MAIN",
+                    "PART-DEP-OVF",
+                    Qty::each(50_000_000_000_000i64),
+                    d(2026, 1, 12),
+                    "SD-BIG",
+                ),
+            )
+        }));
+        assert!(res.is_ok(), "FIFO proportional depletion overflow must not panic");
+        assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
+
+        // Full issue with huge planned_qty overflowing dep.total_value * planned_qty
+        let mut gi = MovementRequest::goods_issue_to_order(
+            "US01",
+            "P1",
+            "MAIN",
+            "PART-DEP-OVF",
+            Qty::each(100_000_000_000_000i64),
+            d(2026, 1, 12),
+            "WO-BIG",
+        );
+        gi.planned_qty = Some(Qty::each(100_000_000_000_000i64));
+        let res_gi = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(&store, &admin, &policy, gi)
+        }));
+        assert!(res_gi.is_ok(), "GoodsIssueToOrder planned_qty overflow must not panic");
+        assert!(matches!(res_gi.unwrap(), Err(ErpError::Validation(_))));
+    }
+
+    // 5. Intercompany STO receive overflow
+    {
+        let store = InMemoryEventStore::new();
+        let mut policy = LedgerPolicy::new(Currency::USD);
+        policy.register_company_currency("US01", Currency::USD);
+        policy.register_company_currency("DE01", Currency::EUR);
+        policy
+            .fx_table
+            .add_rate(Currency::USD, Currency::EUR, dec(90, 2), d(2026, 1, 1), "test")
+            .unwrap();
+        policy
+            .fx_table
+            .add_rate(Currency::EUR, Currency::USD, dec(110, 2), d(2026, 1, 1), "test")
+            .unwrap();
+
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "DE01",
+                "P-DE",
+                "MAIN",
+                "STO-OVF",
+                Qty::each(1_000_000_000_000_000i64),
+                Decimal::ONE,
+                d(2026, 1, 10),
+                "GR-DE",
+            ),
+        )
+        .unwrap();
+        let mut ship = MovementRequest::sto_ship(
+            "DE01",
+            "P-DE",
+            "MAIN",
+            "P-US",
+            "MAIN",
+            "STO-OVF",
+            Qty::each(1_000_000_000_000_000i64),
+            d(2026, 1, 11),
+            "STO-1",
+        );
+        ship.partner_company = Some(CompanyCode::from("US01"));
+        LedgerService::post_movement(&store, &admin, &policy, ship).unwrap();
+
+        let mut recv = MovementRequest::sto_receive(
+            "US01",
+            "P-US",
+            "MAIN",
+            "STO-OVF",
+            Qty::each(1_000_000_000_000_000i64),
+            d(2026, 1, 12),
+            "STO-1",
+        );
+        recv.source_plant = Some(PlantId::from("P-DE"));
+        recv.source_storage_location = Some(StorageLocation::from("MAIN"));
+        recv.partner_company = Some(CompanyCode::from("DE01"));
+        recv.unit_cost = Some(big);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            LedgerService::post_movement(&store, &admin, &policy, recv)
+        }));
+        assert!(res.is_ok(), "Intercompany STO receive overflow must not panic");
+        assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
+    }
+}

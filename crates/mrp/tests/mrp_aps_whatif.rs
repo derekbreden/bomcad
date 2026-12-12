@@ -1934,3 +1934,401 @@ fn rt5_p4_p1_02_aps_bottleneck_ignores_midday_handoff_calendar_spillover() {
         "empty downstream WC-EMPTY-FAST must not steal bottleneck via mid-day handoff spillover"
     );
 }
+
+#[test]
+fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_panic_or_zero() {
+    use bomcad_erp_core::ErpError;
+    use bomcad_mrp::{FastBomEdge, FastLotSizing, FastMrpEngine, FastPart};
+
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let start = d(2026, 6, 1);
+    let due = d(2026, 6, 10);
+    let plant = PlantId::new("US-01");
+    let p_a = PartId::new("P-A");
+    let p_b = PartId::new("P-B");
+
+    let base_input = || MrpInput {
+        planning_date: start,
+        calendar: cal.clone(),
+        parts: vec![
+            MrpPart {
+                part_id: p_a.clone(),
+                plant: plant.clone(),
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: Decimal::from(10),
+            },
+            MrpPart {
+                part_id: p_b.clone(),
+                plant: plant.clone(),
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: Decimal::from(5),
+            },
+        ],
+        bom_edges: vec![BomEdge {
+            parent: p_a.clone(),
+            child: p_b.clone(),
+            qty_per: Decimal::ONE,
+            scrap_rate: Decimal::ZERO,
+        }],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "D-1".into(),
+            part_id: p_a.clone(),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: due,
+            qty: Decimal::from(10),
+        }],
+    };
+
+    let huge_1e16 = Decimal::from(10_000_000_000_000_000i64);
+
+    // (a) 1e16 (>= i64::MAX / 1000) in independent demand, initial stock, safety stock, or qty_per
+    //     MUST return Err(Validation) instead of silently zeroing!
+    for label in ["demand_1e16", "init_1e16", "ss_1e16", "bom_1e16"] {
+        let mut inp = base_input();
+        match label {
+            "demand_1e16" => inp.independent_demands[0].qty = huge_1e16,
+            "init_1e16" => {
+                inp.initial_stock.insert(p_a.clone(), huge_1e16);
+            }
+            "ss_1e16" => inp.parts[0].safety_stock = huge_1e16,
+            "bom_1e16" => inp.bom_edges[0].qty_per = huge_1e16,
+            _ => unreachable!(),
+        }
+        let res = std::panic::catch_unwind(|| FastMrpEngine::from_mrp_input(&inp, 60))
+            .expect("from_mrp_input must not panic on 1e16");
+        assert!(
+            matches!(res, Err(ErpError::Validation(_))),
+            "case {label} must return Err(Validation) instead of silently zeroing, got {:?}",
+            res.map(|_| "Ok")
+        );
+    }
+
+    // (b) Decimal::MAX in demand, initial stock, safety stock, qty_per, unit_cost, or scrap_rate
+    //     MUST return Err(Validation) without panicking!
+    for label in [
+        "demand_max",
+        "init_max",
+        "ss_max",
+        "bom_max",
+        "cost_max",
+        "scrap_max",
+    ] {
+        let mut inp = base_input();
+        match label {
+            "demand_max" => inp.independent_demands[0].qty = Decimal::MAX,
+            "init_max" => {
+                inp.initial_stock.insert(p_a.clone(), Decimal::MAX);
+            }
+            "ss_max" => inp.parts[0].safety_stock = Decimal::MAX,
+            "bom_max" => inp.bom_edges[0].qty_per = Decimal::MAX,
+            "cost_max" => inp.parts[0].unit_cost = Decimal::MAX,
+            "scrap_max" => inp.bom_edges[0].scrap_rate = Decimal::MAX,
+            _ => unreachable!(),
+        }
+        let res = std::panic::catch_unwind(|| FastMrpEngine::from_mrp_input(&inp, 60))
+            .expect("from_mrp_input must not panic on Decimal::MAX");
+        assert!(
+            matches!(res, Err(ErpError::Validation(_))),
+            "case {label} must return Err(Validation), got {:?}",
+            res.map(|_| "Ok")
+        );
+    }
+
+    // (c) FastMrpEngine::build with qty_per_milli = i64::MAX and non-zero scrap_bps must reject i64 overflow!
+    let parts = vec![
+        FastPart {
+            initial_stock_milli: 0,
+            safety_stock_milli: 0,
+            unit_cost_cents: 100,
+            lot_sizing: FastLotSizing::LotForLot,
+            lead_buckets: 1,
+            is_make: true,
+        },
+        FastPart {
+            initial_stock_milli: 0,
+            safety_stock_milli: 0,
+            unit_cost_cents: 50,
+            lot_sizing: FastLotSizing::LotForLot,
+            lead_buckets: 1,
+            is_make: false,
+        },
+    ];
+    let bad_edge = vec![FastBomEdge {
+        parent: 0,
+        child: 1,
+        qty_per_milli: i64::MAX,
+        scrap_bps: 1_000,
+    }];
+    let build_res = FastMrpEngine::build(parts, &bad_edge, &[], &[], 30);
+    assert!(matches!(build_res, Err(ErpError::Validation(_))));
+}
+
+// ============================================================================
+// Wave 8 Pass 7 Permanent Regression Tests (RT5-P7-P1-01, RT5-P7-P1-02)
+// ============================================================================
+
+#[test]
+fn rt5_p7_p1_01_fast_mrp_run_no_wrap_or_panic_and_aligned_input_validation() {
+    use bomcad_erp_core::ErpError;
+
+    let plant = PlantId::new("P1");
+    let p_a = PartId::new("FAST-A");
+    let p_b = PartId::new("FAST-B");
+    let start = d(2026, 6, 1);
+    let due = d(2026, 6, 15);
+    let cal = BusinessCalendar::standard_mon_fri("US");
+
+    let make_base = || MrpInput {
+        planning_date: start,
+        calendar: cal.clone(),
+        parts: vec![
+            MrpPart {
+                part_id: p_a.clone(),
+                plant: plant.clone(),
+                make_or_buy: MakeOrBuy::Make,
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                unit_cost: Decimal::ONE,
+            },
+            MrpPart {
+                part_id: p_b.clone(),
+                plant: plant.clone(),
+                make_or_buy: MakeOrBuy::Buy,
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                unit_cost: Decimal::ONE,
+            },
+        ],
+        bom_edges: vec![BomEdge {
+            parent: p_a.clone(),
+            child: p_b.clone(),
+            qty_per: Decimal::from(1_000_000i64),
+            scrap_rate: Decimal::ZERO,
+        }],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "D-1".into(),
+            part_id: p_a.clone(),
+            plant: plant.clone(),
+            source: DemandSource::SalesOrder,
+            due_date: due,
+            qty: Decimal::from(10_000_000_000i64),
+        }],
+    };
+
+    // (1a) BOM explosion > i64::MAX: run() MUST NOT wrap negative or drop child B orders;
+    //      try_run() returns Err(Validation).
+    {
+        let inp = make_base();
+        let (fast, idx_to_part) = FastMrpEngine::from_mrp_input(&inp, 60).unwrap();
+        let b_idx = idx_to_part.iter().position(|p| p == &p_b).unwrap() as u32;
+        let res = std::panic::catch_unwind(|| fast.run()).expect("fast.run() must never panic");
+        let b_orders = res.orders_for_part(b_idx);
+        assert!(
+            !b_orders.is_empty(),
+            "child B orders must NOT be dropped on BOM explosion > i64::MAX"
+        );
+        assert_eq!(b_orders[0].qty_milli, i64::MAX);
+        assert!(matches!(fast.try_run(), Err(ErpError::Validation(_))));
+    }
+
+    // (1b) Same-bucket independent demand sum > i64::MAX: run() must saturate without panic; try_run() -> Err.
+    {
+        let mut inp = make_base();
+        inp.bom_edges.clear();
+        inp.independent_demands = vec![
+            IndependentDemand {
+                id: "D-SUM-1".into(),
+                part_id: p_a.clone(),
+                plant: plant.clone(),
+                source: DemandSource::SalesOrder,
+                due_date: due,
+                qty: Decimal::from(5_000_000_000_000_000i64),
+            },
+            IndependentDemand {
+                id: "D-SUM-2".into(),
+                part_id: p_a.clone(),
+                plant: plant.clone(),
+                source: DemandSource::SalesOrder,
+                due_date: due,
+                qty: Decimal::from(5_000_000_000_000_000i64),
+            },
+        ];
+        let (fast, _) = FastMrpEngine::from_mrp_input(&inp, 60).unwrap();
+        let res = std::panic::catch_unwind(|| fast.run()).expect("same-bucket sum must not panic");
+        assert_eq!(res.orders_for_part(0)[0].qty_milli, i64::MAX);
+        assert!(matches!(fast.try_run(), Err(ErpError::Validation(_))));
+    }
+
+    // (1c) PackMultiple rounding near i64::MAX: net_req + pack - 1 MUST NOT overflow i64!
+    {
+        let mut inp = make_base();
+        inp.bom_edges.clear();
+        inp.parts[0].lot_sizing =
+            LotSizingRule::PackMultiple(Decimal::from(1_000_000_000_000_000i64));
+        inp.independent_demands[0].qty = Decimal::from(9_000_000_000_000_000i64);
+        let (fast, _) = FastMrpEngine::from_mrp_input(&inp, 60).unwrap();
+        let res = std::panic::catch_unwind(|| fast.run()).expect("PackMultiple must not panic");
+        assert_eq!(
+            res.orders_for_part(0)[0].qty_milli,
+            9_000_000_000_000_000_000i64
+        );
+        // Exact multiple <= i64::MAX succeeds in try_run() too!
+        assert!(fast.try_run().is_ok());
+    }
+
+    // (1d) safety_stock - initial_stock > i64::MAX: must not panic on subtraction!
+    {
+        let mut inp = make_base();
+        inp.bom_edges.clear();
+        inp.independent_demands.clear();
+        inp.initial_stock
+            .insert(p_a.clone(), Decimal::from(-5_000_000_000_000_000i64));
+        inp.parts[0].safety_stock = Decimal::from(5_000_000_000_000_000i64);
+        let (fast, _) = FastMrpEngine::from_mrp_input(&inp, 60).unwrap();
+        let res =
+            std::panic::catch_unwind(|| fast.run()).expect("safety - initial must not panic");
+        assert_eq!(res.orders_for_part(0)[0].qty_milli, i64::MAX);
+        assert!(matches!(fast.try_run(), Err(ErpError::Validation(_))));
+    }
+
+    // (2) from_mrp_input validation parity with run_mrp: reject negative safety_stock,
+    //     non-positive demands/receipts, and non-positive FixedOrderQty/PackMultiple.
+    {
+        let mut neg_ss = make_base();
+        neg_ss.parts[0].safety_stock = Decimal::from(-1);
+        assert!(matches!(
+            FastMrpEngine::from_mrp_input(&neg_ss, 60),
+            Err(ErpError::Validation(_))
+        ));
+
+        let mut zero_dem = make_base();
+        zero_dem.independent_demands[0].qty = Decimal::ZERO;
+        assert!(matches!(
+            FastMrpEngine::from_mrp_input(&zero_dem, 60),
+            Err(ErpError::Validation(_))
+        ));
+
+        let mut neg_rcpt = make_base();
+        neg_rcpt.scheduled_receipts.push(ScheduledReceipt {
+            id: "SR-BAD".into(),
+            part_id: p_a.clone(),
+            plant: plant.clone(),
+            due_date: due,
+            qty: Decimal::from(-5),
+            source: SupplySource::PurchaseOrder,
+        });
+        assert!(matches!(
+            FastMrpEngine::from_mrp_input(&neg_rcpt, 60),
+            Err(ErpError::Validation(_))
+        ));
+
+        let mut bad_foq = make_base();
+        bad_foq.parts[0].lot_sizing = LotSizingRule::FixedOrderQty(Decimal::ZERO);
+        assert!(matches!(
+            FastMrpEngine::from_mrp_input(&bad_foq, 60),
+            Err(ErpError::Validation(_))
+        ));
+
+        let mut bad_pack = make_base();
+        bad_pack.parts[0].lot_sizing = LotSizingRule::PackMultiple(Decimal::from(-10));
+        assert!(matches!(
+            FastMrpEngine::from_mrp_input(&bad_pack, 60),
+            Err(ErpError::Validation(_))
+        ));
+    }
+}
+
+#[test]
+fn rt5_p7_p1_02_aps_unconstrained_loop_horizon_cap_and_naivedate_overflow_guard() {
+    use bomcad_erp_core::ErpError;
+
+    let plant = PlantId::new("US-01");
+    let part = PartId::new("APS-OVF-PART");
+    let wc_id = WorkCenterId::new("WC-OVF");
+    let cal = BusinessCalendar::standard_mon_fri("US");
+
+    let make_cfg = |run_min: Decimal| {
+        let wc = WorkCenter::new(
+            wc_id.clone(),
+            plant.clone(),
+            "Overflow Test WC",
+            WorkCenterKind::Assembly,
+            480,
+            Decimal::from(50),
+            Decimal::from(20),
+            cal.clone(),
+        );
+        let rtg = Routing {
+            id: RoutingId::new("RTG-OVF"),
+            part_id: part.clone(),
+            plant: plant.clone(),
+            revision: Revision::new("A"),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: wc_id.clone(),
+                description: "Huge Op".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: run_min,
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        };
+        ApsConfig::new(vec![wc], BTreeMap::from([(part.clone(), rtg)]), vec![])
+    };
+
+    let make_plo = |start: NaiveDate, due: NaiveDate| PlannedOrder {
+        id: "PLO-APS-OVF".into(),
+        part_id: part.clone(),
+        plant: plant.clone(),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: start,
+        due_date: due,
+        qty: Decimal::ONE,
+        estimated_cost: Decimal::ZERO,
+    };
+
+    // Case 1: Far-future planning_date (262_140-01-01) + 5_000_000 run minutes MUST return
+    // Err(Validation) without panicking on NaiveDate + Duration overflow!
+    let far_future = NaiveDate::from_ymd_opt(262_140, 1, 1).unwrap();
+    let cfg1 = make_cfg(Decimal::from(5_000_000i64));
+    let plo1 = make_plo(far_future, far_future);
+    let r1 = std::panic::catch_unwind(|| {
+        schedule_finite_capacity(far_future, &cfg1, &[plo1], &[])
+    });
+    assert!(r1.is_ok(), "APS near NaiveDate::MAX must NOT panic");
+    assert!(matches!(r1.unwrap(), Err(ErpError::Validation(_))));
+
+    // Case 2: Normal planning_date (2026-06-01) + 50_000_000_000 run minutes (> 3650 days)
+    // MUST return Err(Validation) immediately without OOM or NaiveDate::MAX panic!
+    let normal_date = d(2026, 6, 1);
+    let cfg2 = make_cfg(Decimal::from(50_000_000_000i64));
+    let plo2 = make_plo(normal_date, normal_date);
+    let r2 = std::panic::catch_unwind(|| {
+        schedule_finite_capacity(normal_date, &cfg2, &[plo2], &[])
+    });
+    assert!(r2.is_ok(), "APS huge run_minutes_per_unit must NOT panic or OOM");
+    assert!(matches!(r2.unwrap(), Err(ErpError::Validation(_))));
+
+    // Case 3: planning_date == NaiveDate::MAX on a multi-day op MUST return Err(Validation), never panic!
+    let cfg3 = make_cfg(Decimal::from(960i64));
+    let plo3 = make_plo(NaiveDate::MAX, NaiveDate::MAX);
+    let r3 = std::panic::catch_unwind(|| {
+        schedule_finite_capacity(NaiveDate::MAX, &cfg3, &[plo3], &[])
+    });
+    assert!(r3.is_ok(), "APS at NaiveDate::MAX must NOT panic");
+    assert!(matches!(r3.unwrap(), Err(ErpError::Validation(_))));
+}

@@ -165,6 +165,36 @@ impl JournalLine {
         self
     }
 
+    pub fn try_with_functional(
+        mut self,
+        functional_currency: Currency,
+        fx_rate: Decimal,
+    ) -> ErpResult<Self> {
+        let dp = functional_currency.minor_units();
+        self.functional_currency = functional_currency;
+        self.functional_debit = self
+            .debit
+            .checked_mul(fx_rate)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "functional debit numeric overflow converting {} {} at rate {} to {}",
+                    self.debit, self.currency, fx_rate, functional_currency
+                ))
+            })?
+            .round_dp(dp);
+        self.functional_credit = self
+            .credit
+            .checked_mul(fx_rate)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "functional credit numeric overflow converting {} {} at rate {} to {}",
+                    self.credit, self.currency, fx_rate, functional_currency
+                ))
+            })?
+            .round_dp(dp);
+        Ok(self)
+    }
+
     pub fn with_wbs(mut self, wbs: Option<WbsId>) -> Self {
         self.wbs = wbs;
         self

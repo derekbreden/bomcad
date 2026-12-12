@@ -12,7 +12,9 @@ use bomcad_erp_core::{Actor, CompanyCode, EventEnvelope, Permission, PlantId};
 use bomcad_wire::{ODATA_VERSION_HEADER, ODATA_VERSION_VALUE, ODataQuery, SalesOrderEntity};
 use serde_json::{Map, Value, json};
 
-use crate::rbac::{authorize, authorize_any_company, extract_actor, is_agent_or_auditor_only};
+use crate::rbac::{
+    authorize, authorize_any_company, extract_actor_for_state, is_agent_or_auditor_only,
+};
 use crate::state::AppState;
 
 const MAX_ODATA_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -487,7 +489,7 @@ pub async fn odata_rbac_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let actor = match extract_actor(req.headers(), &state.inner.default_actor) {
+    let actor = match extract_actor_for_state(req.headers(), &state) {
         Ok(a) => a,
         Err((status, msg)) => return odata_error_response(status, msg),
     };

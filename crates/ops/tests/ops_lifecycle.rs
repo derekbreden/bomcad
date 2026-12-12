@@ -612,3 +612,695 @@ proptest::proptest! {
         proptest::prop_assert_eq!(cmp.order.wip_functional_balance, Decimal::ZERO);
     }
 }
+
+// ============================================================================
+// Wave 8 Pass 5 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt5_p5_p0_01_complete_order_is_atomic_on_validation_and_overflow_errors() {
+    use bomcad_erp_core::ErpError;
+
+    let mut engine = setup_engine();
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("shop-lead");
+    let auditor = Actor {
+        id: "auditor-ro".into(),
+        display_name: "Read Only Auditor".into(),
+        roles: vec![Role::Auditor],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+
+    let wo_id = WorkOrderId::new("WO-ATOMIC-1");
+    engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(5),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(100)),
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::new("PETG-CF-FILAMENT"),
+                    required_qty: Qty::new(Decimal::from(5), Unit::Kg),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(40),
+                    storage_location: StorageLocation::new("RAW"),
+                    backflush: true,
+                }],
+            },
+        )
+        .unwrap();
+    engine
+        .release_work_order(&store, &admin, &wo_id, d(2026, 6, 1))
+        .unwrap();
+
+    let count_events = || {
+        store
+            .query(&EventFilter {
+                aggregate_type: Some("wo".into()),
+                aggregate_id: Some(wo_id.as_str().into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count_events(), 2);
+
+    // 1) Negative good_qty with backflush_remaining=true MUST NOT commit wo.kitted or mutate WIP.
+    let err_neg = engine
+        .complete_order(
+            &store,
+            &admin,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::from(-1),
+                completion_date: d(2026, 6, 3),
+                backflush_remaining: true,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err_neg, ErpError::Validation(_)));
+    assert_eq!(count_events(), 2);
+    let snap = engine.work_order(&wo_id).unwrap();
+    assert_eq!(snap.status, WorkOrderStatus::Released);
+    assert_eq!(snap.reservations[0].issued_qty, Decimal::ZERO);
+    assert_eq!(snap.wip_material_cost, Decimal::ZERO);
+    assert_eq!(snap.wip_functional_balance, Decimal::ZERO);
+
+    // 2) Unauthorized actor with backflush_remaining=true MUST NOT commit wo.kitted.
+    let err_rbac = engine
+        .complete_order(
+            &store,
+            &auditor,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::from(5),
+                completion_date: d(2026, 6, 3),
+                backflush_remaining: true,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err_rbac, ErpError::Unauthorized { .. }));
+    assert_eq!(count_events(), 2);
+
+    // 3) Overflow during FG calculation (good_qty * standard_unit_cost) with valid backflush
+    // MUST NOT panic, MUST NOT commit wo.kitted, and MUST leave order untouched.
+    let err_ovr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.complete_order(
+            &store,
+            &admin,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::MAX,
+                completion_date: d(2026, 6, 3),
+                backflush_remaining: true,
+            },
+        )
+    }))
+    .expect("complete_order must not panic on Decimal::MAX * standard_unit_cost")
+    .unwrap_err();
+    assert!(matches!(err_ovr, ErpError::Validation(_)));
+    assert_eq!(count_events(), 2);
+    let snap2 = engine.work_order(&wo_id).unwrap();
+    assert_eq!(snap2.status, WorkOrderStatus::Released);
+    assert_eq!(snap2.reservations[0].issued_qty, Decimal::ZERO);
+    assert_eq!(snap2.wip_material_cost, Decimal::ZERO);
+
+    // 4) Subsequent valid completion succeeds atomically and emits clean sequential IDs 0001 & 0002.
+    let ok = engine
+        .complete_order(
+            &store,
+            &admin,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::from(5),
+                completion_date: d(2026, 6, 3),
+                backflush_remaining: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(ok.order.status, WorkOrderStatus::Completed);
+    assert_eq!(ok.order.current_wip_balance(), Decimal::ZERO);
+    assert_eq!(ok.order.wip_functional_balance, Decimal::ZERO);
+    assert_eq!(ok.events.len(), 2);
+    assert_eq!(ok.journal_entries.len(), 2);
+    assert_eq!(ok.journal_entries[0].id, "JE-WO-ATOMIC-1-KIT-0001");
+    assert_eq!(ok.journal_entries[1].id, "JE-WO-ATOMIC-1-CMP-0002");
+    for je in &ok.journal_entries {
+        je.validate_balanced().unwrap();
+    }
+    assert_eq!(count_events(), 4);
+}
+
+#[test]
+fn rt5_p5_p0_02_unchecked_decimal_overflow_rejected_across_ops_lifecycle() {
+    use bomcad_erp_core::ErpError;
+    use bomcad_ops::KitIssueLine;
+
+    let mut engine = setup_engine();
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("shop-lead");
+
+    // 1) create_work_order: reservation planned_cost overflow (Decimal::MAX * 2)
+    let res_mat = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::new("WO-OVR-MAT"),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(1),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: None,
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::new("PART-BIG"),
+                    required_qty: Qty::new(Decimal::MAX, Unit::Ea),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(2),
+                    storage_location: StorageLocation::new("RAW"),
+                    backflush: false,
+                }],
+            },
+        )
+    }))
+    .expect("create_work_order must not panic on reservation planned_cost overflow");
+    assert!(matches!(res_mat, Err(ErpError::Validation(_))));
+
+    // 2) create_work_order: routing conversion cost overflow (planned_qty = Decimal::MAX)
+    let res_rtg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::new("WO-OVR-RTG"),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::new(Decimal::MAX, Unit::Ea),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: None,
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+    }))
+    .expect("create_work_order must not panic on planned_conversion_cost overflow");
+    assert!(matches!(res_rtg, Err(ErpError::Validation(_))));
+    assert!(store.query(&EventFilter::default()).unwrap().is_empty());
+
+    // 3) issue_kit, confirm_operation, and complete_order overflows (including FX try_with_functional)
+    let wo_id = WorkOrderId::new("WO-OVR-FX");
+    engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("DE01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(10),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::EUR,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::from(1000),
+                standard_unit_cost: Some(Decimal::MAX / Decimal::from(10)),
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::new("RAW-1"),
+                    required_qty: Qty::each(10),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(10),
+                    storage_location: StorageLocation::new("RAW"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+    engine
+        .release_work_order(&store, &admin, &wo_id, d(2026, 6, 1))
+        .unwrap();
+
+    // 3a) issue_kit line_qty * unit_cost overflow
+    let kit_mul = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.issue_kit(
+            &store,
+            &admin,
+            &wo_id,
+            d(2026, 6, 1),
+            Some(vec![KitIssueLine {
+                part_id: PartId::new("RAW-1"),
+                qty: Decimal::MAX,
+                actual_unit_cost: Some(Decimal::from(2)),
+            }]),
+        )
+    }))
+    .expect("issue_kit must not panic on qty * unit_cost overflow");
+    assert!(matches!(kit_mul, Err(ErpError::Validation(_))));
+
+    // 3b) issue_kit functional FX conversion overflow (try_with_functional)
+    let kit_fx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.issue_kit(
+            &store,
+            &admin,
+            &wo_id,
+            d(2026, 6, 1),
+            Some(vec![KitIssueLine {
+                part_id: PartId::new("RAW-1"),
+                qty: Decimal::MAX / Decimal::from(100),
+                actual_unit_cost: Some(Decimal::ONE),
+            }]),
+        )
+    }))
+    .expect("issue_kit must not panic on try_with_functional overflow");
+    assert!(matches!(kit_fx, Err(ErpError::Validation(_))));
+
+    // 3c) confirm_operation labor cost overflow
+    let conf_mul = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::MAX,
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::ZERO,
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 6, 2),
+            },
+        )
+    }))
+    .expect("confirm_operation must not panic on minutes * rate overflow");
+    assert!(matches!(conf_mul, Err(ErpError::Validation(_))));
+
+    // 3d) confirm_operation functional FX overflow (labor fits in EUR, overflows * 1000 in USD)
+    let conf_fx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::MAX / Decimal::from(100),
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::ZERO,
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 6, 2),
+            },
+        )
+    }))
+    .expect("confirm_operation must not panic on try_with_functional overflow");
+    assert!(matches!(conf_fx, Err(ErpError::Validation(_))));
+
+    // 3e) confirm_operation scrap_qty * standard_unit_cost overflow
+    let conf_scrap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::ZERO,
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::ZERO,
+                scrap_qty: Decimal::from(20),
+                scrap_reason: Some("overflow scrap".into()),
+                confirmed_at: d(2026, 6, 2),
+            },
+        )
+    }))
+    .expect("confirm_operation must not panic on scrap_qty * standard_unit_cost overflow");
+    assert!(matches!(conf_scrap, Err(ErpError::Validation(_))));
+
+    // 3f) complete_order functional FX overflow (fg_tx = MAX/10 fits in EUR, overflows * 1000 in USD)
+    let cmp_fx = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.complete_order(
+            &store,
+            &admin,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::ONE,
+                completion_date: d(2026, 6, 3),
+                backflush_remaining: false,
+            },
+        )
+    }))
+    .expect("complete_order must not panic on try_with_functional overflow");
+    assert!(matches!(cmp_fx, Err(ErpError::Validation(_))));
+    assert_eq!(engine.work_order(&wo_id).unwrap().status, WorkOrderStatus::Released);
+}
+
+#[test]
+fn rt5_p5_p1_01_replay_restores_journal_seq_preventing_id_collisions() {
+    use std::collections::BTreeSet;
+
+    use bomcad_erp_core::EventEnvelope;
+    use bomcad_ops::KitIssueLine;
+
+    let mut engine = setup_engine();
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("shop-lead");
+    let wo_id = WorkOrderId::new("WO-REPLAY-SEQ");
+
+    engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(10),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(100)),
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![
+                    ComponentReservation {
+                        part_id: PartId::new("COPPER-WIRE"),
+                        required_qty: Qty::each(10),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: Decimal::from(20),
+                        storage_location: StorageLocation::new("RAW"),
+                        backflush: false,
+                    },
+                    ComponentReservation {
+                        part_id: PartId::new("PETG-CF"),
+                        required_qty: Qty::each(5),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: Decimal::from(10),
+                        storage_location: StorageLocation::new("RAW"),
+                        backflush: true,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    engine
+        .release_work_order(&store, &admin, &wo_id, d(2026, 6, 1))
+        .unwrap();
+
+    let mut seen_ids = BTreeSet::new();
+    let kit1 = engine
+        .issue_kit(
+            &store,
+            &admin,
+            &wo_id,
+            d(2026, 6, 1),
+            Some(vec![KitIssueLine {
+                part_id: PartId::new("COPPER-WIRE"),
+                qty: Decimal::from(5),
+                actual_unit_cost: None,
+            }]),
+        )
+        .unwrap();
+    assert!(seen_ids.insert(kit1.journal_entries[0].id.clone()));
+
+    let conf1 = engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::from(10),
+                actual_run_minutes: Decimal::from(50),
+                actual_labor_minutes: Decimal::from(60),
+                actual_machine_minutes: Decimal::from(60),
+                good_qty: Decimal::from(5),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 6, 2),
+            },
+        )
+        .unwrap();
+    assert!(seen_ids.insert(conf1.journal_entries[0].id.clone()));
+
+    // Simulate process restart with a fresh OpsEngine replayed from the EventStore.
+    let mut restarted = setup_engine();
+    assert_eq!(restarted.replay_orders_from_store(&store, None).unwrap(), 1);
+
+    // Post-replay kit, op confirmation, and backflush+completion MUST never reuse prior JE IDs!
+    let kit2 = restarted
+        .issue_kit(
+            &store,
+            &admin,
+            &wo_id,
+            d(2026, 6, 2),
+            Some(vec![KitIssueLine {
+                part_id: PartId::new("COPPER-WIRE"),
+                qty: Decimal::from(5),
+                actual_unit_cost: None,
+            }]),
+        )
+        .unwrap();
+    assert_eq!(kit2.journal_entries[0].id, "JE-WO-REPLAY-SEQ-KIT-0003");
+    assert!(seen_ids.insert(kit2.journal_entries[0].id.clone()));
+
+    let conf2 = restarted
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 20,
+                actual_setup_minutes: Decimal::from(10),
+                actual_run_minutes: Decimal::from(50),
+                actual_labor_minutes: Decimal::from(60),
+                actual_machine_minutes: Decimal::from(60),
+                good_qty: Decimal::from(5),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 6, 3),
+            },
+        )
+        .unwrap();
+    assert_eq!(conf2.journal_entries[0].id, "JE-WO-REPLAY-SEQ-OP20-0004");
+    assert!(seen_ids.insert(conf2.journal_entries[0].id.clone()));
+
+    let cmp = restarted
+        .complete_order(
+            &store,
+            &admin,
+            &wo_id,
+            CompleteOrderInput {
+                good_qty: Decimal::from(10),
+                completion_date: d(2026, 6, 4),
+                backflush_remaining: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(cmp.journal_entries.len(), 2);
+    assert_eq!(cmp.journal_entries[0].id, "JE-WO-REPLAY-SEQ-KIT-0005");
+    assert_eq!(cmp.journal_entries[1].id, "JE-WO-REPLAY-SEQ-CMP-0006");
+    for je in &cmp.journal_entries {
+        assert!(seen_ids.insert(je.id.clone()));
+    }
+
+    // Also verify fallback increment when a legacy event carries a non-numeric journal_entry_id.
+    let legacy_ev = EventEnvelope::new(
+        CompanyCode::new("US01"),
+        Some(PlantId::new("US-01")),
+        "legacy",
+        "legacy-writer",
+        "wo",
+        "WO-LEGACY-NONNUM",
+        "wo.kitted",
+        serde_json::json!({
+            "work_order_id": "WO-LEGACY-NONNUM",
+            "issue_date": "2026-06-04",
+            "issued_lines": [],
+            "total_material_cost": "0",
+            "total_functional_cost": "0",
+            "journal_entry_id": "LEGACY-CUSTOM-NO-NUMBER"
+        }),
+    );
+    store.append(&[legacy_ev]).unwrap();
+
+    let mut restarted2 = setup_engine();
+    restarted2.replay_orders_from_store(&store, None).unwrap();
+    let wo2 = WorkOrderId::new("WO-REPLAY-SEQ-2");
+    restarted2
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo2.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(1),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(50)),
+                planned_start: d(2026, 6, 5),
+                planned_due: d(2026, 6, 6),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::new("COPPER-WIRE"),
+                    required_qty: Qty::each(1),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(20),
+                    storage_location: StorageLocation::new("RAW"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+    restarted2
+        .release_work_order(&store, &admin, &wo2, d(2026, 6, 5))
+        .unwrap();
+    let post_legacy_kit = restarted2
+        .issue_kit(&store, &admin, &wo2, d(2026, 6, 5), None)
+        .unwrap();
+    assert_eq!(
+        post_legacy_kit.journal_entries[0].id,
+        "JE-WO-REPLAY-SEQ-2-KIT-0008"
+    );
+}
+
+#[test]
+fn rt5_p5_p1_02_create_work_order_validates_reservations_and_same_currency_fx() {
+    use bomcad_erp_core::ErpError;
+
+    let mut engine = setup_engine();
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("shop-lead");
+
+    let base_input = |id: &str| CreateWorkOrderInput {
+        id: WorkOrderId::new(id),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        part_id: PartId::new("MOTOR-ASSY-100"),
+        revision: Revision::new("A"),
+        planned_qty: Qty::each(5),
+        routing_id: RoutingId::new("RTG-MOTOR-A"),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: None,
+        planned_start: d(2026, 6, 1),
+        planned_due: d(2026, 6, 5),
+        git_commit: None,
+        reservations: vec![ComponentReservation {
+            part_id: PartId::new("PART-A"),
+            required_qty: Qty::each(5),
+            issued_qty: Decimal::ZERO,
+            unit_standard_cost: Decimal::from(10),
+            storage_location: StorageLocation::new("RAW"),
+            backflush: false,
+        }],
+    };
+
+    // 1) Same currency with fx_rate != 1 must be rejected.
+    let mut bad_fx = base_input("WO-BAD-FX");
+    bad_fx.fx_rate = Decimal::new(125, 2);
+    assert!(matches!(
+        engine.create_work_order(&store, &admin, bad_fx),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 2) Non-positive required_qty must be rejected.
+    let mut bad_req = base_input("WO-BAD-REQ");
+    bad_req.reservations[0].required_qty = Qty::each(0);
+    assert!(matches!(
+        engine.create_work_order(&store, &admin, bad_req),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 3) Non-zero initial issued_qty (positive or negative) must be rejected.
+    let mut bad_issued_pos = base_input("WO-BAD-ISS-POS");
+    bad_issued_pos.reservations[0].issued_qty = Decimal::ONE;
+    assert!(matches!(
+        engine.create_work_order(&store, &admin, bad_issued_pos),
+        Err(ErpError::Validation(_))
+    ));
+    let mut bad_issued_neg = base_input("WO-BAD-ISS-NEG");
+    bad_issued_neg.reservations[0].issued_qty = Decimal::from(-1);
+    assert!(matches!(
+        engine.create_work_order(&store, &admin, bad_issued_neg),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 4) Negative reservation unit_standard_cost must be rejected.
+    let mut bad_cost = base_input("WO-BAD-COST");
+    bad_cost.reservations[0].unit_standard_cost = Decimal::from(-50);
+    assert!(matches!(
+        engine.create_work_order(&store, &admin, bad_cost),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 5) Duplicate part_id reservations must be rejected.
+    let mut dup_parts = base_input("WO-DUP-PART");
+    dup_parts.reservations.push(ComponentReservation {
+        part_id: PartId::new("PART-A"),
+        required_qty: Qty::each(3),
+        issued_qty: Decimal::ZERO,
+        unit_standard_cost: Decimal::from(10),
+        storage_location: StorageLocation::new("RAW"),
+        backflush: false,
+    });
+    assert!(matches!(
+        engine.create_work_order(&store, &admin, dup_parts),
+        Err(ErpError::Validation(_))
+    ));
+
+    assert!(engine.work_orders().is_empty());
+    assert!(store.query(&EventFilter::default()).unwrap().is_empty());
+}

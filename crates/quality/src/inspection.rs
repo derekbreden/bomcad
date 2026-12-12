@@ -256,14 +256,39 @@ impl InspectionRecord {
                         } else {
                             cad_val
                         };
-                        let sum: Decimal = vals.iter().copied().sum();
-                        let mean = (sum / Decimal::from(vals.len() as u64)).normalize();
+                        let mut sum = Decimal::ZERO;
+                        for &v in vals {
+                            sum = sum.checked_add(v).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "inspection '{}' coupon average sum numeric overflow for characteristic '{}'",
+                                    input.id, char_id
+                                ))
+                            })?;
+                        }
+                        let mean = sum
+                            .checked_div(Decimal::from(vals.len() as u64))
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "inspection '{}' coupon average division overflow for characteristic '{}'",
+                                    input.id, char_id
+                                ))
+                            })?
+                            .normalize();
+                        let offset = mean
+                            .checked_sub(cad_in_plan)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "inspection '{}' coupon-vs-CAD offset numeric overflow for characteristic '{}' ({} - {})",
+                                    input.id, char_id, mean, cad_in_plan
+                                ))
+                            })?
+                            .normalize();
                         coupon_vs_cad_deltas.push(CouponVsCadDelta {
                             check_id: dc.check_id.clone(),
                             characteristic_id: char_id.to_string(),
                             cad_value: cad_in_plan,
                             physical_coupon_mean: mean,
-                            offset: (mean - cad_in_plan).normalize(),
+                            offset,
                             unit: *plan_unit,
                         });
                     }

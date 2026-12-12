@@ -23,9 +23,10 @@ use bomcad_erp_core::{
     PartId, Permission, PlantId, Qty, Role, Unit,
 };
 use bomcad_sap_bridge::{
-    AcdocaRow, AnomalySeverity, FederationAuditReport, Jdt1Row, Mb51Row, OcrdRow, OignRow, OitwRow,
-    OjdtRow, OporRow, Por1Row, SapLandscapeSnapshot, ShadowAnomaly, ShadowAuditResult, VbakRow,
-    VbapRow, federate_and_audit, normalize_company_code, run_shadow_audit,
+    AcdocaRow, AnomalySeverity, B1Extract, FederationAuditReport, Itt1Row, Jdt1Row, Mb51Row,
+    OcrdRow, OignRow, OitwRow, OjdtRow, OporRow, Por1Row, SapLandscapeSnapshot, ShadowAnomaly,
+    ShadowAuditResult, VbakRow, VbapRow, federate_and_audit, normalize_company_code,
+    run_shadow_audit,
 };
 
 use crate::queue::{
@@ -664,6 +665,44 @@ fn synthesize_uom_fix(
     None
 }
 
+fn build_b1_sku_to_corp(b1: &B1Extract) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for item in &b1.oitm {
+        let local = item.item_code.trim().to_string();
+        let corp = item.u_corp_matnr.trim();
+        let target = if corp.is_empty() {
+            local.clone()
+        } else {
+            corp.to_string()
+        };
+        map.entry(local).or_insert(target);
+    }
+    map
+}
+
+fn b1_itt1_edge_matches(
+    row: &Itt1Row,
+    edge_parent: &str,
+    edge_child: &str,
+    sku_to_corp: &BTreeMap<String, String>,
+) -> bool {
+    let target_parent = edge_parent.trim();
+    let target_child = edge_child.trim();
+    let father = row.father.trim();
+    let code = row.code.trim();
+    let canon_father = sku_to_corp
+        .get(father)
+        .map(String::as_str)
+        .unwrap_or(father);
+    let canon_code = sku_to_corp
+        .get(code)
+        .map(String::as_str)
+        .unwrap_or(code);
+    let parent_match = father == target_parent || canon_father == target_parent;
+    let child_match = code == target_child || canon_code == target_child;
+    parent_match && child_match
+}
+
 fn parse_cycle_path(description: &str) -> Option<Vec<String>> {
     let tail = description.rsplit_once(": ")?.1.trim();
     let nodes: Vec<String> = tail
@@ -742,11 +781,28 @@ fn synthesize_bom_cycle_break(
     if let Some(rest) = anomaly.record_id.strip_prefix("ITT1:") {
         let b1_co_str = rest.split(':').next().unwrap_or("");
         let b1_co = CompanyCode::new(b1_co_str);
-        let plant = snapshot
-            .b1_extracts
-            .iter()
-            .find(|b| b.company_code == b1_co)
-            .map(|b| b.plant_id.clone());
+        let b1 = snapshot.b1_extracts.iter().find(|b| {
+            normalize_company_code(b.company_code.as_str())
+                == normalize_company_code(b1_co.as_str())
+        });
+        let plant = b1.map(|b| b.plant_id.clone());
+        let matched_itt1_edges: Vec<serde_json::Value> = b1
+            .map(|b| {
+                let sku_to_corp = build_b1_sku_to_corp(b);
+                b.itt1
+                    .iter()
+                    .filter(|row| {
+                        b1_itt1_edge_matches(row, &edge_parent, &edge_child, &sku_to_corp)
+                    })
+                    .map(|row| {
+                        serde_json::json!({
+                            "father": row.father.trim(),
+                            "code": row.code.trim(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let key = format!("cycle:B1:{b1_co}:{edge_parent}->{edge_child}");
         let req = ProposalRequest {
             id: None,
@@ -765,6 +821,7 @@ fn synthesize_bom_cycle_break(
                 "target_system": "business_one",
                 "cycle_path": &cycle,
                 "edge_to_remove": { "parent": &edge_parent, "child": &edge_child },
+                "matched_itt1_edges": matched_itt1_edges,
             }),
             action_payload: ProposalAction::BreakSapBomCycle {
                 target_system: SapTargetSystem::BusinessOne,
@@ -1318,6 +1375,8 @@ fn apply_break_bom_cycle(
     let mut changed = false;
     match target_system {
         SapTargetSystem::S4Hana => {
+            let target_parent = edge_parent.trim();
+            let target_child = edge_child.trim();
             for s4 in &mut snapshot.s4_extracts {
                 let stlnr_plant: BTreeMap<String, String> = s4
                     .stko
@@ -1328,7 +1387,7 @@ fn apply_break_bom_cycle(
                 let before = s4.stpo.len();
                 s4.stpo.retain(|row| {
                     let same_edge =
-                        row.matnr.trim() == edge_parent && row.idnrk.trim() == edge_child;
+                        row.matnr.trim() == target_parent && row.idnrk.trim() == target_child;
                     if !same_edge {
                         return true;
                     }
@@ -1356,9 +1415,10 @@ fn apply_break_bom_cycle(
                 {
                     continue;
                 }
+                let sku_to_corp = build_b1_sku_to_corp(b1);
                 let before = b1.itt1.len();
                 b1.itt1.retain(|row| {
-                    !(row.father.trim() == edge_parent && row.code.trim() == edge_child)
+                    !b1_itt1_edge_matches(row, edge_parent, edge_child, &sku_to_corp)
                 });
                 if b1.itt1.len() < before {
                     changed = true;

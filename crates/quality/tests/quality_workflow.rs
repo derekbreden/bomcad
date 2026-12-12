@@ -951,3 +951,216 @@ fn rt5_p4_p0_05_open_ncr_rejects_quarantined_value_overflow_without_panic() {
     );
     assert!(store.query(&EventFilter::default()).unwrap().is_empty());
 }
+
+// ============================================================================
+// Wave 8 Pass 5 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt5_p5_p0_04_characteristic_and_coupon_overflow_rejected_without_panic() {
+    use bomcad_erp_core::ErpError;
+
+    // 1) Characteristic::validate() rejects nominal + upper_tol and nominal + lower_tol overflow.
+    let bad_upper = Characteristic::bilateral(
+        "BAD-UP",
+        "Upper overflow",
+        Decimal::MAX,
+        Decimal::ZERO,
+        Decimal::ONE,
+        Unit::Mm,
+    );
+    assert!(matches!(
+        std::panic::catch_unwind(|| bad_upper.validate())
+            .expect("validate must not panic on upper_tol overflow"),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        std::panic::catch_unwind(|| bad_upper.evaluate(Qty::new(Decimal::MAX, Unit::Mm)))
+            .expect("evaluate must not panic on upper_tol overflow"),
+        Err(ErpError::Validation(_))
+    ));
+
+    let bad_lower = Characteristic::bilateral(
+        "BAD-LO",
+        "Lower overflow",
+        Decimal::MIN,
+        Decimal::from(-1),
+        Decimal::ZERO,
+        Unit::Mm,
+    );
+    assert!(matches!(
+        std::panic::catch_unwind(|| bad_lower.validate())
+            .expect("validate must not panic on lower_tol overflow"),
+        Err(ErpError::Validation(_))
+    ));
+
+    let mut qm = QualityEngine::new("qm-p5-ovr");
+    let bad_plan = InspectionPlan {
+        id: InspectionPlanId::new("IP-BAD-LIM"),
+        part_id: PartId::new("PART-OVR"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::Incoming,
+        title: "Overflow plan".into(),
+        characteristics: vec![bad_upper],
+        required_digital_checks: vec![],
+        atex_certificate_ref: None,
+    };
+    assert!(matches!(
+        qm.register_plan(bad_plan),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 2) Characteristic::limits does not panic when min + max overflows Decimal::MAX.
+    let extreme_lim = std::panic::catch_unwind(|| {
+        Characteristic::limits(
+            "LIM-MAX",
+            "Near MAX",
+            Decimal::MAX - Decimal::from(2),
+            Decimal::MAX,
+            Unit::Mm,
+        )
+    })
+    .expect("Characteristic::limits must not panic on min + max overflow");
+    extreme_lim.validate().unwrap();
+    let (lo, hi) = extreme_lim.checked_limits().unwrap();
+    assert_eq!(lo, Decimal::MAX - Decimal::from(2));
+    assert_eq!(hi, Decimal::MAX);
+
+    // 3) Characteristic::evaluate rejects measured - nominal deviation overflow without panic.
+    let min_char = Characteristic::bilateral(
+        "MIN-NOM",
+        "Near MIN",
+        Decimal::MIN,
+        Decimal::ZERO,
+        Decimal::from(10),
+        Unit::Mm,
+    );
+    min_char.validate().unwrap();
+    let dev_ovr = std::panic::catch_unwind(|| min_char.evaluate(Qty::new(Decimal::MAX, Unit::Mm)))
+        .expect("evaluate must not panic on measured - nominal overflow");
+    assert!(matches!(dev_ovr, Err(ErpError::Validation(_))));
+
+    // 4) InspectionRecord::evaluate / record_inspection rejects coupon sum overflow and
+    // coupon-vs-CAD offset overflow cleanly without panicking or persisting events.
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+    let coupon_plan = InspectionPlan {
+        id: InspectionPlanId::new("IP-COUPON-OVR"),
+        part_id: PartId::new("PART-COUPON"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::InProcess,
+        title: "Extreme coupon plan".into(),
+        characteristics: vec![Characteristic::bilateral(
+            "COUPON-EXT",
+            "Extreme Coupon",
+            Decimal::MAX - Decimal::from(10),
+            Decimal::from(-10),
+            Decimal::from(10),
+            Unit::Mm,
+        )],
+        required_digital_checks: vec![DigitalCheckKind::Fit],
+        atex_certificate_ref: None,
+    };
+    qm.register_plan(coupon_plan).unwrap();
+
+    // 4a) Two coupons each near Decimal::MAX -> coupon sum overflows!
+    let sum_ovr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        qm.record_inspection(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-COUPON-SUM-OVR".into(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                plan_id: InspectionPlanId::new("IP-COUPON-OVR"),
+                lot_id: None,
+                serial_no: None,
+                work_order_id: None,
+                purchase_order_id: None,
+                wbs_id: None,
+                inspected_at: d(2026, 6, 10),
+                git_commit: None,
+                digital_checks: vec![DigitalCheckEvidence {
+                    check_id: "FIT-OVR-1".into(),
+                    kind: DigitalCheckKind::Fit,
+                    name: "fit".into(),
+                    verdict: CheckVerdict::Pass,
+                    git_commit: None,
+                    measured_value: Some(Decimal::MAX - Decimal::from(5)),
+                    limit_min: None,
+                    limit_max: None,
+                    unit: Some(Unit::Mm),
+                    linked_characteristic_id: Some("COUPON-EXT".into()),
+                    artifact_ref: None,
+                    notes: "".into(),
+                }],
+                measurements: vec![
+                    PhysicalMeasurement {
+                        characteristic_id: "COUPON-EXT".into(),
+                        sample_no: 1,
+                        measured: Qty::new(Decimal::MAX - Decimal::from(5), Unit::Mm),
+                        is_coupon: true,
+                        gauge_id: None,
+                        notes: None,
+                    },
+                    PhysicalMeasurement {
+                        characteristic_id: "COUPON-EXT".into(),
+                        sample_no: 2,
+                        measured: Qty::new(Decimal::MAX - Decimal::from(5), Unit::Mm),
+                        is_coupon: true,
+                        gauge_id: None,
+                        notes: None,
+                    },
+                ],
+            },
+        )
+    }))
+    .expect("record_inspection must not panic on coupon sum overflow");
+    assert!(matches!(sum_ovr, Err(ErpError::Validation(_))));
+
+    // 4b) Single coupon near Decimal::MAX with negative CAD value -> mean - cad_in_plan overflows!
+    let offset_ovr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        qm.record_inspection(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-COUPON-OFF-OVR".into(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                plan_id: InspectionPlanId::new("IP-COUPON-OVR"),
+                lot_id: None,
+                serial_no: None,
+                work_order_id: None,
+                purchase_order_id: None,
+                wbs_id: None,
+                inspected_at: d(2026, 6, 10),
+                git_commit: None,
+                digital_checks: vec![DigitalCheckEvidence {
+                    check_id: "FIT-OVR-2".into(),
+                    kind: DigitalCheckKind::Fit,
+                    name: "fit".into(),
+                    verdict: CheckVerdict::Pass,
+                    git_commit: None,
+                    measured_value: Some(Decimal::from(-100)),
+                    limit_min: None,
+                    limit_max: None,
+                    unit: Some(Unit::Mm),
+                    linked_characteristic_id: Some("COUPON-EXT".into()),
+                    artifact_ref: None,
+                    notes: "".into(),
+                }],
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "COUPON-EXT".into(),
+                    sample_no: 1,
+                    measured: Qty::new(Decimal::MAX - Decimal::from(5), Unit::Mm),
+                    is_coupon: true,
+                    gauge_id: None,
+                    notes: None,
+                }],
+            },
+        )
+    }))
+    .expect("record_inspection must not panic on coupon-vs-CAD offset overflow");
+    assert!(matches!(offset_ovr, Err(ErpError::Validation(_))));
+    assert!(store.query(&EventFilter::default()).unwrap().is_empty());
+}

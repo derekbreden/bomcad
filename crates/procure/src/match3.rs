@@ -308,9 +308,9 @@ fn historical_gr_ir_clear(
     po_line_no: u32,
     skip_qty: Decimal,
     clear_qty: Decimal,
-) -> (Decimal, Decimal) {
+) -> ErpResult<(Decimal, Decimal)> {
     if clear_qty <= Decimal::ZERO {
-        return (Decimal::ZERO, Decimal::ZERO);
+        return Ok((Decimal::ZERO, Decimal::ZERO));
     }
 
     let tx_dp = po.currency.minor_units();
@@ -334,22 +334,31 @@ fn historical_gr_ir_clear(
 
             let slice_qty = rl.quantity_received;
             let slice_tx = rl.extended_value.amount;
-            let slice_fn = gr_meta
-                .and_then(|(_, fns)| fns.get(line_idx).filter(|(ln, _)| *ln == po_line_no).map(|(_, f)| *f))
+            let slice_fn = match gr_meta
+                .and_then(|(_, fns)| {
+                    fns.get(line_idx)
+                        .filter(|(ln, _)| *ln == po_line_no)
+                        .map(|(_, f)| *f)
+                })
                 .or_else(|| {
                     gr_meta.and_then(|(_, fns)| {
                         fns.iter()
                             .find(|(ln, _)| *ln == po_line_no)
                             .map(|(_, f)| *f)
                     })
-                })
-                .unwrap_or_else(|| {
-                    if po.currency == po.functional_currency {
-                        slice_tx
-                    } else {
-                        (slice_tx * gr_fx).round_dp(fn_dp)
-                    }
-                });
+                }) {
+                Some(f) => f,
+                None if po.currency == po.functional_currency => slice_tx,
+                None => slice_tx
+                    .checked_mul(gr_fx)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "PO '{}' line {}: numeric overflow converting GR/IR slice to functional currency",
+                            po.id, po_line_no
+                        ))
+                    })?
+                    .round_dp(fn_dp),
+            };
 
             if to_skip >= slice_qty {
                 to_skip -= slice_qty;
@@ -361,29 +370,85 @@ fn historical_gr_ir_clear(
             // so the sum across ANY partition of partial invoices equals `slice_tx`/`slice_fn` exactly.
             let skip = to_skip;
             to_skip = Decimal::ZERO;
-            let rem_qty = slice_qty - skip;
+            let rem_qty = slice_qty.checked_sub(skip).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO '{}' line {}: numeric overflow computing remaining GR slice quantity",
+                    po.id, po_line_no
+                ))
+            })?;
             let take = to_clear.min(rem_qty);
-            let cum_round = |total: Decimal, q: Decimal, dp: u32| -> Decimal {
+            let skip_plus_take = skip.checked_add(take).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO '{}' line {}: numeric overflow summing cleared GR slice quantity",
+                    po.id, po_line_no
+                ))
+            })?;
+            let cum_round = |total: Decimal, q: Decimal, dp: u32| -> ErpResult<Decimal> {
                 if q <= Decimal::ZERO {
-                    Decimal::ZERO
+                    Ok(Decimal::ZERO)
                 } else if q >= slice_qty {
-                    total
+                    Ok(total)
                 } else {
-                    (total * q / slice_qty)
+                    let exact = if let Some(num) = total.checked_mul(q) {
+                        num.checked_div(slice_qty).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {}: numeric overflow dividing GR/IR clearing share",
+                                po.id, po_line_no
+                            ))
+                        })?
+                    } else {
+                        let ratio = q.checked_div(slice_qty).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {}: numeric overflow computing GR/IR clearing ratio",
+                                po.id, po_line_no
+                            ))
+                        })?;
+                        total.checked_mul(ratio).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {}: numeric overflow multiplying GR/IR clearing share",
+                                po.id, po_line_no
+                            ))
+                        })?
+                    };
+                    Ok(exact
                         .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)
-                        .min(total)
+                        .min(total))
                 }
             };
-            let take_tx = cum_round(slice_tx, skip + take, tx_dp) - cum_round(slice_tx, skip, tx_dp);
-            let take_fn = cum_round(slice_fn, skip + take, fn_dp) - cum_round(slice_fn, skip, fn_dp);
+            let take_tx = cum_round(slice_tx, skip_plus_take, tx_dp)?
+                .checked_sub(cum_round(slice_tx, skip, tx_dp)?)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "PO '{}' line {}: numeric overflow computing cleared GR/IR tx amount",
+                        po.id, po_line_no
+                    ))
+                })?;
+            let take_fn = cum_round(slice_fn, skip_plus_take, fn_dp)?
+                .checked_sub(cum_round(slice_fn, skip, fn_dp)?)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "PO '{}' line {}: numeric overflow computing cleared GR/IR functional amount",
+                        po.id, po_line_no
+                    ))
+                })?;
 
-            total_tx += take_tx;
-            total_fn += take_fn;
+            total_tx = total_tx.checked_add(take_tx).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO '{}' line {}: numeric overflow accumulating cleared GR/IR tx amount",
+                    po.id, po_line_no
+                ))
+            })?;
+            total_fn = total_fn.checked_add(take_fn).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO '{}' line {}: numeric overflow accumulating cleared GR/IR functional amount",
+                    po.id, po_line_no
+                ))
+            })?;
             to_clear -= take;
         }
     }
 
-    (total_tx, total_fn)
+    Ok((total_tx, total_fn))
 }
 
 fn three_way_match_with_meta_inner(
@@ -395,6 +460,12 @@ fn three_way_match_with_meta_inner(
 ) -> ErpResult<(ThreeWayMatchResult, Vec<(u32, Decimal)>)> {
     if invoice.invoice_id.trim().is_empty() {
         return Err(ErpError::Validation("invoice_id cannot be empty".into()));
+    }
+    if po.id != invoice.po_id {
+        return Err(ErpError::Validation(format!(
+            "invoice '{}' references PO '{}' which does not match target PO '{}'",
+            invoice.invoice_id, invoice.po_id, po.id
+        )));
     }
     if meta.matched_invoice_ids.contains(&invoice.invoice_id) {
         return Err(ErpError::Validation(format!(
@@ -501,8 +572,14 @@ fn three_way_match_with_meta_inner(
             .iter()
             .flat_map(|r| r.lines.iter())
             .filter(|rl| rl.po_line_no == po_line.line_no)
-            .map(|rl| rl.quantity_received)
-            .sum();
+            .try_fold(Decimal::ZERO, |acc, rl| {
+                acc.checked_add(rl.quantity_received).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow summing goods receipts for PO line {}",
+                        inv_line.line_no, po_line.line_no
+                    ))
+                })
+            })?;
         let effective_received = gr_sum.min(po_line.received_qty);
 
         let running = invoice_qty_by_po_line
@@ -608,7 +685,7 @@ fn three_way_match_with_meta_inner(
             po_line.line_no,
             cleared_before_line,
             billable_against_gr,
-        );
+        )?;
         let gr_ir_amt = Money::new(hist_gr_tx, invoice.currency).rounded();
         let variance = inv_amt.checked_sub(gr_ir_amt)?;
 

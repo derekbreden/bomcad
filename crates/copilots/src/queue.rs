@@ -19,7 +19,7 @@ use uuid::Uuid;
 use bomcad_erp_core::{
     Actor, Authorizer, Checkpoint, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope,
     EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, Money, PartId, PeriodStatus,
-    Permission, PlantId, Role, StorageLocation, Unit, VendorId,
+    Permission, PlantId, Role, StorageLocation, Unit, VendorId, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_fit::CONTACT_RESIDUE_MM3;
@@ -492,7 +492,7 @@ impl ApprovalQueue {
             req.plant.as_ref(),
         )?;
         verify_action_write_scopes(actor, &req.company, req.plant.as_ref(), &req.action_payload)?;
-        validate_action_payload_bounds(&req.action_payload)?;
+        validate_action_payload_bounds(&req.company, &req.action_payload)?;
 
         if req.title.trim().is_empty() {
             return Err(ErpError::Validation("proposal title cannot be empty".into()));
@@ -1153,8 +1153,12 @@ fn verify_action_write_scopes(
 }
 
 /// Validates numeric bounds and checked arithmetic invariants on a [`ProposalAction`] before
-/// enqueuing or executing so decimal overflow can never panic after execution claim.
-fn validate_action_payload_bounds(action: &ProposalAction) -> ErpResult<()> {
+/// enqueuing or executing so decimal overflow can never panic after execution claim, and ensures
+/// human-reviewed summary/preview fields reconcile strictly with embedded execution payloads.
+fn validate_action_payload_bounds(
+    proposal_company: &CompanyCode,
+    action: &ProposalAction,
+) -> ErpResult<()> {
     match action {
         ProposalAction::DraftPo {
             quantity,
@@ -1271,6 +1275,184 @@ fn validate_action_payload_bounds(action: &ProposalAction) -> ErpResult<()> {
                         line.line_no
                     ))
                 })?;
+            }
+        }
+        ProposalAction::PostApInvoice {
+            invoice_id,
+            po_id,
+            vendor_id,
+            total_invoice_amount,
+            total_gr_ir_amount,
+            total_ppv,
+            journal_entry_preview,
+            vendor_invoice,
+            ..
+        } => {
+            if vendor_invoice.company != *proposal_company {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice embedded vendor_invoice company '{}' does not match proposal company '{}'",
+                    vendor_invoice.company, proposal_company
+                )));
+            }
+            if journal_entry_preview.company != *proposal_company {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice journal_entry_preview company '{}' does not match proposal company '{}'",
+                    journal_entry_preview.company, proposal_company
+                )));
+            }
+            if vendor_invoice.invoice_id != *invoice_id {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice embedded vendor_invoice.invoice_id '{}' does not match proposal invoice_id '{}'",
+                    vendor_invoice.invoice_id, invoice_id
+                )));
+            }
+            if vendor_invoice.po_id != *po_id {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice embedded vendor_invoice.po_id '{}' does not match proposal po_id '{}'",
+                    vendor_invoice.po_id, po_id
+                )));
+            }
+            if vendor_invoice.vendor_id != *vendor_id {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice embedded vendor_invoice.vendor_id '{}' does not match proposal vendor_id '{}'",
+                    vendor_invoice.vendor_id, vendor_id
+                )));
+            }
+            if vendor_invoice.currency != total_invoice_amount.currency
+                || total_gr_ir_amount.currency != total_invoice_amount.currency
+                || total_ppv.currency != total_invoice_amount.currency
+            {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice currency mismatch between vendor_invoice ({}), total_invoice_amount ({}), total_gr_ir_amount ({}), and total_ppv ({})",
+                    vendor_invoice.currency,
+                    total_invoice_amount.currency,
+                    total_gr_ir_amount.currency,
+                    total_ppv.currency
+                )));
+            }
+            if vendor_invoice.fx_rate_to_functional <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice fx_rate_to_functional must be positive, got {}",
+                    vendor_invoice.fx_rate_to_functional
+                )));
+            }
+            if vendor_invoice.lines.is_empty() {
+                return Err(ErpError::Validation(
+                    "PostApInvoice vendor_invoice must contain at least one line".into(),
+                ));
+            }
+            journal_entry_preview.validate_balanced()?;
+
+            let mut computed_inv_total = Money::zero(vendor_invoice.currency);
+            for line in &vendor_invoice.lines {
+                if line.invoiced_qty <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "PostApInvoice line {} invoiced_qty must be positive, got {}",
+                        line.line_no, line.invoiced_qty
+                    )));
+                }
+                if line.invoiced_unit_price < Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "PostApInvoice line {} invoiced_unit_price cannot be negative, got {}",
+                        line.line_no, line.invoiced_unit_price
+                    )));
+                }
+                let raw_amt = line
+                    .invoiced_qty
+                    .checked_mul(line.invoiced_unit_price)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "PostApInvoice line {} invoiced_qty * invoiced_unit_price overflow",
+                            line.line_no
+                        ))
+                    })?;
+                let computed_line = Money::new(raw_amt, vendor_invoice.currency).rounded();
+                if let Some(explicit) = line.invoiced_amount {
+                    let exp = Money::new(explicit, vendor_invoice.currency).rounded();
+                    if exp != computed_line {
+                        return Err(ErpError::Validation(format!(
+                            "PostApInvoice line {} explicit invoiced_amount ({}) does not match qty * unit_price ({})",
+                            line.line_no, exp, computed_line
+                        )));
+                    }
+                }
+                computed_inv_total = computed_inv_total.checked_add(computed_line)?;
+            }
+            computed_inv_total = computed_inv_total.rounded();
+            let declared_inv = total_invoice_amount.rounded();
+            if computed_inv_total != declared_inv {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice embedded vendor_invoice line total ({}) does not match declared total_invoice_amount ({})",
+                    computed_inv_total, declared_inv
+                )));
+            }
+            let declared_gr_ir = total_gr_ir_amount.rounded();
+            let declared_ppv = total_ppv.rounded();
+            let gr_ir_plus_ppv = declared_gr_ir.checked_add(declared_ppv)?.rounded();
+            if gr_ir_plus_ppv != declared_inv {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice declared total_gr_ir_amount ({}) + total_ppv ({}) = {} does not match total_invoice_amount ({})",
+                    declared_gr_ir, declared_ppv, gr_ir_plus_ppv, declared_inv
+                )));
+            }
+
+            let mut preview_ap_credit = Decimal::ZERO;
+            let mut preview_gr_ir_debit = Decimal::ZERO;
+            let mut preview_ppv_net = Decimal::ZERO;
+            for line in &journal_entry_preview.lines {
+                if line.currency != vendor_invoice.currency {
+                    return Err(ErpError::Validation(format!(
+                        "PostApInvoice journal_entry_preview line currency ({}) does not match invoice currency ({})",
+                        line.currency, vendor_invoice.currency
+                    )));
+                }
+                match line.account.as_str() {
+                    accounts::ACCOUNTS_PAYABLE => {
+                        preview_ap_credit = preview_ap_credit
+                            .checked_add(line.credit)
+                            .and_then(|v| v.checked_sub(line.debit))
+                            .ok_or_else(|| {
+                                ErpError::Validation("PostApInvoice preview AP total overflow".into())
+                            })?;
+                    }
+                    accounts::GR_IR_CLEARING => {
+                        preview_gr_ir_debit = preview_gr_ir_debit
+                            .checked_add(line.debit)
+                            .and_then(|v| v.checked_sub(line.credit))
+                            .ok_or_else(|| {
+                                ErpError::Validation(
+                                    "PostApInvoice preview GR/IR total overflow".into(),
+                                )
+                            })?;
+                    }
+                    accounts::PURCHASE_PRICE_VARIANCE => {
+                        preview_ppv_net = preview_ppv_net
+                            .checked_add(line.debit)
+                            .and_then(|v| v.checked_sub(line.credit))
+                            .ok_or_else(|| {
+                                ErpError::Validation("PostApInvoice preview PPV total overflow".into())
+                            })?;
+                    }
+                    _ => {}
+                }
+            }
+            if Money::new(preview_ap_credit, vendor_invoice.currency).rounded() != declared_inv {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice journal_entry_preview AP credit ({preview_ap_credit}) does not match declared total_invoice_amount ({})",
+                    declared_inv.amount
+                )));
+            }
+            if Money::new(preview_gr_ir_debit, vendor_invoice.currency).rounded() != declared_gr_ir {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice journal_entry_preview GR/IR debit ({preview_gr_ir_debit}) does not match declared total_gr_ir_amount ({})",
+                    declared_gr_ir.amount
+                )));
+            }
+            if Money::new(preview_ppv_net, vendor_invoice.currency).rounded() != declared_ppv {
+                return Err(ErpError::Validation(format!(
+                    "PostApInvoice journal_entry_preview PPV ({preview_ppv_net}) does not match declared total_ppv ({})",
+                    declared_ppv.amount
+                )));
             }
         }
         ProposalAction::RescueB1Stockout { legs, .. } => {
@@ -1514,7 +1696,7 @@ fn execute_default_action(
     writer_id: &str,
 ) -> ErpResult<serde_json::Value> {
     verify_action_permissions(actor, proposal)?;
-    validate_action_payload_bounds(&proposal.action_payload)?;
+    validate_action_payload_bounds(&proposal.company, &proposal.action_payload)?;
 
     match &proposal.action_payload {
         ProposalAction::DraftPo {
@@ -1768,9 +1950,17 @@ fn execute_default_action(
             let dry_staging = StagingEventStore::new(store);
             finance.post_journal(&dry_staging, actor, precheck_entry)?;
 
-            // Replay the live PO scoped strictly to `proposal.company`, stage BOTH
-            // `po.invoice_matched` and `journal.posted` in memory, and commit them in one atomic
-            // `store.append(&batch)` so subledger-without-GL split-brain is impossible.
+            // Query the current aggregate version of `("po", po_id)` BEFORE replaying the PO so
+            // `store.append_expected("po", po_id, expected_po_version, &staged_batch)` atomically
+            // guards `[po.invoice_matched, journal.posted]` against concurrent PostApInvoice
+            // proposals racing on the same PO.
+            let expected_po_version = store
+                .query(&EventFilter {
+                    aggregate_type: Some("po".to_string()),
+                    aggregate_id: Some(po_id.clone()),
+                    ..Default::default()
+                })?
+                .len() as u64;
             let mut po = PurchaseOrder::replay_from_store_for_company(
                 store,
                 &proposal.company,
@@ -1787,11 +1977,36 @@ fn execute_default_action(
                 writer_id,
             )? {
                 ThreeWayMatchResult::Matched {
-                    mut journal_entry, ..
+                    lines: match_lines,
+                    mut journal_entry,
                 }
                 | ThreeWayMatchResult::MatchedWithVariance {
-                    mut journal_entry, ..
+                    lines: match_lines,
+                    mut journal_entry,
+                    ..
                 } => {
+                    let mut actual_inv = Money::zero(vendor_invoice.currency);
+                    let mut actual_gr_ir = Money::zero(vendor_invoice.currency);
+                    let mut actual_ppv = Money::zero(vendor_invoice.currency);
+                    for l in &match_lines {
+                        actual_inv = actual_inv.checked_add(l.invoice_amount)?;
+                        actual_gr_ir = actual_gr_ir.checked_add(l.gr_ir_clearing_amount)?;
+                        actual_ppv = actual_ppv.checked_add(l.price_variance)?;
+                    }
+                    if actual_inv.rounded() != total_invoice_amount.rounded()
+                        || actual_gr_ir.rounded() != total_gr_ir_amount.rounded()
+                        || actual_ppv.rounded() != total_ppv.rounded()
+                    {
+                        return Err(ErpError::Validation(format!(
+                            "PostApInvoice execution amounts (invoice={}, gr_ir={}, ppv={}) diverged from human-approved proposal totals (invoice={}, gr_ir={}, ppv={})",
+                            actual_inv.rounded(),
+                            actual_gr_ir.rounded(),
+                            actual_ppv.rounded(),
+                            total_invoice_amount.rounded(),
+                            total_gr_ir_amount.rounded(),
+                            total_ppv.rounded()
+                        )));
+                    }
                     let po_ev_id = journal_entry.source_event_id;
                     journal_entry.id = effective_je_id.clone();
                     commit_staging.rewrite_po_matched_journal_id(&effective_je_id);
@@ -1810,7 +2025,7 @@ fn execute_default_action(
             };
 
             let staged_batch = commit_staging.into_staged();
-            store.append(&staged_batch)?;
+            store.append_expected("po", po_id, expected_po_version, &staged_batch)?;
 
             Ok(serde_json::json!({
                 "action": "post_ap_invoice",

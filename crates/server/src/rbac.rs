@@ -1,6 +1,8 @@
 use axum::http::{HeaderMap, StatusCode};
 use bomcad_erp_core::{Actor, Authorizer, CompanyCode, ErpError, Permission, PlantId, Role};
 
+use crate::state::AppState;
+
 pub const HEADER_ACTOR: &str = "x-bomcad-actor";
 pub const HEADER_ROLE: &str = "x-bomcad-role";
 pub const HEADER_COMPANIES: &str = "x-bomcad-companies";
@@ -145,6 +147,83 @@ pub fn extract_actor(
         allowed_companies,
         allowed_plants,
     })
+}
+
+/// Extracts an [`Actor`] from HTTP headers and derives/enforces company scope from
+/// `X-Bomcad-Plants` via [`AppState::resolve_actor_plant_company`] so plant-scoped actors can
+/// NEVER fall back to wildcard company access (`allowed_companies == []`).
+///
+/// - When `X-Bomcad-Plants` is supplied without `X-Bomcad-Companies`, every plant MUST resolve
+///   to a known owning company or the request fails closed with HTTP 403.
+/// - When both `X-Bomcad-Companies` and `X-Bomcad-Plants` are supplied on a workspace with known
+///   companies, every plant must resolve and `allowed_companies` is intersected with the resolved
+///   owning companies (failing closed with HTTP 403 if any plant is unknown or the intersection is
+///   empty).
+pub fn extract_actor_for_state(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Actor, (StatusCode, String)> {
+    let mut actor = extract_actor(headers, &state.inner.default_actor)?;
+    if actor.allowed_plants.is_empty() {
+        return Ok(actor);
+    }
+
+    let mut derived_companies: Vec<CompanyCode> = Vec::new();
+    let mut unresolved_plants: Vec<String> = Vec::new();
+    for plant in &actor.allowed_plants {
+        match state.resolve_actor_plant_company(plant) {
+            Some(co) => {
+                if !derived_companies.contains(&co) {
+                    derived_companies.push(co);
+                }
+            }
+            None => unresolved_plants.push(plant.to_string()),
+        }
+    }
+
+    if actor.allowed_companies.is_empty() {
+        if !unresolved_plants.is_empty() || derived_companies.is_empty() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: actor '{}' plant scope [{}] could not be mapped to a known owning company",
+                    actor.id,
+                    unresolved_plants.join(", ")
+                ),
+            ));
+        }
+        actor.allowed_companies = derived_companies;
+        return Ok(actor);
+    }
+
+    let store = state.store();
+    let has_known_companies = !state.inner.snapshot.known_companies(&*store).is_empty();
+    if has_known_companies {
+        if !unresolved_plants.is_empty() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: actor '{}' plant scope [{}] could not be mapped to a known owning company",
+                    actor.id,
+                    unresolved_plants.join(", ")
+                ),
+            ));
+        }
+        actor
+            .allowed_companies
+            .retain(|co| derived_companies.contains(co));
+        if actor.allowed_companies.is_empty() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: actor '{}' X-Bomcad-Companies does not overlap with owning companies of X-Bomcad-Plants",
+                    actor.id
+                ),
+            ));
+        }
+    }
+
+    Ok(actor)
 }
 
 /// Checks RBAC via [`bomcad_erp_core::Authorizer`], converting denials cleanly to HTTP 403.

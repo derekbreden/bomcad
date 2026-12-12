@@ -45,7 +45,7 @@ use crate::phase2_ops::{
     load_or_generate_pdf_for_actor, parse_wire_payload, run_invoice_match_copilot_live,
     run_sap_repair_copilot_live, run_shortage_copilot_live, summarize_queue_for_actor,
 };
-use crate::rbac::{authorize, authorize_any_company, extract_actor};
+use crate::rbac::{authorize, authorize_any_company, extract_actor_for_state};
 use crate::state::AppState;
 
 type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
@@ -169,7 +169,7 @@ pub fn attach_phase2_routes(router: Router<AppState>) -> Router<AppState> {
 // ============================================================================
 
 async fn api_docs_catalog(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -188,7 +188,7 @@ async fn api_docs_pdf(
     headers: HeaderMap,
     AxumPath(kind): AxumPath<String>,
 ) -> Response {
-    let actor = match extract_actor(&headers, &state.inner.default_actor) {
+    let actor = match extract_actor_for_state(&headers, &state) {
         Ok(a) => a,
         Err((st, msg)) => return (st, Json(json!({ "ok": false, "error": msg }))).into_response(),
     };
@@ -262,7 +262,7 @@ async fn api_wms_overview(
     headers: HeaderMap,
     Query(q): Query<PlantQuery>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -532,7 +532,7 @@ async fn api_wms_putaway(
     headers: HeaderMap,
     Json(req): Json<WmsPutawayHttpRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let plant = req
         .plant
@@ -585,7 +585,7 @@ async fn api_wms_scan(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
 
     let plant = body
@@ -700,62 +700,123 @@ async fn api_wms_scan(
             let qty = req_dec("qty")?;
             let weight_kg = body
                 .get("weight_kg")
+                .filter(|v| !v.is_null())
                 .map(|v| {
                     decimal_from_json(v)
                         .map_err(|e| err_json(StatusCode::BAD_REQUEST, format!("invalid weight_kg: {e}")))
                 })
                 .transpose()?
                 .unwrap_or(Decimal::ZERO);
+            let volume_m3 = body
+                .get("volume_m3")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    decimal_from_json(v)
+                        .map_err(|e| err_json(StatusCode::BAD_REQUEST, format!("invalid volume_m3: {e}")))
+                })
+                .transpose()?
+                .unwrap_or(Decimal::ZERO);
+            let is_hazmat = match body.get("is_hazmat") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid `is_hazmat`: expected boolean, got {other}"),
+                    ));
+                }
+            };
+            let expiry_date = match body.get("expiry_date") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|e| {
+                            err_json(
+                                StatusCode::BAD_REQUEST,
+                                format!("invalid `expiry_date` '{trimmed}': expected YYYY-MM-DD ({e})"),
+                            )
+                        })?)
+                    }
+                }
+                Some(other) => {
+                    return Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid `expiry_date`: expected YYYY-MM-DD string, got {other}"),
+                    ));
+                }
+            };
 
-            if body.get("bucket").is_some()
-                || body.get("volume_m3").is_some()
-                || body.get("unit").is_some()
-            {
-                let bucket = parse_stock_bucket_flex(body.get("bucket"))?;
-                let unit = parse_unit_flex(body.get("unit").and_then(Value::as_str));
-                let volume_m3 = body
-                    .get("volume_m3")
-                    .map(|v| {
-                        decimal_from_json(v)
-                            .map_err(|e| err_json(StatusCode::BAD_REQUEST, format!("invalid volume_m3: {e}")))
-                    })
-                    .transpose()?
-                    .unwrap_or(Decimal::ZERO);
-                session
-                    .confirm_putaway_detailed(
-                        &*store,
-                        PutawayConfirmationInput {
-                            bin_barcode,
-                            part_id,
-                            bucket,
-                            lot_id,
-                            unit,
-                            qty,
-                            weight_kg,
-                            volume_m3,
-                            received_at: None,
-                            expiry_date: None,
-                            is_hazmat: body
-                                .get("is_hazmat")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        },
-                    )
-                    .map_err(map_wms_err)?
+            let explicit_bucket = body.get("bucket").filter(|v| !v.is_null());
+            let explicit_unit = match body.get("unit") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(parse_unit_flex(Some(trimmed)))
+                    }
+                }
+                Some(other) => {
+                    return Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid `unit`: expected string, got {other}"),
+                    ));
+                }
+            };
+
+            let (bucket, unit) = if explicit_bucket.is_none() || explicit_unit.is_none() {
+                let proj = WmsProjection::replay(&*store, &plant).map_err(map_wms_err)?;
+                let bucket = match explicit_bucket {
+                    Some(v) => parse_stock_bucket_flex(Some(v))?,
+                    None => {
+                        let bin = proj
+                            .resolve_bin_barcode(&bin_barcode)
+                            .ok_or_else(|| WmsError::UnknownBinBarcode(bin_barcode.clone()))
+                            .map_err(map_wms_err)?;
+                        match bin.zone {
+                            WarehouseZone::QuarantineZone => StockBucket::Quarantine,
+                            _ => StockBucket::Unrestricted,
+                        }
+                    }
+                };
+                let unit = match explicit_unit {
+                    Some(u) => u,
+                    None => proj
+                        .pool_units
+                        .get(&(part_id.clone(), bucket.clone(), lot_id.clone()))
+                        .copied()
+                        .unwrap_or(Unit::Ea),
+                };
+                (bucket, unit)
             } else {
-                session
-                    .execute(
-                        &*store,
-                        ScanCommand::ConfirmPutaway {
-                            bin_barcode,
-                            part_id,
-                            lot_id,
-                            qty,
-                            weight_kg,
-                        },
-                    )
-                    .map_err(map_wms_err)?
-            }
+                (
+                    parse_stock_bucket_flex(explicit_bucket)?,
+                    explicit_unit.expect("checked is_some"),
+                )
+            };
+
+            session
+                .confirm_putaway_detailed(
+                    &*store,
+                    PutawayConfirmationInput {
+                        bin_barcode,
+                        part_id,
+                        bucket,
+                        lot_id,
+                        unit,
+                        qty,
+                        weight_kg,
+                        volume_m3,
+                        received_at: None,
+                        expiry_date,
+                        is_hazmat,
+                    },
+                )
+                .map_err(map_wms_err)?
         }
         "confirmpick" => {
             let wave_id = req_str("wave_id")?;
@@ -866,7 +927,7 @@ fn replay_live_mes(state: &AppState) -> Result<MesEngine, (StatusCode, Json<Valu
 }
 
 async fn api_mes_stations(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -1126,7 +1187,7 @@ async fn api_mes_operation(
     headers: HeaderMap,
     Json(req): Json<MesOperationHttpRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let mut mes = replay_live_mes(&state)?;
 
@@ -1564,7 +1625,7 @@ async fn api_mes_genealogy(
     headers: HeaderMap,
     Json(req): Json<MesGenealogyHttpRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let mut mes = replay_live_mes(&state)?;
     let wo_id = WorkOrderId::new(req.work_order_id);
@@ -1763,7 +1824,7 @@ async fn api_mes_qa(
     headers: HeaderMap,
     Json(req): Json<MesQaHttpRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let mut mes = replay_live_mes(&state)?;
     let wo_id = WorkOrderId::new(req.work_order_id);
@@ -2080,7 +2141,7 @@ async fn api_maintenance_overview(
     headers: HeaderMap,
     Query(q): Query<MaintenanceOverviewQuery>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2316,7 +2377,7 @@ async fn api_maintenance_meter(
     headers: HeaderMap,
     Json(req): Json<MeterHttpRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2421,7 +2482,7 @@ async fn api_maintenance_breakdown(
     headers: HeaderMap,
     Json(req): Json<BreakdownHttpRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2592,7 +2653,7 @@ async fn api_maintenance_breakdown(
 // ============================================================================
 
 async fn api_wire_samples(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2618,7 +2679,7 @@ async fn api_wire_parse(
     headers: HeaderMap,
     Json(req): Json<WireParseRequest>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2645,7 +2706,7 @@ async fn api_copilots_queue(
     headers: HeaderMap,
     Query(q): Query<CopilotQueueQuery>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2673,7 +2734,7 @@ async fn api_copilots_run_shortage(
     headers: HeaderMap,
     body: Option<Json<RunShortageCopilotInput>>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let input = body.map(|b| b.0).unwrap_or_default();
     let scope_plant = input
@@ -2741,7 +2802,7 @@ async fn api_copilots_run_invoice_match(
     headers: HeaderMap,
     body: Option<Json<RunInvoiceMatchInput>>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let input = body.map(|b| b.0).unwrap_or_default();
     let scope_plant = input
@@ -2808,7 +2869,7 @@ async fn api_copilots_run_sap_repair(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
@@ -2840,7 +2901,7 @@ async fn api_copilots_proposal_approve(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<ApproveProposalRequest>>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let note = body.and_then(|b| b.0.note);
 
@@ -2871,7 +2932,7 @@ async fn api_copilots_proposal_reject(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<RejectProposalRequest>>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
     let reason = body
         .and_then(|b| b.0.reason)
@@ -2897,7 +2958,7 @@ async fn api_copilots_proposal_execute(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult {
-    let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let actor = extract_actor_for_state(&headers, &state).map_err(map_rbac_err)?;
     let store = state.store();
 
     let before_seq = store.latest_seq().unwrap_or(0);

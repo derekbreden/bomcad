@@ -1959,3 +1959,768 @@ fn rt2_p4_p1_09_in_gst_reconciles_totamt_discount_assamt_and_uses_place_of_suppl
         rep_pos_bad.errors
     );
 }
+
+// ============================================================================
+// Wave 8 Pass 5 Regression Tests (RT2-P5-02, RT2-P5-03, RT2-P5-04)
+// ============================================================================
+
+#[test]
+fn rt2_p5_02_br_nfe_rejects_comment_split_and_cdata_tampering() {
+    // Regression test for RT2-P5-02 (BR NF-e & MockSefazTransport):
+    // XML comment splitting (`999999<!--x-->1050.00`, `999<!--x-->100`) and `<![CDATA[...]]>`
+    // payloads in `<infNFe>` and `<protNFe>` MUST accumulate full element text and commit
+    // strictly once on Event::End.
+    let a1 = RsaX509Credentials::generate_rsa2048("BR-P5-02-TEST", "BOMCAD", "BR", None)
+        .expect("generate A1 cert");
+    let pack = BrNfePack::new().with_a1_cert(a1.clone());
+    let sefaz = MockSefazTransport::new();
+
+    let mut inv = make_br_invoice("BR-P5-02-01", "5002", br_sp_buyer(), None);
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("BR-P5-02-PART"),
+        description: "Controlador Servo 5kW".into(),
+        quantity: Decimal::from(10),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(10000, 2), // vProd=1000.00, vIPI=50.00, vNF=1050.00, vTotTrib=322.50
+        line_total: Decimal::ZERO,
+        commodity_code: Some("85371090".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+
+    let art = pack.generate_einvoice(&inv).expect("generate BR NF-e");
+    assert!(art.validation.as_ref().unwrap().valid);
+    let xml = String::from_utf8(art.content.clone()).unwrap();
+    let inf_start = xml.find("<infNFe").unwrap();
+    let inf_end = xml.find("</infNFe>").unwrap() + "</infNFe>".len();
+    let orig_inf = &xml[inf_start..inf_end];
+
+    // (a) Comment-split <vNF>999999<!--x-->1050.00</vNF> re-signed with XMLDSig -> rejected!
+    let tampered_comment_inf = orig_inf.replace(
+        "<vNF>1050.00</vNF>",
+        "<vNF>999999<!--x-->1050.00</vNF>",
+    );
+    let resigned_comment = resign_nfe_inf(&xml, &tampered_comment_inf, &a1);
+    assert!(verify_nfe_signature(&resigned_comment).unwrap());
+    let rep_comment = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: resigned_comment.clone().into_bytes(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_comment.valid,
+        "BR NF-e comment-split <vNF>999999<!--x-->1050.00</vNF> MUST be rejected"
+    );
+    assert!(
+        sefaz
+            .submit(ComplianceArtifact {
+                content: resigned_comment.into_bytes(),
+                ..art.clone()
+            })
+            .is_err(),
+        "MockSefazTransport::submit MUST reject comment-split <vNF>"
+    );
+
+    // (b) CDATA <vTotTrib><![CDATA[0.00]]></vTotTrib> in <ICMSTot> re-signed -> rejected!
+    let tot_start = orig_inf.find("<ICMSTot>").unwrap();
+    let tampered_cdata_tot = orig_inf[tot_start..].replacen(
+        "<vTotTrib>322.50</vTotTrib>",
+        "<vTotTrib><![CDATA[0.00]]></vTotTrib>",
+        1,
+    );
+    let tampered_cdata_inf = format!("{}{tampered_cdata_tot}", &orig_inf[..tot_start]);
+    let resigned_cdata = resign_nfe_inf(&xml, &tampered_cdata_inf, &a1);
+    assert!(verify_nfe_signature(&resigned_cdata).unwrap());
+    let rep_cdata = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: resigned_cdata.clone().into_bytes(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_cdata.valid,
+        "BR NF-e CDATA <vTotTrib><![CDATA[0.00]]></vTotTrib> MUST be rejected"
+    );
+    assert!(
+        rep_cdata.errors.iter().any(|e| e.contains("vTotTrib")),
+        "expected vTotTrib mismatch error, got {:?}",
+        rep_cdata.errors
+    );
+    assert!(
+        sefaz
+            .submit(ComplianceArtifact {
+                content: resigned_cdata.into_bytes(),
+                ..art.clone()
+            })
+            .is_err(),
+        "MockSefazTransport::submit MUST reject CDATA-tampered <vTotTrib>"
+    );
+
+    // (c) Tampered <protNFe> <cStat> via comment split AND CDATA -> MUST be rejected!
+    let proc_art = sefaz.submit(art).expect("authorize valid BR NF-e");
+    assert!(pack.validate_artifact(&proc_art).unwrap().valid);
+    let proc_xml = String::from_utf8(proc_art.content.clone()).unwrap();
+
+    let proc_comment_cstat = proc_xml.replace(
+        "<cStat>100</cStat>",
+        "<cStat>999<!--x-->100</cStat>",
+    );
+    let rep_proc_comment = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: proc_comment_cstat.into_bytes(),
+            ..proc_art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_proc_comment.valid,
+        "BR nfeProc comment-split <cStat>999<!--x-->100</cStat> MUST be rejected"
+    );
+    assert!(
+        rep_proc_comment
+            .errors
+            .iter()
+            .any(|e| e.contains("SEFAZ-Prot") || e.contains("cStat")),
+        "expected SEFAZ-Prot cStat error, got {:?}",
+        rep_proc_comment.errors
+    );
+
+    let proc_cdata_cstat = proc_xml.replace(
+        "<cStat>100</cStat>",
+        "<cStat><![CDATA[999]]></cStat>",
+    );
+    let rep_proc_cdata = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: proc_cdata_cstat.into_bytes(),
+            ..proc_art
+        })
+        .unwrap();
+    assert!(
+        !rep_proc_cdata.valid,
+        "BR nfeProc CDATA <cStat><![CDATA[999]]></cStat> MUST be rejected"
+    );
+    assert!(
+        rep_proc_cdata
+            .errors
+            .iter()
+            .any(|e| e.contains("SEFAZ-Prot") || e.contains("cStat")),
+        "expected SEFAZ-Prot cStat error for CDATA, got {:?}",
+        rep_proc_cdata.errors
+    );
+}
+
+#[test]
+fn rt2_p5_03_br_nfe_and_in_gst_high_precision_qty_and_unit_price_roundtrip() {
+    // Regression test for RT2-P5-03:
+    // High-precision quantities and sub-cent unit prices MUST serialize consistently with
+    // tax calculation so calculate_tax -> generate_einvoice -> validate_artifact ->
+    // MockTransport::submit succeeds cleanly for both BR NF-e and IN GST.
+    let br_pack = BrNfePack::new();
+    let sefaz = MockSefazTransport::new();
+
+    // (a) BR NF-e: qty=10000, unit_price=0.00255 -> vUnCom=0.00255 (TDec_1110v), vProd=25.50
+    let mut br_inv_a = make_br_invoice("BR-P5-03-A", "5031", br_sp_buyer(), None);
+    br_inv_a.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("BR-RES-0402"),
+        description: "Resistor SMD 0402 10k".into(),
+        quantity: Decimal::from(10000),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(255, 5), // 0.00255
+        line_total: Decimal::ZERO,
+        commodity_code: Some("85332110".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+    br_pack
+        .calculate_tax(&mut br_inv_a)
+        .expect("calculate_tax BR high-precision unit_price");
+    assert_eq!(br_inv_a.subtotal, Decimal::new(2550, 2)); // 25.50
+    let br_art_a = br_pack
+        .generate_einvoice(&br_inv_a)
+        .expect("generate BR NF-e for qty=10000, unit_price=0.00255");
+    let br_xml_a = String::from_utf8(br_art_a.content.clone()).unwrap();
+    assert!(
+        br_xml_a.contains("<vUnCom>0.00255</vUnCom>"),
+        "BR NF-e must preserve 5dp vUnCom=0.00255 per TDec_1110v"
+    );
+    assert!(br_xml_a.contains("<vProd>25.50</vProd>"));
+    let br_rep_a = br_pack.validate_artifact(&br_art_a).unwrap();
+    assert!(
+        br_rep_a.valid,
+        "BR NF-e (qty=10000, unit_price=0.00255) MUST validate cleanly, got {:?}",
+        br_rep_a.errors
+    );
+    let br_proc_a = sefaz
+        .submit(br_art_a)
+        .expect("MockSefazTransport::submit MUST authorize qty=10000, unit_price=0.00255");
+    assert!(br_proc_a.validation.as_ref().unwrap().valid);
+
+    // (b) BR NF-e: qty=1.12345, unit_price=1000 -> qCom=1.1235 (TDec_1104v), vProd=1123.50
+    let mut br_inv_b = make_br_invoice("BR-P5-03-B", "5032", br_sp_buyer(), None);
+    br_inv_b.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("BR-ALLOY-KG"),
+        description: "Liga de Titanio Grau 5".into(),
+        quantity: Decimal::new(112345, 5), // 1.12345 -> rounds to 1.1235 at 4dp
+        unit: Unit::Kg,
+        unit_price: Decimal::from(1000),
+        line_total: Decimal::ZERO,
+        commodity_code: Some("81089000".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+    br_pack
+        .calculate_tax(&mut br_inv_b)
+        .expect("calculate_tax BR 5dp qty");
+    assert_eq!(br_inv_b.subtotal, Decimal::new(112350, 2)); // 1123.50
+    let br_art_b = br_pack
+        .generate_einvoice(&br_inv_b)
+        .expect("generate BR NF-e for qty=1.12345, unit_price=1000");
+    let br_xml_b = String::from_utf8(br_art_b.content.clone()).unwrap();
+    assert!(br_xml_b.contains("<qCom>1.1235</qCom>"));
+    assert!(br_xml_b.contains("<vProd>1123.50</vProd>"));
+    let br_rep_b = br_pack.validate_artifact(&br_art_b).unwrap();
+    assert!(
+        br_rep_b.valid,
+        "BR NF-e (qty=1.12345, unit_price=1000) MUST validate cleanly, got {:?}",
+        br_rep_b.errors
+    );
+    let br_proc_b = sefaz
+        .submit(br_art_b)
+        .expect("MockSefazTransport::submit MUST authorize qty=1.12345, unit_price=1000");
+    assert!(br_proc_b.validation.as_ref().unwrap().valid);
+
+    // (c) IN GST: qty=1000, unit_price=0.0025 -> UnitPrice=0.0025, TotAmt=2.50
+    let in_pack = InGstPack::new();
+    let irp = MockNicIrpTransport::new();
+    let mut in_inv = make_in_invoice("IN-P5-03-01", "5033", "INR", in_mh_buyer(), None);
+    in_inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("IN-CAP-0402"),
+        description: "MLCC Capacitor 0402 100nF".into(),
+        quantity: Decimal::from(1000),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(25, 4), // 0.0025 -> TotAmt = 2.50
+        line_total: Decimal::ZERO,
+        commodity_code: Some("85322400".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::new(18, 2),
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+    in_pack
+        .calculate_tax(&mut in_inv)
+        .expect("calculate_tax IN 4dp unit_price");
+    assert_eq!(in_inv.subtotal, Decimal::new(250, 2)); // 2.50
+    let in_art = in_pack
+        .generate_einvoice(&in_inv)
+        .expect("generate IN GST for qty=1000, unit_price=0.0025");
+    let in_doc: Value = serde_json::from_slice(&in_art.content).unwrap();
+    assert_eq!(in_doc["ItemList"][0]["UnitPrice"], 0.0025);
+    assert_eq!(in_doc["ItemList"][0]["TotAmt"], 2.5);
+    assert_eq!(in_doc["ItemList"][0]["AssAmt"], 2.5);
+    let in_rep = in_pack.validate_artifact(&in_art).unwrap();
+    assert!(
+        in_rep.valid,
+        "IN GST (qty=1000, unit_price=0.0025) MUST validate cleanly, got {:?}",
+        in_rep.errors
+    );
+    let in_reg = irp
+        .submit(in_art)
+        .expect("MockNicIrpTransport::submit MUST register qty=1000, unit_price=0.0025");
+    assert!(in_reg.validation.as_ref().unwrap().valid);
+}
+
+#[test]
+fn rt2_p5_04_in_gst_reconciles_item_othchrg_and_unconditional_totitemval() {
+    // Regression test for RT2-P5-04:
+    // (a) Tampered bypass: ItemList[0].OthChrg=50000, TotItemVal=50118, ValDtls.RndOffAmt=0.01,
+    //     ValDtls.TotInvVal=118.01 MUST be rejected by BOTH InGstPack::validate_artifact and
+    //     MockNicIrpTransport::submit.
+    // (b) Valid invoice with item OthChrg=100.0, TotItemVal=218.0, TotInvVal=218.0 MUST pass
+    //     both validate_artifact and MockNicIrpTransport::submit.
+    let in_pack = InGstPack::new();
+    let irp = MockNicIrpTransport::new();
+
+    let mut inv = make_in_invoice("IN-P5-04-01", "5041", "INR", in_ka_buyer(), None);
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("IN-P5-04-PART"),
+        description: "Machined Housing".into(),
+        quantity: Decimal::from(1),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(10000, 2), // 100.00 + 9% CGST (9.00) + 9% SGST (9.00) = 118.00
+        line_total: Decimal::ZERO,
+        commodity_code: Some("84818090".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::new(18, 2),
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+
+    let art = in_pack.generate_einvoice(&inv).expect("generate IN GST invoice");
+    assert!(art.validation.as_ref().unwrap().valid);
+    let base_doc: Value = serde_json::from_slice(&art.content).unwrap();
+
+    // (a) Tampered bypass: ItemList[0].OthChrg=50000, TotItemVal=50118, RndOffAmt=0.01, TotInvVal=118.01
+    let mut tampered = base_doc.clone();
+    tampered["ItemList"][0]["OthChrg"] = serde_json::json!(50000.0);
+    tampered["ItemList"][0]["TotItemVal"] = serde_json::json!(50118.0);
+    tampered["ValDtls"]["RndOffAmt"] = serde_json::json!(0.01);
+    tampered["ValDtls"]["TotInvVal"] = serde_json::json!(118.01);
+    let tampered_art = ComplianceArtifact {
+        content: serde_json::to_vec_pretty(&tampered).unwrap(),
+        ..art.clone()
+    };
+    let rep_tampered = in_pack.validate_artifact(&tampered_art).unwrap();
+    assert!(
+        !rep_tampered.valid,
+        "tampered ItemList.OthChrg=50000 with RndOffAmt=0.01 & TotInvVal=118.01 MUST be rejected"
+    );
+    assert!(
+        rep_tampered
+            .errors
+            .iter()
+            .any(|e| e.contains("ValDtls.TotInvVal")),
+        "expected ValDtls.TotInvVal reconciliation error, got {:?}",
+        rep_tampered.errors
+    );
+    assert!(
+        irp.submit(tampered_art).is_err(),
+        "MockNicIrpTransport::submit MUST reject tampered ItemList.OthChrg bypass"
+    );
+
+    // (b) Valid invoice with item OthChrg=100.0, TotItemVal=218.0, TotInvVal=218.0 -> MUST PASS!
+    let mut valid_oth = base_doc;
+    valid_oth["ItemList"][0]["OthChrg"] = serde_json::json!(100.0);
+    valid_oth["ItemList"][0]["TotItemVal"] = serde_json::json!(218.0);
+    valid_oth["ValDtls"]["TotInvVal"] = serde_json::json!(218.0);
+    let valid_oth_art = ComplianceArtifact {
+        content: serde_json::to_vec_pretty(&valid_oth).unwrap(),
+        ..art
+    };
+    let rep_valid_oth = in_pack.validate_artifact(&valid_oth_art).unwrap();
+    assert!(
+        rep_valid_oth.valid,
+        "valid IN GST invoice with ItemList.OthChrg=100.0 and TotInvVal=218.0 MUST pass, got {:?}",
+        rep_valid_oth.errors
+    );
+    let reg_valid_oth = irp
+        .submit(valid_oth_art)
+        .expect("MockNicIrpTransport::submit MUST register valid invoice with ItemList.OthChrg=100.0");
+    assert!(reg_valid_oth.validation.as_ref().unwrap().valid);
+}
+
+#[test]
+fn rt2_p6_p1_01_br_nfe_tpag_90_credit_note_roundtrip_and_standard_rejection() {
+    let pack = BrNfePack::new();
+    let sefaz = MockSefazTransport::new();
+
+    // (1) CreditNote (finNFe="4") with payment_form="90" emits vPag=0.00, self-validates,
+    //     and passes full MockSefazTransport round-trip!
+    let mut cn = make_br_invoice("BR-P6-CN-90", "6001", br_sp_buyer(), None);
+    cn.kind = InvoiceKind::CreditNote;
+    cn.payment_form = "90".into();
+    let cn_art = pack
+        .generate_einvoice(&cn)
+        .expect("BR CreditNote with payment_form='90' must generate cleanly");
+    assert!(
+        cn_art.validation.as_ref().unwrap().valid,
+        "BR CreditNote with tPag='90' must self-validate, got {:?}",
+        cn_art.validation.as_ref().unwrap().errors
+    );
+    let cn_xml = String::from_utf8(cn_art.content.clone()).unwrap();
+    assert!(cn_xml.contains("<finNFe>4</finNFe>"));
+    assert!(cn_xml.contains("<tPag>90</tPag><vPag>0.00</vPag>"));
+    let auth = sefaz
+        .submit(cn_art)
+        .expect("MockSefazTransport must accept valid CreditNote with tPag='90' and vPag='0.00'");
+    assert!(pack.validate_artifact(&auth).unwrap().valid);
+
+    // (2) Standard invoice (finNFe="1") with payment_form="90" MUST be rejected at generation!
+    let mut std_inv = make_br_invoice("BR-P6-STD-90", "6002", br_sp_buyer(), None);
+    std_inv.kind = InvoiceKind::Standard;
+    std_inv.payment_form = "90".into();
+    let gen_err = pack
+        .generate_einvoice(&std_inv)
+        .expect_err("Standard BR NF-e (finNFe='1') must reject payment_form='90'");
+    assert!(matches!(gen_err, bomcad_erp_core::ErpError::Validation(_)));
+
+    // (3) External XML validation: finNFe="1" + tPag="90" (with non-zero vPag OR zero vPag) and
+    //     mixed detPag list containing tPag="90" with non-zero vPag MUST be rejected!
+    let mut std_ok = make_br_invoice("BR-P6-STD-15", "6003", br_sp_buyer(), None);
+    std_ok.kind = InvoiceKind::Standard;
+    std_ok.payment_form = "15".into();
+    let ok_art = pack.generate_einvoice(&std_ok).unwrap();
+    let ok_xml = String::from_utf8(ok_art.content.clone()).unwrap();
+
+    // Tamper tPag 15 -> 90 on finNFe=1 (non-zero vPag)
+    let bad_std_xml = ok_xml.replacen("<tPag>15</tPag>", "<tPag>90</tPag>", 1);
+    let rep_bad_std = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: bad_std_xml.into_bytes(),
+            ..ok_art.clone()
+        })
+        .unwrap();
+    assert!(!rep_bad_std.valid);
+    assert!(
+        rep_bad_std.errors.iter().any(|e| e.contains("YA02-20")),
+        "expected YA02-20 error for finNFe=1 + tPag=90, got {:?}",
+        rep_bad_std.errors
+    );
+    assert!(
+        rep_bad_std.errors.iter().any(|e| e.contains("YA03-10")),
+        "expected YA03-10 error for non-zero vPag on tPag=90, got {:?}",
+        rep_bad_std.errors
+    );
+
+    // Mixed detPag on finNFe=4 where one detPag has tPag="90" and non-zero vPag must be rejected.
+    let mixed_cn_xml = cn_xml.replacen(
+        "<detPag><tPag>90</tPag><vPag>0.00</vPag></detPag>",
+        "<detPag><tPag>90</tPag><vPag>10.00</vPag></detPag><detPag><tPag>15</tPag><vPag>10.00</vPag></detPag>",
+        1,
+    );
+    let rep_mixed = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: mixed_cn_xml.into_bytes(),
+            ..ok_art
+        })
+        .unwrap();
+    assert!(!rep_mixed.valid);
+    assert!(
+        rep_mixed.errors.iter().any(|e| e.contains("YA03-10")),
+        "expected YA03-10 error on mixed detPag with non-zero tPag=90, got {:?}",
+        rep_mixed.errors
+    );
+}
+
+#[test]
+fn rt2_p6_p1_02_and_03_in_gst_exact_state_code_match_and_sezwop_zero_tax() {
+    let in_pack = InGstPack::new();
+    let irp = MockNicIrpTransport::new();
+
+    let mut inv = make_in_invoice("IN-P6-01", "6011", "INR", in_ka_buyer(), None);
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("IN-P6-PART"),
+        description: "Controller Board".into(),
+        quantity: Decimal::from(10),
+        unit: Unit::Ea,
+        unit_price: Decimal::new(10000, 2),
+        line_total: Decimal::ZERO,
+        commodity_code: Some("85371090".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::new(18, 2),
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+    let art = in_pack.generate_einvoice(&inv).unwrap();
+    assert!(art.validation.as_ref().unwrap().valid);
+    let base_doc: Value = serde_json::from_slice(&art.content).unwrap();
+
+    // (RT2-P6-P1-02a) 1-digit SellerDtls.Stcd="2" against "29..." GSTIN + illegal IGST MUST be rejected!
+    let mut bad_seller_stcd = base_doc.clone();
+    bad_seller_stcd["SellerDtls"]["Stcd"] = serde_json::json!("2");
+    bad_seller_stcd["ItemList"][0]["CgstAmt"] = serde_json::json!(0.0);
+    bad_seller_stcd["ItemList"][0]["SgstAmt"] = serde_json::json!(0.0);
+    bad_seller_stcd["ItemList"][0]["IgstAmt"] = serde_json::json!(180.0);
+    bad_seller_stcd["ValDtls"]["CgstVal"] = serde_json::json!(0.0);
+    bad_seller_stcd["ValDtls"]["SgstVal"] = serde_json::json!(0.0);
+    bad_seller_stcd["ValDtls"]["IgstVal"] = serde_json::json!(180.0);
+    let bad_seller_art = ComplianceArtifact {
+        content: serde_json::to_vec_pretty(&bad_seller_stcd).unwrap(),
+        ..art.clone()
+    };
+    let rep_seller = in_pack.validate_artifact(&bad_seller_art).unwrap();
+    assert!(
+        !rep_seller.valid,
+        "1-digit SellerDtls.Stcd='2' against GSTIN '29...' MUST be rejected"
+    );
+    assert!(
+        rep_seller
+            .errors
+            .iter()
+            .any(|e| e.contains("[GSTIN-Seller]") && e.contains("Stcd")),
+        "expected GSTIN-Seller Stcd mismatch, got {:?}",
+        rep_seller.errors
+    );
+    assert!(irp.submit(bad_seller_art).is_err());
+
+    // (RT2-P6-P1-02b) 1-digit BuyerDtls.Stcd="2" against "29..." buyer GSTIN MUST also be rejected!
+    let mut bad_buyer_stcd = base_doc.clone();
+    bad_buyer_stcd["BuyerDtls"]["Stcd"] = serde_json::json!("2");
+    let rep_buyer = in_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: serde_json::to_vec_pretty(&bad_buyer_stcd).unwrap(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_buyer.valid,
+        "1-digit BuyerDtls.Stcd='2' against buyer GSTIN '29...' MUST be rejected"
+    );
+    assert!(
+        rep_buyer
+            .errors
+            .iter()
+            .any(|e| e.contains("[GSTIN-Buyer]") && e.contains("Stcd")),
+        "expected GSTIN-Buyer Stcd mismatch, got {:?}",
+        rep_buyer.errors
+    );
+
+    // (RT2-P6-P1-03a) Compliant zero-tax SEZWOP (GstRt=18, IgstAmt=0, CgstAmt=0, SgstAmt=0) MUST PASS!
+    let mut sezwop_ok = base_doc.clone();
+    sezwop_ok["TranDtls"]["SupTyp"] = serde_json::json!("SEZWOP");
+    sezwop_ok["ItemList"][0]["CgstAmt"] = serde_json::json!(0.0);
+    sezwop_ok["ItemList"][0]["SgstAmt"] = serde_json::json!(0.0);
+    sezwop_ok["ItemList"][0]["IgstAmt"] = serde_json::json!(0.0);
+    sezwop_ok["ItemList"][0]["TotItemVal"] = serde_json::json!(1000.0);
+    sezwop_ok["ValDtls"]["CgstVal"] = serde_json::json!(0.0);
+    sezwop_ok["ValDtls"]["SgstVal"] = serde_json::json!(0.0);
+    sezwop_ok["ValDtls"]["IgstVal"] = serde_json::json!(0.0);
+    sezwop_ok["ValDtls"]["TotInvVal"] = serde_json::json!(1000.0);
+    let rep_sezwop_ok = in_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: serde_json::to_vec_pretty(&sezwop_ok).unwrap(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        rep_sezwop_ok.valid,
+        "valid zero-tax SEZWOP with statutory GstRt=18 MUST pass, got {:?}",
+        rep_sezwop_ok.errors
+    );
+
+    // (RT2-P6-P1-03b) Illegal non-zero IGST=180 on SEZWOP MUST BE REJECTED!
+    let mut sezwop_bad = sezwop_ok;
+    sezwop_bad["ItemList"][0]["IgstAmt"] = serde_json::json!(180.0);
+    sezwop_bad["ItemList"][0]["TotItemVal"] = serde_json::json!(1180.0);
+    sezwop_bad["ValDtls"]["IgstVal"] = serde_json::json!(180.0);
+    sezwop_bad["ValDtls"]["TotInvVal"] = serde_json::json!(1180.0);
+    let rep_sezwop_bad = in_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: serde_json::to_vec_pretty(&sezwop_bad).unwrap(),
+            ..art
+        })
+        .unwrap();
+    assert!(
+        !rep_sezwop_bad.valid,
+        "SEZWOP with illegal non-zero IGST=180 MUST be rejected"
+    );
+    assert!(
+        rep_sezwop_bad
+            .errors
+            .iter()
+            .any(|e| e.contains("SEZWOP") && e.contains("zero CGST/SGST/IGST")),
+        "expected SEZWOP zero-tax error, got {:?}",
+        rep_sezwop_bad.errors
+    );
+}
+
+// ============================================================================
+// Wave 8 Pass 7 Permanent Regression Tests (RT2-P7-P0-01, RT2-P7-P1-01)
+// ============================================================================
+
+#[test]
+fn rt2_p7_p0_01_xxe_doctype_entity_blocked_in_br_nfe_and_c14n() {
+    use bomcad_compliance_global::util::canonicalize_xml_c14n;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = manifest_dir.join("Cargo.toml");
+    assert!(cargo_toml.exists());
+    let file_uri = format!("file://{}", cargo_toml.display());
+
+    let xxe_param = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE x [<!ENTITY % f SYSTEM \"{file_uri}\">%f;]><x/>"
+    );
+    let xxe_general = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE a [<!ENTITY xxe SYSTEM \"{file_uri}\">]><a>&xxe;</a>"
+    );
+    let utf16le_xxe: Vec<u8> = xxe_param
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+
+    let br = BrNfePack::new();
+    for (name, bytes) in [
+        ("BR param-xxe", xxe_param.as_bytes()),
+        ("BR general-xxe", xxe_general.as_bytes()),
+        ("BR utf16le-xxe", utf16le_xxe.as_slice()),
+    ] {
+        let rep = br
+            .validate_artifact(&ComplianceArtifact {
+                format: "BR-NFe-4.00".into(),
+                mime_type: "application/xml".into(),
+                filename: "nfe.xml".into(),
+                content: bytes.to_vec(),
+                fiscal_uuid: None,
+                digital_signature: None,
+                validation: None,
+            })
+            .unwrap();
+        assert!(!rep.valid, "{name} MUST reject XXE/DOCTYPE payload");
+        assert!(
+            rep.errors.iter().any(|e| e.contains("[XML-Security]")),
+            "{name} expected [XML-Security] error, got {:?}",
+            rep.errors
+        );
+        for err in &rep.errors {
+            assert!(
+                !err.contains("[package]") && !err.contains("bomcad-compliance-global"),
+                "{name} leaked Cargo.toml content: {err}"
+            );
+        }
+    }
+
+    // c14n MUST reject DOCTYPE/ENTITY before spawning xmllint --c14n.
+    let err = canonicalize_xml_c14n(&xxe_general).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("[XML-Security]"), "expected [XML-Security], got {msg}");
+    assert!(
+        !msg.contains("[package]") && !msg.contains("bomcad-compliance-global"),
+        "c14n leaked Cargo.toml content: {msg}"
+    );
+}
+
+#[test]
+fn rt2_p7_p1_01_india_gst_rejects_sub_1e28_and_out_of_precision_json_floats() {
+    let in_pack = InGstPack::new();
+    let mut base_inv = make_in_invoice("IN-P7-MATH", "7001", "INR", in_ka_buyer(), None);
+    base_inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("MOTOR-01"),
+        description: "BLDC Motor Controller".into(),
+        quantity: Decimal::from(100),
+        unit: Unit::Ea,
+        unit_price: Decimal::from(500),
+        line_total: Decimal::ZERO,
+        commodity_code: Some("85044090".into()),
+        tax_category: String::new(),
+        tax_rate: Decimal::new(18, 2),
+        tax_amount: Decimal::ZERO,
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+
+    let art = in_pack.generate_einvoice(&base_inv).unwrap();
+    let baseline: serde_json::Value = serde_json::from_slice(&art.content).unwrap();
+    let rep_base = in_pack.validate_artifact(&art).unwrap();
+    assert!(rep_base.valid, "baseline IN GST invoice must pass: {:?}", rep_base.errors);
+
+    // Repro 1: TotAmt = 1e-29 with fabricated AssAmt = 999999.00 & matching GST/ValDtls MUST FAIL!
+    let mut forged_tot = baseline.clone();
+    forged_tot["ItemList"][0]["TotAmt"] = serde_json::json!(1e-29_f64);
+    forged_tot["ItemList"][0]["Discount"] = serde_json::json!(0.0);
+    forged_tot["ItemList"][0]["AssAmt"] = serde_json::json!(999999.0);
+    forged_tot["ItemList"][0]["CgstAmt"] = serde_json::json!(89999.91);
+    forged_tot["ItemList"][0]["SgstAmt"] = serde_json::json!(89999.91);
+    forged_tot["ItemList"][0]["IgstAmt"] = serde_json::json!(0.0);
+    forged_tot["ItemList"][0]["TotItemVal"] = serde_json::json!(1179998.82);
+    forged_tot["ValDtls"]["AssVal"] = serde_json::json!(999999.0);
+    forged_tot["ValDtls"]["CgstVal"] = serde_json::json!(89999.91);
+    forged_tot["ValDtls"]["SgstVal"] = serde_json::json!(89999.91);
+    forged_tot["ValDtls"]["IgstVal"] = serde_json::json!(0.0);
+    forged_tot["ValDtls"]["TotInvVal"] = serde_json::json!(1179998.82);
+    // Re-sign is not present on unsigned artifact, validate directly.
+    let rep_forged_tot = in_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: serde_json::to_vec_pretty(&forged_tot).unwrap(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_forged_tot.valid,
+        "IN GST with TotAmt=1e-29 MUST NOT bypass [GST-Math]"
+    );
+    assert!(
+        rep_forged_tot
+            .errors
+            .iter()
+            .any(|e| e.contains("[GST-Math]") && e.contains("TotAmt")),
+        "expected [GST-Math] error mentioning TotAmt, got {:?}",
+        rep_forged_tot.errors
+    );
+
+    // Repro 2: UnitPrice = 1e-29 MUST FAIL with explicit [GST-Math] error!
+    let mut forged_up = baseline.clone();
+    forged_up["ItemList"][0]["UnitPrice"] = serde_json::json!(1e-29_f64);
+    let rep_forged_up = in_pack
+        .validate_artifact(&ComplianceArtifact {
+            content: serde_json::to_vec_pretty(&forged_up).unwrap(),
+            ..art.clone()
+        })
+        .unwrap();
+    assert!(
+        !rep_forged_up.valid,
+        "IN GST with UnitPrice=1e-29 MUST NOT bypass [GST-Math]"
+    );
+    assert!(
+        rep_forged_up
+            .errors
+            .iter()
+            .any(|e| e.contains("[GST-Math]") && e.contains("UnitPrice")),
+        "expected [GST-Math] error mentioning UnitPrice, got {:?}",
+        rep_forged_up.errors
+    );
+
+    // Repro 3: Optional fields with sub-1e-28 floats (Qty, Discount, ValDtls.OthChrg) MUST FAIL!
+    for (label, mut doc, needle) in [
+        (
+            "Qty=1e-29",
+            {
+                let mut d = baseline.clone();
+                d["ItemList"][0]["Qty"] = serde_json::json!(1e-29_f64);
+                d
+            },
+            "Qty",
+        ),
+        (
+            "Discount=1e-29",
+            {
+                let mut d = baseline.clone();
+                d["ItemList"][0]["Discount"] = serde_json::json!(1e-29_f64);
+                d
+            },
+            "Discount",
+        ),
+        (
+            "ValDtls.OthChrg=1e-29",
+            {
+                let mut d = baseline.clone();
+                d["ValDtls"]["OthChrg"] = serde_json::json!(1e-29_f64);
+                d
+            },
+            "OthChrg",
+        ),
+    ] {
+        let rep = in_pack
+            .validate_artifact(&ComplianceArtifact {
+                content: serde_json::to_vec_pretty(&doc).unwrap(),
+                ..art.clone()
+            })
+            .unwrap();
+        assert!(!rep.valid, "{label} MUST be rejected");
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("[GST-Math]") && e.contains(needle)),
+            "{label} expected [GST-Math] error mentioning {needle}, got {:?}",
+            rep.errors
+        );
+        let _ = &mut doc;
+    }
+}

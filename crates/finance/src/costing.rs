@@ -68,6 +68,78 @@ impl CostComponentBreakdown {
             r(self.landed_subcontract),
         )
     }
+
+    fn try_new(
+        material: Decimal,
+        direct_labor: Decimal,
+        machine_overhead: Decimal,
+        landed_subcontract: Decimal,
+    ) -> ErpResult<Self> {
+        let total = material
+            .checked_add(direct_labor)
+            .and_then(|v| v.checked_add(machine_overhead))
+            .and_then(|v| v.checked_add(landed_subcontract))
+            .ok_or_else(|| ErpError::Validation("cost component total numeric overflow".into()))?;
+        Ok(Self {
+            material,
+            direct_labor,
+            machine_overhead,
+            landed_subcontract,
+            total,
+        })
+    }
+
+    fn try_scale(self, factor: Decimal) -> ErpResult<Self> {
+        let material = self
+            .material
+            .checked_mul(factor)
+            .ok_or_else(|| ErpError::Validation("material cost rollup numeric overflow".into()))?;
+        let direct_labor = self
+            .direct_labor
+            .checked_mul(factor)
+            .ok_or_else(|| ErpError::Validation("direct labor cost rollup numeric overflow".into()))?;
+        let machine_overhead = self.machine_overhead.checked_mul(factor).ok_or_else(|| {
+            ErpError::Validation("machine overhead cost rollup numeric overflow".into())
+        })?;
+        let landed_subcontract = self.landed_subcontract.checked_mul(factor).ok_or_else(|| {
+            ErpError::Validation("landed/subcontract cost rollup numeric overflow".into())
+        })?;
+        Self::try_new(material, direct_labor, machine_overhead, landed_subcontract)
+    }
+
+    fn try_rounded(self, dp: u32) -> ErpResult<Self> {
+        let r = |d: Decimal| d.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+        Self::try_new(
+            r(self.material),
+            r(self.direct_labor),
+            r(self.machine_overhead),
+            r(self.landed_subcontract),
+        )
+    }
+
+    fn try_add(self, other: Self) -> ErpResult<Self> {
+        let material = self
+            .material
+            .checked_add(other.material)
+            .ok_or_else(|| ErpError::Validation("material cost sum numeric overflow".into()))?;
+        let direct_labor = self
+            .direct_labor
+            .checked_add(other.direct_labor)
+            .ok_or_else(|| ErpError::Validation("direct labor cost sum numeric overflow".into()))?;
+        let machine_overhead = self
+            .machine_overhead
+            .checked_add(other.machine_overhead)
+            .ok_or_else(|| {
+                ErpError::Validation("machine overhead cost sum numeric overflow".into())
+            })?;
+        let landed_subcontract = self
+            .landed_subcontract
+            .checked_add(other.landed_subcontract)
+            .ok_or_else(|| {
+                ErpError::Validation("landed/subcontract cost sum numeric overflow".into())
+            })?;
+        Self::try_new(material, direct_labor, machine_overhead, landed_subcontract)
+    }
 }
 
 impl std::ops::Add for CostComponentBreakdown {
@@ -110,6 +182,21 @@ impl BomComponent {
 
     pub fn effective_quantity(&self) -> Decimal {
         self.quantity_per_parent * (Decimal::ONE + self.scrap_factor)
+    }
+
+    fn try_effective_quantity(&self) -> ErpResult<Decimal> {
+        let mult = Decimal::ONE.checked_add(self.scrap_factor).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "BOM child '{}' scrap_factor numeric overflow",
+                self.child_part
+            ))
+        })?;
+        self.quantity_per_parent.checked_mul(mult).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "BOM child '{}' effective_quantity numeric overflow",
+                self.child_part
+            ))
+        })
     }
 }
 
@@ -368,27 +455,82 @@ fn rollup_recursive(
     let mut own_landed_sub = input.landed_cost_per_unit;
 
     for step in &input.routing {
-        let setup_per_unit = step.setup_hours / input.costing_lot_size;
-        let labor_hours = setup_per_unit + step.run_hours_per_unit;
-        own_labor += labor_hours * step.labor_rate_per_hour;
+        let setup_per_unit = step
+            .setup_hours
+            .checked_div(input.costing_lot_size)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "routing step {} setup_hours division overflow on part '{}'",
+                    step.operation_no, input.part_id
+                ))
+            })?;
+        let labor_hours = setup_per_unit
+            .checked_add(step.run_hours_per_unit)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "routing step {} labor_hours numeric overflow on part '{}'",
+                    step.operation_no, input.part_id
+                ))
+            })?;
+        let step_labor = labor_hours
+            .checked_mul(step.labor_rate_per_hour)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "routing step {} labor cost numeric overflow on part '{}'",
+                    step.operation_no, input.part_id
+                ))
+            })?;
+        own_labor = own_labor.checked_add(step_labor).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "accumulated labor cost numeric overflow on part '{}'",
+                input.part_id
+            ))
+        })?;
 
         if step.machine_overhead_rate_per_hour > Decimal::ZERO {
             let machine_hours = if step.machine_hours_per_unit > Decimal::ZERO {
-                setup_per_unit + step.machine_hours_per_unit
+                setup_per_unit
+                    .checked_add(step.machine_hours_per_unit)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "routing step {} machine_hours numeric overflow on part '{}'",
+                            step.operation_no, input.part_id
+                        ))
+                    })?
             } else {
                 Decimal::ZERO
             };
-            own_machine_oh += machine_hours * step.machine_overhead_rate_per_hour;
+            let step_oh = machine_hours
+                .checked_mul(step.machine_overhead_rate_per_hour)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "routing step {} machine overhead numeric overflow on part '{}'",
+                        step.operation_no, input.part_id
+                    ))
+                })?;
+            own_machine_oh = own_machine_oh.checked_add(step_oh).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "accumulated machine overhead numeric overflow on part '{}'",
+                    input.part_id
+                ))
+            })?;
         }
 
-        own_landed_sub += step.subcontract_cost_per_unit;
+        own_landed_sub = own_landed_sub
+            .checked_add(step.subcontract_cost_per_unit)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "accumulated subcontract cost numeric overflow on part '{}'",
+                    input.part_id
+                ))
+            })?;
     }
 
     // Protect against negative drift (already validated >= 0).
     own_material = own_material.max(Decimal::ZERO);
     let own_components =
-        CostComponentBreakdown::new(own_material, own_labor, own_machine_oh, own_landed_sub)
-            .rounded(UNIT_COST_PRECISION);
+        CostComponentBreakdown::try_new(own_material, own_labor, own_machine_oh, own_landed_sub)?
+            .try_rounded(UNIT_COST_PRECISION)?;
 
     let mut children_out = Vec::with_capacity(input.bom.len());
     let mut rolled_accum = own_components;
@@ -407,12 +549,18 @@ fn rollup_recursive(
             });
         };
 
-        let effective_qty = edge.effective_quantity();
+        let effective_qty = edge.try_effective_quantity()?;
+        let scale_factor = effective_qty.checked_mul(fx_factor).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "BOM child '{}' effective_qty * fx_factor numeric overflow on part '{}'",
+                edge.child_part, input.part_id
+            ))
+        })?;
         let extended = child_rollup
             .rolled_up
-            .scale(effective_qty * fx_factor)
-            .rounded(UNIT_COST_PRECISION);
-        rolled_accum = rolled_accum + extended;
+            .try_scale(scale_factor)?
+            .try_rounded(UNIT_COST_PRECISION)?;
+        rolled_accum = rolled_accum.try_add(extended)?;
 
         children_out.push(BomChildCostContribution {
             child_part: edge.child_part.clone(),
@@ -424,7 +572,7 @@ fn rollup_recursive(
         });
     }
 
-    let rolled_up = rolled_accum.rounded(UNIT_COST_PRECISION);
+    let rolled_up = rolled_accum.try_rounded(UNIT_COST_PRECISION)?;
     let result = StandardCostRollup {
         part_id: part_id.clone(),
         currency: input.currency,
@@ -464,11 +612,27 @@ impl FinanceEngine {
             ));
         }
 
-        let unit_delta = req.new_standard_cost - req.old_standard_cost;
-        let total_reval = (unit_delta * req.on_hand_qty).round_dp_with_strategy(
-            req.currency.minor_units(),
-            RoundingStrategy::MidpointNearestEven,
-        );
+        let unit_delta = req
+            .new_standard_cost
+            .checked_sub(req.old_standard_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "standard-cost revaluation unit_delta numeric overflow for part '{}'",
+                    req.part_id
+                ))
+            })?;
+        let total_reval = unit_delta
+            .checked_mul(req.on_hand_qty)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "standard-cost revaluation total numeric overflow for part '{}'",
+                    req.part_id
+                ))
+            })?
+            .round_dp_with_strategy(
+                req.currency.minor_units(),
+                RoundingStrategy::MidpointNearestEven,
+            );
 
         if total_reval.is_zero() {
             return Ok(StandardCostRevaluationResult {

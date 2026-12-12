@@ -2463,7 +2463,17 @@ fn validate_mx_cancellation_acuse(xml: &str) -> ValidationReport {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    // 1. Enforce strict whole-document XML well-formedness via libxml2 (`xmllint --nonet --noout -`).
+    // 1. Reject unsafe DOCTYPE/ENTITY declarations BEFORE invoking libxml2, then enforce strict
+    //    whole-document XML well-formedness via `xmllint --nonet --noout -`.
+    if let Err(msg) = bomcad_compliance::xml_util::reject_unsafe_xml_declarations(xml.as_bytes(), None) {
+        errors.push(format!("[MX-Acuse-XML] {msg}"));
+        return ValidationReport {
+            valid: false,
+            validator: "xmllint+sat-acuse-cancelacion".into(),
+            errors,
+            warnings,
+        };
+    }
     match Command::new("xmllint")
         .args(["--nonet", "--noout", "-"])
         .stdin(Stdio::piped())

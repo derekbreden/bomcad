@@ -129,9 +129,19 @@ impl WorkCenter {
         Self::cost_for_minutes(minutes, self.labor_rate_per_hr, self.currency)
     }
 
+    /// Overflow-checked direct labor cost for `minutes` in this work center's currency.
+    pub fn checked_labor_cost(&self, minutes: Decimal) -> ErpResult<Decimal> {
+        Self::checked_cost_for_minutes(minutes, self.labor_rate_per_hr, self.currency)
+    }
+
     /// Computes exact rounded machine overhead cost for `minutes` in this work center's currency.
     pub fn machine_cost(&self, minutes: Decimal) -> Decimal {
         Self::cost_for_minutes(minutes, self.machine_rate_per_hr, self.currency)
+    }
+
+    /// Overflow-checked machine overhead cost for `minutes` in this work center's currency.
+    pub fn checked_machine_cost(&self, minutes: Decimal) -> ErpResult<Decimal> {
+        Self::checked_cost_for_minutes(minutes, self.machine_rate_per_hr, self.currency)
     }
 
     /// Computes exact rounded conversion cost for `minutes` in an explicit target `currency`.
@@ -139,8 +149,33 @@ impl WorkCenter {
         if minutes <= Decimal::ZERO || rate_per_hr <= Decimal::ZERO {
             return Decimal::ZERO;
         }
-        let raw = (minutes * rate_per_hr) / Decimal::from(60);
+        let raw = minutes.saturating_mul(rate_per_hr) / Decimal::from(60);
         raw.round_dp_with_strategy(currency.minor_units(), RoundingStrategy::MidpointNearestEven)
+    }
+
+    /// Overflow-checked conversion cost for `minutes` in an explicit target `currency`.
+    pub fn checked_cost_for_minutes(
+        minutes: Decimal,
+        rate_per_hr: Decimal,
+        currency: Currency,
+    ) -> ErpResult<Decimal> {
+        if minutes <= Decimal::ZERO || rate_per_hr <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        let product = minutes.checked_mul(rate_per_hr).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "conversion cost numeric overflow ({minutes} min * {rate_per_hr}/hr)"
+            ))
+        })?;
+        let raw = product.checked_div(Decimal::from(60)).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "conversion cost division overflow ({product} / 60)"
+            ))
+        })?;
+        Ok(raw.round_dp_with_strategy(
+            currency.minor_units(),
+            RoundingStrategy::MidpointNearestEven,
+        ))
     }
 
     pub fn is_working_day(&self, date: NaiveDate) -> bool {

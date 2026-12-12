@@ -913,3 +913,93 @@ fn rt3_p4_p1_01_sync_index_clears_deleted_checkpoints_from_sqlite() {
         "deleted checkpoint must be cleared on full rebuild"
     );
 }
+
+#[test]
+fn rt3_p5_p1_01_append_detects_external_truncation_rewrite_and_deletion_no_ghosts() {
+    let dir = TempDir::new().unwrap();
+    let t1 = Utc.with_ymd_and_hms(2026, 3, 10, 10, 0, 0).unwrap();
+    let t2 = Utc.with_ymd_and_hms(2026, 3, 10, 11, 0, 0).unwrap();
+    let t3 = Utc.with_ymd_and_hms(2026, 3, 10, 12, 0, 0).unwrap();
+    let t4 = Utc.with_ymd_and_hms(2026, 3, 10, 13, 0, 0).unwrap();
+
+    let e1 = EventEnvelope::new("US01", None, "alice", "w1", "po", "PO-1", "po.drafted", json!({"n": 1}))
+        .with_occurred_at(t1);
+    let e2 = EventEnvelope::new("US01", None, "alice", "w1", "po", "PO-2", "po.drafted", json!({"n": 2}))
+        .with_occurred_at(t2);
+    let e3 = EventEnvelope::new("US01", None, "alice", "w1", "po", "PO-3", "po.drafted", json!({"n": 3}))
+        .with_occurred_at(t3);
+    let e4 = EventEnvelope::new("US01", None, "alice", "w1", "po", "PO-4", "po.drafted", json!({"n": 4}))
+        .with_occurred_at(t4);
+
+    let store = JsonlSqliteStore::open(dir.path()).unwrap();
+    store.append(&[e1.clone(), e2.clone()]).unwrap();
+
+    let seg_path = dir.path().join("ledger/events/2026-03/w1.jsonl");
+    // Case 1: External truncation (e.g., git reset --hard removing e2).
+    let mut e1_disk = e1.clone();
+    e1_disk.seq = None;
+    std::fs::write(&seg_path, format!("{}\n", serde_json::to_string(&e1_disk).unwrap())).unwrap();
+
+    // Append e3 BEFORE calling sync_index_from_disk.
+    store.append(&[e3.clone()]).unwrap();
+    let ids: Vec<_> = store.query(&EventFilter::default()).unwrap().into_iter().map(|e| e.id).collect();
+    assert_eq!(ids, vec![e1.id, e3.id], "truncated e2 must not remain as a ghost after append");
+
+    // Reopen and sync_index_from_disk must agree cleanly.
+    store.sync_index_from_disk().unwrap();
+    let reopened = JsonlSqliteStore::open(dir.path()).unwrap();
+    let ids_reopened: Vec<_> = reopened.query(&EventFilter::default()).unwrap().into_iter().map(|e| e.id).collect();
+    assert_eq!(ids_reopened, vec![e1.id, e3.id]);
+
+    // Case 2: External prefix rewrite + grow (replace e1/e3 with a longer replacement payload).
+    let e1_alt = EventEnvelope::new(
+        "US01",
+        None,
+        "alice",
+        "w1",
+        "po",
+        "PO-1-ALT",
+        "po.drafted",
+        json!({"n": 999, "padding": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}),
+    )
+    .with_occurred_at(t1);
+    let e2_alt = EventEnvelope::new(
+        "US01",
+        None,
+        "alice",
+        "w1",
+        "po",
+        "PO-2-ALT",
+        "po.drafted",
+        json!({"n": 1000, "padding": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}),
+    )
+    .with_occurred_at(t2);
+    let rewritten_content = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&e1_alt).unwrap(),
+        serde_json::to_string(&e2_alt).unwrap()
+    );
+    assert!(rewritten_content.len() as u64 > std::fs::metadata(&seg_path).unwrap().len());
+    std::fs::write(&seg_path, rewritten_content).unwrap();
+
+    reopened.append(&[e4.clone()]).unwrap();
+    let ids_after_rewrite: Vec<_> = reopened.query(&EventFilter::default()).unwrap().into_iter().map(|e| e.id).collect();
+    assert_eq!(ids_after_rewrite, vec![e1_alt.id, e2_alt.id, e4.id]);
+
+    // Case 3: External segment deletion followed by append to same writer/month.
+    std::fs::remove_file(&seg_path).unwrap();
+    let e5 = EventEnvelope::new("US01", None, "alice", "w1", "po", "PO-5", "po.drafted", json!({"n": 5}))
+        .with_occurred_at(t4);
+    reopened.append(&[e5.clone()]).unwrap();
+    let ids_after_delete: Vec<_> = reopened.query(&EventFilter::default()).unwrap().into_iter().map(|e| e.id).collect();
+    assert_eq!(ids_after_delete, vec![e5.id]);
+}
+
+#[test]
+fn journal_line_try_with_functional_rejects_overflow() {
+    let line = JournalLine::debit("1300", Decimal::MAX / Decimal::from(2), Currency::EUR, "big");
+    let err = line
+        .try_with_functional(Currency::USD, Decimal::from(10))
+        .expect_err("functional conversion overflow must return Err(Validation)");
+    assert!(matches!(err, ErpError::Validation(_)));
+}

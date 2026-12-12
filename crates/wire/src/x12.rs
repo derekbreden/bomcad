@@ -3046,32 +3046,43 @@ impl Edi810 {
                     )));
                 }
             } else if !summary_tax_total.is_zero() && !subtotal.is_zero() {
-                let summary_rate = match self
+                let regular_summary_taxes: Vec<&X12TaxInfo> = self
                     .summary_taxes
                     .iter()
-                    .find(|t| t.tax_type != "WT")
-                    .and_then(|t| t.percent)
-                {
-                    Some(p) => p
+                    .filter(|t| t.tax_type != "WT")
+                    .collect();
+                let all_have_pct = !regular_summary_taxes.is_empty()
+                    && regular_summary_taxes.iter().all(|t| t.percent.is_some());
+                let summary_rate = if all_have_pct {
+                    let mut pct_sum = Decimal::ZERO;
+                    for txi in &regular_summary_taxes {
+                        if let Some(p) = txi.percent {
+                            pct_sum = pct_sum.checked_add(p).ok_or_else(|| {
+                                WireError::X12Parse(
+                                    "810 summary TXI tax percent overflow".into(),
+                                )
+                            })?;
+                        }
+                    }
+                    pct_sum
                         .checked_div(Decimal::from(100))
                         .ok_or_else(|| {
                             WireError::X12Parse("810 summary tax percent division overflow".into())
                         })?
-                        .normalize(),
-                    None => summary_tax_total
+                        .normalize()
+                } else {
+                    summary_tax_total
                         .checked_div(subtotal)
                         .ok_or_else(|| {
                             WireError::X12Parse(format!(
                                 "810 summary tax rate division overflow ({summary_tax_total} / {subtotal})"
                             ))
                         })?
-                        .round_dp(6),
+                        .round_dp(6)
                 };
-                let summary_cat = self
-                    .summary_taxes
+                let summary_cat = regular_summary_taxes
                     .iter()
-                    .find(|t| t.tax_type != "WT")
-                    .and_then(|t| t.tax_category.clone())
+                    .find_map(|t| t.tax_category.clone())
                     .unwrap_or_else(|| "S".to_string());
                 let mut remaining = summary_tax_total;
                 let last_idx = tax_lines.len().saturating_sub(1);
@@ -3152,6 +3163,16 @@ impl Edi810 {
             InvoiceKind::Standard
         };
 
+        let fx_rate_to_functional = match self.fx_rate {
+            Some(r) if r <= Decimal::ZERO => {
+                return Err(WireError::X12Parse(format!(
+                    "810 CUR FX rate must be strictly positive, got {r}"
+                )));
+            }
+            Some(r) => r,
+            None => Decimal::ONE,
+        };
+
         Ok(TaxInvoice {
             invoice_id: self.invoice_number.clone(),
             company,
@@ -3161,7 +3182,7 @@ impl Edi810 {
             issue_datetime,
             due_date,
             currency: self.currency,
-            fx_rate_to_functional: self.fx_rate.unwrap_or(Decimal::ONE),
+            fx_rate_to_functional,
             seller,
             buyer,
             payment_terms: self
@@ -3357,7 +3378,13 @@ impl Edi810 {
                         currency = Currency::new(seg.elem(2))?;
                     }
                     if !seg.elem(3).is_empty() {
-                        fx_rate = Some(seg.elem(3).parse()?);
+                        let parsed_fx: Decimal = seg.elem(3).parse()?;
+                        if parsed_fx <= Decimal::ZERO {
+                            return Err(WireError::X12Parse(format!(
+                                "810 CUR03 FX rate must be strictly positive, got {parsed_fx}"
+                            )));
+                        }
+                        fx_rate = Some(parsed_fx);
                     }
                 }
                 "REF" => {

@@ -732,7 +732,9 @@ fn compute_br_taxes(
             Some(c) if !c.trim().is_empty() => validate_ncm(c)?,
             _ => DEFAULT_NCM.to_string(),
         };
-        let v_prod = round_tax(line.quantity * line.unit_price, 2);
+        let q_com_dec = round_tax(line.quantity, 4);
+        let v_un_dec = round_tax(line.unit_price, 10);
+        let v_prod = round_tax(q_com_dec * v_un_dec, 2);
         line.line_total = v_prod;
         subtotal += v_prod;
 
@@ -1171,7 +1173,7 @@ impl CompliancePack for BrNfePack {
             let n_item = idx + 1;
             let u_com = unit_to_br_ucom(line.unit);
             let q_com = format_tax_fixed(line.quantity, 4);
-            let v_un = format_tax_fixed(line.unit_price, 4);
+            let v_un = format_nfe_dec_var(line.unit_price, 4, 10);
             let v_prod_str = format_tax_fixed(tax.v_prod, 2);
 
             tot_vprod += tax.v_prod;
@@ -1316,12 +1318,18 @@ impl CompliancePack for BrNfePack {
         // <transp> (0 = Frete por conta do Remetente / CIF)
         inf.push_str("<transp><modFrete>0</modFrete></transp>");
 
-        // <pag><detPag>
+        // <pag><detPag> (SEFAZ NT 2016.002 YA02-20 / YA03-10)
         let t_pag = resolve_br_tpag(&calculated.payment_form);
+        if fin_nfe == "1" && t_pag == "90" {
+            return Err(ErpError::Validation(
+                "BR NF-e payment_form '90' (Sem Pagamento) is not permitted on standard invoices (finNFe='1') per SEFAZ NT 2016.002 YA02-20".into(),
+            ));
+        }
+        let v_pag = if t_pag == "90" { Decimal::ZERO } else { v_nf };
         let _ = write!(
             inf,
             "<pag><detPag><tPag>{t_pag}</tPag><vPag>{vpag}</vPag></detPag></pag>",
-            vpag = format_tax_fixed(v_nf, 2),
+            vpag = format_tax_fixed(v_pag, 2),
         );
 
         // <infAdic>
@@ -2025,19 +2033,42 @@ fn validate_nfe_semantics_and_math(
         ));
     }
 
-    // Payment reconciliation: sum(<pag><detPag><vPag>) - vTroco == ICMSTot/vNF
-    // (exempt only when finNFe is adjustment "3" or return/credit note "4" with tPag="90").
+    // Payment reconciliation per SEFAZ NT 2016.002 (YA02-20 / YA03-10):
+    // - tPag="90" (Sem Pagamento) is forbidden on finNFe="1" (only allowed for adjustment "3" or return/credit note "4").
+    // - Every detPag entry with tPag="90" must have vPag=0.00 (even in mixed detPag lists), and vTroco must be 0.00.
+    // - Otherwise sum(<pag><detPag><vPag>) - vTroco == ICMSTot/vNF.
     let is_adj_or_return = matches!(summary.fin_nfe.as_str(), "3" | "4");
+    let any_sem_pagamento = summary.det_pags.iter().any(|p| p.t_pag.trim() == "90");
     let all_sem_pagamento = !summary.det_pags.is_empty()
         && summary.det_pags.iter().all(|p| p.t_pag.trim() == "90");
-    let sum_vpag: Decimal = summary.det_pags.iter().filter_map(|p| p.v_pag).sum();
-    if is_adj_or_return && all_sem_pagamento {
-        if !round_tax(sum_vpag, 2).is_zero() || !round_tax(summary.v_troco, 2).is_zero() {
+    if any_sem_pagamento {
+        if !is_adj_or_return {
             errors.push(format!(
-                "[NFe-Math] tPag='90' (Sem Pagamento) requires vPag=0.00 and vTroco=0.00 (got vPag={sum_vpag}, vTroco={})",
+                "[NFe-Math] SEFAZ YA02-20: tPag='90' (Sem Pagamento) is not permitted for finNFe='{}' (only allowed for finNFe='3' or '4')",
+                summary.fin_nfe
+            ));
+        }
+        for (idx, p) in summary.det_pags.iter().enumerate() {
+            if p.t_pag.trim() == "90"
+                && let Some(v) = p.v_pag
+                && !round_tax(v, 2).is_zero()
+            {
+                errors.push(format!(
+                    "[NFe-Math] SEFAZ YA03-10: detPag[{}] with tPag='90' (Sem Pagamento) requires vPag=0.00 (got {v})",
+                    idx + 1
+                ));
+            }
+        }
+        if !round_tax(summary.v_troco, 2).is_zero() {
+            errors.push(format!(
+                "[NFe-Math] SEFAZ YA03-10: tPag='90' (Sem Pagamento) requires vTroco=0.00 (got vTroco={})",
                 summary.v_troco
             ));
         }
+    }
+    let sum_vpag: Decimal = summary.det_pags.iter().filter_map(|p| p.v_pag).sum();
+    if is_adj_or_return && all_sem_pagamento {
+        // vPag == 0.00 and vTroco == 0.00 already enforced above.
     } else if !summary.det_pags.is_empty() {
         let net_pag = round_tax(sum_vpag - summary.v_troco, 2);
         if net_pag != round_tax(summary.tot_vnf, 2) {
@@ -2264,6 +2295,21 @@ fn extract_nfe_structure(xml: &str) -> ErpResult<NfeStructure<'_>> {
     })
 }
 
+fn parse_nfe_decimal(path: &[String], val: &str) -> ErpResult<Decimal> {
+    val.parse::<Decimal>().map_err(|_| {
+        ErpError::Validation(format!(
+            "[NFe-Math] non-numeric NF-e element '{}' value '{val}'",
+            path.join("/")
+        ))
+    })
+}
+
+fn format_nfe_dec_var(value: Decimal, min_dp: u32, max_dp: u32) -> String {
+    let rounded = round_tax(value, max_dp).normalize();
+    let dp = rounded.scale().clamp(min_dp, max_dp);
+    format_tax_fixed(rounded, dp)
+}
+
 fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<ParsedNfeSummary> {
     let mut summary = ParsedNfeSummary::default();
 
@@ -2271,6 +2317,7 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
     {
         let mut reader = Reader::from_str(structure.inf_nfe_slice);
         let mut path: Vec<String> = Vec::new();
+        let mut text_stack: Vec<String> = Vec::new();
         let mut buf = Vec::new();
         let mut current_det: Option<ParsedNfeDet> = None;
         let mut current_det_pag: Option<ParsedNfeDetPag> = None;
@@ -2302,6 +2349,7 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                         current_det_pag = Some(ParsedNfeDetPag::default());
                     }
                     path.push(local);
+                    text_stack.push(String::new());
                 }
                 Ok(Event::Empty(e)) => {
                     let local = local_tag_name(e.name().as_ref());
@@ -2314,7 +2362,212 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                         }
                     }
                 }
+                Ok(Event::Text(t)) => {
+                    let chunk = t.unescape().map_err(|e| {
+                        ErpError::Validation(format!("XML unescape error in <infNFe>: {e}"))
+                    })?;
+                    if let Some(slot) = text_stack.last_mut() {
+                        slot.push_str(&chunk);
+                    }
+                }
+                Ok(Event::CData(c)) => {
+                    let chunk = std::str::from_utf8(c.as_ref()).map_err(|e| {
+                        ErpError::Validation(format!(
+                            "invalid UTF-8 in <infNFe> CDATA section: {e}"
+                        ))
+                    })?;
+                    if let Some(slot) = text_stack.last_mut() {
+                        slot.push_str(chunk);
+                    }
+                }
                 Ok(Event::End(_)) => {
+                    let val = text_stack.pop().unwrap_or_default().trim().to_string();
+                    if !val.is_empty() {
+                        if path.len() == 4
+                            && path[0] == "infNFe"
+                            && path[1] == "det"
+                            && path[2] == "prod"
+                        {
+                            match path[3].as_str() {
+                                "qCom" => {
+                                    let d = parse_nfe_decimal(&path, &val)?;
+                                    if let Some(det) = current_det.as_mut() {
+                                        det.q_com = Some(d);
+                                    }
+                                }
+                                "vUnCom" => {
+                                    let d = parse_nfe_decimal(&path, &val)?;
+                                    if let Some(det) = current_det.as_mut() {
+                                        det.v_un_com = Some(d);
+                                    }
+                                }
+                                "vProd" => {
+                                    let d = parse_nfe_decimal(&path, &val)?;
+                                    summary.det_vprods.push(d);
+                                    if let Some(det) = current_det.as_mut() {
+                                        det.v_prod = Some(d);
+                                    }
+                                }
+                                "indTot" => {
+                                    if let Some(det) = current_det.as_mut() {
+                                        det.ind_tot = Some(val.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if path.len() >= 4
+                            && path[0] == "infNFe"
+                            && path[1] == "det"
+                            && path[2] == "imposto"
+                        {
+                            let leaf = path[path.len() - 1].as_str();
+                            if path.len() == 4 && leaf == "vTotTrib" {
+                                let d = parse_nfe_decimal(&path, &val)?;
+                                summary.det_vtribs.push(d);
+                                if let Some(det) = current_det.as_mut() {
+                                    det.v_tot_trib = Some(d);
+                                }
+                            } else {
+                                match (path[3].as_str(), leaf) {
+                                    ("ICMS", "vBC") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        summary.det_vbcs.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.icms_vbc = Some(d);
+                                        }
+                                    }
+                                    ("ICMS", "pICMS") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.icms_picms = Some(d);
+                                        }
+                                    }
+                                    ("ICMS", "vICMS") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        summary.det_vicms.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.icms_vicms = Some(d);
+                                        }
+                                    }
+                                    ("IPI", "vBC") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.ipi_vbc = Some(d);
+                                        }
+                                    }
+                                    ("IPI", "pIPI") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.ipi_pipi = Some(d);
+                                        }
+                                    }
+                                    ("IPI", "vIPI") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        summary.det_vipis.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.ipi_vipi = Some(d);
+                                        }
+                                    }
+                                    ("PIS", "vBC") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.pis_vbc = Some(d);
+                                        }
+                                    }
+                                    ("PIS", "pPIS") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.pis_ppis = Some(d);
+                                        }
+                                    }
+                                    ("PIS", "vPIS") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        summary.det_vpis.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.pis_vpis = Some(d);
+                                        }
+                                    }
+                                    ("COFINS", "vBC") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.cofins_vbc = Some(d);
+                                        }
+                                    }
+                                    ("COFINS", "pCOFINS") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.cofins_pcofins = Some(d);
+                                        }
+                                    }
+                                    ("COFINS", "vCOFINS") => {
+                                        let d = parse_nfe_decimal(&path, &val)?;
+                                        summary.det_vcofins.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.cofins_vcofins = Some(d);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if path.len() == 4
+                            && path[0] == "infNFe"
+                            && path[1] == "pag"
+                            && path[2] == "detPag"
+                        {
+                            if let Some(dp) = current_det_pag.as_mut() {
+                                match path[3].as_str() {
+                                    "tPag" => dp.t_pag = val.clone(),
+                                    "vPag" => dp.v_pag = Some(parse_nfe_decimal(&path, &val)?),
+                                    _ => {}
+                                }
+                            }
+                        } else if path.len() == 3
+                            && path[0] == "infNFe"
+                            && path[1] == "pag"
+                            && path[2] == "vTroco"
+                        {
+                            summary.v_troco = parse_nfe_decimal(&path, &val)?;
+                        } else if path.len() == 3 && path[0] == "infNFe" && path[1] == "ide" {
+                            match path[2].as_str() {
+                                "cUF" => summary.c_uf = val,
+                                "nNF" => summary.n_nf = val,
+                                "cDV" => summary.c_dv = val,
+                                "finNFe" => summary.fin_nfe = val,
+                                _ => {}
+                            }
+                        } else if path.len() == 3
+                            && path[0] == "infNFe"
+                            && path[1] == "emit"
+                            && path[2] == "CNPJ"
+                        {
+                            summary.emit_cnpj = val;
+                        } else if path.len() == 4
+                            && path[0] == "infNFe"
+                            && path[1] == "total"
+                            && path[2] == "ICMSTot"
+                        {
+                            match path[3].as_str() {
+                                "vBC" => summary.tot_vbc = parse_nfe_decimal(&path, &val)?,
+                                "vICMS" => summary.tot_vicms = parse_nfe_decimal(&path, &val)?,
+                                "vProd" => summary.tot_vprod = parse_nfe_decimal(&path, &val)?,
+                                "vIPI" => summary.tot_vipi = parse_nfe_decimal(&path, &val)?,
+                                "vPIS" => summary.tot_vpis = parse_nfe_decimal(&path, &val)?,
+                                "vCOFINS" => summary.tot_vcofins = parse_nfe_decimal(&path, &val)?,
+                                "vTotTrib" => {
+                                    summary.tot_vtrib = Some(parse_nfe_decimal(&path, &val)?);
+                                }
+                                "vFrete" => summary.tot_vfrete = parse_nfe_decimal(&path, &val)?,
+                                "vSeg" => summary.tot_vseg = parse_nfe_decimal(&path, &val)?,
+                                "vDesc" => summary.tot_vdesc = parse_nfe_decimal(&path, &val)?,
+                                "vOutro" => summary.tot_voutro = parse_nfe_decimal(&path, &val)?,
+                                "vST" => summary.tot_vst = parse_nfe_decimal(&path, &val)?,
+                                "vII" => summary.tot_vii = parse_nfe_decimal(&path, &val)?,
+                                "vNF" => summary.tot_vnf = parse_nfe_decimal(&path, &val)?,
+                                _ => {}
+                            }
+                        }
+                    }
+
                     if path.len() == 2 && path[0] == "infNFe" && path[1] == "det" {
                         if let Some(det) = current_det.take() {
                             summary.dets.push(det);
@@ -2329,195 +2582,6 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                         }
                     }
                     path.pop();
-                }
-                Ok(Event::Text(t)) => {
-                    let val = t.unescape().unwrap_or_default().trim().to_string();
-                    if val.is_empty() {
-                        buf.clear();
-                        continue;
-                    }
-                    if path.len() == 4
-                        && path[0] == "infNFe"
-                        && path[1] == "det"
-                        && path[2] == "prod"
-                    {
-                        if let Some(det) = current_det.as_mut() {
-                            match path[3].as_str() {
-                                "qCom" => det.q_com = val.parse::<Decimal>().ok(),
-                                "vUnCom" => det.v_un_com = val.parse::<Decimal>().ok(),
-                                "vProd" => det.v_prod = val.parse::<Decimal>().ok(),
-                                "indTot" => det.ind_tot = Some(val.clone()),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if path.len() >= 4
-                        && path[0] == "infNFe"
-                        && path[1] == "det"
-                        && path[2] == "imposto"
-                    {
-                        if let Ok(d) = val.parse::<Decimal>() {
-                            let leaf = path[path.len() - 1].as_str();
-                            if path.len() == 4 && leaf == "vTotTrib" {
-                                summary.det_vtribs.push(d);
-                                if let Some(det) = current_det.as_mut() {
-                                    det.v_tot_trib = Some(d);
-                                }
-                            } else {
-                                match (path[3].as_str(), leaf) {
-                                    ("ICMS", "vBC") => {
-                                        summary.det_vbcs.push(d);
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.icms_vbc = Some(d);
-                                        }
-                                    }
-                                    ("ICMS", "pICMS") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.icms_picms = Some(d);
-                                        }
-                                    }
-                                    ("ICMS", "vICMS") => {
-                                        summary.det_vicms.push(d);
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.icms_vicms = Some(d);
-                                        }
-                                    }
-                                    ("IPI", "vBC") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.ipi_vbc = Some(d);
-                                        }
-                                    }
-                                    ("IPI", "pIPI") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.ipi_pipi = Some(d);
-                                        }
-                                    }
-                                    ("IPI", "vIPI") => {
-                                        summary.det_vipis.push(d);
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.ipi_vipi = Some(d);
-                                        }
-                                    }
-                                    ("PIS", "vBC") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.pis_vbc = Some(d);
-                                        }
-                                    }
-                                    ("PIS", "pPIS") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.pis_ppis = Some(d);
-                                        }
-                                    }
-                                    ("PIS", "vPIS") => {
-                                        summary.det_vpis.push(d);
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.pis_vpis = Some(d);
-                                        }
-                                    }
-                                    ("COFINS", "vBC") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.cofins_vbc = Some(d);
-                                        }
-                                    }
-                                    ("COFINS", "pCOFINS") => {
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.cofins_pcofins = Some(d);
-                                        }
-                                    }
-                                    ("COFINS", "vCOFINS") => {
-                                        summary.det_vcofins.push(d);
-                                        if let Some(det) = current_det.as_mut() {
-                                            det.cofins_vcofins = Some(d);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-
-                    if path.len() == 4
-                        && path[0] == "infNFe"
-                        && path[1] == "pag"
-                        && path[2] == "detPag"
-                    {
-                        if let Some(dp) = current_det_pag.as_mut() {
-                            match path[3].as_str() {
-                                "tPag" => dp.t_pag = val.clone(),
-                                "vPag" => dp.v_pag = val.parse::<Decimal>().ok(),
-                                _ => {}
-                            }
-                        }
-                    } else if path.len() == 3
-                        && path[0] == "infNFe"
-                        && path[1] == "pag"
-                        && path[2] == "vTroco"
-                    {
-                        summary.v_troco = val.parse().unwrap_or(Decimal::ZERO);
-                    }
-
-                    let tail2 = if path.len() >= 2 {
-                        (path[path.len() - 2].as_str(), path[path.len() - 1].as_str())
-                    } else if path.len() == 1 {
-                        ("", path[0].as_str())
-                    } else {
-                        ("", "")
-                    };
-                    match tail2 {
-                        ("ide", "cUF") => summary.c_uf = val,
-                        ("ide", "nNF") => summary.n_nf = val,
-                        ("ide", "cDV") => summary.c_dv = val,
-                        ("ide", "finNFe") => summary.fin_nfe = val,
-                        ("emit", "CNPJ") => summary.emit_cnpj = val,
-                        ("prod", "vProd") => {
-                            if let Ok(d) = val.parse::<Decimal>() {
-                                summary.det_vprods.push(d);
-                            }
-                        }
-                        ("ICMSTot", "vBC") => {
-                            summary.tot_vbc = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vICMS") => {
-                            summary.tot_vicms = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vProd") => {
-                            summary.tot_vprod = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vIPI") => {
-                            summary.tot_vipi = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vPIS") => {
-                            summary.tot_vpis = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vCOFINS") => {
-                            summary.tot_vcofins = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vTotTrib") => {
-                            summary.tot_vtrib = val.parse().ok();
-                        }
-                        ("ICMSTot", "vFrete") => {
-                            summary.tot_vfrete = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vSeg") => {
-                            summary.tot_vseg = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vDesc") => {
-                            summary.tot_vdesc = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vOutro") => {
-                            summary.tot_voutro = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vST") => {
-                            summary.tot_vst = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vII") => {
-                            summary.tot_vii = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        ("ICMSTot", "vNF") => {
-                            summary.tot_vnf = val.parse().unwrap_or(Decimal::ZERO)
-                        }
-                        _ => {}
-                    }
                 }
                 Ok(Event::Eof) => break,
                 Err(e) => {
@@ -2545,22 +2609,35 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
     if let Some(prot_slice) = structure.prot_nfe_slice {
         let mut reader = Reader::from_str(prot_slice);
         let mut path: Vec<String> = Vec::new();
+        let mut text_stack: Vec<String> = Vec::new();
         let mut buf = Vec::new();
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) => {
                     path.push(local_tag_name(e.name().as_ref()));
-                }
-                Ok(Event::End(_)) => {
-                    path.pop();
+                    text_stack.push(String::new());
                 }
                 Ok(Event::Text(t)) => {
-                    let val = t.unescape().unwrap_or_default().trim().to_string();
-                    if val.is_empty() {
-                        buf.clear();
-                        continue;
+                    let chunk = t.unescape().map_err(|e| {
+                        ErpError::Validation(format!("XML unescape error in <protNFe>: {e}"))
+                    })?;
+                    if let Some(slot) = text_stack.last_mut() {
+                        slot.push_str(&chunk);
                     }
-                    if path.len() >= 2 && path[path.len() - 2] == "infProt" {
+                }
+                Ok(Event::CData(c)) => {
+                    let chunk = std::str::from_utf8(c.as_ref()).map_err(|e| {
+                        ErpError::Validation(format!(
+                            "invalid UTF-8 in <protNFe> CDATA section: {e}"
+                        ))
+                    })?;
+                    if let Some(slot) = text_stack.last_mut() {
+                        slot.push_str(chunk);
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    let val = text_stack.pop().unwrap_or_default().trim().to_string();
+                    if !val.is_empty() && path.len() >= 2 && path[path.len() - 2] == "infProt" {
                         match path[path.len() - 1].as_str() {
                             "chNFe" => summary.prot_ch_nfe = Some(val),
                             "cStat" => summary.prot_c_stat = Some(val),
@@ -2568,6 +2645,7 @@ fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<P
                             _ => {}
                         }
                     }
+                    path.pop();
                 }
                 Ok(Event::Eof) => break,
                 Err(e) => {
@@ -2670,7 +2748,10 @@ fn extract_root_text(fragment: &str) -> Option<String> {
                 }
             }
             Ok(Event::Text(t)) if depth == 1 => {
-                collected.push_str(&t.unescape().unwrap_or_default());
+                collected.push_str(&t.unescape().ok()?);
+            }
+            Ok(Event::CData(c)) if depth == 1 => {
+                collected.push_str(std::str::from_utf8(c.as_ref()).ok()?);
             }
             Ok(Event::End(_)) => {
                 if depth == 0 {

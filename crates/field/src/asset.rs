@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     Actor, Authorizer, CompanyCode, CustomerId, ErpError, ErpResult, EventEnvelope, EventFilter,
-    EventStore, LotId, PartId, Permission, PlantId, Qty, Revision, SerialNo, WbsId,
+    EventStore, LotId, PartId, Permission, PlantId, Qty, Revision, Role, SerialNo, WbsId,
 };
 
 /// Operational lifecycle state of a shipped [`InstalledAsset`].
@@ -361,13 +361,27 @@ impl InstalledAsset {
         store: &dyn EventStore,
         writer_id: &str,
     ) -> ErpResult<Self> {
+        if !actor
+            .roles
+            .iter()
+            .any(|r| !matches!(r, Role::Agent | Role::Auditor))
+        {
+            return Err(ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: "write_draft (human approval required to persist field.asset_registered)"
+                    .into(),
+                company: input.company.to_string(),
+            });
+        }
         Authorizer::check(
             actor,
             Permission::WriteDraft,
             &input.company,
             Some(&input.plant),
         )?;
-        if input.asset_id.trim().is_empty() || input.serial_no.as_str().trim().is_empty() {
+        let asset_id = input.asset_id.trim().to_string();
+        let serial_no = SerialNo::new(input.serial_no.as_str().trim());
+        if asset_id.is_empty() || serial_no.as_str().is_empty() {
             return Err(ErpError::Validation(
                 "asset_id and serial_no cannot be empty".into(),
             ));
@@ -392,8 +406,8 @@ impl InstalledAsset {
         }
 
         let asset = Self {
-            asset_id: input.asset_id,
-            serial_no: input.serial_no,
+            asset_id,
+            serial_no,
             part_id: input.part_id,
             revision: input.revision,
             description: input.description,
@@ -425,8 +439,14 @@ impl InstalledAsset {
         )
         .with_git_commit(asset.git_commit.clone());
 
-        store.append(&[env])?;
-        Ok(asset)
+        match store.append_expected("field", asset.serial_no.as_str(), 0, &[env]) {
+            Ok(_) => Ok(asset),
+            Err(ErpError::ConcurrencyConflict { .. }) => Err(ErpError::Validation(format!(
+                "installed asset with serial '{}' is already registered",
+                asset.serial_no
+            ))),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_under_warranty(&self, as_of: NaiveDate) -> bool {
@@ -467,6 +487,18 @@ impl InstalledAsset {
         store: &dyn EventStore,
         writer_id: &str,
     ) -> ErpResult<EventEnvelope> {
+        if !actor
+            .roles
+            .iter()
+            .any(|r| !matches!(r, Role::Agent | Role::Auditor))
+        {
+            return Err(ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: "write_draft (human approval required to persist field.part_replaced)"
+                    .into(),
+                company: self.company.to_string(),
+            });
+        }
         Authorizer::check(
             actor,
             Permission::WriteDraft,
@@ -536,30 +568,37 @@ impl InstalledAsset {
         Ok(ev)
     }
 
-    /// Reconstructs an [`InstalledAsset`] and its complete service history deterministically
-    /// from `field.*` events in `EventStore`.
-    pub fn replay_from_store(store: &dyn EventStore, serial_no: &SerialNo) -> ErpResult<Self> {
-        let events = store.query(&EventFilter {
+    fn replay_stream(store: &dyn EventStore, serial_no: &SerialNo) -> ErpResult<Option<Self>> {
+        let mut events = store.query(&EventFilter {
             aggregate_type: Some("field".to_string()),
-            aggregate_id: Some(serial_no.as_str().to_string()),
+            aggregate_id: Some(serial_no.as_str().trim().to_string()),
             ..Default::default()
         })?;
+        events.sort_by_key(|ev| ev.seq.unwrap_or(u64::MAX));
         let mut asset_opt: Option<Self> = None;
         for ev in events {
             match ev.event_type.as_str() {
                 "field.asset_registered" => {
-                    let reg: Self = serde_json::from_value(ev.payload)?;
-                    asset_opt = Some(reg);
+                    if asset_opt.is_none() {
+                        let reg: Self = serde_json::from_value(ev.payload)?;
+                        if ev.company == reg.company {
+                            asset_opt = Some(reg);
+                        }
+                    }
                 }
                 "field.spare_resolved" | "field.service_recorded" => {
-                    let rec: ServiceRecord = serde_json::from_value(ev.payload)?;
-                    if let Some(asset) = asset_opt.as_mut() {
+                    if let Some(asset) = asset_opt.as_mut()
+                        && ev.company == asset.company
+                    {
+                        let rec: ServiceRecord = serde_json::from_value(ev.payload)?;
                         asset.service_history.push(rec);
                     }
                 }
                 "field.part_replaced" => {
-                    let rec: ServiceRecord = serde_json::from_value(ev.payload)?;
-                    if let Some(asset) = asset_opt.as_mut() {
+                    if let Some(asset) = asset_opt.as_mut()
+                        && ev.company == asset.company
+                    {
+                        let rec: ServiceRecord = serde_json::from_value(ev.payload)?;
                         if let (Some(node_id), Some(new_part), Some(new_rev)) =
                             (&rec.node_id, &rec.new_part_id, &rec.new_revision)
                         {
@@ -582,11 +621,27 @@ impl InstalledAsset {
                 _ => {}
             }
         }
-        asset_opt.ok_or_else(|| {
+        Ok(asset_opt)
+    }
+
+    /// Reconstructs an [`InstalledAsset`] and its complete service history deterministically
+    /// from `field.*` events in `EventStore`.
+    pub fn replay_from_store(store: &dyn EventStore, serial_no: &SerialNo) -> ErpResult<Self> {
+        Self::replay_stream(store, serial_no)?.ok_or_else(|| {
             ErpError::NotFound(format!(
                 "installed asset with serial '{}' not found in event store",
                 serial_no
             ))
         })
+    }
+
+    /// Reconstructs an [`InstalledAsset`] strictly scoped to `company`, returning `Ok(None)` if
+    /// the serial number is not registered or belongs to a different company.
+    pub fn replay_from_store_for_company(
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        serial_no: &SerialNo,
+    ) -> ErpResult<Option<Self>> {
+        Ok(Self::replay_stream(store, serial_no)?.filter(|asset| asset.company == *company))
     }
 }

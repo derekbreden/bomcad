@@ -431,7 +431,7 @@ impl NumericExpr {
                 characteristic,
             } => {
                 let x = values.get(characteristic)?.as_decimal()?;
-                Some(*base + *scale * x)
+                scale.checked_mul(x).and_then(|prod| base.checked_add(prod))
             }
         }
     }
@@ -787,7 +787,17 @@ impl QuantityExpr {
                             "parametric formula requires numeric characteristic '{characteristic}'"
                         ))
                     })?;
-                Ok((*base + *per_unit * x).normalize())
+                let prod = per_unit.checked_mul(x).ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "Linear formula multiplication overflow for '{characteristic}' ({per_unit} * {x})"
+                    ))
+                })?;
+                let sum = base.checked_add(prod).ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "Linear formula addition overflow for '{characteristic}' ({base} + {prod})"
+                    ))
+                })?;
+                Ok(sum.normalize())
             }
             Self::CeilStep {
                 base,
@@ -808,8 +818,23 @@ impl QuantityExpr {
                             "CeilStep formula requires numeric characteristic '{characteristic}'"
                         ))
                     })?;
-                let steps = (x / *step_size).ceil();
-                Ok((*base + *per_step * steps).normalize())
+                let ratio = x.checked_div(*step_size).ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "CeilStep formula division overflow for '{characteristic}' ({x} / {step_size})"
+                    ))
+                })?;
+                let steps = ratio.ceil();
+                let prod = per_step.checked_mul(steps).ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "CeilStep formula multiplication overflow for '{characteristic}' ({per_step} * {steps})"
+                    ))
+                })?;
+                let sum = base.checked_add(prod).ok_or_else(|| {
+                    ConfiguratorError::InvalidModel(format!(
+                        "CeilStep formula addition overflow for '{characteristic}' ({base} + {prod})"
+                    ))
+                })?;
+                Ok(sum.normalize())
             }
             Self::MultiLinear { base, terms } => {
                 let mut acc = *base;
@@ -822,7 +847,16 @@ impl QuantityExpr {
                                 "MultiLinear formula requires numeric characteristic '{characteristic}'"
                             ))
                         })?;
-                    acc += *coeff * x;
+                    let prod = coeff.checked_mul(x).ok_or_else(|| {
+                        ConfiguratorError::InvalidModel(format!(
+                            "MultiLinear formula multiplication overflow for '{characteristic}' ({coeff} * {x})"
+                        ))
+                    })?;
+                    acc = acc.checked_add(prod).ok_or_else(|| {
+                        ConfiguratorError::InvalidModel(format!(
+                            "MultiLinear formula addition overflow for '{characteristic}' ({acc} + {prod})"
+                        ))
+                    })?;
                 }
                 Ok(acc.normalize())
             }
@@ -976,6 +1010,14 @@ impl ProductModel {
                     }
                 }
             }
+        }
+        for (wc_id, wc) in &self.work_centers {
+            wc.validate().map_err(|e| {
+                ConfiguratorError::InvalidModel(format!(
+                    "invalid work center '{}' in model '{}': {e}",
+                    wc_id, self.family_code
+                ))
+            })?;
         }
         Ok(())
     }

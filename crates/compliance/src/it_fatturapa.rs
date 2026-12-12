@@ -1275,11 +1275,19 @@ struct ParsedFatturaRiepilogo {
     riferimento_normativo: Option<String>,
 }
 
+#[derive(Default)]
+struct ParsedFatturaBody {
+    importo_totale_doc: Option<Decimal>,
+    lines: Vec<ParsedFatturaLine>,
+    riepiloghi: Vec<ParsedFatturaRiepilogo>,
+    payment_amounts: Vec<Decimal>,
+}
+
 fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(), String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
+    let mut text_stack: Vec<String> = Vec::new();
     let mut buf = Vec::new();
 
     let mut root_versione = String::new();
@@ -1288,13 +1296,11 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
     let mut seller_paese = String::new();
     let mut seller_piva = String::new();
     let mut buyer_nazione = String::new();
-    let mut importo_totale_doc: Option<Decimal> = None;
 
-    let mut lines: Vec<ParsedFatturaLine> = Vec::new();
+    let mut bodies: Vec<ParsedFatturaBody> = Vec::new();
+    let mut current_body: Option<ParsedFatturaBody> = None;
     let mut current_line: Option<ParsedFatturaLine> = None;
-    let mut riepiloghi: Vec<ParsedFatturaRiepilogo> = Vec::new();
     let mut current_riep: Option<ParsedFatturaRiepilogo> = None;
-    let mut payment_amounts: Vec<Decimal> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1310,113 +1316,181 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
                     }
                 }
                 path.push(local);
-                let joined = path.join("/");
-                if joined == "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee"
-                {
-                    current_line = Some(ParsedFatturaLine::default());
-                } else if joined
-                    == "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo"
-                {
-                    current_riep = Some(ParsedFatturaRiepilogo::default());
-                }
-            }
-            Ok(Event::Text(t)) => {
-                let text = t.unescape().map_err(|e| e.to_string())?.trim().to_string();
-                if text.is_empty() {
-                    buf.clear();
-                    continue;
-                }
+                text_stack.push(String::new());
                 let joined = path.join("/");
                 match joined.as_str() {
-                    "FatturaElettronica/FatturaElettronicaHeader/DatiTrasmissione/FormatoTrasmissione" => {
-                        formato_trasmissione = text;
+                    "FatturaElettronica/FatturaElettronicaBody" => {
+                        current_body = Some(ParsedFatturaBody::default());
                     }
-                    "FatturaElettronica/FatturaElettronicaHeader/DatiTrasmissione/CodiceDestinatario" => {
-                        codice_destinatario = text;
+                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee" => {
+                        current_line = Some(ParsedFatturaLine::default());
                     }
-                    "FatturaElettronica/FatturaElettronicaHeader/CedentePrestatore/DatiAnagrafici/IdFiscaleIVA/IdPaese" => {
-                        seller_paese = text;
-                    }
-                    "FatturaElettronica/FatturaElettronicaHeader/CedentePrestatore/DatiAnagrafici/IdFiscaleIVA/IdCodice" => {
-                        seller_piva = text;
-                    }
-                    "FatturaElettronica/FatturaElettronicaHeader/CessionarioCommittente/Sede/Nazione" => {
-                        buyer_nazione = text;
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiGenerali/DatiGeneraliDocumento/ImportoTotaleDocumento" => {
-                        importo_totale_doc = text.parse::<Decimal>().ok();
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/Quantita" => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.quantita = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/PrezzoUnitario" => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.prezzo_unitario = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/PrezzoTotale" => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.prezzo_totale = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/AliquotaIVA" => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.aliquota_iva = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/Natura" => {
-                        if let Some(l) = current_line.as_mut() {
-                            l.natura = Some(text);
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/AliquotaIVA" => {
-                        if let Some(r) = current_riep.as_mut() {
-                            r.aliquota_iva = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/Natura" => {
-                        if let Some(r) = current_riep.as_mut() {
-                            r.natura = Some(text);
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/ImponibileImporto" => {
-                        if let Some(r) = current_riep.as_mut() {
-                            r.imponibile = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/Imposta" => {
-                        if let Some(r) = current_riep.as_mut() {
-                            r.imposta = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/RiferimentoNormativo" => {
-                        if let Some(r) = current_riep.as_mut() {
-                            r.riferimento_normativo = Some(text);
-                        }
-                    }
-                    "FatturaElettronica/FatturaElettronicaBody/DatiPagamento/DettaglioPagamento/ImportoPagamento" => {
-                        if let Ok(d) = text.parse::<Decimal>() {
-                            payment_amounts.push(d);
-                        }
+                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo" => {
+                        current_riep = Some(ParsedFatturaRiepilogo::default());
                     }
                     _ => {}
                 }
             }
+            Ok(Event::Text(t)) => {
+                let chunk = t.unescape().map_err(|e| e.to_string())?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(&chunk);
+                }
+            }
+            Ok(Event::CData(c)) => {
+                let chunk = std::str::from_utf8(c.as_ref())
+                    .map_err(|e| format!("invalid UTF-8 in XML CDATA section: {e}"))?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(chunk);
+                }
+            }
             Ok(Event::End(_)) => {
                 let joined = path.join("/");
-                if joined == "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee"
-                {
-                    if let Some(l) = current_line.take() {
-                        lines.push(l);
+                let text = text_stack.pop().unwrap_or_default().trim().to_string();
+                if !text.is_empty() {
+                    match joined.as_str() {
+                        "FatturaElettronica/FatturaElettronicaHeader/DatiTrasmissione/FormatoTrasmissione" => {
+                            formato_trasmissione = text;
+                        }
+                        "FatturaElettronica/FatturaElettronicaHeader/DatiTrasmissione/CodiceDestinatario" => {
+                            codice_destinatario = text;
+                        }
+                        "FatturaElettronica/FatturaElettronicaHeader/CedentePrestatore/DatiAnagrafici/IdFiscaleIVA/IdPaese" => {
+                            seller_paese = text;
+                        }
+                        "FatturaElettronica/FatturaElettronicaHeader/CedentePrestatore/DatiAnagrafici/IdFiscaleIVA/IdCodice" => {
+                            seller_piva = text;
+                        }
+                        "FatturaElettronica/FatturaElettronicaHeader/CessionarioCommittente/Sede/Nazione" => {
+                            buyer_nazione = text;
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiGenerali/DatiGeneraliDocumento/ImportoTotaleDocumento" => {
+                            if let Some(body) = current_body.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => body.importo_totale_doc = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-Math] non-numeric ImportoTotaleDocumento '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/Quantita" => {
+                            if let Some(l) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => l.quantita = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-00423] non-numeric DettaglioLinee/Quantita '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/PrezzoUnitario" => {
+                            if let Some(l) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => l.prezzo_unitario = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-00423] non-numeric DettaglioLinee/PrezzoUnitario '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/PrezzoTotale" => {
+                            if let Some(l) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => l.prezzo_totale = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-00423] non-numeric DettaglioLinee/PrezzoTotale '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/AliquotaIVA" => {
+                            if let Some(l) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => l.aliquota_iva = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-Math] non-numeric DettaglioLinee/AliquotaIVA '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee/Natura" => {
+                            if let Some(l) = current_line.as_mut() {
+                                l.natura = Some(text);
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/AliquotaIVA" => {
+                            if let Some(r) = current_riep.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => r.aliquota_iva = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-00421] non-numeric DatiRiepilogo/AliquotaIVA '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/Natura" => {
+                            if let Some(r) = current_riep.as_mut() {
+                                r.natura = Some(text);
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/ImponibileImporto" => {
+                            if let Some(r) = current_riep.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => r.imponibile = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-00421] non-numeric DatiRiepilogo/ImponibileImporto '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/Imposta" => {
+                            if let Some(r) = current_riep.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => r.imposta = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-00421] non-numeric DatiRiepilogo/Imposta '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/RiferimentoNormativo" => {
+                            if let Some(r) = current_riep.as_mut() {
+                                r.riferimento_normativo = Some(text);
+                            }
+                        }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiPagamento/DettaglioPagamento/ImportoPagamento" => {
+                            if let Some(body) = current_body.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => body.payment_amounts.push(d),
+                                    Err(_) => errors.push(format!(
+                                        "[SDI-Math] non-numeric ImportoPagamento '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                } else if joined
-                    == "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo"
-                {
-                    if let Some(r) = current_riep.take() {
-                        riepiloghi.push(r);
+                }
+                match joined.as_str() {
+                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DettaglioLinee" => {
+                        if let (Some(l), Some(body)) = (current_line.take(), current_body.as_mut())
+                        {
+                            body.lines.push(l);
+                        }
                     }
+                    "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo" => {
+                        if let (Some(r), Some(body)) = (current_riep.take(), current_body.as_mut())
+                        {
+                            body.riepiloghi.push(r);
+                        }
+                    }
+                    "FatturaElettronica/FatturaElettronicaBody" => {
+                        if let Some(body) = current_body.take() {
+                            bodies.push(body);
+                        }
+                    }
+                    _ => {}
                 }
                 path.pop();
             }
@@ -1477,112 +1551,128 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
         );
     }
 
-    // Group lines by (AliquotaIVA, Natura) to cross-check against DatiRiepilogo
-    let mut line_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
-    for (idx, l) in lines.iter().enumerate() {
-        if let (Some(q), Some(pu), Some(pt)) = (l.quantita, l.prezzo_unitario, l.prezzo_totale) {
-            let expected = round_tax(q * pu, 2);
-            if round_tax(pt, 2) != expected {
-                errors.push(format!(
-                    "[SDI-00423] DettaglioLinee[{}] PrezzoTotale ({pt}) != Quantita ({q}) * PrezzoUnitario ({pu}) = {expected}",
-                    idx + 1
-                ));
-            }
-        }
-        let rate = l.aliquota_iva.unwrap_or(Decimal::ZERO);
-        if rate.is_zero() {
-            match &l.natura {
-                None => errors.push(format!(
-                    "[SDI-00400] DettaglioLinee[{}] has AliquotaIVA=0.00 without mandatory <Natura>",
-                    idx + 1
-                )),
-                Some(n) if !is_valid_sdi_natura(n) => errors.push(format!(
-                    "[SDI-00445] DettaglioLinee[{}] uses invalid/deprecated Natura '{n}'",
-                    idx + 1
-                )),
-                _ => {}
-            }
-        } else if l.natura.is_some() {
-            errors.push(format!(
-                "[SDI-00401] DettaglioLinee[{}] has non-zero AliquotaIVA ({rate}) with forbidden <Natura>",
-                idx + 1
-            ));
-        }
-
-        if let Some(pt) = l.prezzo_totale {
-            *line_groups
-                .entry((round_tax(rate, 2), l.natura.clone()))
-                .or_insert(Decimal::ZERO) += round_tax(pt, 2);
-        }
+    if bodies.is_empty() {
+        errors.push("[SDI] FatturaPA document must contain at least one FatturaElettronicaBody".into());
     }
 
-    let mut sum_imponibile = Decimal::ZERO;
-    let mut sum_imposta = Decimal::ZERO;
-    let mut riep_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
-    for (idx, r) in riepiloghi.iter().enumerate() {
-        let rate = r.aliquota_iva.unwrap_or(Decimal::ZERO);
-        let imp = r.imponibile.unwrap_or(Decimal::ZERO);
-        let tax = r.imposta.unwrap_or(Decimal::ZERO);
-        sum_imponibile += imp;
-        sum_imposta += tax;
+    // Reconcile lines, DatiRiepilogo, ImportoTotaleDocumento, and ImportoPagamento strictly
+    // per <FatturaElettronicaBody> so multi-body lot files cannot mask an invalid body.
+    let multi_body = bodies.len() > 1;
+    for (body_idx, body) in bodies.iter().enumerate() {
+        let body_tag = if multi_body {
+            format!("Body[{}] ", body_idx + 1)
+        } else {
+            String::new()
+        };
 
-        let expected_tax = round_tax(imp * (rate / Decimal::from(100)), 2);
-        if round_tax(tax, 2) != expected_tax {
-            errors.push(format!(
-                "[SDI-00421] DatiRiepilogo[{idx}] Imposta ({tax}) != ImponibileImporto ({imp}) * AliquotaIVA ({rate}%) = {expected_tax}"
-            ));
-        }
-
-        if rate.is_zero() {
-            match &r.natura {
-                None => errors.push(format!(
-                    "[SDI-00429] DatiRiepilogo[{idx}] has AliquotaIVA=0.00 without mandatory <Natura>"
-                )),
-                Some(n) if !is_valid_sdi_natura(n) => errors.push(format!(
-                    "[SDI-00445] DatiRiepilogo[{idx}] uses invalid/deprecated Natura '{n}'"
-                )),
-                _ => {}
-            }
-            if r.riferimento_normativo
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
+        // Group lines by (AliquotaIVA, Natura) to cross-check against DatiRiepilogo
+        let mut line_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
+        for (idx, l) in body.lines.iter().enumerate() {
+            if let (Some(q), Some(pu), Some(pt)) = (l.quantita, l.prezzo_unitario, l.prezzo_totale)
             {
+                let expected = round_tax(q * pu, 2);
+                if round_tax(pt, 2) != expected {
+                    errors.push(format!(
+                        "[SDI-00423] {body_tag}DettaglioLinee[{}] PrezzoTotale ({pt}) != Quantita ({q}) * PrezzoUnitario ({pu}) = {expected}",
+                        idx + 1
+                    ));
+                }
+            }
+            let rate = l.aliquota_iva.unwrap_or(Decimal::ZERO);
+            if rate.is_zero() {
+                match &l.natura {
+                    None => errors.push(format!(
+                        "[SDI-00400] {body_tag}DettaglioLinee[{}] has AliquotaIVA=0.00 without mandatory <Natura>",
+                        idx + 1
+                    )),
+                    Some(n) if !is_valid_sdi_natura(n) => errors.push(format!(
+                        "[SDI-00445] {body_tag}DettaglioLinee[{}] uses invalid/deprecated Natura '{n}'",
+                        idx + 1
+                    )),
+                    _ => {}
+                }
+            } else if l.natura.is_some() {
                 errors.push(format!(
-                    "[SDI-00430] DatiRiepilogo[{idx}] with Natura requires <RiferimentoNormativo>"
+                    "[SDI-00401] {body_tag}DettaglioLinee[{}] has non-zero AliquotaIVA ({rate}) with forbidden <Natura>",
+                    idx + 1
                 ));
             }
-        } else if r.natura.is_some() {
+
+            if let Some(pt) = l.prezzo_totale {
+                *line_groups
+                    .entry((round_tax(rate, 2), l.natura.clone()))
+                    .or_insert(Decimal::ZERO) += round_tax(pt, 2);
+            }
+        }
+
+        let mut sum_imponibile = Decimal::ZERO;
+        let mut sum_imposta = Decimal::ZERO;
+        let mut riep_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
+        for (idx, r) in body.riepiloghi.iter().enumerate() {
+            let rate = r.aliquota_iva.unwrap_or(Decimal::ZERO);
+            let imp = r.imponibile.unwrap_or(Decimal::ZERO);
+            let tax = r.imposta.unwrap_or(Decimal::ZERO);
+            sum_imponibile += imp;
+            sum_imposta += tax;
+
+            let expected_tax = round_tax(imp * (rate / Decimal::from(100)), 2);
+            if round_tax(tax, 2) != expected_tax {
+                errors.push(format!(
+                    "[SDI-00421] {body_tag}DatiRiepilogo[{idx}] Imposta ({tax}) != ImponibileImporto ({imp}) * AliquotaIVA ({rate}%) = {expected_tax}"
+                ));
+            }
+
+            if rate.is_zero() {
+                match &r.natura {
+                    None => errors.push(format!(
+                        "[SDI-00429] {body_tag}DatiRiepilogo[{idx}] has AliquotaIVA=0.00 without mandatory <Natura>"
+                    )),
+                    Some(n) if !is_valid_sdi_natura(n) => errors.push(format!(
+                        "[SDI-00445] {body_tag}DatiRiepilogo[{idx}] uses invalid/deprecated Natura '{n}'"
+                    )),
+                    _ => {}
+                }
+                if r.riferimento_normativo
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    errors.push(format!(
+                        "[SDI-00430] {body_tag}DatiRiepilogo[{idx}] with Natura requires <RiferimentoNormativo>"
+                    ));
+                }
+            } else if r.natura.is_some() {
+                errors.push(format!(
+                    "[SDI-00430] {body_tag}DatiRiepilogo[{idx}] has non-zero AliquotaIVA ({rate}) with forbidden <Natura>"
+                ));
+            }
+
+            *riep_groups
+                .entry((round_tax(rate, 2), r.natura.clone()))
+                .or_insert(Decimal::ZERO) += round_tax(imp, 2);
+        }
+
+        if line_groups != riep_groups {
             errors.push(format!(
-                "[SDI-00430] DatiRiepilogo[{idx}] has non-zero AliquotaIVA ({rate}) with forbidden <Natura>"
+                "[SDI-00422] {body_tag}DatiRiepilogo ImponibileImporto breakdown does not match DettaglioLinee sum"
             ));
         }
 
-        *riep_groups
-            .entry((round_tax(rate, 2), r.natura.clone()))
-            .or_insert(Decimal::ZERO) += round_tax(imp, 2);
-    }
-
-    if line_groups != riep_groups {
-        errors.push(format!(
-            "[SDI-00422] DatiRiepilogo ImponibileImporto breakdown does not match DettaglioLinee sum"
-        ));
-    }
-
-    let expected_total = round_tax(sum_imponibile + sum_imposta, 2);
-    if let Some(doc_total) = importo_totale_doc {
-        if round_tax(doc_total, 2) != expected_total {
-            errors.push(format!(
-                "[SDI-Math] ImportoTotaleDocumento ({doc_total}) != sum(ImponibileImporto) ({sum_imponibile}) + sum(Imposta) ({sum_imposta}) = {expected_total}"
-            ));
+        let expected_total = round_tax(sum_imponibile + sum_imposta, 2);
+        if let Some(doc_total) = body.importo_totale_doc {
+            if round_tax(doc_total, 2) != expected_total {
+                errors.push(format!(
+                    "[SDI-Math] {body_tag}ImportoTotaleDocumento ({doc_total}) != sum(ImponibileImporto) ({sum_imponibile}) + sum(Imposta) ({sum_imposta}) = {expected_total}"
+                ));
+            }
         }
-    }
-    if !payment_amounts.is_empty() {
-        let target_total = importo_totale_doc.unwrap_or(expected_total);
-        let pay_sum: Decimal = payment_amounts.iter().copied().sum();
-        if round_tax(pay_sum, 2) != round_tax(target_total, 2) {
-            errors.push(format!(
-                "[SDI-Math] sum(ImportoPagamento) ({pay_sum}) != expected total ({target_total})"
-            ));
+        if !body.payment_amounts.is_empty() {
+            let target_total = body.importo_totale_doc.unwrap_or(expected_total);
+            let pay_sum: Decimal = body.payment_amounts.iter().copied().sum();
+            if round_tax(pay_sum, 2) != round_tax(target_total, 2) {
+                errors.push(format!(
+                    "[SDI-Math] {body_tag}sum(ImportoPagamento) ({pay_sum}) != expected total ({target_total})"
+                ));
+            }
         }
     }
 

@@ -2945,3 +2945,451 @@ fn rt1_p4_p0_05_and_rt5_p4_p0_04_rfq_compare_convert_and_match3_checked_arithmet
         .expect("three_way_match must not panic on price_diff / po.unit_price overflow");
     assert!(matches!(m3_pct, Err(ErpError::Validation(_))));
 }
+
+#[test]
+fn rt1_p5_p0_02_and_rt5_p5_p0_03_po_draft_total_and_receive_goods_overflow_and_atomicity() {
+    use bomcad_erp_core::EventFilter;
+
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let buyer = actor_with_role("buyer-p5", Role::Buyer);
+    let wh = actor_with_role("wh-p5", Role::WarehouseOperator);
+    let today = sample_date();
+
+    let mk_line = |line_no: u32, qty: Decimal, price: Decimal| PoLine {
+        line_no,
+        part_id: PartId::new(format!("P-{line_no}")),
+        description: format!("Line {line_no}"),
+        ordered_qty: qty,
+        received_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        unit: Unit::Ea,
+        unit_price: price,
+        weight_kg_per_unit: None,
+        wbs_id: None,
+        expected_delivery: None,
+    };
+
+    // 1) PurchaseOrder::draft rejects line multiplication overflow, total sum overflow, and FX overflow.
+    let draft_mul = std::panic::catch_unwind(|| {
+        PurchaseOrder::draft(
+            "PO-OVR-MUL",
+            company.clone(),
+            plant.clone(),
+            VendorId::new("V-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![mk_line(1, Decimal::MAX, Decimal::from(2))],
+            &buyer,
+            &store,
+            "w1",
+        )
+    })
+    .expect("PurchaseOrder::draft must not panic on ordered_qty * unit_price overflow");
+    assert!(matches!(draft_mul, Err(ErpError::Validation(_))));
+
+    let half_plus = d("50000000000000000000000000000"); // 5e28; 2 * 5e28 > Decimal::MAX (7.92e28)
+    let draft_sum = std::panic::catch_unwind(|| {
+        PurchaseOrder::draft(
+            "PO-OVR-SUM",
+            company.clone(),
+            plant.clone(),
+            VendorId::new("V-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![
+                mk_line(1, Decimal::ONE, half_plus),
+                mk_line(2, Decimal::ONE, half_plus),
+            ],
+            &buyer,
+            &store,
+            "w1",
+        )
+    })
+    .expect("PurchaseOrder::draft must not panic on total_ordered sum overflow");
+    assert!(matches!(draft_sum, Err(ErpError::Validation(_))));
+
+    let draft_fx = std::panic::catch_unwind(|| {
+        PurchaseOrder::draft(
+            "PO-OVR-FX",
+            company.clone(),
+            plant.clone(),
+            VendorId::new("V-1"),
+            Currency::EUR,
+            Currency::USD,
+            Decimal::from(2),
+            None,
+            vec![mk_line(1, Decimal::ONE, half_plus)],
+            &buyer,
+            &store,
+            "w1",
+        )
+    })
+    .expect("PurchaseOrder::draft must not panic on functional FX conversion overflow");
+    assert!(matches!(draft_fx, Err(ErpError::Validation(_))));
+    assert!(store.query(&EventFilter::default()).unwrap().is_empty());
+
+    // 2) PurchaseOrder::total_ordered / total_received and PoLine::checked_extended_* return Validation
+    // on manually constructed overflowing PO lines, and extended_ordered never panics.
+    let hostile_po = PurchaseOrder {
+        id: "PO-HOSTILE-STRUCT".into(),
+        company: company.clone(),
+        plant: plant.clone(),
+        vendor_id: VendorId::new("V-1"),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        status: PoStatus::Approved,
+        rfq_id: None,
+        created_by: buyer.id.clone(),
+        approved_by: Some(buyer.id.clone()),
+        created_at: Utc::now(),
+        approved_at: Some(Utc::now()),
+        lines: vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("P-OVR"),
+            description: "Hostile".into(),
+            ordered_qty: Decimal::MAX,
+            received_qty: Decimal::MAX,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: Decimal::from(2),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        receipts: Vec::new(),
+        cancel_reason: None,
+    };
+    assert!(matches!(
+        std::panic::catch_unwind(|| hostile_po.total_ordered())
+            .expect("total_ordered must not panic"),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        std::panic::catch_unwind(|| hostile_po.total_received())
+            .expect("total_received must not panic"),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        hostile_po.lines[0].checked_extended_ordered(Currency::USD),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        hostile_po.lines[0].checked_extended_received(Currency::USD),
+        Err(ErpError::Validation(_))
+    ));
+    let _ = std::panic::catch_unwind(|| hostile_po.lines[0].extended_ordered(Currency::USD))
+        .expect("extended_ordered must not panic when rendering PO docs");
+
+    // 3) receive_goods cumulative quantity overflow on repeated po_line_no inputs.
+    let mut po_qty = PurchaseOrder::draft(
+        "PO-GR-QTY-OVR",
+        company.clone(),
+        plant.clone(),
+        VendorId::new("V-1"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line(1, d("10"), d("5"))],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_qty.approve(&buyer, &store, "w1").unwrap();
+    let gr_qty_ovr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        po_qty.receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-QTY-OVR".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![
+                    GoodsReceiptLineInput {
+                        po_line_no: 1,
+                        quantity_received: Decimal::MAX,
+                        lot_id: None,
+                        storage_location: None,
+                    },
+                    GoodsReceiptLineInput {
+                        po_line_no: 1,
+                        quantity_received: Decimal::MAX,
+                        lot_id: None,
+                        storage_location: None,
+                    },
+                ],
+            },
+            &wh,
+            &store,
+            "w1",
+        )
+    }))
+    .expect("receive_goods must not panic on cumulative line quantity overflow");
+    assert!(matches!(gr_qty_ovr, Err(ErpError::Validation(_))));
+    assert_eq!(po_qty.status, PoStatus::Approved);
+    assert!(po_qty.receipts.is_empty());
+
+    // 4) receive_goods single-line try_with_functional overflow (override FX rate).
+    let mut po_fx = PurchaseOrder::draft(
+        "PO-GR-FX-OVR",
+        company.clone(),
+        plant.clone(),
+        VendorId::new("V-1"),
+        Currency::EUR,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line(1, Decimal::ONE, half_plus)],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_fx.approve(&buyer, &store, "w1").unwrap();
+    let gr_fx_ovr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        po_fx.receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-FX-OVR".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: Some(Decimal::from(2)),
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: Decimal::ONE,
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &wh,
+            &store,
+            "w1",
+        )
+    }))
+    .expect("receive_goods must not panic on try_with_functional overflow");
+    assert!(matches!(gr_fx_ovr, Err(ErpError::Validation(_))));
+    assert_eq!(po_fx.status, PoStatus::Approved);
+    assert!(po_fx.receipts.is_empty());
+
+    // 5) RT1-P5-P0-02 atomicity: each individual line fits in EUR and in USD at override FX=2
+    // (2.5e28 * 2 = 5e28 < Decimal::MAX), but summing both lines in JournalEntry::validate_balanced()
+    // overflows functional debits (10e28 > Decimal::MAX). MUST fail BEFORE store.append so zero
+    // orphaned `po.received` events corrupt the store!
+    let quarter_plus = d("25000000000000000000000000000"); // 2.5e28
+    let mut po_atomic = PurchaseOrder::draft(
+        "PO-GR-ATOMIC",
+        company.clone(),
+        plant,
+        VendorId::new("V-1"),
+        Currency::EUR,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![
+            mk_line(1, Decimal::ONE, quarter_plus),
+            mk_line(2, Decimal::ONE, quarter_plus),
+        ],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_atomic.approve(&buyer, &store, "w1").unwrap();
+
+    let gr_atomic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        po_atomic.receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-ATOMIC-FAIL".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: Some(Decimal::from(2)),
+                lines: vec![
+                    GoodsReceiptLineInput {
+                        po_line_no: 1,
+                        quantity_received: Decimal::ONE,
+                        lot_id: None,
+                        storage_location: None,
+                    },
+                    GoodsReceiptLineInput {
+                        po_line_no: 2,
+                        quantity_received: Decimal::ONE,
+                        lot_id: None,
+                        storage_location: None,
+                    },
+                ],
+            },
+            &wh,
+            &store,
+            "w1",
+        )
+    }))
+    .expect("receive_goods must not panic when journal functional total overflows");
+    assert!(matches!(gr_atomic, Err(ErpError::Validation(_))));
+    assert_eq!(po_atomic.status, PoStatus::Approved);
+    assert!(po_atomic.receipts.is_empty());
+    assert_eq!(po_atomic.lines[0].received_qty, Decimal::ZERO);
+    assert_eq!(po_atomic.lines[1].received_qty, Decimal::ZERO);
+
+    // EventStore must contain zero `po.received` events for PO-GR-ATOMIC and replay cleanly!
+    let received_events = store
+        .query(&EventFilter {
+            company: Some(company),
+            aggregate_type: Some("po".into()),
+            aggregate_id: Some("PO-GR-ATOMIC".into()),
+            event_type: Some("po.received".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        received_events.is_empty(),
+        "failed receive_goods must never persist orphaned po.received events"
+    );
+    let replayed = PurchaseOrder::replay_from_store(&store, "PO-GR-ATOMIC").unwrap();
+    assert_eq!(replayed.status, PoStatus::Approved);
+    assert!(replayed.receipts.is_empty());
+}
+
+#[test]
+fn rt5_p6_p1_01_historical_gr_ir_clear_no_overflow_and_po_id_and_sticky_close() {
+    let store = InMemoryEventStore::new();
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let actor = Actor {
+        id: "admin".into(),
+        display_name: "Admin".into(),
+        roles: vec![Role::Buyer, Role::WarehouseOperator, Role::Accountant],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    // 1) Valid 1e15 qty * $1.00 PO + GR + 50% partial invoice (5e14) must NOT panic in cum_round!
+    let mut po = PurchaseOrder::draft(
+        "PO-LARGE-1E15",
+        co.clone(),
+        plant.clone(),
+        VendorId::new("V-BIG"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("BULK-PART"),
+            description: "Bulk fasteners".into(),
+            ordered_qty: d("1000000000000000"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("1.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&actor, &store, "w1").unwrap();
+    po.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-LARGE-1".into(),
+            receipt_date: sample_date(),
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("1000000000000000"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+
+    let inv_half = VendorInvoice {
+        invoice_id: "INV-HALF-1".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-BIG"),
+        po_id: "PO-LARGE-1E15".into(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("BULK-PART"),
+            invoiced_qty: d("500000000000000"),
+            invoiced_unit_price: d("1.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let match_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        three_way_match(&po, &inv_half, &MatchTolerance::strict(), "acct")
+    }))
+    .expect("three_way_match must not panic on 1e15 * 5e14 intermediate product")
+    .unwrap();
+    match match_res {
+        ThreeWayMatchResult::Matched { lines, journal_entry } => {
+            assert_eq!(lines[0].gr_ir_clearing_amount.amount, d("500000000000000.00"));
+            assert_eq!(lines[0].invoice_amount.amount, d("500000000000000.00"));
+            assert!(journal_entry.validate_balanced().is_ok());
+        }
+        other => panic!("expected Matched for exact 50% partial invoice, got {other:?}"),
+    }
+
+    // 2) Mismatched invoice.po_id vs po.id must be rejected by three_way_match!
+    let mut wrong_po_inv = inv_half.clone();
+    wrong_po_inv.invoice_id = "INV-WRONG-PO".into();
+    wrong_po_inv.po_id = "PO-DIFFERENT".into();
+    let err_po = three_way_match(&po, &wrong_po_inv, &MatchTolerance::strict(), "acct")
+        .expect_err("three_way_match must reject invoice.po_id != po.id");
+    assert!(matches!(err_po, bomcad_erp_core::ErpError::Validation(_)));
+
+    // 3) Sticky PeriodStatus::Closed in procure: raw period.opened after period.closed cannot reopen it.
+    store
+        .append(&[
+            bomcad_erp_core::EventEnvelope::new(
+                co.clone(),
+                None,
+                "admin",
+                "test",
+                "period",
+                "2026-06",
+                "period.closed",
+                serde_json::json!({}),
+            ),
+            bomcad_erp_core::EventEnvelope::new(
+                co,
+                None,
+                "rogue",
+                "test",
+                "period",
+                "2026-06",
+                "period.opened",
+                serde_json::json!({}),
+            ),
+        ])
+        .unwrap();
+    let err_closed = match_and_post_vendor_invoice(
+        &mut po,
+        &inv_half,
+        &MatchTolerance::strict(),
+        &actor,
+        &store,
+        "w1",
+    )
+    .expect_err("hard-closed period must stay closed even if raw period.opened follows");
+    assert!(matches!(err_closed, bomcad_erp_core::ErpError::ClosedPeriod { .. }));
+}

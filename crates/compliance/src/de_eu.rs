@@ -1057,6 +1057,12 @@ struct ParsedUblAllowanceCharge {
     tax_percent: Option<Decimal>,
 }
 
+#[derive(Default)]
+struct ParsedUblPartyTaxScheme {
+    company_id: String,
+    tax_scheme_id: String,
+}
+
 fn en16931_tax_group_key(category_id: &str, percent: Option<Decimal>) -> (String, Option<Decimal>) {
     let cat = category_id.trim().to_ascii_uppercase();
     let rate = match cat.as_str() {
@@ -1086,14 +1092,17 @@ fn en16931_category_taxable_rule(category_id: &str) -> &'static str {
 
 fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(), String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut path: Vec<String> = Vec::new();
+    let mut text_stack: Vec<String> = Vec::new();
     let mut doc_currency = String::new();
+    let mut tax_currency = String::new();
     let mut seller_country = String::new();
-    let mut seller_vat = String::new();
+    let mut seller_vat_ids: Vec<String> = Vec::new();
     let mut buyer_country = String::new();
-    let mut buyer_vat = String::new();
+    let mut buyer_vat_ids: Vec<String> = Vec::new();
+    let mut current_seller_pts: Option<ParsedUblPartyTaxScheme> = None;
+    let mut current_buyer_pts: Option<ParsedUblPartyTaxScheme> = None;
 
     let mut parsed_lines: Vec<ParsedUblLine> = Vec::new();
     let mut current_line: Option<ParsedUblLine> = None;
@@ -1108,26 +1117,35 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
     let mut lmt_prepaid: Option<Decimal> = None;
     let mut lmt_payable_rounding: Option<Decimal> = None;
     let mut lmt_payable: Option<Decimal> = None;
-    let mut tax_total_amount: Option<Decimal> = None;
+    let mut tax_total_amounts: Vec<(Option<String>, Decimal)> = Vec::new();
+    let mut current_tax_total_ccy: Option<String> = None;
     let mut subtotals: Vec<ParsedUblSubtotal> = Vec::new();
     let mut current_subtotal: Option<ParsedUblSubtotal> = None;
-    let mut currency_ids: Vec<(String, String)> = Vec::new();
+    let mut currency_ids: Vec<(String, String, String)> = Vec::new();
 
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let local = local_name_string(e.local_name().as_ref());
+                path.push(local.clone());
+                text_stack.push(String::new());
+                let joined = path.join("/");
+                let mut elem_ccy: Option<String> = None;
                 for attr in e.attributes().flatten() {
                     if local_name_string(attr.key.local_name().as_ref()) == "currencyID" {
                         if let Ok(val) = attr.unescape_value() {
-                            currency_ids.push((local.clone(), val.into_owned()));
+                            let ccy = val.into_owned();
+                            currency_ids.push((joined.clone(), local.clone(), ccy.clone()));
+                            elem_ccy = Some(ccy);
                         }
                     }
                 }
-                path.push(local);
-                let joined = path.join("/");
                 match joined.as_str() {
+                    "Invoice/TaxTotal/TaxAmount" | "CreditNote/TaxTotal/TaxAmount" => {
+                        current_tax_total_ccy =
+                            elem_ccy.map(|s| s.trim().to_ascii_uppercase());
+                    }
                     "Invoice/TaxTotal/TaxSubtotal" | "CreditNote/TaxTotal/TaxSubtotal" => {
                         current_subtotal = Some(ParsedUblSubtotal::default());
                     }
@@ -1137,170 +1155,290 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
                     "Invoice/AllowanceCharge" | "CreditNote/AllowanceCharge" => {
                         current_doc_ac = Some(ParsedUblAllowanceCharge::default());
                     }
+                    "Invoice/AccountingSupplierParty/Party/PartyTaxScheme"
+                    | "CreditNote/AccountingSupplierParty/Party/PartyTaxScheme" => {
+                        current_seller_pts = Some(ParsedUblPartyTaxScheme::default());
+                    }
+                    "Invoice/AccountingCustomerParty/Party/PartyTaxScheme"
+                    | "CreditNote/AccountingCustomerParty/Party/PartyTaxScheme" => {
+                        current_buyer_pts = Some(ParsedUblPartyTaxScheme::default());
+                    }
                     _ => {}
                 }
             }
             Ok(Event::Empty(e)) => {
                 let local = local_name_string(e.local_name().as_ref());
+                let joined = if path.is_empty() {
+                    local.clone()
+                } else {
+                    format!("{}/{local}", path.join("/"))
+                };
                 for attr in e.attributes().flatten() {
                     if local_name_string(attr.key.local_name().as_ref()) == "currencyID" {
                         if let Ok(val) = attr.unescape_value() {
-                            currency_ids.push((local.clone(), val.into_owned()));
+                            currency_ids.push((joined.clone(), local.clone(), val.into_owned()));
                         }
                     }
                 }
             }
             Ok(Event::Text(t)) => {
-                let text = t
+                let chunk = t
                     .unescape()
-                    .map_err(|e| format!("XML unescape error: {e}"))?
-                    .trim()
-                    .to_string();
-                if text.is_empty() {
-                    continue;
+                    .map_err(|e| format!("XML unescape error: {e}"))?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(&chunk);
                 }
-                let joined = path.join("/");
-                match joined.as_str() {
-                    "Invoice/DocumentCurrencyCode" | "CreditNote/DocumentCurrencyCode" => {
-                        doc_currency = text;
-                    }
-                    "Invoice/AccountingSupplierParty/Party/PostalAddress/Country/IdentificationCode"
-                    | "CreditNote/AccountingSupplierParty/Party/PostalAddress/Country/IdentificationCode" => {
-                        seller_country = text;
-                    }
-                    "Invoice/AccountingSupplierParty/Party/PartyTaxScheme/CompanyID"
-                    | "CreditNote/AccountingSupplierParty/Party/PartyTaxScheme/CompanyID" => {
-                        seller_vat = text;
-                    }
-                    "Invoice/AccountingCustomerParty/Party/PostalAddress/Country/IdentificationCode"
-                    | "CreditNote/AccountingCustomerParty/Party/PostalAddress/Country/IdentificationCode" => {
-                        buyer_country = text;
-                    }
-                    "Invoice/AccountingCustomerParty/Party/PartyTaxScheme/CompanyID"
-                    | "CreditNote/AccountingCustomerParty/Party/PartyTaxScheme/CompanyID" => {
-                        buyer_vat = text;
-                    }
-                    "Invoice/InvoiceLine/LineExtensionAmount"
-                    | "CreditNote/CreditNoteLine/LineExtensionAmount" => {
-                        if let Some(line) = current_line.as_mut() {
-                            match text.parse::<Decimal>() {
-                                Ok(d) => line.line_extension_amount = Some(d),
-                                Err(_) => errors.push(format!(
-                                    "[BR-CO-10] non-numeric line LineExtensionAmount '{text}'"
-                                )),
-                            }
-                        }
-                    }
-                    "Invoice/InvoiceLine/Item/ClassifiedTaxCategory/ID"
-                    | "CreditNote/CreditNoteLine/Item/ClassifiedTaxCategory/ID" => {
-                        if let Some(line) = current_line.as_mut() {
-                            line.tax_category_id = text;
-                        }
-                    }
-                    "Invoice/InvoiceLine/Item/ClassifiedTaxCategory/Percent"
-                    | "CreditNote/CreditNoteLine/Item/ClassifiedTaxCategory/Percent" => {
-                        if let Some(line) = current_line.as_mut() {
-                            line.tax_percent = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "Invoice/AllowanceCharge/ChargeIndicator"
-                    | "CreditNote/AllowanceCharge/ChargeIndicator" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.charge_indicator = match text.as_str() {
-                                "true" | "1" => Some(true),
-                                "false" | "0" => Some(false),
-                                _ => None,
-                            };
-                        }
-                    }
-                    "Invoice/AllowanceCharge/Amount" | "CreditNote/AllowanceCharge/Amount" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.amount = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "Invoice/AllowanceCharge/TaxCategory/ID"
-                    | "CreditNote/AllowanceCharge/TaxCategory/ID" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.tax_category_id = text;
-                        }
-                    }
-                    "Invoice/AllowanceCharge/TaxCategory/Percent"
-                    | "CreditNote/AllowanceCharge/TaxCategory/Percent" => {
-                        if let Some(ac) = current_doc_ac.as_mut() {
-                            ac.tax_percent = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "Invoice/LegalMonetaryTotal/LineExtensionAmount"
-                    | "CreditNote/LegalMonetaryTotal/LineExtensionAmount" => {
-                        lmt_line_ext = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/AllowanceTotalAmount"
-                    | "CreditNote/LegalMonetaryTotal/AllowanceTotalAmount" => {
-                        lmt_allowance_total = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/ChargeTotalAmount"
-                    | "CreditNote/LegalMonetaryTotal/ChargeTotalAmount" => {
-                        lmt_charge_total = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/TaxExclusiveAmount"
-                    | "CreditNote/LegalMonetaryTotal/TaxExclusiveAmount" => {
-                        lmt_tax_excl = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/TaxInclusiveAmount"
-                    | "CreditNote/LegalMonetaryTotal/TaxInclusiveAmount" => {
-                        lmt_tax_incl = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/PrepaidAmount"
-                    | "CreditNote/LegalMonetaryTotal/PrepaidAmount" => {
-                        lmt_prepaid = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/PayableRoundingAmount"
-                    | "CreditNote/LegalMonetaryTotal/PayableRoundingAmount" => {
-                        lmt_payable_rounding = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/LegalMonetaryTotal/PayableAmount"
-                    | "CreditNote/LegalMonetaryTotal/PayableAmount" => {
-                        lmt_payable = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/TaxTotal/TaxAmount" | "CreditNote/TaxTotal/TaxAmount" => {
-                        tax_total_amount = text.parse::<Decimal>().ok();
-                    }
-                    "Invoice/TaxTotal/TaxSubtotal/TaxableAmount"
-                    | "CreditNote/TaxTotal/TaxSubtotal/TaxableAmount" => {
-                        if let Some(st) = current_subtotal.as_mut() {
-                            st.taxable_amount = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "Invoice/TaxTotal/TaxSubtotal/TaxAmount"
-                    | "CreditNote/TaxTotal/TaxSubtotal/TaxAmount" => {
-                        if let Some(st) = current_subtotal.as_mut() {
-                            st.tax_amount = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "Invoice/TaxTotal/TaxSubtotal/TaxCategory/ID"
-                    | "CreditNote/TaxTotal/TaxSubtotal/TaxCategory/ID" => {
-                        if let Some(st) = current_subtotal.as_mut() {
-                            st.category_id = text;
-                        }
-                    }
-                    "Invoice/TaxTotal/TaxSubtotal/TaxCategory/Percent"
-                    | "CreditNote/TaxTotal/TaxSubtotal/TaxCategory/Percent" => {
-                        if let Some(st) = current_subtotal.as_mut() {
-                            st.percent = text.parse::<Decimal>().ok();
-                        }
-                    }
-                    "Invoice/TaxTotal/TaxSubtotal/TaxCategory/TaxExemptionReasonCode"
-                    | "CreditNote/TaxTotal/TaxSubtotal/TaxCategory/TaxExemptionReasonCode" => {
-                        if let Some(st) = current_subtotal.as_mut() {
-                            st.exemption_reason_code = Some(text);
-                        }
-                    }
-                    _ => {}
+            }
+            Ok(Event::CData(c)) => {
+                let chunk = std::str::from_utf8(c.as_ref())
+                    .map_err(|e| format!("invalid UTF-8 in XML CDATA section: {e}"))?;
+                if let Some(slot) = text_stack.last_mut() {
+                    slot.push_str(chunk);
                 }
             }
             Ok(Event::End(_)) => {
                 let joined = path.join("/");
+                let text = text_stack.pop().unwrap_or_default().trim().to_string();
+                if !text.is_empty() {
+                    match joined.as_str() {
+                        "Invoice/DocumentCurrencyCode" | "CreditNote/DocumentCurrencyCode" => {
+                            doc_currency = text;
+                        }
+                        "Invoice/TaxCurrencyCode" | "CreditNote/TaxCurrencyCode" => {
+                            tax_currency = text;
+                        }
+                        "Invoice/AccountingSupplierParty/Party/PostalAddress/Country/IdentificationCode"
+                        | "CreditNote/AccountingSupplierParty/Party/PostalAddress/Country/IdentificationCode" => {
+                            seller_country = text;
+                        }
+                        "Invoice/AccountingSupplierParty/Party/PartyTaxScheme/CompanyID"
+                        | "CreditNote/AccountingSupplierParty/Party/PartyTaxScheme/CompanyID" => {
+                            if let Some(pts) = current_seller_pts.as_mut() {
+                                pts.company_id = text;
+                            }
+                        }
+                        "Invoice/AccountingSupplierParty/Party/PartyTaxScheme/TaxScheme/ID"
+                        | "CreditNote/AccountingSupplierParty/Party/PartyTaxScheme/TaxScheme/ID" => {
+                            if let Some(pts) = current_seller_pts.as_mut() {
+                                pts.tax_scheme_id = text;
+                            }
+                        }
+                        "Invoice/AccountingCustomerParty/Party/PostalAddress/Country/IdentificationCode"
+                        | "CreditNote/AccountingCustomerParty/Party/PostalAddress/Country/IdentificationCode" => {
+                            buyer_country = text;
+                        }
+                        "Invoice/AccountingCustomerParty/Party/PartyTaxScheme/CompanyID"
+                        | "CreditNote/AccountingCustomerParty/Party/PartyTaxScheme/CompanyID" => {
+                            if let Some(pts) = current_buyer_pts.as_mut() {
+                                pts.company_id = text;
+                            }
+                        }
+                        "Invoice/AccountingCustomerParty/Party/PartyTaxScheme/TaxScheme/ID"
+                        | "CreditNote/AccountingCustomerParty/Party/PartyTaxScheme/TaxScheme/ID" => {
+                            if let Some(pts) = current_buyer_pts.as_mut() {
+                                pts.tax_scheme_id = text;
+                            }
+                        }
+                        "Invoice/InvoiceLine/LineExtensionAmount"
+                        | "CreditNote/CreditNoteLine/LineExtensionAmount" => {
+                            if let Some(line) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => line.line_extension_amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-10] non-numeric line LineExtensionAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/InvoiceLine/Item/ClassifiedTaxCategory/ID"
+                        | "CreditNote/CreditNoteLine/Item/ClassifiedTaxCategory/ID" => {
+                            if let Some(line) = current_line.as_mut() {
+                                line.tax_category_id = text;
+                            }
+                        }
+                        "Invoice/InvoiceLine/Item/ClassifiedTaxCategory/Percent"
+                        | "CreditNote/CreditNoteLine/Item/ClassifiedTaxCategory/Percent" => {
+                            if let Some(line) = current_line.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => line.tax_percent = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[EN16931] non-numeric line ClassifiedTaxCategory/Percent '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/AllowanceCharge/ChargeIndicator"
+                        | "CreditNote/AllowanceCharge/ChargeIndicator" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                ac.charge_indicator = match text.as_str() {
+                                    "true" | "1" => Some(true),
+                                    "false" | "0" => Some(false),
+                                    _ => None,
+                                };
+                            }
+                        }
+                        "Invoice/AllowanceCharge/Amount" | "CreditNote/AllowanceCharge/Amount" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => ac.amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[EN16931] non-numeric AllowanceCharge/Amount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/AllowanceCharge/TaxCategory/ID"
+                        | "CreditNote/AllowanceCharge/TaxCategory/ID" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                ac.tax_category_id = text;
+                            }
+                        }
+                        "Invoice/AllowanceCharge/TaxCategory/Percent"
+                        | "CreditNote/AllowanceCharge/TaxCategory/Percent" => {
+                            if let Some(ac) = current_doc_ac.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => ac.tax_percent = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[EN16931] non-numeric AllowanceCharge/TaxCategory/Percent '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/LineExtensionAmount"
+                        | "CreditNote/LegalMonetaryTotal/LineExtensionAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_line_ext = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-10] non-numeric LegalMonetaryTotal/LineExtensionAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/AllowanceTotalAmount"
+                        | "CreditNote/LegalMonetaryTotal/AllowanceTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_allowance_total = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-11] non-numeric LegalMonetaryTotal/AllowanceTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/ChargeTotalAmount"
+                        | "CreditNote/LegalMonetaryTotal/ChargeTotalAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_charge_total = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-12] non-numeric LegalMonetaryTotal/ChargeTotalAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/TaxExclusiveAmount"
+                        | "CreditNote/LegalMonetaryTotal/TaxExclusiveAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_tax_excl = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-13] non-numeric LegalMonetaryTotal/TaxExclusiveAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/TaxInclusiveAmount"
+                        | "CreditNote/LegalMonetaryTotal/TaxInclusiveAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_tax_incl = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-15] non-numeric LegalMonetaryTotal/TaxInclusiveAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/PrepaidAmount"
+                        | "CreditNote/LegalMonetaryTotal/PrepaidAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_prepaid = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-16] non-numeric LegalMonetaryTotal/PrepaidAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/PayableRoundingAmount"
+                        | "CreditNote/LegalMonetaryTotal/PayableRoundingAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_payable_rounding = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-16] non-numeric LegalMonetaryTotal/PayableRoundingAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/LegalMonetaryTotal/PayableAmount"
+                        | "CreditNote/LegalMonetaryTotal/PayableAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => lmt_payable = Some(d),
+                                Err(_) => errors.push(format!(
+                                    "[BR-CO-16] non-numeric LegalMonetaryTotal/PayableAmount '{text}'"
+                                )),
+                            }
+                        }
+                        "Invoice/TaxTotal/TaxAmount" | "CreditNote/TaxTotal/TaxAmount" => {
+                            match text.parse::<Decimal>() {
+                                Ok(d) => tax_total_amounts.push((current_tax_total_ccy.take(), d)),
+                                Err(_) => {
+                                    errors.push(format!(
+                                        "[BR-CO-14] non-numeric TaxTotal/TaxAmount '{text}'"
+                                    ));
+                                    current_tax_total_ccy = None;
+                                }
+                            }
+                        }
+                        "Invoice/TaxTotal/TaxSubtotal/TaxableAmount"
+                        | "CreditNote/TaxTotal/TaxSubtotal/TaxableAmount" => {
+                            if let Some(st) = current_subtotal.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => st.taxable_amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-17] non-numeric TaxSubtotal/TaxableAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/TaxTotal/TaxSubtotal/TaxAmount"
+                        | "CreditNote/TaxTotal/TaxSubtotal/TaxAmount" => {
+                            if let Some(st) = current_subtotal.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => st.tax_amount = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-17] non-numeric TaxSubtotal/TaxAmount '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/TaxTotal/TaxSubtotal/TaxCategory/ID"
+                        | "CreditNote/TaxTotal/TaxSubtotal/TaxCategory/ID" => {
+                            if let Some(st) = current_subtotal.as_mut() {
+                                st.category_id = text;
+                            }
+                        }
+                        "Invoice/TaxTotal/TaxSubtotal/TaxCategory/Percent"
+                        | "CreditNote/TaxTotal/TaxSubtotal/TaxCategory/Percent" => {
+                            if let Some(st) = current_subtotal.as_mut() {
+                                match text.parse::<Decimal>() {
+                                    Ok(d) => st.percent = Some(d),
+                                    Err(_) => errors.push(format!(
+                                        "[BR-CO-17] non-numeric TaxSubtotal/TaxCategory/Percent '{text}'"
+                                    )),
+                                }
+                            }
+                        }
+                        "Invoice/TaxTotal/TaxSubtotal/TaxCategory/TaxExemptionReasonCode"
+                        | "CreditNote/TaxTotal/TaxSubtotal/TaxCategory/TaxExemptionReasonCode" => {
+                            if let Some(st) = current_subtotal.as_mut() {
+                                st.exemption_reason_code = Some(text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match joined.as_str() {
+                    "Invoice/TaxTotal/TaxAmount" | "CreditNote/TaxTotal/TaxAmount" => {
+                        current_tax_total_ccy = None;
+                    }
                     "Invoice/TaxTotal/TaxSubtotal" | "CreditNote/TaxTotal/TaxSubtotal" => {
                         if let Some(st) = current_subtotal.take() {
                             subtotals.push(st);
@@ -1316,6 +1454,22 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
                             doc_allowance_charges.push(ac);
                         }
                     }
+                    "Invoice/AccountingSupplierParty/Party/PartyTaxScheme"
+                    | "CreditNote/AccountingSupplierParty/Party/PartyTaxScheme" => {
+                        if let Some(pts) = current_seller_pts.take() {
+                            if pts.tax_scheme_id.trim().eq_ignore_ascii_case("VAT") {
+                                seller_vat_ids.push(pts.company_id);
+                            }
+                        }
+                    }
+                    "Invoice/AccountingCustomerParty/Party/PartyTaxScheme"
+                    | "CreditNote/AccountingCustomerParty/Party/PartyTaxScheme" => {
+                        if let Some(pts) = current_buyer_pts.take() {
+                            if pts.tax_scheme_id.trim().eq_ignore_ascii_case("VAT") {
+                                buyer_vat_ids.push(pts.company_id);
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 path.pop();
@@ -1329,8 +1483,13 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
 
     // Currency consistency across all @currencyID attributes (PEPPOL-EN16931-R051).
     if !doc_currency.is_empty() {
-        for (elem, ccy) in &currency_ids {
-            if ccy != &doc_currency {
+        for (elem_path, elem, ccy) in &currency_ids {
+            let is_valid_tax_ccy_total = matches!(
+                elem_path.as_str(),
+                "Invoice/TaxTotal/TaxAmount" | "CreditNote/TaxTotal/TaxAmount"
+            ) && !tax_currency.is_empty()
+                && ccy.eq_ignore_ascii_case(&tax_currency);
+            if !ccy.eq_ignore_ascii_case(&doc_currency) && !is_valid_tax_ccy_total {
                 errors.push(format!(
                     "[PEPPOL-EN16931-R051] Element '{elem}' currencyID '{ccy}' differs from DocumentCurrencyCode '{doc_currency}'"
                 ));
@@ -1485,6 +1644,34 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
         }
     }
 
+    // Select BT-110 (<cac:TaxTotal>/<cbc:TaxAmount currencyID="<DocumentCurrencyCode>">),
+    // rejecting duplicate same-currency <cac:TaxTotal> blocks and ignoring optional BT-111
+    // VAT accounting currency totals for BR-CO-14/15.
+    let doc_ccy_upper = doc_currency.trim().to_ascii_uppercase();
+    let mut seen_tax_total_ccys: BTreeSet<String> = BTreeSet::new();
+    let mut doc_ccy_tax_totals: Vec<Decimal> = Vec::new();
+    for (ccy_opt, amt) in &tax_total_amounts {
+        let eff_ccy = ccy_opt
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| doc_ccy_upper.clone());
+        if !seen_tax_total_ccys.insert(eff_ccy.clone()) {
+            errors.push(format!(
+                "[BR-CO-14] duplicate TaxTotal elements for currency '{eff_ccy}'"
+            ));
+        }
+        match ccy_opt.as_deref() {
+            Some(ccy) if ccy.eq_ignore_ascii_case(&doc_ccy_upper) => {
+                doc_ccy_tax_totals.push(*amt);
+            }
+            None if !doc_ccy_upper.is_empty() => {
+                doc_ccy_tax_totals.push(*amt);
+            }
+            _ => {}
+        }
+    }
+    let tax_total_amount = doc_ccy_tax_totals.first().copied();
+
     // BR-CO-14 / BR-CO-15 / BR-CO-16: Monetary totals arithmetic.
     let sum_sub_tax: Decimal = round_tax(
         subtotals
@@ -1499,25 +1686,41 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
                 "[BR-CO-14] TaxTotal/TaxAmount ({bt110}) != sum of TaxSubtotal/TaxAmount ({sum_sub_tax})"
             ));
         }
+    } else if !sum_sub_tax.is_zero() || !subtotals.is_empty() {
+        errors.push(format!(
+            "[BR-CO-14] missing TaxTotal/TaxAmount in DocumentCurrencyCode '{doc_ccy_upper}'"
+        ));
     }
-    if let (Some(bt109), Some(bt110), Some(bt112)) = (lmt_tax_excl, tax_total_amount, lmt_tax_incl)
-    {
-        let expected_incl = round_tax(bt109 + bt110, 2);
-        if round_tax(bt112, 2) != expected_incl {
-            errors.push(format!(
-                "[BR-CO-15] TaxInclusiveAmount ({bt112}) != TaxExclusiveAmount ({bt109}) + TaxAmount ({bt110})"
-            ));
+    let effective_tax_total = tax_total_amount.unwrap_or(sum_sub_tax);
+    match (lmt_tax_excl, lmt_tax_incl) {
+        (Some(bt109), Some(bt112)) => {
+            let expected_incl = round_tax(bt109 + effective_tax_total, 2);
+            if round_tax(bt112, 2) != expected_incl {
+                errors.push(format!(
+                    "[BR-CO-15] TaxInclusiveAmount ({bt112}) != TaxExclusiveAmount ({bt109}) + TaxAmount ({effective_tax_total})"
+                ));
+            }
         }
+        (_, None) => {
+            errors.push("[BR-CO-15] missing LegalMonetaryTotal/TaxInclusiveAmount".into());
+        }
+        _ => {}
     }
-    if let (Some(bt112), Some(bt115)) = (lmt_tax_incl, lmt_payable) {
-        let prepaid = lmt_prepaid.unwrap_or(Decimal::ZERO);
-        let rounding = lmt_payable_rounding.unwrap_or(Decimal::ZERO);
-        let expected_payable = round_tax(bt112 - prepaid + rounding, 2);
-        if round_tax(bt115, 2) != expected_payable {
-            errors.push(format!(
-                "[BR-CO-16] PayableAmount ({bt115}) != TaxInclusiveAmount ({bt112}) - PrepaidAmount ({prepaid}) + PayableRoundingAmount ({rounding}) = {expected_payable}"
-            ));
+    match (lmt_tax_incl, lmt_payable) {
+        (Some(bt112), Some(bt115)) => {
+            let prepaid = lmt_prepaid.unwrap_or(Decimal::ZERO);
+            let rounding = lmt_payable_rounding.unwrap_or(Decimal::ZERO);
+            let expected_payable = round_tax(bt112 - prepaid + rounding, 2);
+            if round_tax(bt115, 2) != expected_payable {
+                errors.push(format!(
+                    "[BR-CO-16] PayableAmount ({bt115}) != TaxInclusiveAmount ({bt112}) - PrepaidAmount ({prepaid}) + PayableRoundingAmount ({rounding}) = {expected_payable}"
+                ));
+            }
         }
+        (_, None) => {
+            errors.push("[BR-CO-16] missing LegalMonetaryTotal/PayableAmount".into());
+        }
+        _ => {}
     }
 
     // Per-subtotal VAT math, category rate/exemption code rules, & VAT ID checks.
@@ -1637,8 +1840,16 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
         }
 
         if cat == "AE" {
-            if let Err(e) = validate_eu_vat_id(&buyer_vat, &buyer_country) {
-                errors.push(format!("[BR-AE-VAT] {e}"));
+            if buyer_vat_ids.is_empty() {
+                if let Err(e) = validate_eu_vat_id("", &buyer_country) {
+                    errors.push(format!("[BR-AE-VAT] {e}"));
+                }
+            } else {
+                for vat in &buyer_vat_ids {
+                    if let Err(e) = validate_eu_vat_id(vat, &buyer_country) {
+                        errors.push(format!("[BR-AE-VAT] {e}"));
+                    }
+                }
             }
             if seller_country.eq_ignore_ascii_case(&buyer_country) {
                 errors.push(format!(
@@ -1648,9 +1859,34 @@ fn validate_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(),
         }
     }
 
-    if !seller_vat.is_empty() && is_eu_member_state(&seller_country) {
-        if let Err(e) = validate_eu_vat_id(&seller_vat, &seller_country) {
-            errors.push(format!("[BR-SELLER-VAT] {e}"));
+    if buyer_vat_ids.len() > 1 {
+        errors.push(format!(
+            "[BR-AE-VAT] duplicate buyer PartyTaxScheme with TaxScheme/ID='VAT' (found {}, maximum 1 allowed)",
+            buyer_vat_ids.len()
+        ));
+    }
+
+    if seller_vat_ids.len() > 1 {
+        errors.push(format!(
+            "[BR-SELLER-VAT] duplicate seller PartyTaxScheme with TaxScheme/ID='VAT' (found {}, maximum 1 allowed)",
+            seller_vat_ids.len()
+        ));
+    }
+    if is_eu_member_state(&seller_country) {
+        if seller_vat_ids.is_empty()
+            && subtotals
+                .iter()
+                .any(|s| matches!(s.category_id.as_str(), "S" | "AE"))
+        {
+            errors.push(
+                "[BR-SELLER-VAT] Standard-rated (S) or reverse-charge (AE) invoice requires Seller VAT identifier (PartyTaxScheme with TaxScheme/ID='VAT')"
+                    .into(),
+            );
+        }
+        for vat in &seller_vat_ids {
+            if let Err(e) = validate_eu_vat_id(vat, &seller_country) {
+                errors.push(format!("[BR-SELLER-VAT] {e}"));
+            }
         }
     }
 

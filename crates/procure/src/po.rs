@@ -27,6 +27,9 @@ fn check_single_period_writable(
     })?;
     let mut status = PeriodStatus::Open;
     for ev in events {
+        if status == PeriodStatus::Closed {
+            break;
+        }
         match ev.event_type.as_str() {
             "period.opened" => status = PeriodStatus::Open,
             "period.soft_closed" => status = PeriodStatus::SoftClosed,
@@ -546,19 +549,56 @@ pub struct PoLine {
 
 impl PoLine {
     pub fn open_qty(&self) -> Decimal {
-        (self.ordered_qty - self.received_qty).max(Decimal::ZERO)
+        self.ordered_qty
+            .saturating_sub(self.received_qty)
+            .max(Decimal::ZERO)
+    }
+
+    pub fn checked_open_qty(&self) -> ErpResult<Decimal> {
+        let open = self
+            .ordered_qty
+            .checked_sub(self.received_qty)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO line {} open_qty numeric overflow ({} - {})",
+                    self.line_no, self.ordered_qty, self.received_qty
+                ))
+            })?;
+        Ok(open.max(Decimal::ZERO))
     }
 
     pub fn uninvoiced_received_qty(&self) -> Decimal {
-        (self.received_qty - self.invoiced_qty).max(Decimal::ZERO)
+        self.received_qty
+            .saturating_sub(self.invoiced_qty)
+            .max(Decimal::ZERO)
     }
 
     pub fn extended_ordered(&self, currency: Currency) -> Money {
-        Money::new(self.ordered_qty * self.unit_price, currency).rounded()
+        Money::new(self.ordered_qty.saturating_mul(self.unit_price), currency).rounded()
+    }
+
+    pub fn checked_extended_ordered(&self, currency: Currency) -> ErpResult<Money> {
+        let raw = self.ordered_qty.checked_mul(self.unit_price).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "PO line {} extended ordered amount numeric overflow ({} * {})",
+                self.line_no, self.ordered_qty, self.unit_price
+            ))
+        })?;
+        Ok(Money::new(raw, currency).rounded())
     }
 
     pub fn extended_received(&self, currency: Currency) -> Money {
-        Money::new(self.received_qty * self.unit_price, currency).rounded()
+        Money::new(self.received_qty.saturating_mul(self.unit_price), currency).rounded()
+    }
+
+    pub fn checked_extended_received(&self, currency: Currency) -> ErpResult<Money> {
+        let raw = self.received_qty.checked_mul(self.unit_price).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "PO line {} extended received amount numeric overflow ({} * {})",
+                self.line_no, self.received_qty, self.unit_price
+            ))
+        })?;
+        Ok(Money::new(raw, currency).rounded())
     }
 }
 
@@ -728,7 +768,11 @@ pub(crate) fn record_po_matched_invoice_meta(
         // Strictly idempotent per invoice_id so repeated replays never double-count cleared GR qty.
         if entry.matched_invoice_ids.insert(invoice_id.to_string()) {
             for (line_no, q) in cleared_gr_qtys {
-                *entry.cleared_gr_qty_by_line.entry(*line_no).or_insert(Decimal::ZERO) += *q;
+                let slot = entry
+                    .cleared_gr_qty_by_line
+                    .entry(*line_no)
+                    .or_insert(Decimal::ZERO);
+                *slot = slot.saturating_add(*q);
             }
         }
     }
@@ -798,6 +842,8 @@ impl PurchaseOrder {
             )));
         }
         let mut seen = BTreeMap::new();
+        let mut total_ordered = Money::zero(currency);
+        let mut total_fn = Decimal::ZERO;
         for l in &lines {
             if l.ordered_qty <= Decimal::ZERO {
                 return Err(ErpError::Validation(format!(
@@ -823,7 +869,34 @@ impl PurchaseOrder {
                     l.line_no
                 )));
             }
+            let ext = l.checked_extended_ordered(currency)?;
+            let line_fn = ext
+                .amount
+                .checked_mul(fx_rate_to_functional)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "PO '{id}' line {} functional extended amount numeric overflow ({} * {})",
+                        l.line_no, ext.amount, fx_rate_to_functional
+                    ))
+                })?
+                .round_dp(functional_currency.minor_units());
+            total_ordered = total_ordered.checked_add(ext)?;
+            total_fn = total_fn.checked_add(line_fn).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO '{id}' total functional amount numeric overflow"
+                ))
+            })?;
         }
+        total_ordered
+            .rounded()
+            .amount
+            .checked_mul(fx_rate_to_functional)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "PO '{id}' total ordered functional conversion numeric overflow ({} * {})",
+                    total_ordered.amount, fx_rate_to_functional
+                ))
+            })?;
 
         let po = Self {
             id: id.clone(),
@@ -1009,14 +1082,18 @@ impl PurchaseOrder {
                     ))
                 })?;
             let accum = pending_by_line.entry(inp.po_line_no).or_insert(Decimal::ZERO);
-            *accum += inp.quantity_received;
-            if *accum > po_line.open_qty() {
+            let next_accum = accum.checked_add(inp.quantity_received).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "goods receipt '{}' line {} cumulative quantity numeric overflow ({} + {})",
+                    req.gr_id, inp.po_line_no, accum, inp.quantity_received
+                ))
+            })?;
+            *accum = next_accum;
+            let open = po_line.checked_open_qty()?;
+            if *accum > open {
                 return Err(ErpError::Validation(format!(
                     "goods receipt '{}' line {} qty ({}) exceeds open PO quantity ({})",
-                    req.gr_id,
-                    inp.po_line_no,
-                    accum,
-                    po_line.open_qty()
+                    req.gr_id, inp.po_line_no, accum, open
                 )));
             }
         }
@@ -1032,7 +1109,16 @@ impl PurchaseOrder {
                 .iter()
                 .find(|l| l.line_no == inp.po_line_no)
                 .expect("validated above");
-            let ext = Money::new(inp.quantity_received * po_line.unit_price, self.currency).rounded();
+            let raw_ext = inp
+                .quantity_received
+                .checked_mul(po_line.unit_price)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "goods receipt '{}' line {} extended value numeric overflow ({} * {})",
+                        req.gr_id, po_line.line_no, inp.quantity_received, po_line.unit_price
+                    ))
+                })?;
+            let ext = Money::new(raw_ext, self.currency).rounded();
             let inv_account = if po_line.wbs_id.is_some() {
                 accounts::INVENTORY_Q_STOCK
             } else {
@@ -1047,7 +1133,7 @@ impl PurchaseOrder {
             // Emit balanced DR/CR pair per receipt line so both tx & functional currencies balance exactly.
             let line_fn = if ext.is_positive() {
                 let dr = JournalLine::debit(inv_account, ext.amount, self.currency, memo.clone())
-                    .with_functional(self.functional_currency, fx_rate)
+                    .try_with_functional(self.functional_currency, fx_rate)?
                     .with_wbs(po_line.wbs_id.clone())
                     .with_part(Some(po_line.part_id.clone()), inp.lot_id.clone());
                 let cr = JournalLine::credit(
@@ -1056,7 +1142,7 @@ impl PurchaseOrder {
                     self.currency,
                     memo,
                 )
-                .with_functional(self.functional_currency, fx_rate)
+                .try_with_functional(self.functional_currency, fx_rate)?
                 .with_wbs(po_line.wbs_id.clone())
                 .with_part(Some(po_line.part_id.clone()), inp.lot_id.clone());
                 let fn_amt = cr.functional_credit;
@@ -1093,13 +1179,13 @@ impl PurchaseOrder {
             let memo = format!("Zero-cost GR {} for PO {}", req.gr_id, self.id);
             j_lines.push(
                 JournalLine::debit(inv_account, Decimal::ZERO, self.currency, memo.clone())
-                    .with_functional(self.functional_currency, fx_rate)
+                    .try_with_functional(self.functional_currency, fx_rate)?
                     .with_wbs(first.wbs_id.clone())
                     .with_part(Some(first.part_id.clone()), first.lot_id.clone()),
             );
             j_lines.push(
                 JournalLine::credit(accounts::GR_IR_CLEARING, Decimal::ZERO, self.currency, memo)
-                    .with_functional(self.functional_currency, fx_rate)
+                    .try_with_functional(self.functional_currency, fx_rate)?
                     .with_wbs(first.wbs_id.clone())
                     .with_part(Some(first.part_id.clone()), first.lot_id.clone()),
             );
@@ -1122,10 +1208,22 @@ impl PurchaseOrder {
         let mut next_lines = self.lines.clone();
         for (line_no, add_qty) in &pending_by_line {
             if let Some(l) = next_lines.iter_mut().find(|l| l.line_no == *line_no) {
-                l.received_qty += *add_qty;
+                l.received_qty = l.received_qty.checked_add(*add_qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "PO '{}' line {} received_qty numeric overflow ({} + {})",
+                        self.id, line_no, l.received_qty, add_qty
+                    ))
+                })?;
+                l.checked_extended_received(self.currency)?;
             }
         }
-        let all_received = next_lines.iter().all(|l| l.open_qty().is_zero());
+        let mut all_received = true;
+        for l in &next_lines {
+            if !l.checked_open_qty()?.is_zero() {
+                all_received = false;
+                break;
+            }
+        }
         let new_status = if all_received {
             PoStatus::Received
         } else {
@@ -1148,8 +1246,7 @@ impl PurchaseOrder {
             "po.received",
             serde_json::to_value(&payload)?,
         );
-        let appended = store.append(&[env])?;
-        let source_event_id = appended.first().map(|e| e.id);
+        let source_event_id = Some(env.id);
 
         let journal = JournalEntry {
             id: journal_id,
@@ -1164,6 +1261,9 @@ impl PurchaseOrder {
             posted_by: actor.id.clone(),
         };
         journal.validate_balanced()?;
+        receipt.total_value()?;
+
+        store.append(&[env])?;
 
         self.lines = next_lines;
         self.status = new_status;
@@ -1188,7 +1288,12 @@ impl PurchaseOrder {
         let mut next_lines = self.lines.clone();
         for (line_no, qty) in line_qtys {
             if let Some(l) = next_lines.iter_mut().find(|l| l.line_no == *line_no) {
-                l.invoiced_qty += *qty;
+                l.invoiced_qty = l.invoiced_qty.checked_add(*qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "PO '{}' line {} invoiced_qty numeric overflow ({} + {})",
+                        self.id, line_no, l.invoiced_qty, qty
+                    ))
+                })?;
             }
         }
         let all_received = next_lines.iter().all(|l| l.open_qty().is_zero());
@@ -1242,9 +1347,15 @@ impl PurchaseOrder {
                 "po.received" => {
                     let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
                     for rl in &p.receipt.lines {
-                        *cum_received_by_line
+                        let slot = cum_received_by_line
                             .entry(rl.po_line_no)
-                            .or_insert(Decimal::ZERO) += rl.quantity_received;
+                            .or_insert(Decimal::ZERO);
+                        *slot = slot.checked_add(rl.quantity_received).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "PO '{}' line {} cumulative received_qty replay overflow",
+                                self.id, rl.po_line_no
+                            ))
+                        })?;
                     }
                     if let Some(fx) = p.fx_rate_to_functional {
                         meta.gr_fx_and_fn
@@ -1256,10 +1367,16 @@ impl PurchaseOrder {
                     meta.matched_invoice_ids.insert(p.invoice_id);
                     if !p.line_cleared_gr_qtys.is_empty() {
                         for (line_no, cleared_q) in p.line_cleared_gr_qtys {
-                            *meta
+                            let slot = meta
                                 .cleared_gr_qty_by_line
                                 .entry(line_no)
-                                .or_insert(Decimal::ZERO) += cleared_q;
+                                .or_insert(Decimal::ZERO);
+                            *slot = slot.checked_add(cleared_q).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "PO '{}' line {} cleared_gr_qty replay overflow",
+                                    self.id, line_no
+                                ))
+                            })?;
                         }
                     } else {
                         for (line_no, inv_q) in p.line_invoiced_qtys {
@@ -1271,8 +1388,19 @@ impl PurchaseOrder {
                                 .cleared_gr_qty_by_line
                                 .entry(line_no)
                                 .or_insert(Decimal::ZERO);
-                            let add = (rec - *entry).max(Decimal::ZERO).min(inv_q);
-                            *entry += add;
+                            let remaining = rec.checked_sub(*entry).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "PO '{}' line {} uncleared_gr_qty replay overflow",
+                                    self.id, line_no
+                                ))
+                            })?;
+                            let add = remaining.max(Decimal::ZERO).min(inv_q);
+                            *entry = entry.checked_add(add).ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "PO '{}' line {} cleared_gr_qty replay overflow",
+                                    self.id, line_no
+                                ))
+                            })?;
                         }
                     }
                 }
@@ -1321,7 +1449,7 @@ impl PurchaseOrder {
     pub fn total_ordered(&self) -> ErpResult<Money> {
         let mut total = Money::zero(self.currency);
         for l in &self.lines {
-            total = total.checked_add(l.extended_ordered(self.currency))?;
+            total = total.checked_add(l.checked_extended_ordered(self.currency)?)?;
         }
         Ok(total.rounded())
     }
@@ -1329,7 +1457,7 @@ impl PurchaseOrder {
     pub fn total_received(&self) -> ErpResult<Money> {
         let mut total = Money::zero(self.currency);
         for l in &self.lines {
-            total = total.checked_add(l.extended_received(self.currency))?;
+            total = total.checked_add(l.checked_extended_received(self.currency)?)?;
         }
         Ok(total.rounded())
     }
@@ -1373,26 +1501,48 @@ impl PurchaseOrder {
         for ev in events {
             match ev.event_type.as_str() {
                 "po.drafted" => {
+                    // Never allow a subsequent `po.drafted` event to overwrite an already-drafted
+                    // PO or wipe its `invoiced_qty` / `matched_invoice_ids`.
+                    if po_opt.is_some() {
+                        continue;
+                    }
                     let drafted: Self = serde_json::from_value(ev.payload)?;
+                    if ev.company != drafted.company || ev.plant.as_ref() != Some(&drafted.plant) {
+                        continue;
+                    }
                     po_opt = Some(drafted);
                     replayed_meta = PoGrIrMetadata::default();
                 }
                 "po.approved" => {
-                    let p: PoApprovedPayload = serde_json::from_value(ev.payload)?;
-                    if let Some(po) = po_opt.as_mut() {
+                    if let Some(po) = po_opt.as_mut()
+                        && ev.company == po.company
+                        && ev.plant.as_ref() == Some(&po.plant)
+                    {
+                        let p: PoApprovedPayload = serde_json::from_value(ev.payload)?;
                         po.status = PoStatus::Approved;
                         po.approved_by = Some(p.approved_by);
                         po.approved_at = Some(p.approved_at);
                     }
                 }
                 "po.received" => {
-                    let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
-                    if let Some(po) = po_opt.as_mut() {
+                    if let Some(po) = po_opt.as_mut()
+                        && ev.company == po.company
+                        && ev.plant.as_ref() == Some(&po.plant)
+                    {
+                        let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
                         for gl in &p.receipt.lines {
                             if let Some(l) =
                                 po.lines.iter_mut().find(|l| l.line_no == gl.po_line_no)
                             {
-                                l.received_qty += gl.quantity_received;
+                                l.received_qty = l
+                                    .received_qty
+                                    .checked_add(gl.quantity_received)
+                                    .ok_or_else(|| {
+                                        ErpError::Validation(format!(
+                                            "PO '{}' line {} received_qty replay overflow",
+                                            po_id, gl.po_line_no
+                                        ))
+                                    })?;
                             }
                         }
                         let gr_id = p.receipt.gr_id.clone();
@@ -1404,33 +1554,54 @@ impl PurchaseOrder {
                     }
                 }
                 "po.invoice_matched" => {
-                    let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
-                    if let Some(po) = po_opt.as_mut() {
+                    if let Some(po) = po_opt.as_mut()
+                        && ev.company == po.company
+                        && ev.plant.as_ref() == Some(&po.plant)
+                    {
+                        let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
                         for (line_no, qty) in p.line_invoiced_qtys {
                             if let Some(l) = po.lines.iter_mut().find(|l| l.line_no == line_no) {
-                                l.invoiced_qty += qty;
+                                l.invoiced_qty =
+                                    l.invoiced_qty.checked_add(qty).ok_or_else(|| {
+                                        ErpError::Validation(format!(
+                                            "PO '{}' line {} invoiced_qty replay overflow",
+                                            po_id, line_no
+                                        ))
+                                    })?;
                             }
                         }
                         po.status = p.new_status;
                         if replayed_meta.matched_invoice_ids.insert(p.invoice_id) {
                             for (line_no, q) in &p.line_cleared_gr_qtys {
-                                *replayed_meta
+                                let slot = replayed_meta
                                     .cleared_gr_qty_by_line
                                     .entry(*line_no)
-                                    .or_insert(Decimal::ZERO) += *q;
+                                    .or_insert(Decimal::ZERO);
+                                *slot = slot.checked_add(*q).ok_or_else(|| {
+                                    ErpError::Validation(format!(
+                                        "PO '{}' line {} cleared_gr_qty replay overflow",
+                                        po_id, line_no
+                                    ))
+                                })?;
                             }
                         }
                     }
                 }
                 "po.closed" => {
-                    let _p: PoClosedPayload = serde_json::from_value(ev.payload)?;
-                    if let Some(po) = po_opt.as_mut() {
+                    if let Some(po) = po_opt.as_mut()
+                        && ev.company == po.company
+                        && ev.plant.as_ref() == Some(&po.plant)
+                    {
+                        let _p: PoClosedPayload = serde_json::from_value(ev.payload)?;
                         po.status = PoStatus::Closed;
                     }
                 }
                 "po.cancelled" => {
-                    let p: PoCancelledPayload = serde_json::from_value(ev.payload)?;
-                    if let Some(po) = po_opt.as_mut() {
+                    if let Some(po) = po_opt.as_mut()
+                        && ev.company == po.company
+                        && ev.plant.as_ref() == Some(&po.plant)
+                    {
+                        let p: PoCancelledPayload = serde_json::from_value(ev.payload)?;
                         po.status = PoStatus::Cancelled;
                         po.cancel_reason = Some(p.reason);
                     }

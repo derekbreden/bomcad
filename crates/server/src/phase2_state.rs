@@ -750,10 +750,27 @@ pub fn build_live_odata_dataset(
         ..Default::default()
     }) {
         for ev in so_events {
-            if let Ok(entity) = serde_json::from_value::<SalesOrderEntity>(ev.payload)
-                && seen_sos.insert(entity.sales_order.clone())
-            {
-                ds.add_sales_order(entity);
+            if let Ok(entity) = serde_json::from_value::<SalesOrderEntity>(ev.payload) {
+                let plant_ok = if entity.plant.trim().is_empty() {
+                    true
+                } else {
+                    ev.plant
+                        .as_ref()
+                        .is_some_and(|p| p.as_str() == entity.plant.trim())
+                };
+                let items_plant_ok = ev.plant.as_ref().is_none_or(|ev_pl| {
+                    entity.to_item.iter().all(|it| {
+                        let ip = it.production_plant.trim();
+                        ip.is_empty() || ip == ev_pl.as_str()
+                    })
+                });
+                if entity.sales_organization.trim() == ev.company.as_str()
+                    && plant_ok
+                    && items_plant_ok
+                    && seen_sos.insert(entity.sales_order.clone())
+                {
+                    ds.add_sales_order(entity);
+                }
             }
         }
     }

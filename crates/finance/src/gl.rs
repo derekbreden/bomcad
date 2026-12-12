@@ -318,6 +318,9 @@ impl FinanceEngine {
 
         let mut status = PeriodStatus::Open;
         for ev in events {
+            if status == PeriodStatus::Closed {
+                break;
+            }
             match ev.event_type.as_str() {
                 "period.opened" => status = PeriodStatus::Open,
                 "period.soft_closed" => status = PeriodStatus::SoftClosed,
@@ -960,6 +963,36 @@ impl FinanceEngine {
             }
         }
         Ok(reversed)
+    }
+
+    /// Returns a map from original journal entry ID to the earliest reversal `posting_date`
+    /// recorded via canonical `journal.reversed` events for `company`.
+    pub(crate) fn reversed_entry_dates(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+    ) -> ErpResult<BTreeMap<String, NaiveDate>> {
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })?;
+        let mut dates: BTreeMap<String, NaiveDate> = BTreeMap::new();
+        for ev in events {
+            let entry: JournalEntry = serde_json::from_value(ev.payload)?;
+            if let Some(orig_id) = entry.reverses_entry_id {
+                dates
+                    .entry(orig_id)
+                    .and_modify(|d| {
+                        if entry.posting_date < *d {
+                            *d = entry.posting_date;
+                        }
+                    })
+                    .or_insert(entry.posting_date);
+            }
+        }
+        Ok(dates)
     }
 }
 

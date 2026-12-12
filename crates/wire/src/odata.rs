@@ -997,14 +997,6 @@ impl ODataDataset {
                         "SalesOrder '{explicit}' already exists"
                     )));
                 }
-                if let Some(num_part) = explicit.strip_prefix("SO-")
-                    && let Ok(n) = num_part.parse::<u64>()
-                {
-                    let mut seq = write_lock(&self.next_so_seq);
-                    if n > *seq {
-                        *seq = n;
-                    }
-                }
                 explicit
             }
             None => {

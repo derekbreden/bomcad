@@ -275,7 +275,21 @@ fn validate_invoice(invoice: &TaxInvoice, functional_currency: Currency) -> ErpR
             invoice.invoice_id
         )));
     }
-    let expected_grand = invoice.subtotal + invoice.tax_total - invoice.withholding_total;
+    let gross = invoice
+        .subtotal
+        .checked_add(invoice.tax_total)
+        .ok_or_else(|| {
+            ErpError::Validation(format!(
+                "invoice '{}' subtotal + tax_total numeric overflow",
+                invoice.invoice_id
+            ))
+        })?;
+    let expected_grand = gross.checked_sub(invoice.withholding_total).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "invoice '{}' grand_total calculation numeric overflow",
+            invoice.invoice_id
+        ))
+    })?;
     if expected_grand != invoice.grand_total {
         return Err(ErpError::Validation(format!(
             "invoice '{}' grand_total ({}) != subtotal ({}) + tax ({}) - withholding ({})",
@@ -294,26 +308,61 @@ fn validate_invoice(invoice: &TaxInvoice, functional_currency: Currency) -> ErpR
 fn functional_invoice_amounts(
     invoice: &TaxInvoice,
     functional_currency: Currency,
-) -> (Decimal, Decimal, Decimal, Decimal) {
+) -> ErpResult<(Decimal, Decimal, Decimal, Decimal)> {
     if invoice.currency == functional_currency {
-        return (
+        return Ok((
             invoice.subtotal,
             invoice.tax_total,
             invoice.withholding_total,
             invoice.grand_total,
-        );
+        ));
     }
     let rate = invoice.fx_rate_to_functional;
-    let fn_grand = round_ccy(invoice.grand_total * rate, functional_currency);
-    let mut fn_tax = round_ccy(invoice.tax_total * rate, functional_currency);
-    let fn_wht = round_ccy(invoice.withholding_total * rate, functional_currency);
-    let mut fn_subtotal = fn_grand + fn_wht - fn_tax;
+    let fn_grand = round_ccy(
+        invoice.grand_total.checked_mul(rate).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "invoice '{}' grand_total FX conversion numeric overflow",
+                invoice.invoice_id
+            ))
+        })?,
+        functional_currency,
+    );
+    let mut fn_tax = round_ccy(
+        invoice.tax_total.checked_mul(rate).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "invoice '{}' tax_total FX conversion numeric overflow",
+                invoice.invoice_id
+            ))
+        })?,
+        functional_currency,
+    );
+    let fn_wht = round_ccy(
+        invoice.withholding_total.checked_mul(rate).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "invoice '{}' withholding_total FX conversion numeric overflow",
+                invoice.invoice_id
+            ))
+        })?,
+        functional_currency,
+    );
+    let fn_grand_plus_wht = fn_grand.checked_add(fn_wht).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "invoice '{}' functional grand_total + withholding numeric overflow",
+            invoice.invoice_id
+        ))
+    })?;
+    let mut fn_subtotal = fn_grand_plus_wht.checked_sub(fn_tax).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "invoice '{}' functional subtotal calculation numeric overflow",
+            invoice.invoice_id
+        ))
+    })?;
     if fn_subtotal < Decimal::ZERO {
         // Only possible if subtotal was zero and rounding pushed fn_tax above fn_grand + fn_wht.
-        fn_tax = fn_grand + fn_wht;
+        fn_tax = fn_grand_plus_wht;
         fn_subtotal = Decimal::ZERO;
     }
-    (fn_subtotal, fn_tax, fn_wht, fn_grand)
+    Ok((fn_subtotal, fn_tax, fn_wht, fn_grand))
 }
 
 fn make_line(
@@ -396,7 +445,7 @@ impl FinanceEngine {
         });
 
         let (fn_sub, fn_tax, fn_wht, fn_grand) =
-            functional_invoice_amounts(invoice, functional_currency);
+            functional_invoice_amounts(invoice, functional_currency)?;
         let posting_date = invoice.issue_datetime.date_naive();
 
         let mut lines = Vec::new();
@@ -586,14 +635,46 @@ impl FinanceEngine {
         let booked_fn = if payment.amount == item.open_amount {
             item.open_functional_amount
         } else {
-            round_ccy(payment.amount * item.booking_fx_rate, fn_ccy)
-                .min(item.open_functional_amount)
+            let scaled = payment
+                .amount
+                .checked_mul(item.booking_fx_rate)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "AP payment '{}' booked functional amount numeric overflow",
+                        payment.payment_id
+                    ))
+                })?;
+            round_ccy(scaled, fn_ccy).min(item.open_functional_amount)
         };
         let cash_fn = if payment.currency == fn_ccy {
             payment.amount
         } else {
-            round_ccy(payment.amount * payment.fx_rate_to_functional, fn_ccy)
+            let scaled = payment
+                .amount
+                .checked_mul(payment.fx_rate_to_functional)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "AP payment '{}' cash functional amount numeric overflow",
+                        payment.payment_id
+                    ))
+                })?;
+            round_ccy(scaled, fn_ccy)
         };
+
+        // Verify the invoice's open balance never drops below zero on payment_date or any
+        // subsequent event date (preventing temporal reversal paradoxes where a backdated
+        // payment settles an invoice before a prior payment's later-dated reversal takes effect).
+        self.ensure_subledger_timeline_non_negative(
+            store,
+            &payment.company,
+            SubledgerKind::Ap,
+            &item.invoice_id,
+            false,
+            payment.payment_date,
+            payment.amount,
+            booked_fn,
+            "post AP payment",
+        )?;
 
         // Reject payments on or before any FX revaluation that has not already been reversed
         // on or before payment_date (including auto-reversed revaluations reversed later).
@@ -635,12 +716,34 @@ impl FinanceEngine {
         } else if payment.amount == item.open_amount {
             active_reval
         } else {
-            round_ccy(active_reval * payment.amount / item.open_amount, fn_ccy)
+            let num = active_reval.checked_mul(payment.amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "AP payment '{}' revaluation clearing multiplication overflow",
+                    payment.payment_id
+                ))
+            })?;
+            let frac = num.checked_div(item.open_amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "AP payment '{}' revaluation clearing division overflow",
+                    payment.payment_id
+                ))
+            })?;
+            round_ccy(frac, fn_ccy)
         };
-        let control_clear_fn = booked_fn + reval_cleared;
+        let control_clear_fn = booked_fn.checked_add(reval_cleared).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "AP payment '{}' control clearing amount numeric overflow",
+                payment.payment_id
+            ))
+        })?;
 
         // Paying a liability: if cash_fn < booked_fn => Gain (+); if cash_fn > booked_fn => Loss (-).
-        let realized_fx_gain_loss = booked_fn - cash_fn;
+        let realized_fx_gain_loss = booked_fn.checked_sub(cash_fn).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "AP payment '{}' realized FX gain/loss numeric overflow",
+                payment.payment_id
+            ))
+        })?;
 
         let cash_account = payment
             .cash_account
@@ -792,6 +895,21 @@ impl FinanceEngine {
         .with_occurred_at(date_to_utc(payment.payment_date));
         let sub_ev_id = sub_ev.id;
 
+        let remaining_open_amount = item.open_amount.checked_sub(payment.amount).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "AP payment '{}' remaining open amount numeric overflow",
+                payment.payment_id
+            ))
+        })?;
+        let remaining_open_functional_amount = item
+            .open_functional_amount
+            .checked_sub(booked_fn)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "AP payment '{}' remaining functional balance numeric overflow",
+                    payment.payment_id
+                ))
+            })?;
         let journal = self.post_journal_checked(store, actor, entry, vec![sub_ev])?;
         Ok(SubledgerSettlementPosting {
             settlement_id: payment.payment_id.clone(),
@@ -803,8 +921,8 @@ impl FinanceEngine {
             booked_functional_amount: booked_fn,
             cash_functional_amount: cash_fn,
             realized_fx_gain_loss,
-            remaining_open_amount: item.open_amount - payment.amount,
-            remaining_open_functional_amount: item.open_functional_amount - booked_fn,
+            remaining_open_amount,
+            remaining_open_functional_amount,
         })
     }
 
@@ -842,7 +960,7 @@ impl FinanceEngine {
         });
 
         let (fn_sub, fn_tax, fn_wht, fn_grand) =
-            functional_invoice_amounts(invoice, functional_currency);
+            functional_invoice_amounts(invoice, functional_currency)?;
         let posting_date = invoice.issue_datetime.date_naive();
 
         let mut lines = Vec::new();
@@ -1051,14 +1169,45 @@ impl FinanceEngine {
         let booked_fn = if receipt.amount == item.open_amount {
             item.open_functional_amount
         } else {
-            round_ccy(receipt.amount * item.booking_fx_rate, fn_ccy)
-                .min(item.open_functional_amount)
+            let scaled = receipt
+                .amount
+                .checked_mul(item.booking_fx_rate)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "AR receipt '{}' booked functional amount numeric overflow",
+                        receipt.receipt_id
+                    ))
+                })?;
+            round_ccy(scaled, fn_ccy).min(item.open_functional_amount)
         };
         let cash_fn = if receipt.currency == fn_ccy {
             receipt.amount
         } else {
-            round_ccy(receipt.amount * receipt.fx_rate_to_functional, fn_ccy)
+            let scaled = receipt
+                .amount
+                .checked_mul(receipt.fx_rate_to_functional)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "AR receipt '{}' cash functional amount numeric overflow",
+                        receipt.receipt_id
+                    ))
+                })?;
+            round_ccy(scaled, fn_ccy)
         };
+
+        // Verify the invoice's open balance never drops below zero on receipt_date or any
+        // subsequent event date (preventing temporal reversal paradoxes).
+        self.ensure_subledger_timeline_non_negative(
+            store,
+            &receipt.company,
+            SubledgerKind::Ar,
+            &item.invoice_id,
+            false,
+            receipt.receipt_date,
+            receipt.amount,
+            booked_fn,
+            "post AR receipt",
+        )?;
 
         // Reject receipts on or before any FX revaluation that has not already been reversed
         // on or before receipt_date (including auto-reversed revaluations reversed later).
@@ -1100,12 +1249,34 @@ impl FinanceEngine {
         } else if receipt.amount == item.open_amount {
             active_reval
         } else {
-            round_ccy(active_reval * receipt.amount / item.open_amount, fn_ccy)
+            let num = active_reval.checked_mul(receipt.amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "AR receipt '{}' revaluation clearing multiplication overflow",
+                    receipt.receipt_id
+                ))
+            })?;
+            let frac = num.checked_div(item.open_amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "AR receipt '{}' revaluation clearing division overflow",
+                    receipt.receipt_id
+                ))
+            })?;
+            round_ccy(frac, fn_ccy)
         };
-        let control_clear_fn = booked_fn + reval_cleared;
+        let control_clear_fn = booked_fn.checked_add(reval_cleared).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "AR receipt '{}' control clearing amount numeric overflow",
+                receipt.receipt_id
+            ))
+        })?;
 
         // Collecting a receivable: if cash_fn > booked_fn => Gain (+); if cash_fn < booked_fn => Loss (-).
-        let realized_fx_gain_loss = cash_fn - booked_fn;
+        let realized_fx_gain_loss = cash_fn.checked_sub(booked_fn).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "AR receipt '{}' realized FX gain/loss numeric overflow",
+                receipt.receipt_id
+            ))
+        })?;
 
         let cash_account = receipt
             .cash_account
@@ -1253,6 +1424,21 @@ impl FinanceEngine {
         .with_occurred_at(date_to_utc(receipt.receipt_date));
         let sub_ev_id = sub_ev.id;
 
+        let remaining_open_amount = item.open_amount.checked_sub(receipt.amount).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "AR receipt '{}' remaining open amount numeric overflow",
+                receipt.receipt_id
+            ))
+        })?;
+        let remaining_open_functional_amount = item
+            .open_functional_amount
+            .checked_sub(booked_fn)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "AR receipt '{}' remaining functional balance numeric overflow",
+                    receipt.receipt_id
+                ))
+            })?;
         let journal = self.post_journal_checked(store, actor, entry, vec![sub_ev])?;
         Ok(SubledgerSettlementPosting {
             settlement_id: receipt.receipt_id.clone(),
@@ -1264,8 +1450,8 @@ impl FinanceEngine {
             booked_functional_amount: booked_fn,
             cash_functional_amount: cash_fn,
             realized_fx_gain_loss,
-            remaining_open_amount: item.open_amount - receipt.amount,
-            remaining_open_functional_amount: item.open_functional_amount - booked_fn,
+            remaining_open_amount,
+            remaining_open_functional_amount,
         })
     }
 
@@ -1346,7 +1532,7 @@ impl FinanceEngine {
                     "open credit note '{credit_note_id}' not found for company '{company}'"
                 ))
             })?;
-        if cn.open_amount >= Decimal::ZERO {
+        if cn.original_amount >= Decimal::ZERO || cn.open_amount >= Decimal::ZERO {
             return Err(ErpError::Validation(format!(
                 "'{credit_note_id}' is not an unapplied credit note (open_amount={})",
                 cn.open_amount
@@ -1437,14 +1623,48 @@ impl FinanceEngine {
         let target_fn = if amount == target.open_amount {
             target.open_functional_amount
         } else {
-            round_ccy(amount * target.booking_fx_rate, fn_ccy)
-                .min(target.open_functional_amount)
+            let scaled = amount.checked_mul(target.booking_fx_rate).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "credit note application target functional amount numeric overflow on '{target_invoice_id}'"
+                ))
+            })?;
+            round_ccy(scaled, fn_ccy).min(target.open_functional_amount)
         };
         let cn_fn = if amount == cn_avail {
             cn_avail_fn
         } else {
-            round_ccy(amount * cn.booking_fx_rate, fn_ccy).min(cn_avail_fn)
+            let scaled = amount.checked_mul(cn.booking_fx_rate).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "credit note application functional amount numeric overflow on '{credit_note_id}'"
+                ))
+            })?;
+            round_ccy(scaled, fn_ccy).min(cn_avail_fn)
         };
+
+        // Verify neither the target invoice nor the credit note drops below zero on apply_date
+        // or any subsequent event date (preventing temporal reversal paradoxes).
+        self.ensure_subledger_timeline_non_negative(
+            store,
+            company,
+            kind,
+            target_invoice_id,
+            false,
+            apply_date,
+            amount,
+            target_fn,
+            "apply credit note to invoice",
+        )?;
+        self.ensure_subledger_timeline_non_negative(
+            store,
+            company,
+            kind,
+            credit_note_id,
+            true,
+            apply_date,
+            amount,
+            cn_fn,
+            "apply credit note",
+        )?;
 
         // Query active revaluation deltas at NaiveDate::MAX (matching compute_open_items(NaiveDate::MAX))
         // and forbid backdating before an existing unreversed settlement/CN application whenever FX
@@ -1487,28 +1707,70 @@ impl FinanceEngine {
         } else if amount == target.open_amount {
             active_reval_target
         } else {
-            round_ccy(active_reval_target * amount / target.open_amount, fn_ccy)
+            let num = active_reval_target.checked_mul(amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "credit note application revaluation clearing overflow on '{target_invoice_id}'"
+                ))
+            })?;
+            let frac = num.checked_div(target.open_amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "credit note application revaluation division overflow on '{target_invoice_id}'"
+                ))
+            })?;
+            round_ccy(frac, fn_ccy)
         };
         let cn_reval_cleared = if active_reval_cn.is_zero() {
             Decimal::ZERO
         } else if amount == cn_avail {
             active_reval_cn
         } else {
-            round_ccy(active_reval_cn * amount / cn_avail, fn_ccy)
+            let num = active_reval_cn.checked_mul(amount).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "credit note application revaluation clearing overflow on '{credit_note_id}'"
+                ))
+            })?;
+            let frac = num.checked_div(cn_avail).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "credit note application revaluation division overflow on '{credit_note_id}'"
+                ))
+            })?;
+            round_ccy(frac, fn_ccy)
         };
 
-        let net_reval_cleared = target_reval_cleared + cn_reval_cleared;
+        let net_reval_cleared = target_reval_cleared
+            .checked_add(cn_reval_cleared)
+            .ok_or_else(|| {
+                ErpError::Validation(
+                    "credit note application net revaluation delta numeric overflow".into(),
+                )
+            })?;
         let (control_debit_delta, reval_debit_6110, realized_credit_6100) = match kind {
-            SubledgerKind::Ar => (
-                cn_fn - target_fn - net_reval_cleared,
-                net_reval_cleared,
-                cn_fn - target_fn,
-            ),
-            SubledgerKind::Ap => (
-                target_fn + net_reval_cleared - cn_fn,
-                -net_reval_cleared,
-                target_fn - cn_fn,
-            ),
+            SubledgerKind::Ar => {
+                let fx_diff = cn_fn.checked_sub(target_fn).ok_or_else(|| {
+                    ErpError::Validation(
+                        "AR credit note application FX difference numeric overflow".into(),
+                    )
+                })?;
+                let ctrl = fx_diff.checked_sub(net_reval_cleared).ok_or_else(|| {
+                    ErpError::Validation(
+                        "AR credit note application control delta numeric overflow".into(),
+                    )
+                })?;
+                (ctrl, net_reval_cleared, fx_diff)
+            }
+            SubledgerKind::Ap => {
+                let fx_diff = target_fn.checked_sub(cn_fn).ok_or_else(|| {
+                    ErpError::Validation(
+                        "AP credit note application FX difference numeric overflow".into(),
+                    )
+                })?;
+                let ctrl = fx_diff.checked_add(net_reval_cleared).ok_or_else(|| {
+                    ErpError::Validation(
+                        "AP credit note application control delta numeric overflow".into(),
+                    )
+                })?;
+                (ctrl, -net_reval_cleared, fx_diff)
+            }
         };
 
         let mut gl_lines = Vec::new();
@@ -1625,6 +1887,7 @@ impl FinanceEngine {
     ) -> ErpResult<()> {
         self.ensure_fx_revaluation_reversible(store, company, journal_entry_id, reversal_date)?;
         let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+        let reversed_as_of = self.reversed_entry_ids_as_of(store, company, reversal_date)?;
         for (kind, agg, inv_ev, settle_ev, cn_ev) in [
             (
                 SubledgerKind::Ap,
@@ -1668,13 +1931,15 @@ impl FinanceEngine {
             let active_settlements: Vec<&str> = settlements
                 .iter()
                 .filter(|s| {
-                    s.invoice_id == inv.invoice_id && !reversed_all.contains(&s.journal_entry_id)
+                    s.invoice_id == inv.invoice_id
+                        && (!reversed_all.contains(&s.journal_entry_id)
+                            || !reversed_as_of.contains(&s.journal_entry_id))
                 })
                 .map(|s| s.settlement_id.as_str())
                 .collect();
             if !active_settlements.is_empty() {
                 return Err(ErpError::Validation(format!(
-                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') while unreversed settlements exist ({}); reverse settlements first",
+                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') on {reversal_date} while settlements are not reversed on or before {reversal_date} ({}); reverse settlements on or before {reversal_date} first",
                     inv.invoice_id,
                     active_settlements.join(", ")
                 )));
@@ -1685,16 +1950,15 @@ impl FinanceEngine {
                 .filter(|app| {
                     (app.target_invoice_id == inv.invoice_id
                         || app.credit_note_id == inv.invoice_id)
-                        && !app
-                            .journal_entry_id
-                            .as_ref()
-                            .is_some_and(|je| reversed_all.contains(je))
+                        && !app.journal_entry_id.as_ref().is_some_and(|je| {
+                            reversed_all.contains(je) && reversed_as_of.contains(je)
+                        })
                 })
                 .map(|app| app.application_id.as_str())
                 .collect();
             if !active_cn_apps.is_empty() {
                 return Err(ErpError::Validation(format!(
-                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') while active credit-note applications exist ({})",
+                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') on {reversal_date} while credit-note applications are not reversed on or before {reversal_date} ({})",
                     inv.invoice_id,
                     active_cn_apps.join(", ")
                 )));
@@ -1728,6 +1992,123 @@ impl FinanceEngine {
                 return Err(ErpError::Validation(format!(
                     "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') while active unreversed FX revaluation delta ({delta}) exists; reverse the FX revaluation first",
                     inv.invoice_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Simulates the full date-ordered open-balance timeline for `invoice_id` (or credit note)
+    /// with a candidate reduction of `(delta_tx, delta_fn)` on `op_date` and rejects if the
+    /// open balance would drop below zero at `op_date` or any subsequent event date.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_subledger_timeline_non_negative(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        kind: SubledgerKind,
+        invoice_id: &str,
+        is_credit_note: bool,
+        op_date: NaiveDate,
+        delta_tx: Decimal,
+        delta_fn: Decimal,
+        action: &str,
+    ) -> ErpResult<()> {
+        let (agg_type, inv_event, settle_event, cn_apply_event) = match kind {
+            SubledgerKind::Ap => (
+                "ap",
+                "ap.invoice_posted",
+                "ap.payment_posted",
+                "ap.credit_note_applied",
+            ),
+            SubledgerKind::Ar => (
+                "ar",
+                "ar.invoice_posted",
+                "ar.receipt_posted",
+                "ar.credit_note_applied",
+            ),
+        };
+        let rev_dates = self.reversed_entry_dates(store, company)?;
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some(agg_type.to_string()),
+            ..Default::default()
+        })?;
+
+        let mut timeline: BTreeMap<NaiveDate, (Decimal, Decimal)> = BTreeMap::new();
+        let add_delta = |map: &mut BTreeMap<NaiveDate, (Decimal, Decimal)>,
+                         date: NaiveDate,
+                         d_tx: Decimal,
+                         d_fn: Decimal|
+         -> ErpResult<()> {
+            let entry = map.entry(date).or_insert((Decimal::ZERO, Decimal::ZERO));
+            entry.0 = entry.0.checked_add(d_tx).ok_or_else(|| {
+                ErpError::Validation("subledger timeline tx amount overflow".into())
+            })?;
+            entry.1 = entry.1.checked_add(d_fn).ok_or_else(|| {
+                ErpError::Validation("subledger timeline functional amount overflow".into())
+            })?;
+            Ok(())
+        };
+
+        for ev in events {
+            if ev.event_type == inv_event {
+                let p: SubledgerInvoicePayload = serde_json::from_value(ev.payload)?;
+                if p.invoice_id == invoice_id
+                    && (p.kind == InvoiceKind::CreditNote) == is_credit_note
+                {
+                    add_delta(&mut timeline, p.posting_date, p.grand_total, p.functional_grand_total)?;
+                    if let Some(&rdate) = rev_dates.get(&p.journal_entry_id) {
+                        add_delta(&mut timeline, rdate, -p.grand_total, -p.functional_grand_total)?;
+                    }
+                }
+            } else if !is_credit_note && ev.event_type == settle_event {
+                let p: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                if p.invoice_id == invoice_id {
+                    add_delta(&mut timeline, p.settlement_date, -p.amount, -p.booked_functional_amount)?;
+                    if let Some(&rdate) = rev_dates.get(&p.journal_entry_id) {
+                        add_delta(&mut timeline, rdate, p.amount, p.booked_functional_amount)?;
+                    }
+                }
+            } else if ev.event_type == cn_apply_event {
+                let p: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                let matches = if is_credit_note {
+                    p.credit_note_id == invoice_id
+                } else {
+                    p.target_invoice_id == invoice_id
+                };
+                if matches {
+                    let fn_amt = if is_credit_note {
+                        p.credit_note_functional_amount.unwrap_or(p.functional_amount)
+                    } else {
+                        p.target_functional_amount.unwrap_or(p.functional_amount)
+                    };
+                    add_delta(&mut timeline, p.apply_date, -p.amount, -fn_amt)?;
+                    if let Some(&rdate) = p
+                        .journal_entry_id
+                        .as_ref()
+                        .and_then(|je| rev_dates.get(je))
+                    {
+                        add_delta(&mut timeline, rdate, p.amount, fn_amt)?;
+                    }
+                }
+            }
+        }
+
+        add_delta(&mut timeline, op_date, -delta_tx, -delta_fn)?;
+
+        let mut running_tx = Decimal::ZERO;
+        let mut running_fn = Decimal::ZERO;
+        for (date, (d_tx, d_fn)) in timeline {
+            running_tx = running_tx.checked_add(d_tx).ok_or_else(|| {
+                ErpError::Validation("subledger running tx balance overflow".into())
+            })?;
+            running_fn = running_fn.checked_add(d_fn).ok_or_else(|| {
+                ErpError::Validation("subledger running functional balance overflow".into())
+            })?;
+            if running_tx < Decimal::ZERO || running_fn < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "cannot {action} on '{invoice_id}' dated {op_date}: open balance would become negative ({running_tx} tx / {running_fn} fn) as of {date} (a prior settlement or reversal is still active on that date)"
                 )));
             }
         }
@@ -1810,14 +2191,26 @@ impl FinanceEngine {
                 let t = applied_to_target
                     .entry(app.target_invoice_id)
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                t.0 += app.amount;
-                t.1 += target_fn;
+                t.0 = t.0.checked_add(app.amount).ok_or_else(|| {
+                    ErpError::Validation("subledger credit-note applied amount overflow".into())
+                })?;
+                t.1 = t.1.checked_add(target_fn).ok_or_else(|| {
+                    ErpError::Validation(
+                        "subledger credit-note applied functional amount overflow".into(),
+                    )
+                })?;
 
                 let c = applied_from_cn
                     .entry(app.credit_note_id)
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                c.0 += app.amount;
-                c.1 += cn_fn;
+                c.0 = c.0.checked_add(app.amount).ok_or_else(|| {
+                    ErpError::Validation("subledger credit-note usage amount overflow".into())
+                })?;
+                c.1 = c.1.checked_add(cn_fn).ok_or_else(|| {
+                    ErpError::Validation(
+                        "subledger credit-note usage functional amount overflow".into(),
+                    )
+                })?;
             }
         }
 
@@ -1827,15 +2220,27 @@ impl FinanceEngine {
             let mut open_fn = inv.functional_grand_total;
             if let Some(list) = settlements.get(&inv_id) {
                 for s in list {
-                    open_amt -= s.amount;
-                    open_fn -= s.booked_functional_amount;
+                    open_amt = open_amt.checked_sub(s.amount).ok_or_else(|| {
+                        ErpError::Validation("subledger open amount numeric overflow".into())
+                    })?;
+                    open_fn = open_fn.checked_sub(s.booked_functional_amount).ok_or_else(|| {
+                        ErpError::Validation(
+                            "subledger open functional amount numeric overflow".into(),
+                        )
+                    })?;
                 }
             }
             if let Some((cn_amt, cn_fn)) = applied_to_target.get(&inv_id) {
-                open_amt -= *cn_amt;
-                open_fn -= *cn_fn;
+                open_amt = open_amt.checked_sub(*cn_amt).ok_or_else(|| {
+                    ErpError::Validation("subledger open amount numeric overflow".into())
+                })?;
+                open_fn = open_fn.checked_sub(*cn_fn).ok_or_else(|| {
+                    ErpError::Validation(
+                        "subledger open functional amount numeric overflow".into(),
+                    )
+                })?;
             }
-            if open_amt > Decimal::ZERO {
+            if !open_amt.is_zero() || !open_fn.is_zero() {
                 let days_past_due = (as_of - inv.due_date).num_days().max(0);
                 open.push(OpenItem {
                     subledger: kind,
@@ -1868,9 +2273,18 @@ impl FinanceEngine {
                 .get(&cn_id)
                 .copied()
                 .unwrap_or((Decimal::ZERO, Decimal::ZERO));
-            let remaining_amt = cn.grand_total - used_amt;
-            let remaining_fn = cn.functional_grand_total - used_fn;
-            if remaining_amt > Decimal::ZERO {
+            let remaining_amt = cn.grand_total.checked_sub(used_amt).ok_or_else(|| {
+                ErpError::Validation("subledger credit-note remaining amount overflow".into())
+            })?;
+            let remaining_fn = cn
+                .functional_grand_total
+                .checked_sub(used_fn)
+                .ok_or_else(|| {
+                    ErpError::Validation(
+                        "subledger credit-note remaining functional amount overflow".into(),
+                    )
+                })?;
+            if !remaining_amt.is_zero() || !remaining_fn.is_zero() {
                 open.push(OpenItem {
                     subledger: kind,
                     invoice_id: cn.invoice_id,
@@ -1919,15 +2333,25 @@ impl FinanceEngine {
         let mut days_90_plus = Decimal::ZERO;
 
         for item in &items {
-            match item.bucket {
-                AgingBucket::Current => current += item.open_functional_amount,
-                AgingBucket::Days1To30 => days_1_30 += item.open_functional_amount,
-                AgingBucket::Days31To60 => days_31_60 += item.open_functional_amount,
-                AgingBucket::Days61To90 => days_61_90 += item.open_functional_amount,
-                AgingBucket::Days90Plus => days_90_plus += item.open_functional_amount,
-            }
+            let bucket = match item.bucket {
+                AgingBucket::Current => &mut current,
+                AgingBucket::Days1To30 => &mut days_1_30,
+                AgingBucket::Days31To60 => &mut days_31_60,
+                AgingBucket::Days61To90 => &mut days_61_90,
+                AgingBucket::Days90Plus => &mut days_90_plus,
+            };
+            *bucket = bucket
+                .checked_add(item.open_functional_amount)
+                .ok_or_else(|| {
+                    ErpError::Validation("aging report bucket total numeric overflow".into())
+                })?;
         }
-        let total = current + days_1_30 + days_31_60 + days_61_90 + days_90_plus;
+        let total = current
+            .checked_add(days_1_30)
+            .and_then(|v| v.checked_add(days_31_60))
+            .and_then(|v| v.checked_add(days_61_90))
+            .and_then(|v| v.checked_add(days_90_plus))
+            .ok_or_else(|| ErpError::Validation("aging report total numeric overflow".into()))?;
 
         Ok(AgingReport {
             company: company.clone(),

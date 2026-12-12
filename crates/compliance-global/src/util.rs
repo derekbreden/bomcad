@@ -345,8 +345,72 @@ pub fn format_tax_fixed(value: Decimal, dp: u32) -> String {
     round_tax(value, dp).to_string()
 }
 
+/// Rejects `<!DOCTYPE`, `<!ENTITY`, NUL bytes, non-UTF-8 bytes, and non-ASCII-compatible XML
+/// encodings BEFORE invoking `xmllint`, preventing XXE local file disclosure, `--c14n` local file
+/// expansion, and entity-expansion DoS.
+pub fn reject_unsafe_xml_declarations(xml: &[u8]) -> Result<(), String> {
+    if xml.contains(&0) {
+        return Err(
+            "[XML-Security] NUL bytes are forbidden in XML documents (XXE/encoding protection)"
+                .into(),
+        );
+    }
+    let text = std::str::from_utf8(xml).map_err(|_| {
+        "[XML-Security] XML document must be valid UTF-8 (XXE/encoding protection)".to_string()
+    })?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("<!ENTITY") {
+        return Err(
+            "[XML-Security] <!ENTITY> declarations are forbidden (XXE/entity-expansion protection)"
+                .into(),
+        );
+    }
+    if upper.contains("<!DOCTYPE") {
+        return Err(
+            "[XML-Security] <!DOCTYPE> declarations are forbidden (XXE/entity-expansion protection)"
+                .into(),
+        );
+    }
+
+    let mut reader = quick_xml::Reader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(quick_xml::events::Event::Decl(decl)) => {
+                if let Some(enc_res) = decl.encoding() {
+                    let enc_bytes = enc_res
+                        .map_err(|_| "[XML-Security] invalid XML encoding declaration".to_string())?;
+                    let enc = String::from_utf8_lossy(&enc_bytes).trim().to_ascii_lowercase();
+                    if !matches!(
+                        enc.as_str(),
+                        "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1"
+                    ) {
+                        return Err(format!(
+                            "[XML-Security] unsupported XML encoding '{enc}'; only UTF-8/ASCII/ISO-8859-1 is permitted"
+                        ));
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::DocType(_)) => {
+                return Err(
+                    "[XML-Security] <!DOCTYPE> declarations are forbidden (XXE/entity-expansion protection)"
+                        .into(),
+                );
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 /// Canonicalizes an XML fragment using W3C Canonical XML 1.0 (`xmllint --c14n -`).
 pub fn canonicalize_xml_c14n(xml_fragment: &str) -> ErpResult<Vec<u8>> {
+    if let Err(msg) = reject_unsafe_xml_declarations(xml_fragment.as_bytes()) {
+        return Err(ErpError::Validation(msg));
+    }
     let mut child = Command::new("xmllint")
         .args(["--nonet", "--c14n", "-"])
         .stdin(Stdio::piped())
@@ -373,6 +437,12 @@ pub fn canonicalize_xml_c14n(xml_fragment: &str) -> ErpResult<Vec<u8>> {
 
 /// Validates an XML document offline (`--nonet`) against an XSD schema using a local XML catalog.
 pub fn validate_xsd(xml: &[u8], xsd_path: &Path, catalog_path: &Path) -> ErpResult<XmlLintOutcome> {
+    if let Err(msg) = reject_unsafe_xml_declarations(xml) {
+        return Ok(XmlLintOutcome {
+            valid: false,
+            errors: vec![msg],
+        });
+    }
     if !xsd_path.exists() {
         return Err(ErpError::Storage(format!(
             "XSD schema file not found: {}",

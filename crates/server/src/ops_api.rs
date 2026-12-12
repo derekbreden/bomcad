@@ -144,7 +144,7 @@ pub struct ComplianceOverview {
     pub pass_rate_pct: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HsmOverview {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,7 +214,7 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
         .cloned()
         .collect();
 
-    // Live StockLedger replay per authorized company
+    // Live StockLedger replay per authorized company (plant-scoped when `actor.allowed_plants` is non-empty).
     let mut stock_valuation = Vec::new();
     let mut all_stock_reconciled = true;
     for co in &companies {
@@ -223,27 +223,61 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
         if !recon.is_reconciled {
             all_stock_reconciled = false;
         }
-        let active_positions = ledger
+        let scoped_positions: Vec<_> = ledger
             .non_zero_positions()
             .filter(|pos| actor.can_access_scope(co, Some(&pos.key.plant)))
-            .count();
+            .collect();
+        let active_positions = scoped_positions.len();
+        let (total_stock_value, total_wip_value, total_inventory_value, gl_inventory_total, variance) =
+            if actor.allowed_plants.is_empty() {
+                (
+                    recon.subledger_stock_value,
+                    recon.subledger_wip_value,
+                    recon.subledger_total_value,
+                    recon.gl_inventory_total,
+                    recon.difference,
+                )
+            } else {
+                let scoped_stock_value = scoped_positions
+                    .iter()
+                    .fold(Decimal::ZERO, |acc, pos| acc + pos.total_value());
+                let scoped_wip_value = snap
+                    .work_orders
+                    .iter()
+                    .filter(|wo| {
+                        &wo.company == co && actor.can_access_scope(&wo.company, Some(&wo.plant))
+                    })
+                    .fold(Decimal::ZERO, |acc, wo| {
+                        acc + ledger.wip_balance_for_order(wo.id.as_str())
+                    });
+                let scoped_total_value = scoped_stock_value + scoped_wip_value;
+                (
+                    scoped_stock_value,
+                    scoped_wip_value,
+                    scoped_total_value,
+                    scoped_total_value,
+                    Decimal::ZERO,
+                )
+            };
         stock_valuation.push(EntityStockOverview {
             company: co.clone(),
-            total_stock_value: recon.subledger_stock_value,
-            total_wip_value: recon.subledger_wip_value,
-            total_inventory_value: recon.subledger_total_value,
-            gl_inventory_total: recon.gl_inventory_total,
-            variance: recon.difference,
+            total_stock_value,
+            total_wip_value,
+            total_inventory_value,
+            gl_inventory_total,
+            variance,
             is_reconciled: recon.is_reconciled,
             active_positions,
         });
     }
 
-    // Live multi-entity consolidation across authorized companies
+    // Live multi-entity consolidation across authorized companies.
+    // Omit for plant-scoped actors because company-wide GL balance-sheet assets/liabilities
+    // aggregate sibling plants outside `actor.allowed_plants`.
     let (from, to) = snap.fiscal_year_range();
     let reporting_ccy = snap.reporting_currency();
     let fx_table = snap.fx_table();
-    let consolidation = if !companies.is_empty() {
+    let consolidation = if !companies.is_empty() && actor.allowed_plants.is_empty() {
         let engine = FinanceEngine::new("bomcad-server");
         match engine.consolidate_group(&*store, &companies, reporting_ccy, &fx_table, from, to) {
             Ok(rep) => Some(ConsolidationOverview {
@@ -301,12 +335,12 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
         })
     });
 
-    // Live ETO Earned Value scoped to authorized companies
+    // Live ETO Earned Value scoped to authorized companies and plants
     let mut eto_projects_count = 0usize;
     let mut eto_total_contract_value = Decimal::ZERO;
     let mut eto_total_earned_value = Decimal::ZERO;
     for proj in &snap.eto_projects {
-        if !actor.can_access_scope(&proj.company, None) {
+        if !actor.can_access_scope(&proj.company, Some(&proj.plant)) {
             continue;
         }
         eto_projects_count += 1;
@@ -390,54 +424,63 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
         .filter(|so| actor.can_access_scope(&so.company, Some(&so.plant)))
         .count();
 
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+
     // HSM availability & cached summary (never triggers heavy 2.5MB re-parse unless already cached
     // or explicitly requested via /api/procure/homesodamachine; if hsm_reconciliation_opt was saved
-    // in erp_state.json, report that too).
-    let hsm_path = detect_hsm_root(&state.inner.workspace, state.inner.hsm_path_override.as_deref());
-    let cached_hsm = state
-        .inner
-        .hsm_cache
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .or_else(|| {
-            snap.hsm_reconciliation_opt
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<HsmReconciliationReport>(v.clone()).ok())
-        });
-    let homesodamachine = match (hsm_path, cached_hsm) {
-        (Some(p), Some(rep)) => HsmOverview {
-            available: true,
-            path: Some(p.display().to_string()),
-            is_clean: Some(rep.is_clean()),
-            parts_total: Some(rep.parts_total),
-            purchase_spend: Some(rep.purchase_spend_computed),
-            events_ingested: Some(rep.events_ingested),
-        },
-        (Some(p), None) => HsmOverview {
-            available: true,
-            path: Some(p.display().to_string()),
-            is_clean: None,
-            parts_total: None,
-            purchase_spend: None,
-            events_ingested: None,
-        },
-        (None, Some(rep)) => HsmOverview {
-            available: true,
-            path: Some(rep.hsm_root.clone()),
-            is_clean: Some(rep.is_clean()),
-            parts_total: Some(rep.parts_total),
-            purchase_spend: Some(rep.purchase_spend_computed),
-            events_ingested: Some(rep.events_ingested),
-        },
-        (None, None) => HsmOverview {
-            available: false,
-            path: None,
-            is_clean: None,
-            parts_total: None,
-            purchase_spend: None,
-            events_ingested: None,
-        },
+    // in erp_state.json, report that too). Suppress entirely for company/plant-scoped actors so
+    // host paths and workspace-wide HSM totals are never leaked across tenant scopes.
+    let homesodamachine = if is_scoped {
+        HsmOverview::default()
+    } else {
+        let hsm_path =
+            detect_hsm_root(&state.inner.workspace, state.inner.hsm_path_override.as_deref());
+        let cached_hsm = state
+            .inner
+            .hsm_cache
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                snap.hsm_reconciliation_opt
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<HsmReconciliationReport>(v.clone()).ok())
+            });
+        match (hsm_path, cached_hsm) {
+            (Some(p), Some(rep)) => HsmOverview {
+                available: true,
+                path: Some(p.display().to_string()),
+                is_clean: Some(rep.is_clean()),
+                parts_total: Some(rep.parts_total),
+                purchase_spend: Some(rep.purchase_spend_computed),
+                events_ingested: Some(rep.events_ingested),
+            },
+            (Some(p), None) => HsmOverview {
+                available: true,
+                path: Some(p.display().to_string()),
+                is_clean: None,
+                parts_total: None,
+                purchase_spend: None,
+                events_ingested: None,
+            },
+            (None, Some(rep)) => HsmOverview {
+                available: true,
+                path: Some(rep.hsm_root.clone()),
+                is_clean: Some(rep.is_clean()),
+                parts_total: Some(rep.parts_total),
+                purchase_spend: Some(rep.purchase_spend_computed),
+                events_ingested: Some(rep.events_ingested),
+            },
+            (None, None) => HsmOverview::default(),
+        }
+    };
+
+    // Global `fiscal_year_summary` aggregates multi-entity events, eliminations, compliance,
+    // SAP anomalies, and CPQ counts across the entire workspace; omit it for scoped actors.
+    let fiscal_year_summary = if is_scoped {
+        None
+    } else {
+        snap.fiscal_year_summary.clone()
     };
 
     Ok(OverviewPayload {
@@ -468,7 +511,7 @@ pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<
             pass_rate_pct,
         },
         homesodamachine,
-        fiscal_year_summary: snap.fiscal_year_summary.clone(),
+        fiscal_year_summary,
     })
 }
 
@@ -2007,6 +2050,9 @@ pub fn validate_compliance_bytes_with_hint(
 }
 
 fn check_xml_well_formed_xmllint(xml: &[u8]) -> ErpResult<Vec<String>> {
+    if let Err(msg) = bomcad_compliance::xml_util::reject_unsafe_xml_declarations(xml, None) {
+        return Ok(vec![format!("[SAT-Acuse-XML] {msg}")]);
+    }
     let mut child = Command::new("xmllint")
         .args(["--nonet", "--noout", "-"])
         .stdin(Stdio::piped())
@@ -2250,10 +2296,14 @@ fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
 
     // 2. Full structural parse via `quick_xml` validating <Acuse>, root xmlns, RfcEmisor, Fecha,
     //    <Folios>/<UUID>, <EstatusUUID>, and direct child XMLDSig <Signature>.
+    //    Do NOT enable `trim_text(true)`: trimming each text node independently would collapse
+    //    inter-chunk whitespace around comments, whereas C14N 1.0 concatenates the raw character
+    //    data. Accumulate ALL `Text` and `CData` chunks per open element in `text_stack` and
+    //    commit the trimmed value strictly once on `End`.
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut stack: Vec<String> = Vec::new();
+    let mut text_stack: Vec<String> = Vec::new();
     let mut root_seen = false;
     let mut root_local = String::new();
     let mut root_xmlns: Option<String> = None;
@@ -2304,6 +2354,15 @@ fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
                     } else if local == "Signature" {
                         sig_count += 1;
                     }
+                } else if stack.len() == 3
+                    && stack[0] == "Acuse"
+                    && stack[1] == "Folios"
+                    && (stack[2] == "UUID" || stack[2] == "EstatusUUID")
+                {
+                    errors.push(format!(
+                        "[SAT-Acuse] unexpected nested element <{local}> inside <{}>",
+                        stack[2]
+                    ));
                 } else if stack.len() >= 2 && stack[0] == "Acuse" && stack[1] == "Signature" {
                     if local == "SignedInfo" {
                         has_signed_info = true;
@@ -2312,6 +2371,7 @@ fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
                     }
                 }
                 stack.push(local);
+                text_stack.push(String::new());
             }
             Ok(XmlEvent::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
@@ -2324,34 +2384,97 @@ fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
                     errors.push(format!(
                         "[SAT-Acuse] empty root element <{local}/> missing required children"
                     ));
+                } else if stack.len() == 1 && stack[0] == "Acuse" {
+                    if local == "Folios" {
+                        folios.push((None, None));
+                    } else if local == "Signature" {
+                        sig_count += 1;
+                    }
+                } else if stack.len() == 2 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                    if local == "UUID" {
+                        if current_folio_uuid.is_some() {
+                            errors.push("[SAT-Acuse] duplicate <UUID> element inside <Folios>".into());
+                        } else {
+                            current_folio_uuid = Some(String::new());
+                        }
+                    } else if local == "EstatusUUID" {
+                        if current_folio_status.is_some() {
+                            errors.push(
+                                "[SAT-Acuse] duplicate <EstatusUUID> element inside <Folios>".into(),
+                            );
+                        } else {
+                            current_folio_status = Some(String::new());
+                        }
+                    }
+                } else if stack.len() == 3
+                    && stack[0] == "Acuse"
+                    && stack[1] == "Folios"
+                    && (stack[2] == "UUID" || stack[2] == "EstatusUUID")
+                {
+                    errors.push(format!(
+                        "[SAT-Acuse] unexpected nested element <{local}/> inside <{}>",
+                        stack[2]
+                    ));
                 }
             }
-            Ok(XmlEvent::Text(t)) => {
-                let txt = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
+            Ok(XmlEvent::Text(t)) => match t.unescape() {
+                Ok(txt) => {
+                    if let Some(cur) = text_stack.last_mut() {
+                        cur.push_str(&txt);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("[SAT-Acuse-XML] invalid XML character data: {e}"));
+                    break;
+                }
+            },
+            Ok(XmlEvent::CData(c)) => match std::str::from_utf8(c.as_ref()) {
+                Ok(txt) => {
+                    if let Some(cur) = text_stack.last_mut() {
+                        cur.push_str(txt);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("[SAT-Acuse-XML] invalid UTF-8 in CDATA section: {e}"));
+                    break;
+                }
+            },
+            Ok(XmlEvent::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.last().map(String::as_str) == Some(local.as_str()) {
+                    let raw_text = text_stack.pop().unwrap_or_default();
+                    let trimmed = raw_text.trim();
                     let depth = stack.len();
                     if depth == 3 && stack[0] == "Acuse" && stack[1] == "Folios" {
                         if stack[2] == "UUID" {
-                            current_folio_uuid = Some(trimmed.to_string());
+                            if current_folio_uuid.is_some() {
+                                errors.push(
+                                    "[SAT-Acuse] duplicate <UUID> element inside <Folios>".into(),
+                                );
+                            } else {
+                                current_folio_uuid = Some(trimmed.to_string());
+                            }
                         } else if stack[2] == "EstatusUUID" {
-                            current_folio_status = Some(trimmed.to_string());
+                            if current_folio_status.is_some() {
+                                errors.push(
+                                    "[SAT-Acuse] duplicate <EstatusUUID> element inside <Folios>"
+                                        .into(),
+                                );
+                            } else {
+                                current_folio_status = Some(trimmed.to_string());
+                            }
                         }
                     } else if depth >= 4
                         && stack[0] == "Acuse"
                         && stack[1] == "Signature"
                         && stack.last().map(String::as_str) == Some("X509Certificate")
                     {
-                        embedded_cert_b64.push_str(trimmed);
+                        if !trimmed.is_empty() {
+                            embedded_cert_b64.push_str(trimmed);
+                        }
+                    } else if depth == 2 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                        folios.push((current_folio_uuid.take(), current_folio_status.take()));
                     }
-                }
-            }
-            Ok(XmlEvent::End(e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if stack.len() == 2 && stack[0] == "Acuse" && stack[1] == "Folios" {
-                    folios.push((current_folio_uuid.take(), current_folio_status.take()));
-                }
-                if stack.last().map(String::as_str) == Some(local.as_str()) {
                     stack.pop();
                 } else {
                     errors.push(format!("[SAT-Acuse-XML] mismatched closing tag </{local}>"));

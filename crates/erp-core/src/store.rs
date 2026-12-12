@@ -719,6 +719,14 @@ impl JsonlSqliteStore {
         let mut synced_meta: Vec<(String, u64, String)> = Vec::new();
 
         for (seg_path, (bucket, rel)) in &targets {
+            let synced_row: Option<(u64, String)> = tx
+                .query_row(
+                    "SELECT byte_len, sha256 FROM segment_sync WHERE rel_path = ?1",
+                    params![rel],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+
             let seg_dir = self.events_dir.join(bucket);
             match fs::symlink_metadata(&seg_dir) {
                 Ok(meta) => {
@@ -736,7 +744,13 @@ impl JsonlSqliteStore {
                         )));
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if synced_row.is_some() {
+                        self.sync_events_in_tx(tx)?;
+                        return Ok(());
+                    }
+                    continue;
+                }
                 Err(e) => return Err(ErpError::Io(e)),
             }
 
@@ -744,20 +758,19 @@ impl JsonlSqliteStore {
                 Ok(_) => {
                     ensure_file_no_symlink_confined(seg_path, &self.events_dir, false)?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if synced_row.is_some() {
+                        self.sync_events_in_tx(tx)?;
+                        return Ok(());
+                    }
+                    continue;
+                }
                 Err(e) => return Err(ErpError::Io(e)),
             }
 
             let raw_bytes = fs::read(seg_path)?;
             let raw_len = raw_bytes.len() as u64;
             let raw_hash = format!("{:x}", Sha256::digest(&raw_bytes));
-            let synced_row: Option<(u64, String)> = tx
-                .query_row(
-                    "SELECT byte_len, sha256 FROM segment_sync WHERE rel_path = ?1",
-                    params![rel],
-                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
-                )
-                .optional()?;
             let properly_terminated = raw_bytes.is_empty() || raw_bytes.ends_with(b"\n");
             let exactly_unchanged = properly_terminated
                 && synced_row
@@ -772,9 +785,24 @@ impl JsonlSqliteStore {
                     rel,
                     &raw_bytes,
                 )?;
-                existing_evs_all.extend(existing_evs);
                 let clean_len = clean.len() as u64;
                 let clean_hash = format!("{:x}", Sha256::digest(&clean));
+                if let Some((old_len, old_hash)) = synced_row.as_ref() {
+                    let rewritten = if clean_len < *old_len {
+                        true
+                    } else if clean_len == *old_len {
+                        &clean_hash != old_hash
+                    } else {
+                        let prefix_hash =
+                            format!("{:x}", Sha256::digest(&clean[..*old_len as usize]));
+                        &prefix_hash != old_hash
+                    };
+                    if rewritten {
+                        self.sync_events_in_tx(tx)?;
+                        return Ok(());
+                    }
+                }
+                existing_evs_all.extend(existing_evs);
                 synced_meta.push((rel.clone(), clean_len, clean_hash));
             }
         }

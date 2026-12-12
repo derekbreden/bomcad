@@ -797,71 +797,69 @@ fn audit_dirty_master_data(snapshot: &SapLandscapeSnapshot, anomalies: &mut Vec<
 fn detect_cycles(
     adj: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<Vec<String>> {
-    // 0 = unvisited, 1 = visiting (on stack), 2 = visited
-    let mut color: BTreeMap<String, u8> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut seen_rings: BTreeSet<Vec<String>> = BTreeSet::new();
+    // Iterative 3-color DFS using an explicit heap stack so arbitrarily deep BOM graphs never
+    // overflow the call stack. Each discovered DFS back-edge `(u -> v)` is emitted as `[v, ..., u, v]`
+    // so the final edge is always the exact back-edge; breaking every DFS back-edge is guaranteed
+    // to eliminate 100% of cycles (including overlapping cycles) in a single pass.
+    // 0 = unvisited, 1 = visiting (on active path), 2 = finished
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut path_pos: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut seen_back_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut frames: Vec<(&str, Vec<&str>, usize)> = Vec::new();
 
-    fn dfs(
-        node: &str,
-        adj: &BTreeMap<String, BTreeSet<String>>,
-        color: &mut BTreeMap<String, u8>,
-        stack: &mut Vec<String>,
-        seen_rings: &mut BTreeSet<Vec<String>>,
-        cycles: &mut Vec<Vec<String>>,
-    ) {
-        color.insert(node.to_string(), 1);
-        stack.push(node.to_string());
+    for start in adj.keys() {
+        let start_str = start.as_str();
+        if color.get(start_str).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start_str, 1);
+        path_pos.insert(start_str, path.len());
+        path.push(start_str);
+        let start_neighbors: Vec<&str> = adj
+            .get(start_str)
+            .map(|s| s.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        frames.push((start_str, start_neighbors, 0));
 
-        if let Some(neighbors) = adj.get(node) {
-            for next in neighbors {
-                match color.get(next).copied().unwrap_or(0) {
-                    0 => dfs(next, adj, color, stack, seen_rings, cycles),
+        while let Some((u, neighbors, next_idx)) = frames.last_mut() {
+            let u = *u;
+            if *next_idx < neighbors.len() {
+                let v = neighbors[*next_idx];
+                *next_idx += 1;
+                match color.get(v).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(v, 1);
+                        path_pos.insert(v, path.len());
+                        path.push(v);
+                        let v_neighbors: Vec<&str> = adj
+                            .get(v)
+                            .map(|s| s.iter().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        frames.push((v, v_neighbors, 0));
+                    }
                     1 => {
-                        if let Some(pos) = stack.iter().position(|n| n == next) {
-                            let ring: Vec<String> = stack[pos..].to_vec();
-                            let canonical = canonicalize_cycle_ring(&ring);
-                            if seen_rings.insert(canonical.clone()) {
-                                let mut display = canonical;
-                                if let Some(first) = display.first().cloned() {
-                                    display.push(first);
-                                }
-                                cycles.push(display);
-                            }
+                        if let Some(&pos) = path_pos.get(v)
+                            && seen_back_edges.insert((u, v))
+                        {
+                            let mut display: Vec<String> =
+                                path[pos..].iter().map(|s| (*s).to_string()).collect();
+                            display.push(v.to_string());
+                            cycles.push(display);
                         }
                     }
                     _ => {}
                 }
+            } else {
+                frames.pop();
+                path.pop();
+                path_pos.remove(u);
+                color.insert(u, 2);
             }
-        }
-
-        stack.pop();
-        color.insert(node.to_string(), 2);
-    }
-
-    for node in adj.keys() {
-        if color.get(node).copied().unwrap_or(0) == 0 {
-            dfs(node, adj, &mut color, &mut stack, &mut seen_rings, &mut cycles);
         }
     }
     cycles
-}
-
-fn canonicalize_cycle_ring(ring: &[String]) -> Vec<String> {
-    if ring.is_empty() {
-        return Vec::new();
-    }
-    let min_idx = ring
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| a.cmp(b))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(ring.len());
-    out.extend_from_slice(&ring[min_idx..]);
-    out.extend_from_slice(&ring[..min_idx]);
-    out
 }
 
 fn audit_drifted_and_broken_boms(

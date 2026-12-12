@@ -994,3 +994,146 @@ fn regression_rt4_p0_06_int_and_decimal_range_extreme_bounds_never_panic() {
     };
     assert_eq!(tiny_step_dec.enumerate_values(), None);
 }
+
+#[test]
+fn regression_rt4_p6_p1_03_zero_capacity_wc_and_decimal_u32_overflows_return_err_never_panic() {
+    use bomcad_configurator::{
+        ConfiguratorError, NumericExpr, PricingRule, PricingSchedule, ProductModel, QuantityExpr,
+        SuperBomItem, SuperRoutingOp,
+    };
+    use bomcad_erp_core::{BusinessCalendar, Currency, Money, PartId, PlantId, Revision, Unit};
+    use bomcad_ops::{WorkCenter, WorkCenterId, WorkCenterKind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let base_wc = |cap: u32| {
+        let mut m = BTreeMap::new();
+        m.insert(
+            WorkCenterId::new("WC-1"),
+            WorkCenter::new(
+                "WC-1",
+                "US-01",
+                "Press",
+                WorkCenterKind::Assembly,
+                cap,
+                Decimal::from(50),
+                Decimal::from(20),
+                BusinessCalendar::standard_mon_fri("US"),
+            ),
+        );
+        m
+    };
+
+    let make_model = |cap: u32, unit_cost: Decimal, qty: QuantityExpr, lead_days: u32, rules: Vec<PricingRule>| {
+        ProductModel {
+            family_code: "TEST-P6".into(),
+            name: "Test Family".into(),
+            description: "Overflow regression".into(),
+            plant: PlantId::new("US-01"),
+            revision: Revision::new("A"),
+            characteristics: vec![],
+            rules: vec![],
+            super_bom: vec![SuperBomItem {
+                item_no: 10,
+                part_id: PartId::new("P-1"),
+                description: "Part".into(),
+                category: "mech".into(),
+                unit: Unit::Ea,
+                selection: Predicate::Always,
+                quantity: qty,
+                unit_cost: Money::new(unit_cost, Currency::USD),
+                lead_time_days: lead_days,
+                solid_name: None,
+            }],
+            super_routing: vec![SuperRoutingOp {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-1"),
+                description: "Assemble".into(),
+                selection: Predicate::Always,
+                setup_minutes: QuantityExpr::fixed(10),
+                run_minutes: QuantityExpr::fixed(20),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+            work_centers: base_wc(cap),
+            pricing: PricingSchedule {
+                currency: Currency::USD,
+                base_price: Decimal::from(100),
+                rules,
+            },
+        }
+    };
+
+    // 1) WorkCenter with daily_capacity_minutes == 0: rejected by validate_definition AND explode without div-by-zero!
+    let zero_cap_model = make_model(0, Decimal::from(10), QuantityExpr::fixed(1), 5, vec![]);
+    assert!(matches!(
+        zero_cap_model.validate_definition(),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+    let solved_empty = bomcad_configurator::SolvedConfiguration {
+        family_code: "TEST-P6".into(),
+        values: BTreeMap::new(),
+        propagated: BTreeSet::new(),
+        defaulted: BTreeSet::new(),
+    };
+    let explode_zero = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ConfigurationSolver::explode(&zero_cap_model, &solved_empty)
+    }))
+    .expect("explode must not panic on zero daily_capacity_minutes");
+    assert!(matches!(explode_zero, Err(ConfiguratorError::InvalidModel(_))));
+
+    // 2) Super-BOM unit_cost * qty overflow -> Err(InvalidModel), never panics.
+    let overflow_bom = make_model(480, Decimal::MAX, QuantityExpr::fixed(2), 5, vec![]);
+    let res_bom = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ConfigurationSolver::explode(&overflow_bom, &solved_empty)
+    }))
+    .expect("explode must not panic on unit_cost * qty overflow");
+    assert!(matches!(res_bom, Err(ConfiguratorError::InvalidModel(_))));
+
+    // 3) lead_time_days = u32::MAX -> u32 overflow returns Err(InvalidModel), never panics.
+    let overflow_lead = make_model(480, Decimal::from(10), QuantityExpr::fixed(1), u32::MAX, vec![]);
+    let res_lead = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ConfigurationSolver::explode(&overflow_lead, &solved_empty)
+    }))
+    .expect("explode must not panic on u32::MAX lead_time_days");
+    assert!(matches!(res_lead, Err(ConfiguratorError::InvalidModel(_))));
+
+    // 4) PercentageSurcharge overflow -> Err(InvalidModel), never panics.
+    let overflow_pct = make_model(
+        480,
+        Decimal::from(10),
+        QuantityExpr::fixed(1),
+        5,
+        vec![PricingRule::PercentageSurcharge {
+            id: "PCT-OF".into(),
+            description: "Huge surcharge".into(),
+            condition: Predicate::Always,
+            percent: Decimal::MAX,
+        }],
+    );
+    let res_pct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ConfigurationSolver::explode(&overflow_pct, &solved_empty)
+    }))
+    .expect("explode must not panic on PercentageSurcharge overflow");
+    assert!(matches!(res_pct, Err(ConfiguratorError::InvalidModel(_))));
+
+    // 5) QuantityExpr::Linear & NumericExpr::eval_partial overflow -> Err / None, never panics.
+    let mut vals = BTreeMap::new();
+    vals.insert("x".to_string(), CharacteristicValue::Decimal(Decimal::MAX));
+    let lin_q = QuantityExpr::Linear {
+        base: Decimal::ZERO,
+        per_unit: Decimal::from(2),
+        characteristic: "x".into(),
+    };
+    let r_lin = std::panic::catch_unwind(|| lin_q.evaluate(&vals))
+        .expect("QuantityExpr::Linear must not panic on overflow");
+    assert!(matches!(r_lin, Err(ConfiguratorError::InvalidModel(_))));
+
+    let lin_n = NumericExpr::Linear {
+        base: Decimal::ZERO,
+        scale: Decimal::from(2),
+        characteristic: "x".into(),
+    };
+    let r_num = std::panic::catch_unwind(|| lin_n.eval_partial(&vals))
+        .expect("NumericExpr::eval_partial must not panic on overflow");
+    assert_eq!(r_num, None);
+}

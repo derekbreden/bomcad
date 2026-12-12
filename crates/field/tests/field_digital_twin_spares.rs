@@ -913,3 +913,389 @@ fn regression_rt3_p4_p1_03_role_agent_cannot_persist_field_spare_resolved() {
     assert_eq!(asset.service_history.len(), history_before);
     assert_eq!(store.query(&EventFilter::default()).unwrap().len(), events_before);
 }
+
+#[test]
+fn regression_rt4_p5_p1_04_agent_and_auditor_cannot_register_or_replace_field_assets() {
+    use bomcad_erp_core::Role;
+
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("DE01");
+    let plant = PlantId::from("DE-01");
+
+    let make_input = || RegisterAssetInput {
+        asset_id: "AST-GUARD-01".into(),
+        serial_no: SerialNo::from("SN-GUARD-2026-01"),
+        part_id: PartId::from("REEL-MOT-600A"),
+        revision: Revision::from("B"),
+        description: "600A Cable Reel".into(),
+        company: company.clone(),
+        plant: plant.clone(),
+        customer_id: CustomerId::from("CUST-DE-01"),
+        sales_order_id: Some("SO-2026-01".into()),
+        wbs_id: None,
+        site_location: SiteLocation {
+            site_name: "Hamburg Berth 2".into(),
+            street: "Hafenstr 1".into(),
+            city: "Hamburg".into(),
+            state: "HH".into(),
+            country_iso2: "DE".into(),
+            postal_code: "20457".into(),
+            coordinates: None,
+            operating_environment: None,
+        },
+        ship_date: d(2026, 4, 1),
+        warranty_end: d(2028, 4, 1),
+        git_commit: "abcdef1234567890abcdef1234567890abcdef12".into(),
+        assembly_3d_path: "releases/2026/reel.mesh".into(),
+        as_built_bom: vec![AsBuiltComponent::new(
+            "reel_assy/brush_01",
+            vec!["brush_01".into()],
+            "BRUSH-V1",
+            "A",
+            "Brush Cartridge V1",
+            Qty::each(2),
+        )],
+        certificates: vec![],
+    };
+
+    let agent = Actor {
+        id: "ai-field-bot".into(),
+        display_name: "AI Field Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![company.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+    let auditor = Actor {
+        id: "ext-auditor".into(),
+        display_name: "External Auditor".into(),
+        roles: vec![Role::Auditor],
+        allowed_companies: vec![company.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+    let agent_auditor = Actor {
+        id: "ai-auditor".into(),
+        display_name: "AI Auditor".into(),
+        roles: vec![Role::Agent, Role::Auditor],
+        allowed_companies: vec![company.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+    let engineer = Actor {
+        id: "eng-hamburg".into(),
+        display_name: "Field Engineer".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![company.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    // 1. Agent-only, Auditor-only, and Agent+Auditor actors MUST be rejected on register() with 0 events persisted.
+    for blocked in [&agent, &auditor, &agent_auditor] {
+        let err = InstalledAsset::register(make_input(), blocked, &store, "field-test")
+            .expect_err("Agent/Auditor-only actor must be rejected on InstalledAsset::register");
+        assert!(
+            matches!(err, ErpError::Unauthorized { .. }),
+            "expected Unauthorized for {}, got {err:?}",
+            blocked.id
+        );
+    }
+    assert!(
+        store.query(&EventFilter::default()).unwrap().is_empty(),
+        "rejected registrations must persist 0 events"
+    );
+
+    // 2. Human Engineer succeeds in registering the shipped asset.
+    let mut asset = InstalledAsset::register(make_input(), &engineer, &store, "field-test")
+        .expect("human Engineer can register shipped asset");
+    assert_eq!(store.query(&EventFilter::default()).unwrap().len(), 1);
+
+    // 3. Agent-only, Auditor-only, and Agent+Auditor actors MUST be rejected on record_part_replacement() with 0 events persisted.
+    let repl_input = || PartReplacementInput {
+        service_id: "SRV-UNAUTH-01".into(),
+        service_date: d(2026, 5, 1),
+        node_id: "reel_assy/brush_01".into(),
+        installed_part_id: PartId::from("BRUSH-V2"),
+        installed_revision: Revision::from("B"),
+        installed_lot_id: None,
+        installed_serial_no: None,
+        firmware_version: None,
+        notes: "Unauthorized mutation attempt".into(),
+    };
+    for blocked in [&agent, &auditor, &agent_auditor] {
+        let err = asset
+            .record_part_replacement(repl_input(), blocked, &store, "field-test")
+            .expect_err(
+                "Agent/Auditor-only actor must be rejected on InstalledAsset::record_part_replacement",
+            );
+        assert!(
+            matches!(err, ErpError::Unauthorized { .. }),
+            "expected Unauthorized for {}, got {err:?}",
+            blocked.id
+        );
+    }
+    assert!(asset.service_history.is_empty());
+    assert_eq!(asset.as_built_bom[0].part_id, PartId::from("BRUSH-V1"));
+    assert_eq!(
+        store.query(&EventFilter::default()).unwrap().len(),
+        1,
+        "rejected replacements must persist 0 additional events"
+    );
+}
+
+#[test]
+fn regression_rt4_p5_p1_05_duplicate_serial_and_cross_company_replay_isolation() {
+    use bomcad_erp_core::{EventEnvelope, Role};
+    use bomcad_field::ServiceRecord;
+
+    let store = InMemoryEventStore::new();
+    let de01 = CompanyCode::from("DE01");
+    let de_plant = PlantId::from("DE-01");
+    let us01 = CompanyCode::from("US01");
+    let us_plant = PlantId::from("US-01");
+
+    let de_eng = Actor {
+        id: "eng-de01".into(),
+        display_name: "DE01 Engineer".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![de01.clone()],
+        allowed_plants: vec![de_plant.clone()],
+    };
+    let us_eng = Actor {
+        id: "eng-us01".into(),
+        display_name: "US01 Engineer".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![us01.clone()],
+        allowed_plants: vec![us_plant.clone()],
+    };
+
+    let make_input = |asset_id: &str, serial: &str, company: &CompanyCode, plant: &PlantId| {
+        RegisterAssetInput {
+            asset_id: asset_id.into(),
+            serial_no: SerialNo::from(serial),
+            part_id: PartId::from("REEL-MOT-600A"),
+            revision: Revision::from("B"),
+            description: "600A Cable Reel".into(),
+            company: company.clone(),
+            plant: plant.clone(),
+            customer_id: CustomerId::from("CUST-PORT"),
+            sales_order_id: Some("SO-2026-100".into()),
+            wbs_id: None,
+            site_location: SiteLocation {
+                site_name: "Quay 4".into(),
+                street: "Port Way 1".into(),
+                city: "Hamburg".into(),
+                state: "HH".into(),
+                country_iso2: "DE".into(),
+                postal_code: "20457".into(),
+                coordinates: None,
+                operating_environment: None,
+            },
+            ship_date: d(2026, 4, 1),
+            warranty_end: d(2028, 4, 1),
+            git_commit: "1111222233334444555566667777888899990000".into(),
+            assembly_3d_path: "releases/2026/reel.mesh".into(),
+            as_built_bom: vec![AsBuiltComponent::new(
+                "reel_assy/brush_01",
+                vec!["brush_01".into()],
+                "BRUSH-V1",
+                "A",
+                "Brush Cartridge V1",
+                Qty::each(2),
+            )],
+            certificates: vec![],
+        }
+    };
+
+    let serial = SerialNo::from("SN-SHARED-2026-01");
+
+    // 1. DE01 legitimately registers SN-SHARED-2026-01 and records a field replacement.
+    let mut de_asset = InstalledAsset::register(
+        make_input("AST-DE-01", serial.as_str(), &de01, &de_plant),
+        &de_eng,
+        &store,
+        "field-de01",
+    )
+    .expect("initial DE01 registration succeeds");
+
+    de_asset
+        .record_part_replacement(
+            PartReplacementInput {
+                service_id: "SRV-DE-01".into(),
+                service_date: d(2026, 5, 10),
+                node_id: "reel_assy/brush_01".into(),
+                installed_part_id: PartId::from("BRUSH-V2"),
+                installed_revision: Revision::from("B"),
+                installed_lot_id: Some(LotId::from("LOT-DE-V2")),
+                installed_serial_no: None,
+                firmware_version: None,
+                notes: "Legitimate DE01 field replacement".into(),
+            },
+            &de_eng,
+            &store,
+            "field-de01",
+        )
+        .expect("DE01 replacement succeeds");
+
+    // 2. Same-company duplicate registration (exact and whitespace-padded) MUST be rejected!
+    let dup_same = InstalledAsset::register(
+        make_input("AST-DE-DUP", serial.as_str(), &de01, &de_plant),
+        &de_eng,
+        &store,
+        "field-de01",
+    )
+    .expect_err("same-company duplicate serial_no registration must fail");
+    assert!(
+        matches!(dup_same, ErpError::Validation(_)),
+        "expected Validation on duplicate serial_no, got {dup_same:?}"
+    );
+    let dup_padded = InstalledAsset::register(
+        make_input("AST-DE-PAD", "  SN-SHARED-2026-01  ", &de01, &de_plant),
+        &de_eng,
+        &store,
+        "field-de01",
+    )
+    .expect_err("whitespace-padded duplicate serial_no registration must fail");
+    assert!(matches!(dup_padded, ErpError::Validation(_)));
+
+    // 3. Cross-company duplicate registration (US01 attempting takeover of DE01's serial) MUST be rejected!
+    let dup_cross = InstalledAsset::register(
+        make_input("AST-US-TAKEOVER", serial.as_str(), &us01, &us_plant),
+        &us_eng,
+        &store,
+        "field-us01",
+    )
+    .expect_err("cross-company duplicate serial_no registration must fail");
+    assert!(
+        matches!(dup_cross, ErpError::Validation(_)),
+        "expected Validation on cross-company duplicate serial_no, got {dup_cross:?}"
+    );
+    assert_eq!(
+        store.query(&EventFilter::default()).unwrap().len(),
+        2,
+        "rejected duplicate registrations must not append events"
+    );
+
+    // 4. Defense-in-depth: manually inject forged duplicate/cross-company events directly into store
+    //    and verify neither replay_from_store nor replay_from_store_for_company can hijack or wipe DE01!
+    let mut forged_us_asset = de_asset.clone();
+    forged_us_asset.asset_id = "AST-HIJACKED-US".into();
+    forged_us_asset.company = us01.clone();
+    forged_us_asset.plant = us_plant.clone();
+    forged_us_asset.service_history.clear();
+
+    let mut forged_dup_de_asset = de_asset.clone();
+    forged_dup_de_asset.asset_id = "AST-WIPED-DE".into();
+    forged_dup_de_asset.service_history.clear();
+
+    let forged_us_repl = ServiceRecord {
+        service_id: "SRV-US-HIJACK".into(),
+        service_date: d(2026, 6, 1),
+        technician: "rogue-us01".into(),
+        action: ServiceAction::PartReplaced,
+        picked_solid_or_part: Some("reel_assy/brush_01".into()),
+        node_id: Some("reel_assy/brush_01".into()),
+        old_part_id: Some(PartId::from("BRUSH-V2")),
+        new_part_id: Some(PartId::from("BRUSH-MALICIOUS")),
+        new_revision: Some(Revision::from("Z")),
+        installed_lot_id: None,
+        installed_serial_no: None,
+        firmware_version: None,
+        quote_id: None,
+        notes: "Cross-company forged part replacement".into(),
+    };
+    let forged_us_spare = ServiceRecord {
+        service_id: "SRV-US-SPARE".into(),
+        service_date: d(2026, 6, 2),
+        technician: "rogue-us01".into(),
+        action: ServiceAction::SpareQuoteGenerated,
+        picked_solid_or_part: Some("brush_01".into()),
+        node_id: Some("reel_assy/brush_01".into()),
+        old_part_id: Some(PartId::from("BRUSH-V2")),
+        new_part_id: Some(PartId::from("BRUSH-MALICIOUS")),
+        new_revision: None,
+        installed_lot_id: None,
+        installed_serial_no: None,
+        firmware_version: None,
+        quote_id: Some("SQ-FORGED".into()),
+        notes: "Cross-company forged spare event".into(),
+    };
+
+    store
+        .append(&[
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_plant.clone()),
+                "rogue-us01",
+                "forged-writer",
+                "field",
+                serial.as_str(),
+                "field.asset_registered",
+                serde_json::to_value(&forged_us_asset).unwrap(),
+            ),
+            EventEnvelope::new(
+                de01.clone(),
+                Some(de_plant.clone()),
+                "rogue-de01",
+                "forged-writer",
+                "field",
+                serial.as_str(),
+                "field.asset_registered",
+                serde_json::to_value(&forged_dup_de_asset).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_plant.clone()),
+                "rogue-us01",
+                "forged-writer",
+                "field",
+                serial.as_str(),
+                "field.part_replaced",
+                serde_json::to_value(&forged_us_repl).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_plant.clone()),
+                "rogue-us01",
+                "forged-writer",
+                "field",
+                serial.as_str(),
+                "field.spare_resolved",
+                serde_json::to_value(&forged_us_spare).unwrap(),
+            ),
+        ])
+        .unwrap();
+
+    let replayed = InstalledAsset::replay_from_store(&store, &serial)
+        .expect("replay_from_store preserves DE01 canonical asset");
+    assert_eq!(replayed.company, de01);
+    assert_eq!(replayed.asset_id, "AST-DE-01");
+    assert_eq!(
+        replayed.service_history.len(),
+        1,
+        "duplicate registration and cross-company events must neither wipe nor pollute service_history"
+    );
+    assert_eq!(replayed.service_history[0].service_id, "SRV-DE-01");
+    assert_eq!(
+        replayed.find_components("brush_01")[0].part_id,
+        PartId::from("BRUSH-V2"),
+        "cross-company field.part_replaced must not mutate DE01 as-built BOM"
+    );
+
+    let de_scoped = InstalledAsset::replay_from_store_for_company(&store, &de01, &serial)
+        .expect("DE01 company-scoped replay succeeds");
+    assert_eq!(de_scoped, Some(replayed));
+
+    let us_scoped = InstalledAsset::replay_from_store_for_company(&store, &us01, &serial)
+        .expect("US01 company-scoped replay returns Ok(None)");
+    assert!(
+        us_scoped.is_none(),
+        "US01 must NEVER hijack DE01's serial via forged duplicate field.asset_registered"
+    );
+
+    let missing = InstalledAsset::replay_from_store_for_company(
+        &store,
+        &de01,
+        &SerialNo::from("SN-DOES-NOT-EXIST"),
+    )
+    .unwrap();
+    assert!(missing.is_none());
+}
+

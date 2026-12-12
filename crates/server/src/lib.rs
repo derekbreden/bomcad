@@ -40,7 +40,9 @@ pub use phase2_state::{
     MesPhase2Snapshot, MesStationOverlayRecord, Phase2StateSnapshot, WirePhase2Snapshot,
     WmsPhase2Snapshot, build_live_odata_dataset, load_sap_landscape_from_workspace,
 };
-pub use rbac::{DefaultActorConfig, authorize, extract_actor, parse_role};
+pub use rbac::{
+    DefaultActorConfig, authorize, extract_actor, extract_actor_for_state, parse_role,
+};
 pub use routes::build_router;
 pub use state::{AppState, GraduationOutcome, ServerConfig, WorkspaceMode};
 pub use workspace::{

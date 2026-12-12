@@ -388,6 +388,8 @@ impl InGstPack {
 struct ComputedGstLine {
     hsn: String,
     is_service: bool,
+    qty_json: Value,
+    unit_price_json: Value,
     ass_amt: Decimal,
     gst_rate: Decimal,
     cgst_amt: Decimal,
@@ -456,7 +458,9 @@ fn compute_in_gst(
             _ => DEFAULT_HSN_CODE.to_string(),
         };
         let is_service = hsn.starts_with("99");
-        let ass_amt = round_tax(line.quantity * line.unit_price, 2);
+        let (qty_eff, qty_json) = serialize_in_gst_decimal(line.quantity, 8)?;
+        let (unit_price_eff, unit_price_json) = serialize_in_gst_decimal(line.unit_price, 8)?;
+        let ass_amt = round_tax(qty_eff * unit_price_eff, 2);
         let gst_rate = resolve_gst_slab_rate(supply_kind, line.tax_rate, pack.default_gst_rate);
 
         let (cgst_amt, sgst_amt, igst_amt) = match supply_kind {
@@ -502,6 +506,8 @@ fn compute_in_gst(
         computed_lines.push(ComputedGstLine {
             hsn,
             is_service,
+            qty_json,
+            unit_price_json,
             ass_amt,
             gst_rate,
             cgst_amt,
@@ -723,9 +729,9 @@ impl CompliancePack for InGstPack {
             );
             item.insert("IsServc".into(), json!(if tax.is_service { "Y" } else { "N" }));
             item.insert("HsnCd".into(), json!(tax.hsn));
-            item.insert("Qty".into(), dec_to_json_number(round_tax(line.quantity, 3))?);
+            item.insert("Qty".into(), tax.qty_json.clone());
             item.insert("Unit".into(), json!(unit_to_gst_uqc(line.unit)));
-            item.insert("UnitPrice".into(), dec_to_json_number(round_tax(line.unit_price, 3))?);
+            item.insert("UnitPrice".into(), tax.unit_price_json.clone());
             item.insert("TotAmt".into(), dec_to_json_number(tax.ass_amt)?);
             item.insert("Discount".into(), json!(0.0));
             item.insert("PreTaxVal".into(), dec_to_json_number(tax.ass_amt)?);
@@ -898,7 +904,23 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         .unwrap_or("");
     let is_export = matches!(sup_typ, "EXPWP" | "EXPWOP");
 
-    // Seller GSTIN mod-36 check
+    let normalize_in_state_code = |raw: &str| -> Option<String> {
+        let s = raw.trim();
+        if s.is_empty()
+            || s.len() > 2
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || s.bytes().all(|b| b == b'0')
+        {
+            return None;
+        }
+        if s.len() == 1 {
+            Some(format!("0{s}"))
+        } else {
+            Some(s.to_string())
+        }
+    };
+
+    // Seller GSTIN mod-36 check + exact 2-digit state code equality
     let seller_gstin = doc
         .pointer("/SellerDtls/Gstin")
         .and_then(Value::as_str)
@@ -907,18 +929,19 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         .pointer("/SellerDtls/Stcd")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let norm_seller_stcd = normalize_in_state_code(seller_stcd);
     match validate_gstin(seller_gstin) {
         Err(e) => errors.push(format!("[GSTIN-Seller] {e}")),
-        Ok(norm_seller) if !norm_seller.starts_with(seller_stcd) => {
+        Ok(norm_seller) if norm_seller_stcd.as_deref() != Some(&norm_seller[0..2]) => {
             errors.push(format!(
-                "[GSTIN-Seller] SellerDtls.Stcd '{seller_stcd}' != SellerDtls.Gstin prefix '{}'",
+                "[GSTIN-Seller] SellerDtls.Stcd '{seller_stcd}' != SellerDtls.Gstin state code '{}'",
                 &norm_seller[0..2]
             ));
         }
         Ok(_) => {}
     }
 
-    // Buyer GSTIN mod-36 check (or URP for export)
+    // Buyer GSTIN mod-36 check (or URP for export) + exact 2-digit state/POS normalization
     let buyer_gstin = doc
         .pointer("/BuyerDtls/Gstin")
         .and_then(Value::as_str)
@@ -931,6 +954,8 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         .pointer("/BuyerDtls/Pos")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let norm_buyer_stcd = normalize_in_state_code(buyer_stcd);
+    let norm_buyer_pos = normalize_in_state_code(buyer_pos);
     if is_export {
         if buyer_gstin != EXPORT_BUYER_GSTIN {
             errors.push(format!(
@@ -945,13 +970,18 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
     } else {
         match validate_gstin(buyer_gstin) {
             Err(e) => errors.push(format!("[GSTIN-Buyer] {e}")),
-            Ok(norm_buyer) if !norm_buyer.starts_with(buyer_stcd) => {
+            Ok(norm_buyer) if norm_buyer_stcd.as_deref() != Some(&norm_buyer[0..2]) => {
                 errors.push(format!(
-                    "[GSTIN-Buyer] BuyerDtls.Stcd '{buyer_stcd}' != BuyerDtls.Gstin prefix '{}'",
+                    "[GSTIN-Buyer] BuyerDtls.Stcd '{buyer_stcd}' != BuyerDtls.Gstin state code '{}'",
                     &norm_buyer[0..2]
                 ));
             }
             Ok(_) => {}
+        }
+        if norm_buyer_pos.is_none() {
+            errors.push(format!(
+                "[GSTIN-Buyer] invalid BuyerDtls.Pos '{buyer_pos}'"
+            ));
         }
     }
 
@@ -984,14 +1014,55 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         .and_then(Value::as_str)
         == Some("Y");
     let is_sez = matches!(sup_typ, "SEZWP" | "SEZWOP");
-    let is_intra = !is_export && !is_sez && !igst_on_intra && seller_stcd == buyer_pos;
+    let is_intra = !is_export
+        && !is_sez
+        && !igst_on_intra
+        && norm_seller_stcd.is_some()
+        && norm_seller_stcd == norm_buyer_pos;
     let mut sum_ass = Decimal::ZERO;
     let mut sum_cgst = Decimal::ZERO;
     let mut sum_sgst = Decimal::ZERO;
     let mut sum_igst = Decimal::ZERO;
     let mut sum_ces = Decimal::ZERO;
     let mut sum_st_ces = Decimal::ZERO;
+    let mut sum_item_oth = Decimal::ZERO;
     let mut sum_tot_item = Decimal::ZERO;
+
+    let parse_req_dec =
+        |obj: &Value, field: &str, ctx: &str, errs: &mut Vec<String>| -> Option<Decimal> {
+            match obj.get(field) {
+                None | Some(Value::Null) => {
+                    errs.push(format!(
+                        "[GST-Math] {ctx}: missing required numeric field '{field}'"
+                    ));
+                    None
+                }
+                Some(v) => match json_to_dec(Some(v)) {
+                    Some(d) => Some(d),
+                    None => {
+                        errs.push(format!(
+                            "[GST-Math] {ctx}: invalid or out-of-precision numeric field '{field}' ({v})"
+                        ));
+                        None
+                    }
+                },
+            }
+        };
+    let parse_opt_dec =
+        |obj: &Value, field: &str, ctx: &str, errs: &mut Vec<String>| -> Option<Decimal> {
+            match obj.get(field) {
+                None | Some(Value::Null) => Some(Decimal::ZERO),
+                Some(v) => match json_to_dec(Some(v)) {
+                    Some(d) => Some(d),
+                    None => {
+                        errs.push(format!(
+                            "[GST-Math] {ctx}: invalid or out-of-precision numeric field '{field}' ({v})"
+                        ));
+                        None
+                    }
+                },
+            }
+        };
 
     if let Some(items) = doc.get("ItemList").and_then(Value::as_array) {
         if items.is_empty() {
@@ -999,31 +1070,55 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         }
         for (idx, item) in items.iter().enumerate() {
             let sl = idx + 1;
-            let qty_opt = json_to_dec(item.get("Qty"));
-            let unit_price_opt = json_to_dec(item.get("UnitPrice"));
-            let tot_amt_opt = json_to_dec(item.get("TotAmt"));
-            let discount = json_to_dec(item.get("Discount")).unwrap_or(Decimal::ZERO);
-            let ass = json_to_dec(item.get("AssAmt")).unwrap_or(Decimal::ZERO);
-            let gst_rt = json_to_dec(item.get("GstRt")).unwrap_or(Decimal::ZERO);
-            let cgst = json_to_dec(item.get("CgstAmt")).unwrap_or(Decimal::ZERO);
-            let sgst = json_to_dec(item.get("SgstAmt")).unwrap_or(Decimal::ZERO);
-            let igst = json_to_dec(item.get("IgstAmt")).unwrap_or(Decimal::ZERO);
-            let ces = json_to_dec(item.get("CesAmt")).unwrap_or(Decimal::ZERO);
-            let ces_non_advl = json_to_dec(item.get("CesNonAdvlAmt")).unwrap_or(Decimal::ZERO);
-            let state_ces = json_to_dec(item.get("StateCesAmt")).unwrap_or(Decimal::ZERO);
-            let state_ces_non_advl =
-                json_to_dec(item.get("StateCesNonAdvlAmt")).unwrap_or(Decimal::ZERO);
-            let oth = json_to_dec(item.get("OthChrg")).unwrap_or(Decimal::ZERO);
-            let tot = json_to_dec(item.get("TotItemVal")).unwrap_or(Decimal::ZERO);
+            let ctx = format!("Item {sl}");
+            let qty_opt = match item.get("Qty") {
+                None | Some(Value::Null) => None,
+                Some(v) => match json_to_dec(Some(v)) {
+                    Some(d) => Some(d),
+                    None => {
+                        errors.push(format!(
+                            "[GST-Math] {ctx}: invalid or out-of-precision numeric field 'Qty' ({v})"
+                        ));
+                        None
+                    }
+                },
+            };
+            let unit_price_opt = parse_req_dec(item, "UnitPrice", &ctx, errors);
+            let tot_amt_opt = parse_req_dec(item, "TotAmt", &ctx, errors);
+            let discount = parse_opt_dec(item, "Discount", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let ass = parse_req_dec(item, "AssAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let gst_rt = parse_req_dec(item, "GstRt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let cgst = parse_opt_dec(item, "CgstAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let sgst = parse_opt_dec(item, "SgstAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let igst = parse_opt_dec(item, "IgstAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let ces = parse_opt_dec(item, "CesAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let ces_non_advl =
+                parse_opt_dec(item, "CesNonAdvlAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let state_ces =
+                parse_opt_dec(item, "StateCesAmt", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let state_ces_non_advl = parse_opt_dec(item, "StateCesNonAdvlAmt", &ctx, errors)
+                .unwrap_or(Decimal::ZERO);
+            let oth = parse_opt_dec(item, "OthChrg", &ctx, errors).unwrap_or(Decimal::ZERO);
+            let tot =
+                parse_req_dec(item, "TotItemVal", &ctx, errors).unwrap_or(Decimal::ZERO);
 
             if let (Some(qty), Some(unit_price), Some(tot_amt)) =
                 (qty_opt, unit_price_opt, tot_amt_opt)
             {
-                let exp_tot_amt = round_tax(qty * unit_price, 2);
-                if round_tax(tot_amt, 2) != exp_tot_amt {
-                    errors.push(format!(
-                        "[GST-Math] Item {sl}: TotAmt ({tot_amt}) != round(Qty ({qty}) * UnitPrice ({unit_price}), 2) = {exp_tot_amt}"
-                    ));
+                match qty.checked_mul(unit_price) {
+                    Some(prod) => {
+                        let exp_tot_amt = round_tax(prod, 2);
+                        if round_tax(tot_amt, 2) != exp_tot_amt {
+                            errors.push(format!(
+                                "[GST-Math] Item {sl}: TotAmt ({tot_amt}) != round(Qty ({qty}) * UnitPrice ({unit_price}), 2) = {exp_tot_amt}"
+                            ));
+                        }
+                    }
+                    None => {
+                        errors.push(format!(
+                            "[GST-Math] Item {sl}: Qty ({qty}) * UnitPrice ({unit_price}) numeric overflow"
+                        ));
+                    }
                 }
             }
             if let Some(tot_amt) = tot_amt_opt {
@@ -1036,10 +1131,10 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
             }
 
             let rate_frac = gst_rt / Decimal::from(100);
-            if sup_typ == "EXPWOP" {
+            if matches!(sup_typ, "EXPWOP" | "SEZWOP") {
                 if !cgst.is_zero() || !sgst.is_zero() || !igst.is_zero() {
                     errors.push(format!(
-                        "[GST-Math] Item {sl}: EXPWOP export must have zero CGST/SGST/IGST"
+                        "[GST-Math] Item {sl}: {sup_typ} supply without payment of tax must have zero CGST/SGST/IGST"
                     ));
                 }
             } else if is_intra {
@@ -1084,21 +1179,22 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
             sum_igst += igst;
             sum_ces += ces + ces_non_advl;
             sum_st_ces += state_ces + state_ces_non_advl;
+            sum_item_oth += oth;
             sum_tot_item += tot;
         }
     }
 
     if let Some(val_dtls) = doc.get("ValDtls") {
-        let v_ass = json_to_dec(val_dtls.get("AssVal")).unwrap_or(Decimal::ZERO);
-        let v_cgst = json_to_dec(val_dtls.get("CgstVal")).unwrap_or(Decimal::ZERO);
-        let v_sgst = json_to_dec(val_dtls.get("SgstVal")).unwrap_or(Decimal::ZERO);
-        let v_igst = json_to_dec(val_dtls.get("IgstVal")).unwrap_or(Decimal::ZERO);
-        let v_ces = json_to_dec(val_dtls.get("CesVal")).unwrap_or(Decimal::ZERO);
-        let v_st_ces = json_to_dec(val_dtls.get("StCesVal")).unwrap_or(Decimal::ZERO);
-        let v_disc = json_to_dec(val_dtls.get("Discount")).unwrap_or(Decimal::ZERO);
-        let v_oth = json_to_dec(val_dtls.get("OthChrg")).unwrap_or(Decimal::ZERO);
-        let v_rnd = json_to_dec(val_dtls.get("RndOffAmt")).unwrap_or(Decimal::ZERO);
-        let v_tot = json_to_dec(val_dtls.get("TotInvVal")).unwrap_or(Decimal::ZERO);
+        let v_ass = parse_req_dec(val_dtls, "AssVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_cgst = parse_opt_dec(val_dtls, "CgstVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_sgst = parse_opt_dec(val_dtls, "SgstVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_igst = parse_opt_dec(val_dtls, "IgstVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_ces = parse_opt_dec(val_dtls, "CesVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_st_ces = parse_opt_dec(val_dtls, "StCesVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_disc = parse_opt_dec(val_dtls, "Discount", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_oth = parse_opt_dec(val_dtls, "OthChrg", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_rnd = parse_opt_dec(val_dtls, "RndOffAmt", "ValDtls", errors).unwrap_or(Decimal::ZERO);
+        let v_tot = parse_req_dec(val_dtls, "TotInvVal", "ValDtls", errors).unwrap_or(Decimal::ZERO);
 
         if round_tax(v_ass, 2) != round_tax(sum_ass, 2) {
             errors.push(format!(
@@ -1131,7 +1227,8 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
             ));
         }
         let exp_tot = round_tax(
-            v_ass + v_cgst + v_sgst + v_igst + v_ces + v_st_ces + v_oth + v_rnd - v_disc,
+            v_ass + v_cgst + v_sgst + v_igst + v_ces + v_st_ces + sum_item_oth + v_oth + v_rnd
+                - v_disc,
             2,
         );
         if round_tax(v_tot, 2) != exp_tot {
@@ -1139,11 +1236,10 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                 "[GST-Math] ValDtls.TotInvVal ({v_tot}) != expected ({exp_tot})"
             ));
         }
-        if v_disc.is_zero() && v_oth.is_zero() && v_rnd.is_zero()
-            && round_tax(v_tot, 2) != round_tax(sum_tot_item, 2)
-        {
+        let exp_tot_from_items = round_tax(sum_tot_item + v_oth + v_rnd - v_disc, 2);
+        if round_tax(v_tot, 2) != exp_tot_from_items {
             errors.push(format!(
-                "[GST-Math] ValDtls.TotInvVal ({v_tot}) != sum(ItemList.TotItemVal) ({sum_tot_item})"
+                "[GST-Math] ValDtls.TotInvVal ({v_tot}) != sum(ItemList.TotItemVal) ({sum_tot_item}) + ValDtls.OthChrg ({v_oth}) + RndOffAmt ({v_rnd}) - Discount ({v_disc}) = {exp_tot_from_items}"
             ));
         }
     }
@@ -1795,6 +1891,17 @@ fn is_valid_nic_email(raw: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
+fn serialize_in_gst_decimal(d: Decimal, max_dp: u32) -> ErpResult<(Decimal, Value)> {
+    let rounded = round_tax(d, max_dp).normalize();
+    let num_val = dec_to_json_number(rounded)?;
+    let effective = json_to_dec(Some(&num_val)).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "failed to round-trip JSON number from Decimal {rounded}"
+        ))
+    })?;
+    Ok((effective, num_val))
+}
+
 fn dec_to_json_number(d: Decimal) -> ErpResult<Value> {
     let f = d
         .to_f64()
@@ -1806,9 +1913,19 @@ fn dec_to_json_number(d: Decimal) -> ErpResult<Value> {
 
 fn json_to_dec(val: Option<&Value>) -> Option<Decimal> {
     let v = val?;
-    match v {
-        Value::Number(n) => Decimal::from_str(&n.to_string()).ok(),
-        Value::String(s) => Decimal::from_str(s.trim()).ok(),
-        _ => None,
+    let d = match v {
+        Value::Number(n) => Decimal::from_str(&n.to_string()).ok()?,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.contains(['e', 'E']) {
+                return None;
+            }
+            Decimal::from_str(trimmed).ok()?
+        }
+        _ => return None,
+    };
+    if d.normalize().scale() > 8 {
+        return None;
     }
+    Some(d)
 }

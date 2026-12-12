@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -286,6 +287,112 @@ impl AppState {
             return Some(st.company.clone());
         }
         None
+    }
+
+    /// Resolves the owning [`CompanyCode`] for `plant` from concrete workspace definitions
+    /// (master profiles, operational docs, persisted events, PM equipment, MES stations).
+    /// Only falls back to country-prefix matching via [`Self::company_for_plant`] when no
+    /// explicit plant profiles exist in the workspace snapshot, so forged plant headers like
+    /// `X-Bomcad-Plants: DE-FAKE` cannot mint company access via prefix guessing.
+    pub fn resolve_actor_plant_company(&self, plant: &PlantId) -> Option<CompanyCode> {
+        let store = self.store();
+        if let Some(co) = self.inner.snapshot.company_for_plant(plant) {
+            return Some(co);
+        }
+        if let Ok(events) = store.query(&EventFilter {
+            plant: Some(plant.clone()),
+            limit: Some(1),
+            ..Default::default()
+        }) {
+            if let Some(ev) = events.first() {
+                return Some(ev.company.clone());
+            }
+        }
+        if let Some(eq) = self
+            .inner
+            .phase2_snapshot
+            .maintenance
+            .equipment
+            .iter()
+            .find(|e| &e.plant == plant)
+        {
+            return Some(eq.company.clone());
+        }
+        if let Some(st) = self
+            .inner
+            .phase2_snapshot
+            .mes
+            .stations
+            .iter()
+            .find(|s| &s.plant == plant)
+        {
+            return Some(st.company.clone());
+        }
+        if self.inner.snapshot.plants.is_empty() {
+            return self.company_for_plant(plant);
+        }
+        None
+    }
+
+    /// Collects all known [`PlantId`]s belonging to `company` across master profiles,
+    /// operational documents, Phase 2 snapshots, and persisted events.
+    pub fn known_plants_for_company(&self, company: &CompanyCode) -> BTreeSet<PlantId> {
+        let mut plants = BTreeSet::new();
+        let snap = &self.inner.snapshot;
+        for p in &snap.plants {
+            if &p.company == company {
+                plants.insert(p.id.clone());
+            }
+        }
+        for lane in &snap.transfer_lanes {
+            if &lane.from_company == company {
+                plants.insert(lane.from_plant.clone());
+            }
+            if &lane.to_company == company {
+                plants.insert(lane.to_plant.clone());
+            }
+        }
+        for wo in &snap.work_orders {
+            if &wo.company == company {
+                plants.insert(wo.plant.clone());
+            }
+        }
+        for po in &snap.purchase_orders {
+            if &po.company == company {
+                plants.insert(po.plant.clone());
+            }
+        }
+        for so in &snap.sales_orders {
+            if &so.company == company {
+                plants.insert(so.plant.clone());
+            }
+        }
+        for asset in &snap.field_assets {
+            if &asset.company == company {
+                plants.insert(asset.plant.clone());
+            }
+        }
+        for eq in &self.inner.phase2_snapshot.maintenance.equipment {
+            if &eq.company == company {
+                plants.insert(eq.plant.clone());
+            }
+        }
+        for st in &self.inner.phase2_snapshot.mes.stations {
+            if &st.company == company {
+                plants.insert(st.plant.clone());
+            }
+        }
+        if let Ok(events) = self.store().query(&EventFilter {
+            company: Some(company.clone()),
+            ..Default::default()
+        }) {
+            for ev in events {
+                if let Some(pl) = ev.plant {
+                    plants.insert(pl);
+                }
+            }
+        }
+        plants
     }
 
     /// Executes one-way solo Tier 1 (`JsonlSqliteStore`) -> server (`SqliteWalServerStore`)
@@ -753,6 +860,8 @@ fn hydrate_field_assets(
         match ev.event_type.as_str() {
             "field.asset_registered" => {
                 if let Ok(reg) = serde_json::from_value::<InstalledAsset>(ev.payload)
+                    && ev.company == reg.company
+                    && ev.plant.as_ref() == Some(&reg.plant)
                     && !assets.iter().any(|a| a.serial_no == reg.serial_no)
                 {
                     assets.push(reg);
@@ -760,9 +869,11 @@ fn hydrate_field_assets(
             }
             "field.spare_resolved" | "field.service_recorded" => {
                 if let Ok(rec) = serde_json::from_value::<ServiceRecord>(ev.payload)
-                    && let Some(asset) = assets
-                        .iter_mut()
-                        .find(|a| a.serial_no.as_str() == ev.aggregate_id)
+                    && let Some(asset) = assets.iter_mut().find(|a| {
+                        a.serial_no.as_str() == ev.aggregate_id
+                            && ev.company == a.company
+                            && ev.plant.as_ref() == Some(&a.plant)
+                    })
                     && !asset
                         .service_history
                         .iter()
@@ -773,9 +884,11 @@ fn hydrate_field_assets(
             }
             "field.part_replaced" => {
                 if let Ok(rec) = serde_json::from_value::<ServiceRecord>(ev.payload)
-                    && let Some(asset) = assets
-                        .iter_mut()
-                        .find(|a| a.serial_no.as_str() == ev.aggregate_id)
+                    && let Some(asset) = assets.iter_mut().find(|a| {
+                        a.serial_no.as_str() == ev.aggregate_id
+                            && ev.company == a.company
+                            && ev.plant.as_ref() == Some(&a.plant)
+                    })
                     && !asset
                         .service_history
                         .iter()

@@ -3663,6 +3663,23 @@ async fn rt3_p2_007_systematic_cross_company_and_cross_plant_rbac_isolation() {
     assert_eq!(co_stk["buckets"]["total_inventory_value"], "1000.00");
     assert_eq!(co_stk["part_summaries"][0]["total_on_hand"], "10");
     assert_eq!(co_stk["part_summaries"][0]["total_value"], "1000.00");
+
+    // (5b) RT3-P7-P1-01: Plant-scoped GET /api/overview MUST match /api/ledger/stock and NEVER
+    //      leak sibling plant US-02's $50,000.00 stock valuation!
+    let (st_ov, ov) = http_json(addr, "GET", "/api/overview", &us01_wh, None).await;
+    assert_eq!(st_ov, 200, "{ov}");
+    let us_ov = ov["data"]["stock_valuation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["company"] == "US01")
+        .expect("US01 overview entry");
+    assert_eq!(us_ov["active_positions"], 1);
+    assert_eq!(us_ov["total_stock_value"], "1000.00");
+    assert_eq!(us_ov["total_inventory_value"], "1000.00");
+    assert_eq!(us_ov["gl_inventory_total"], "1000.00");
+    assert!(!serde_json::to_string(&ov).unwrap().contains("51000"));
+    assert!(!serde_json::to_string(&ov).unwrap().contains("50000"));
     assert_eq!(co_stk["reconciliation"]["subledger_stock_value"], "1000.00");
     assert!(!serde_json::to_string(&stk).unwrap().contains("50000"));
 
@@ -7635,6 +7652,1807 @@ async fn regression_rt4_p1_01_shortage_copilot_catches_third_solid_clash_in_work
     assert!(
         rej_str.contains("baffle_plate") && rej_str.contains("motor"),
         "all-pairs sweep must report colliding solids[2] 'baffle_plate' vs 'motor': {rejected:?}"
+    );
+
+    task.abort();
+}
+
+// ============================================================================
+// Wave 8 Pass 5 Regressions:
+// - RT2-P5-02: MX SAT Acuse XML comment splitting & CDATA accumulation
+// - RT3-P5-P1-02: POST /api/wms/scan ConfirmPutaway enforces is_hazmat without optional fields
+// - RT3-P5-P1-03: Plant-only X-Bomcad-Plants headers derive/enforce company RBAC & fail closed
+// - RT3-P5-P1-04: GET /api/overview suppresses global fiscal_year_summary & HSM for scoped actors
+// ============================================================================
+
+#[test]
+fn regression_rt2_p5_02_mx_acuse_comment_splitting_and_cdata_accumulation() {
+    use bomcad_compliance::{CsdCredentials, xml_util::canonicalize_xml_c14n};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let sha256_b64 = |data: &[u8]| -> String {
+        let mut dgst = Command::new("openssl")
+            .args(["dgst", "-sha256", "-binary"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn openssl dgst");
+        dgst.stdin.as_mut().unwrap().write_all(data).unwrap();
+        let digest_out = dgst.wait_with_output().unwrap();
+        assert!(digest_out.status.success());
+
+        let mut b64 = Command::new("openssl")
+            .args(["base64", "-A"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn openssl base64");
+        b64.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&digest_out.stdout)
+            .unwrap();
+        let b64_out = b64.wait_with_output().unwrap();
+        assert!(b64_out.status.success());
+        String::from_utf8(b64_out.stdout).unwrap().trim().to_string()
+    };
+
+    let csd = CsdCredentials::generate_rsa2048("BMM200101AB1", "TEST", "30001000000500003416")
+        .expect("generate test CSD");
+
+    let sign_acuse = |unsigned: &str| -> String {
+        let c14n = canonicalize_xml_c14n(unsigned).expect("c14n unsigned");
+        let digest = sha256_b64(&c14n);
+        let si = format!(
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>{digest}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
+        );
+        let si_inner = si.replacen(
+            "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">",
+            "<ds:SignedInfo>",
+            1,
+        );
+        let c14n_si = canonicalize_xml_c14n(&si).unwrap();
+        let sig_val = csd
+            .sign_sha256_base64(std::str::from_utf8(&c14n_si).unwrap())
+            .unwrap();
+        let sig_xml = format!(
+            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{si_inner}<ds:SignatureValue>{sig_val}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>",
+            csd.cert_der_b64
+        );
+        let pos = unsigned.rfind("</Acuse>").unwrap();
+        format!("{}{}{}", &unsigned[..pos], sig_xml, &unsigned[pos..])
+    };
+
+    let uuid = "550E8400-E29B-41D4-A716-446655440000";
+    let expected_fake_uuid = format!("FAKE-{uuid}");
+
+    // 1. Comment-split <EstatusUUID> `999<!--x-->201` (C14N signs `999201`) MUST fail!
+    let split_status = sign_acuse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID>{uuid}</UUID><EstatusUUID>999<!--x-->201</EstatusUUID></Folios></Acuse>\n"
+    ));
+    let rep_split_status = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        split_status.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !rep_split_status.valid
+            && rep_split_status
+                .errors
+                .iter()
+                .any(|e| e.contains("EstatusUUID") && e.contains("999201")),
+        "comment-split <EstatusUUID>999<!--x-->201</EstatusUUID> must fail with accumulated '999201': {rep_split_status:?}"
+    );
+
+    // 2. Comment-split whitespace `<EstatusUUID>20 <!--x--> 1</EstatusUUID>` must NOT collapse to `201`!
+    let split_ws_status = sign_acuse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID>{uuid}</UUID><EstatusUUID>20 <!--x--> 1</EstatusUUID></Folios></Acuse>\n"
+    ));
+    let rep_split_ws = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        split_ws_status.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !rep_split_ws.valid
+            && rep_split_ws
+                .errors
+                .iter()
+                .any(|e| e.contains("EstatusUUID")),
+        "comment-split whitespace <EstatusUUID>20 <!--x--> 1</EstatusUUID> must fail: {rep_split_ws:?}"
+    );
+
+    // 3. Comment-split <UUID> `FAKE-<!--x-->550E8400-...` MUST fail!
+    let split_uuid = sign_acuse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID>FAKE-<!--x-->{uuid}</UUID><EstatusUUID>201</EstatusUUID></Folios></Acuse>\n"
+    ));
+    let rep_split_uuid = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        split_uuid.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !rep_split_uuid.valid
+            && rep_split_uuid
+                .errors
+                .iter()
+                .any(|e| e.contains("UUID") && e.contains(expected_fake_uuid.as_str())),
+        "comment-split <UUID>FAKE-<!--x-->... must fail with accumulated value: {rep_split_uuid:?}"
+    );
+
+    // 4. CDATA prefix smuggling `<EstatusUUID><![CDATA[999]]>201</EstatusUUID>` MUST fail!
+    let cdata_smuggle_status = sign_acuse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID>{uuid}</UUID><EstatusUUID><![CDATA[999]]>201</EstatusUUID></Folios></Acuse>\n"
+    ));
+    let rep_cdata_status = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        cdata_smuggle_status.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !rep_cdata_status.valid
+            && rep_cdata_status
+                .errors
+                .iter()
+                .any(|e| e.contains("EstatusUUID") && e.contains("999201")),
+        "CDATA-smuggled <EstatusUUID><![CDATA[999]]>201</EstatusUUID> must fail with '999201': {rep_cdata_status:?}"
+    );
+
+    // 5. CDATA prefix smuggling `<UUID><![CDATA[FAKE-]]>550E8400-...</UUID>` MUST fail!
+    let cdata_smuggle_uuid = sign_acuse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID><![CDATA[FAKE-]]>{uuid}</UUID><EstatusUUID>201</EstatusUUID></Folios></Acuse>\n"
+    ));
+    let rep_cdata_uuid = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        cdata_smuggle_uuid.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !rep_cdata_uuid.valid
+            && rep_cdata_uuid
+                .errors
+                .iter()
+                .any(|e| e.contains("UUID") && e.contains(expected_fake_uuid.as_str())),
+        "CDATA-smuggled <UUID><![CDATA[FAKE-]]>...</UUID> must fail with accumulated value: {rep_cdata_uuid:?}"
+    );
+
+    // 6. Valid CDATA inside <UUID> and <EstatusUUID> MUST be read and pass cleanly!
+    let cdata_valid = sign_acuse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID><![CDATA[{uuid}]]></UUID><EstatusUUID><![CDATA[201]]></EstatusUUID></Folios></Acuse>\n"
+    ));
+    let rep_cdata_valid = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        cdata_valid.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        rep_cdata_valid.valid && rep_cdata_valid.errors.is_empty(),
+        "valid CDATA <UUID> and <EstatusUUID> must pass: {rep_cdata_valid:?}"
+    );
+
+    // 7. Invalid CDATA-only <UUID> and <EstatusUUID> MUST fail as invalid values (not silently dropped)!
+    let cdata_invalid = sign_acuse(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><Folios><UUID><![CDATA[NOT-A-UUID]]></UUID><EstatusUUID><![CDATA[999]]></EstatusUUID></Folios></Acuse>\n",
+    );
+    let rep_cdata_invalid = validate_compliance_bytes(
+        "MX",
+        "mx-cfdi-cancelacion-acuse-xml",
+        "acuse.xml",
+        cdata_invalid.as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        !rep_cdata_invalid.valid
+            && rep_cdata_invalid
+                .errors
+                .iter()
+                .any(|e| e.contains("NOT-A-UUID"))
+            && rep_cdata_invalid
+                .errors
+                .iter()
+                .any(|e| e.contains("'999'")),
+        "invalid CDATA-only <UUID> and <EstatusUUID> must report actual CDATA contents: {rep_cdata_invalid:?}"
+    );
+}
+
+#[tokio::test]
+async fn regression_rt3_p5_p1_02_wms_scan_confirm_putaway_enforces_hazmat_without_optional_fields() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("state")).unwrap();
+    let store = SqliteWalServerStore::open(tmp.path().join("server.sqlite")).unwrap();
+    let admin = Actor::system_admin("seed-wms-hazmat");
+
+    let snap = make_multi_company_snapshot("RT3-P5-P1-02 WMS Hazmat Putaway");
+    fs::write(
+        tmp.path().join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+
+    let wms = ScanSession::new("seed-wms", "US01", "US-01", admin);
+    let std_bin = BinLocation::new(
+        "US-01-STD-01",
+        "US-01",
+        "RAW1",
+        WarehouseZone::BulkStorage,
+        "A01",
+        1,
+        1,
+        dec("500"),
+        dec("2"),
+    )
+    .with_abc_class(AbcClass::A);
+    let std_barcode = std_bin.barcode.clone();
+    wms.register_bin(&store, std_bin).unwrap();
+
+    let haz_bin = BinLocation::new(
+        "US-01-HAZ-01",
+        "US-01",
+        "HAZ1",
+        WarehouseZone::BulkStorage,
+        "H01",
+        1,
+        1,
+        dec("500"),
+        dec("2"),
+    )
+    .with_hazmat(true);
+    let haz_barcode = haz_bin.barcode.clone();
+    wms.register_bin(&store, haz_bin).unwrap();
+
+    let qa_bin = BinLocation::new(
+        "US-01-QA-01",
+        "US-01",
+        "QA1",
+        WarehouseZone::QuarantineZone,
+        "Q01",
+        1,
+        1,
+        dec("500"),
+        dec("2"),
+    );
+    let qa_barcode = qa_bin.barcode.clone();
+    wms.register_bin(&store, qa_bin).unwrap();
+    drop(store);
+
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let (addr, task) = spawn_server(state.clone()).await;
+
+    let wh_hdrs = [
+        ("X-Bomcad-Actor", "wh-op-1"),
+        ("X-Bomcad-Role", "warehouse"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+
+    let seq_before = state.store().latest_seq().unwrap();
+
+    // (a) ConfirmPutaway with `is_hazmat: true` and omitted `bucket`/`volume_m3`/`unit`
+    //     into a `hazmat_allowed: false` bin MUST return HTTP 400 and persist 0 events!
+    let (st_haz_block, body_haz_block) = http_json(
+        addr,
+        "POST",
+        "/api/wms/scan",
+        &wh_hdrs,
+        Some(&json!({
+            "plant": "US-01",
+            "command": "ConfirmPutaway",
+            "bin_barcode": std_barcode,
+            "part_id": "CHEM-SOLVENT-99",
+            "qty": 5,
+            "weight_kg": 10,
+            "is_hazmat": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_haz_block, 400,
+        "hazmat ConfirmPutaway into non-hazmat bin without bucket/unit/volume_m3 must return 400: {body_haz_block}"
+    );
+    assert_eq!(
+        state.store().latest_seq().unwrap(),
+        seq_before,
+        "blocked hazmat ConfirmPutaway must persist 0 events"
+    );
+
+    // (b) ConfirmPutaway with non-boolean `is_hazmat` ("true" string or integer 1) MUST return HTTP 400!
+    for bad_val in [json!("true"), json!(1)] {
+        let (st_bad_type, body_bad_type) = http_json(
+            addr,
+            "POST",
+            "/api/wms/scan",
+            &wh_hdrs,
+            Some(&json!({
+                "plant": "US-01",
+                "command": "ConfirmPutaway",
+                "bin_barcode": std_barcode,
+                "part_id": "CHEM-SOLVENT-99",
+                "qty": 5,
+                "weight_kg": 10,
+                "is_hazmat": bad_val
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_bad_type, 400,
+            "non-boolean is_hazmat ({bad_val}) must return 400 instead of coercing to false: {body_bad_type}"
+        );
+    }
+    assert_eq!(
+        state.store().latest_seq().unwrap(),
+        seq_before,
+        "invalid is_hazmat requests must persist 0 events"
+    );
+
+    // (c) ConfirmPutaway with `is_hazmat: true` and omitted `bucket`/`volume_m3`/`unit`
+    //     into a `hazmat_allowed: true` bin succeeds (200) and persists `is_hazmat: true`.
+    let (st_haz_ok, body_haz_ok) = http_json(
+        addr,
+        "POST",
+        "/api/wms/scan",
+        &wh_hdrs,
+        Some(&json!({
+            "plant": "US-01",
+            "command": "ConfirmPutaway",
+            "bin_barcode": haz_barcode,
+            "part_id": "CHEM-SOLVENT-99",
+            "qty": 5,
+            "weight_kg": 10,
+            "is_hazmat": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_haz_ok, 200,
+        "hazmat ConfirmPutaway into hazmat-allowed bin must succeed: {body_haz_ok}"
+    );
+    let haz_events = state
+        .store()
+        .query(&EventFilter {
+            event_type: Some("wms.putaway_confirmed".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(haz_events.len(), 1);
+    assert_eq!(haz_events[0].payload["is_hazmat"], true);
+
+    // (d) ConfirmPutaway with omitted `bucket`/`unit` into `QuarantineZone` still infers Quarantine bucket.
+    let (st_qa_ok, body_qa_ok) = http_json(
+        addr,
+        "POST",
+        "/api/wms/scan",
+        &wh_hdrs,
+        Some(&json!({
+            "plant": "US-01",
+            "command": "ConfirmPutaway",
+            "bin_barcode": qa_barcode,
+            "part_id": "INSPECT-PART-01",
+            "qty": 2,
+            "weight_kg": 4
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_qa_ok, 200,
+        "QuarantineZone ConfirmPutaway with omitted bucket/unit must succeed: {body_qa_ok}"
+    );
+    assert_eq!(
+        body_qa_ok["data"]["outcome"]["bucket"]["kind"], "quarantine",
+        "QuarantineZone putaway must infer Quarantine bucket: {body_qa_ok}"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn regression_rt3_p5_p1_03_plant_only_headers_enforce_company_rbac_and_fail_closed() {
+    use bomcad_erp_core::{CustomerId, WbsId};
+    use bomcad_eto::{EtoProject, ProgressiveBom, ProjectStatus, WbsElement, WbsPhase};
+    use bomcad_finance::FinanceEngine;
+
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("state")).unwrap();
+    fs::create_dir_all(tmp.path().join("compliance")).unwrap();
+    fs::write(
+        tmp.path().join("compliance/us-tax-p5.json"),
+        b"{\"jurisdiction\":\"US\"}",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("compliance/de-xrechnung-p5.xml"),
+        b"<Invoice><Secret>DE01-ONLY</Secret></Invoice>",
+    )
+    .unwrap();
+
+    let store = SqliteWalServerStore::open(tmp.path().join("server.sqlite")).unwrap();
+    let admin = Actor::system_admin("seed-p5-rbac");
+
+    // Seed balanced company-level journals (`plant: None`) for US01 and DE01.
+    let fin = FinanceEngine::new("seed-p5-fin");
+    fin.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-US01-P5-1".into(),
+            company: CompanyCode::new("US01"),
+            posting_date: d(2026, 6, 10),
+            document_date: d(2026, 6, 10),
+            period: FiscalPeriod::new(2026, 6).unwrap(),
+            reference: "US-OPENING".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: "seed-p5-rbac".into(),
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec("1000.00"), Currency::USD, "US Cash"),
+                JournalLine::credit(
+                    accounts::COMMON_STOCK,
+                    dec("1000.00"),
+                    Currency::USD,
+                    "US Equity",
+                ),
+            ],
+        },
+    )
+    .unwrap();
+    fin.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-DE01-P5-SECRET".into(),
+            company: CompanyCode::new("DE01"),
+            posting_date: d(2026, 6, 10),
+            document_date: d(2026, 6, 10),
+            period: FiscalPeriod::new(2026, 6).unwrap(),
+            reference: "DE-SECRET-GL".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: "seed-p5-rbac".into(),
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec("2500.00"), Currency::EUR, "DE Cash"),
+                JournalLine::credit(
+                    accounts::COMMON_STOCK,
+                    dec("2500.00"),
+                    Currency::EUR,
+                    "DE Equity",
+                ),
+            ],
+        },
+    )
+    .unwrap();
+
+    // Seed a company-level (`plant: None`) DE01 copilot proposal.
+    let mut queue = ApprovalQueue::new();
+    let agent = Actor {
+        id: "seed-agent".into(),
+        display_name: "Seed Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    let de_prop = queue
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-DE-CO-P5".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("DE01"),
+                plant: None,
+                title: "DE01 Company-Level Proposal".into(),
+                summary: "Company-level DE01 PO".into(),
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Buyer],
+                evidence: json!({}),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-DE-CO-P5".into(),
+                    vendor_id: VendorId::new("V-DE-1"),
+                    part_id: PartId::new("PART-DE-1"),
+                    description: "DE secret part".into(),
+                    quantity: Decimal::ONE,
+                    unit: Unit::Ea,
+                    unit_price: dec("50.00"),
+                    currency: Currency::EUR,
+                    functional_currency: Currency::EUR,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2026, 7, 1),
+                    lead_days: 5,
+                    expedite: false,
+                },
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let mut snap = make_multi_company_snapshot("RT3-P5-P1-03 Plant-Only Scope RBAC");
+    // Give US01 a second plant (`US-02`) to verify multi-plant company-wide mutation guards.
+    snap.plants.push(PlantProfile {
+        id: PlantId::new("US-02"),
+        company: CompanyCode::new("US01"),
+        name: "US Plant 2".into(),
+        city: "Austin".into(),
+        country_iso2: "US".into(),
+        calendar_id: "US-STD".into(),
+        default_storage_location: StorageLocation::new("RAW1"),
+    });
+    snap.compliance_records = vec![
+        ComplianceRecord {
+            id: "us-tax-p5".into(),
+            jurisdiction: "US".into(),
+            format: "us-sales-tax-json-v1".into(),
+            filename: "us-tax-p5.json".into(),
+            invoice_id: "INV-US-P5".into(),
+            company: "US01".into(),
+            fiscal_uuid: None,
+            valid: true,
+            validator: "us-tax".into(),
+            errors: vec![],
+            warnings: vec![],
+            summary: "US01 tax".into(),
+        },
+        ComplianceRecord {
+            id: "de-xrechnung-p5".into(),
+            jurisdiction: "DE".into(),
+            format: "xrechnung-3.0-ubl-2.1".into(),
+            filename: "de-xrechnung-p5.xml".into(),
+            invoice_id: "INV-DE-P5".into(),
+            company: "DE01".into(),
+            fiscal_uuid: None,
+            valid: true,
+            validator: "xrechnung".into(),
+            errors: vec![],
+            warnings: vec![],
+            summary: "DE01 secret tax".into(),
+        },
+    ];
+    let mk_eto = |id: &str, co: &str, pl: &str, ccy: Currency| -> EtoProject {
+        let root_wbs = WbsId::new(format!("WBS-{id}"));
+        let mut elements = BTreeMap::new();
+        elements.insert(
+            root_wbs.clone(),
+            WbsElement::new(
+                root_wbs.clone(),
+                None,
+                format!("WBS-{id}"),
+                format!("Root {id}"),
+                WbsPhase::Engineering,
+                d(2026, 1, 1),
+                d(2026, 12, 31),
+                dec("10000"),
+            ),
+        );
+        EtoProject {
+            id: id.into(),
+            root_wbs,
+            name: format!("Project {id}"),
+            company: CompanyCode::new(co),
+            plant: PlantId::new(pl),
+            customer_id: CustomerId::new(format!("CUST-{co}")),
+            currency: ccy,
+            functional_currency: ccy,
+            fx_rate_to_functional: Decimal::ONE,
+            contract_value: dec("50000"),
+            status: ProjectStatus::Active,
+            planned_start: d(2026, 1, 1),
+            planned_finish: d(2026, 12, 31),
+            elements,
+            milestones: vec![],
+            progressive_bom: ProgressiveBom::new(id, Revision::new("A")),
+            git_commit: None,
+        }
+    };
+    snap.eto_projects = vec![
+        mk_eto("ETO-US-1", "US01", "US-01", Currency::USD),
+        mk_eto("ETO-US-2", "US01", "US-02", Currency::USD),
+        mk_eto("ETO-DE-1", "DE01", "DE-01", Currency::EUR),
+    ];
+
+    fs::write(
+        tmp.path().join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let (addr, task) = spawn_server(state).await;
+
+    // Plant-only headers (NO X-Bomcad-Companies!)
+    let us1_only_admin = [
+        ("X-Bomcad-Actor", "plant-only-us1"),
+        ("X-Bomcad-Role", "admin"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+    let us1_only_acct = [
+        ("X-Bomcad-Actor", "acct-us1"),
+        ("X-Bomcad-Role", "accountant"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+    let us_all_plants_acct = [
+        ("X-Bomcad-Actor", "acct-us-all"),
+        ("X-Bomcad-Role", "accountant"),
+        ("X-Bomcad-Plants", "US-01,US-02"),
+    ];
+    let nonexistent_plant = [
+        ("X-Bomcad-Actor", "ghost-plant"),
+        ("X-Bomcad-Role", "admin"),
+        ("X-Bomcad-Plants", "NONEXISTENT"),
+    ];
+    let prefix_spoof_plant = [
+        ("X-Bomcad-Actor", "spoof-de-plant"),
+        ("X-Bomcad-Role", "admin"),
+        ("X-Bomcad-Plants", "DE-FAKE"),
+    ];
+    let disjoint_headers = [
+        ("X-Bomcad-Actor", "disjoint-actor"),
+        ("X-Bomcad-Role", "admin"),
+        ("X-Bomcad-Companies", "DE01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+
+    // 1. Finance endpoints: US-01 plant-only MUST get 403 on DE01 & consolidation (200 on US01).
+    for uri in [
+        "/api/finance/trial-balance?company=DE01",
+        "/api/finance/statements?company=DE01",
+        "/api/finance/consolidation",
+    ] {
+        let (st, body) = http_json(addr, "GET", uri, &us1_only_admin, None).await;
+        assert_eq!(st, 403, "plant-only US-01 must get 403 on {uri}: {body}");
+    }
+    let (st_us_tb, body_us_tb) = http_json(
+        addr,
+        "GET",
+        "/api/finance/trial-balance?company=US01",
+        &us1_only_admin,
+        None,
+    )
+    .await;
+    assert_eq!(st_us_tb, 200, "plant-only US-01 may read own company US01 TB: {body_us_tb}");
+
+    // 2. Period close & Journal post: DE01 -> 403; US01 partial-plant -> 403; US01 all-plants -> 200.
+    let de_period_body = json!({
+        "company": "DE01",
+        "aggregate_type": "period",
+        "aggregate_id": "2026-05",
+        "event_type": "period.closed",
+        "payload": { "status": "closed" }
+    });
+    let (st_de_per, body_de_per) =
+        http_json(addr, "POST", "/api/events", &us1_only_acct, Some(&de_period_body)).await;
+    assert_eq!(st_de_per, 403, "plant-only US-01 must get 403 closing DE01 period: {body_de_per}");
+
+    let de_je = JournalEntry {
+        id: "JE-DE01-BYPASS".into(),
+        company: CompanyCode::new("DE01"),
+        posting_date: d(2026, 6, 15),
+        document_date: d(2026, 6, 15),
+        period: FiscalPeriod::new(2026, 6).unwrap(),
+        reference: "BYPASS".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "acct-us1".into(),
+        lines: vec![
+            JournalLine::debit(accounts::CASH, dec("10.00"), Currency::EUR, "DR"),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("10.00"), Currency::EUR, "CR"),
+        ],
+    };
+    let (st_de_je, body_de_je) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &us1_only_acct,
+        Some(&json!({
+            "company": "DE01",
+            "aggregate_type": "journal",
+            "aggregate_id": "JE-DE01-BYPASS",
+            "event_type": "journal.posted",
+            "payload": serde_json::to_value(&de_je).unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_de_je, 403, "plant-only US-01 must get 403 posting DE01 journal: {body_de_je}");
+
+    // Single-plant US-01 actor cannot close period or post company-wide GL journal for 2-plant US01!
+    let us_period_body = json!({
+        "company": "US01",
+        "aggregate_type": "period",
+        "aggregate_id": "2026-05",
+        "event_type": "period.closed",
+        "payload": { "status": "closed" }
+    });
+    let (st_us_partial_per, body_us_partial_per) =
+        http_json(addr, "POST", "/api/events", &us1_only_acct, Some(&us_period_body)).await;
+    assert_eq!(
+        st_us_partial_per, 403,
+        "partial-plant US-01 actor must get 403 on multi-plant US01 period.closed: {body_us_partial_per}"
+    );
+    let us_je = JournalEntry {
+        id: "JE-US01-PARTIAL".into(),
+        company: CompanyCode::new("US01"),
+        posting_date: d(2026, 6, 15),
+        document_date: d(2026, 6, 15),
+        period: FiscalPeriod::new(2026, 6).unwrap(),
+        reference: "PARTIAL".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "acct-us1".into(),
+        lines: vec![
+            JournalLine::debit(accounts::CASH, dec("10.00"), Currency::USD, "DR"),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("10.00"), Currency::USD, "CR"),
+        ],
+    };
+    let (st_us_partial_je, body_us_partial_je) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &us1_only_acct,
+        Some(&json!({
+            "company": "US01",
+            "aggregate_type": "journal",
+            "aggregate_id": "JE-US01-PARTIAL",
+            "event_type": "journal.posted",
+            "payload": serde_json::to_value(&us_je).unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_us_partial_je, 403,
+        "partial-plant US-01 actor must get 403 on multi-plant US01 journal.posted: {body_us_partial_je}"
+    );
+
+    // Covering all US01 plants (`US-01,US-02`) allows US01 period close while STILL denying DE01!
+    let (st_us_all_per, body_us_all_per) =
+        http_json(addr, "POST", "/api/events", &us_all_plants_acct, Some(&us_period_body)).await;
+    assert_eq!(
+        st_us_all_per, 200,
+        "actor covering all US01 plants should close US01 period: {body_us_all_per}"
+    );
+    let (st_us_all_de, _) =
+        http_json(addr, "POST", "/api/events", &us_all_plants_acct, Some(&de_period_body)).await;
+    assert_eq!(st_us_all_de, 403, "US-01,US-02 actor must still get 403 on DE01 period.closed");
+
+    // 3. Compliance: US-01 plant-only sees ONLY US01 artifacts, gets 403 on DE01 XML.
+    let (st_comp, body_comp) =
+        http_json(addr, "GET", "/api/compliance/artifacts", &us1_only_admin, None).await;
+    assert_eq!(st_comp, 200, "{body_comp}");
+    let arts = body_comp["data"]["artifacts"].as_array().unwrap();
+    assert_eq!(arts.len(), 1, "must only see US01 compliance record: {arts:?}");
+    assert_eq!(arts[0]["company"], "US01");
+    let (st_de_xml, _, _) = http_raw(
+        addr,
+        "GET",
+        "/api/compliance/artifact/de-xrechnung-p5/xml",
+        &us1_only_admin,
+        None,
+    )
+    .await;
+    assert_eq!(st_de_xml, 403, "plant-only US-01 must get 403 on DE01 compliance artifact XML");
+
+    // 4. ETO: US-01 plant-only sees ONLY ETO-US-1 (ZERO DE01, ZERO sibling US-02!).
+    let (st_eto, body_eto) =
+        http_json(addr, "GET", "/api/eto/projects", &us1_only_admin, None).await;
+    assert_eq!(st_eto, 200, "{body_eto}");
+    let projs = body_eto["data"]["projects"].as_array().unwrap();
+    assert_eq!(projs.len(), 1, "must only see US-01 ETO project: {projs:?}");
+    assert_eq!(projs[0]["project"]["id"], "ETO-US-1");
+
+    // 5. Events: DE01 query -> 403; unfiltered -> ZERO DE01 events (even plant: None GL journals!).
+    let (st_ev_de, body_ev_de) =
+        http_json(addr, "GET", "/api/events?company=DE01", &us1_only_admin, None).await;
+    assert_eq!(st_ev_de, 403, "plant-only US-01 must get 403 on /api/events?company=DE01: {body_ev_de}");
+    let (st_ev_all, body_ev_all) =
+        http_json(addr, "GET", "/api/events", &us1_only_admin, None).await;
+    assert_eq!(st_ev_all, 200, "{body_ev_all}");
+    let evs = body_ev_all["data"]["events"].as_array().unwrap();
+    assert!(
+        evs.iter().all(|e| e["company"] == "US01"),
+        "plant-only US-01 leaked foreign company event: {evs:?}"
+    );
+
+    // 6. Overview: US-01 plant-only sees ONLY US01 & US-01 (ZERO DE01).
+    let (st_ov, body_ov) = http_json(addr, "GET", "/api/overview", &us1_only_admin, None).await;
+    assert_eq!(st_ov, 200, "{body_ov}");
+    let ov_cos = body_ov["data"]["companies"].as_array().unwrap();
+    assert_eq!(ov_cos.len(), 1);
+    assert_eq!(ov_cos[0]["code"], "US01");
+    let ov_plants = body_ov["data"]["plants"].as_array().unwrap();
+    assert_eq!(ov_plants.len(), 1);
+    assert_eq!(ov_plants[0]["id"], "US-01");
+    assert_eq!(body_ov["data"]["eto_projects_count"], 1);
+    assert_eq!(body_ov["data"]["compliance"]["total"], 1);
+
+    // 7. Copilot queue & approvals: DE01 company-level (`plant: None`) proposal hidden & 403!
+    let (st_q_de, _) =
+        http_json(addr, "GET", "/api/copilots/queue?company=DE01", &us1_only_admin, None).await;
+    assert_eq!(st_q_de, 403);
+    let (st_q_all, body_q_all) =
+        http_json(addr, "GET", "/api/copilots/queue", &us1_only_admin, None).await;
+    assert_eq!(st_q_all, 200, "{body_q_all}");
+    assert_eq!(
+        body_q_all["data"]["proposals"].as_array().unwrap().len(),
+        0,
+        "DE01 company-level proposal must be hidden from US-01 plant-only actor: {body_q_all}"
+    );
+    for action in ["approve", "reject", "execute"] {
+        let (st_act, body_act) = http_json(
+            addr,
+            "POST",
+            &format!("/api/copilots/proposals/{}/{action}", de_prop.id),
+            &us1_only_admin,
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(
+            st_act, 403,
+            "plant-only US-01 must get 403 on DE01 proposal {action}: {body_act}"
+        );
+    }
+
+    // 8. Fail-closed 403 for unknown plant (`NONEXISTENT`), prefix-spoofed (`DE-FAKE`),
+    //    and contradictory (`Companies: DE01` + `Plants: US-01`) headers across ALL endpoints!
+    let approve_de_uri = format!("/api/copilots/proposals/{}/approve", de_prop.id);
+    let empty_obj = json!({});
+    for bad_hdrs in [&nonexistent_plant[..], &prefix_spoof_plant[..], &disjoint_headers[..]] {
+        for (method, uri, payload) in [
+            ("GET", "/api/finance/trial-balance?company=DE01", None),
+            ("GET", "/api/finance/statements?company=DE01", None),
+            ("GET", "/api/finance/consolidation", None),
+            ("POST", "/api/events", Some(&de_period_body)),
+            ("GET", "/api/compliance/artifacts", None),
+            ("GET", "/api/eto/projects", None),
+            ("GET", "/api/events?company=DE01", None),
+            ("GET", "/api/overview", None),
+            ("GET", "/api/copilots/queue", None),
+            ("POST", approve_de_uri.as_str(), Some(&empty_obj)),
+        ] {
+            let (st, body) = http_json(addr, method, uri, bad_hdrs, payload).await;
+            assert_eq!(
+                st, 403,
+                "invalid/unmapped plant headers {bad_hdrs:?} must fail closed with 403 on {method} {uri}: {body}"
+            );
+        }
+    }
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn regression_rt3_p5_p1_04_overview_suppresses_global_fiscal_year_summary_and_hsm_for_scoped_actors()
+{
+    use bomcad_server::FiscalYearSummary;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let fake_hsm = tmp.path().join("host_hsm_repo");
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(fake_hsm.join("hardware/ledger")).unwrap();
+    fs::write(fake_hsm.join("hardware/ledger/materials.json"), b"{}").unwrap();
+
+    let _store = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    let mut snap = make_multi_company_snapshot("RT3-P5-P1-04 Overview Summary Isolation");
+    snap.companies.push(CompanyProfile {
+        code: CompanyCode::new("MX01"),
+        legal_name: "ACME MX SA de CV".into(),
+        country_iso2: "MX".into(),
+        functional_currency: Currency::MXN,
+        tax_id: "ACM200101AB1".into(),
+        fiscal_year_start_month: 1,
+        erp_origin: ErpOrigin::SapBusinessOne,
+    });
+    snap.plants.push(PlantProfile {
+        id: PlantId::new("MX-01"),
+        company: CompanyCode::new("MX01"),
+        name: "Monterrey Plant".into(),
+        city: "Monterrey".into(),
+        country_iso2: "MX".into(),
+        calendar_id: "MX-STD".into(),
+        default_storage_location: StorageLocation::new("WH01"),
+    });
+    snap.fiscal_year_summary = Some(FiscalYearSummary {
+        months_closed: 12,
+        total_events: 999,
+        consolidation_currency: "USD".into(),
+        consolidation_balanced: true,
+        intercompany_eliminations_count: 14,
+        compliance_passed: 9,
+        compliance_total: 10,
+        sap_anomalies_detected: 7,
+        cpq_verified_quotes: 5,
+        cpq_blocked_clashes: 3,
+    });
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+
+    let state = AppState::open(ServerConfig::new(&ws).with_hsm_path(Some(fake_hsm))).unwrap();
+    let (addr, task) = spawn_server(state).await;
+
+    // 1. Company-scoped US01 auditor MUST receive fiscal_year_summary == None and HSM unavailable.
+    let (st_us_co, res_us_co) = http_json(
+        addr,
+        "GET",
+        "/api/overview",
+        &[("X-Bomcad-Role", "auditor"), ("X-Bomcad-Companies", "US01")],
+        None,
+    )
+    .await;
+    assert_eq!(st_us_co, 200, "{res_us_co}");
+    assert!(
+        res_us_co["data"].get("fiscal_year_summary").is_none(),
+        "US01-scoped actor must NOT receive global fiscal_year_summary: {res_us_co}"
+    );
+    assert_eq!(
+        res_us_co["data"]["homesodamachine"]["available"], false,
+        "US01-scoped actor must NOT receive host HSM availability: {res_us_co}"
+    );
+    assert!(
+        res_us_co["data"]["homesodamachine"].get("path").is_none(),
+        "US01-scoped actor must NOT receive host HSM path: {res_us_co}"
+    );
+    let dump_us = serde_json::to_string(&res_us_co).unwrap();
+    assert!(
+        !dump_us.contains("host_hsm_repo") && !dump_us.contains("DE01") && !dump_us.contains("MX01"),
+        "US01-scoped overview leaked host HSM path or DE01/MX01 data: {dump_us}"
+    );
+
+    // 2. Plant-only US-01 auditor MUST also receive fiscal_year_summary == None and HSM unavailable.
+    let (st_us_pl, res_us_pl) = http_json(
+        addr,
+        "GET",
+        "/api/overview",
+        &[("X-Bomcad-Role", "auditor"), ("X-Bomcad-Plants", "US-01")],
+        None,
+    )
+    .await;
+    assert_eq!(st_us_pl, 200, "{res_us_pl}");
+    assert!(
+        res_us_pl["data"].get("fiscal_year_summary").is_none(),
+        "plant-only scoped actor must NOT receive global fiscal_year_summary: {res_us_pl}"
+    );
+    assert_eq!(res_us_pl["data"]["homesodamachine"]["available"], false);
+    assert!(res_us_pl["data"]["homesodamachine"].get("path").is_none());
+
+    // 3. Unscoped admin MUST still receive full global fiscal_year_summary and HSM metadata.
+    let (st_admin, res_admin) = http_json(
+        addr,
+        "GET",
+        "/api/overview",
+        &[("X-Bomcad-Role", "admin")],
+        None,
+    )
+    .await;
+    assert_eq!(st_admin, 200, "{res_admin}");
+    assert_eq!(res_admin["data"]["fiscal_year_summary"]["total_events"], 999);
+    assert_eq!(
+        res_admin["data"]["fiscal_year_summary"]["intercompany_eliminations_count"],
+        14
+    );
+    assert_eq!(
+        res_admin["data"]["fiscal_year_summary"]["sap_anomalies_detected"],
+        7
+    );
+    assert_eq!(res_admin["data"]["homesodamachine"]["available"], true);
+    assert!(
+        res_admin["data"]["homesodamachine"]["path"]
+            .as_str()
+            .is_some_and(|p| p.contains("host_hsm_repo")),
+        "unscoped admin must still receive HSM path metadata: {res_admin}"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn regression_rt3_p6_p0_01_and_p1_01_02_period_close_immutability_ap_ar_block_and_hsm_scope()
+{
+    use bomcad_finance::FinanceEngine;
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let fake_hsm = tmp.path().join("host_hsm_repo");
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(fake_hsm.join("hardware/ledger")).unwrap();
+    fs::write(fake_hsm.join("hardware/ledger/materials.json"), b"{}").unwrap();
+
+    let store = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+    let engine = FinanceEngine::new("test-seed");
+    let admin = Actor::system_admin("seed-admin");
+    let us01 = CompanyCode::new("US01");
+
+    // Seed a balanced $1,000.00 journal in 2025-01 and hard-close 2025-01 (sealing Checkpoint).
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-2025-01-SEED".into(),
+                company: us01.clone(),
+                posting_date: d(2025, 1, 10),
+                document_date: d(2025, 1, 10),
+                period: FiscalPeriod::new(2025, 1).unwrap(),
+                reference: "SEED".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                posted_by: "seed-admin".into(),
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("1000.00"), Currency::USD, "Seed DR"),
+                    JournalLine::credit(
+                        accounts::COMMON_STOCK,
+                        dec("1000.00"),
+                        Currency::USD,
+                        "Seed CR",
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+    let ckpt = engine
+        .close_period(&store, &admin, &us01, FiscalPeriod::new(2025, 1).unwrap())
+        .unwrap();
+    assert_eq!(ckpt.state_json["total_debits"], "1000.00");
+
+    let snap = make_multi_company_snapshot("RT3-P6 Server Hardening");
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+
+    let state = AppState::open(ServerConfig::new(&ws).with_hsm_path(Some(fake_hsm))).unwrap();
+    let (addr, task) = spawn_server(state.clone()).await;
+
+    let acct_us = [
+        ("X-Bomcad-Actor", "acct-us"),
+        ("X-Bomcad-Role", "accountant"),
+        ("X-Bomcad-Companies", "US01"),
+    ];
+    let de_auditor = [
+        ("X-Bomcad-Actor", "aud-de"),
+        ("X-Bomcad-Role", "auditor"),
+        ("X-Bomcad-Companies", "DE01"),
+    ];
+    let plant_auditor = [
+        ("X-Bomcad-Actor", "aud-pl"),
+        ("X-Bomcad-Role", "auditor"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+
+    // 1) RT3-P6-P0-01: POST /api/events with period.opened / period.soft_closed / period.closed on
+    //    hard-closed 2025-01 MUST fail (400 ClosedPeriod), never reopen the period!
+    for ev_type in ["period.opened", "period.soft_closed", "period.closed"] {
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/events",
+            &acct_us,
+            Some(&json!({
+                "company": "US01",
+                "aggregate_type": "period",
+                "aggregate_id": "2025-01",
+                "event_type": ev_type,
+                "payload": {}
+            })),
+        )
+        .await;
+        assert_eq!(
+            st, 400,
+            "{ev_type} on hard-closed 2025-01 must fail with 400 ClosedPeriod, got {st}: {body}"
+        );
+    }
+
+    // Backdated $5,000 journal into 2025-01 MUST STILL BE REJECTED; trial balance stays 1000.00!
+    let tamper_je = JournalEntry {
+        id: "JE-TAMPER-2025-01".into(),
+        company: us01.clone(),
+        posting_date: d(2025, 1, 15),
+        document_date: d(2025, 1, 15),
+        period: FiscalPeriod::new(2025, 1).unwrap(),
+        reference: "TAMPER".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "acct-us".into(),
+        lines: vec![
+            JournalLine::debit(accounts::CASH, dec("5000.00"), Currency::USD, "Tamper DR"),
+            JournalLine::credit(
+                accounts::COMMON_STOCK,
+                dec("5000.00"),
+                Currency::USD,
+                "Tamper CR",
+            ),
+        ],
+    };
+    let (st_je, body_je) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &acct_us,
+        Some(&json!({
+            "company": "US01",
+            "aggregate_type": "journal",
+            "aggregate_id": "JE-TAMPER-2025-01",
+            "event_type": "journal.posted",
+            "payload": serde_json::to_value(&tamper_je).unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_je, 400,
+        "backdated journal into hard-closed 2025-01 must remain rejected: {body_je}"
+    );
+    let tb = engine
+        .trial_balance(&*state.store(), &us01, d(2025, 1, 31))
+        .unwrap();
+    assert_eq!(tb.total_debits, dec("1000.00"));
+
+    // Closing an open period 2025-02 via POST /api/events delegates to FinanceEngine::close_period
+    // and seals a real cryptographic Checkpoint!
+    let (st_close2, body_close2) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &acct_us,
+        Some(&json!({
+            "company": "US01",
+            "aggregate_type": "period",
+            "aggregate_id": "2025-02",
+            "event_type": "period.closed",
+            "payload": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_close2, 200, "closing open 2025-02 should succeed: {body_close2}");
+    let latest_ckpt = state
+        .store()
+        .latest_checkpoint(&us01)
+        .unwrap()
+        .expect("POST /api/events period.closed must seal a cryptographic Checkpoint");
+    assert_ne!(latest_ckpt.cutoff_event_id, ckpt.cutoff_event_id);
+    assert_eq!(latest_ckpt.period, FiscalPeriod::new(2025, 2).unwrap());
+
+    // 2) RT3-P6-P1-01: Raw ap.*/ar.* subledger event injection MUST return 403 FORBIDDEN!
+    for (agg, ev) in [
+        ("ap", "ap.invoice_posted"),
+        ("ap", "ap.payment_posted"),
+        ("ap", "ap.credit_note_applied"),
+        ("ar", "ar.invoice_posted"),
+        ("ar", "ar.receipt_posted"),
+        ("ar", "ar.credit_note_applied"),
+    ] {
+        let (st_sub, body_sub) = http_json(
+            addr,
+            "POST",
+            "/api/events",
+            &acct_us,
+            Some(&json!({
+                "company": "US01",
+                "aggregate_type": agg,
+                "aggregate_id": format!("POISON-{agg}"),
+                "event_type": ev,
+                "payload": {}
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_sub, 403,
+            "raw {ev} injection via /api/events must return 403, got {st_sub}: {body_sub}"
+        );
+    }
+    // Confirm FinanceEngine::ap_aging_report and ar_aging_report remain healthy (no DoS).
+    assert!(engine.ap_aging_report(&*state.store(), &us01, d(2025, 1, 31)).is_ok());
+    assert!(engine.ar_aging_report(&*state.store(), &us01, d(2025, 1, 31)).is_ok());
+
+    // 3) RT3-P6-P1-02: GET /api/procure/homesodamachine (with or without ?refresh=true) MUST
+    //    return 403 Forbidden for company-scoped and plant-scoped actors (leaking zero host path).
+    for (label, hdrs) in [
+        ("company-scoped DE01", &de_auditor[..]),
+        ("plant-scoped US-01", &plant_auditor[..]),
+    ] {
+        for path in [
+            "/api/procure/homesodamachine",
+            "/api/procure/homesodamachine?refresh=true",
+        ] {
+            let (st_hsm, body_hsm) = http_json(addr, "GET", path, hdrs, None).await;
+            assert_eq!(
+                st_hsm, 403,
+                "{label} actor on {path} must get 403 Forbidden, got {st_hsm}: {body_hsm}"
+            );
+            let dump = serde_json::to_string(&body_hsm).unwrap();
+            assert!(
+                !dump.contains("host_hsm_repo"),
+                "{label} actor 403 response must not leak host HSM path: {dump}"
+            );
+        }
+    }
+
+    task.abort();
+}
+
+// ============================================================================
+// Wave 8 Pass 7 Security Regression Tests (RT2-P7-P0-01, RT3-P7-P0-01, RT3-P7-P0-02)
+// ============================================================================
+
+#[tokio::test]
+async fn rt2_p7_p0_01_http_compliance_validate_blocks_xxe_doctype_entity_without_leaking_files() {
+    let ws = TempDir::new().unwrap();
+    let state = AppState::open(ServerConfig::new(ws.path())).unwrap();
+    let (addr, task) = spawn_server(state).await;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = manifest_dir.join("Cargo.toml");
+    assert!(cargo_toml.exists());
+    let file_uri = format!("file://{}", cargo_toml.display());
+
+    let xxe_param = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE x [<!ENTITY % f SYSTEM \"{file_uri}\">%f;]><x/>"
+    );
+    let xxe_gobd = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE DataSet SYSTEM \"gdpdu-01-08-2002.dtd\" [<!ENTITY % f SYSTEM \"{file_uri}\">%f;]><DataSet/>"
+    );
+    let xxe_acuse = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE Acuse [<!ENTITY % f SYSTEM \"{file_uri}\">%f;]><Acuse/>"
+    );
+
+    let auditor = [
+        ("X-Bomcad-Actor", "aud-xxe"),
+        ("X-Bomcad-Role", "auditor"),
+        ("X-Bomcad-Companies", "US01"),
+    ];
+
+    for (label, jur, fmt, fname, content) in [
+        ("DE UBL", "DE", "XRechnung-3.0", "inv.xml", xxe_param.as_str()),
+        ("DE GoBD", "DE", "GoBD-index", "index.xml", xxe_gobd.as_str()),
+        ("FR Factur-X", "FR", "Factur-X-EN16931", "fr.xml", xxe_param.as_str()),
+        ("IT FatturaPA", "IT", "FatturaPA-1.2.2", "it.xml", xxe_param.as_str()),
+        ("MX CFDI", "MX", "CFDI-4.0", "mx.xml", xxe_param.as_str()),
+        ("MX Acuse", "MX", "SAT-Acuse", "acuse.xml", xxe_acuse.as_str()),
+        ("BR NF-e", "BR", "BR-NFe-4.00", "br.xml", xxe_param.as_str()),
+    ] {
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/compliance/validate",
+            &auditor,
+            Some(&json!({
+                "jurisdiction": jur,
+                "format": fmt,
+                "filename": fname,
+                "content": content,
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{label} validate response: {body}");
+        assert_eq!(body["data"]["report"]["valid"], false, "{label} MUST reject XXE");
+        let dump = serde_json::to_string(&body).unwrap();
+        assert!(
+            dump.contains("[XML-Security]"),
+            "{label} expected [XML-Security] error in response: {dump}"
+        );
+        assert!(
+            !dump.contains("[package]") && !dump.contains("bomcad-server"),
+            "{label} LEAKED local Cargo.toml contents over HTTP: {dump}"
+        );
+    }
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn rt3_p7_p0_01_and_02_block_raw_domain_events_and_enforce_replay_tenant_isolation() {
+    use bomcad_erp_core::{EventEnvelope, PartId, PlantId, Qty, Revision, SerialNo, Unit};
+    use bomcad_mes::{MesEngine, MesStation, OperationGate};
+    use bomcad_ops::{RoutingId, WorkOrder, WorkOrderId, WorkOrderStatus};
+    use bomcad_procure::{PoLine, PurchaseOrder};
+    use bomcad_quality::{Disposition, NcrId, NcrSeverity, QualityEngine};
+
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("ledger/events")).unwrap();
+    let state = AppState::open(ServerConfig::new(ws.path())).unwrap();
+    let admin = Actor::system_admin("seed-admin");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+
+    // Seed a real US-02 PO in US01 to verify Buyer in US-01 cannot hijack or wipe it.
+    let mut po_us02 = PurchaseOrder::draft(
+        "PO-US02-001",
+        us01.clone(),
+        PlantId::new("US-02"),
+        bomcad_erp_core::VendorId::new("V-1"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("MOTOR-1"),
+            description: "Motor".into(),
+            ordered_qty: Decimal::from(10),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("100.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 30)),
+        }],
+        &admin,
+        &*state.store(),
+        "test",
+    )
+    .unwrap();
+    po_us02.approve(&admin, &*state.store(), "test").unwrap();
+
+    // Seed a DE01 MES work order + station + NCR lock.
+    let wo_de = {
+        let mut mes = MesEngine::new("seed-mes");
+        mes.register_station(
+            &*state.store(),
+            &admin,
+            MesStation::new("STN-DE-P7", "DE01", "DE-01", "WC-DE-P7", "DE Cell", false),
+        )
+        .unwrap();
+        let wo_de = WorkOrder {
+            id: WorkOrderId::new("WO-DE-2026-P7"),
+            company: de01.clone(),
+            plant: PlantId::new("DE-01"),
+            part_id: PartId::new("PACK-DE"),
+            revision: Revision::new("A"),
+            routing_id: RoutingId::new("RTG-DE-P7"),
+            planned_qty: Qty::each(1),
+            completed_qty: Decimal::ZERO,
+            scrapped_qty: Decimal::ZERO,
+            currency: Currency::EUR,
+            functional_currency: Currency::EUR,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: dec("400.00"),
+            status: WorkOrderStatus::Released,
+            wbs_id: None,
+            planned_start: d(2026, 6, 1),
+            planned_due: d(2026, 6, 30),
+            actual_start: None,
+            actual_finish: None,
+            git_commit: None,
+            reservations: vec![],
+            confirmations: vec![],
+            wip_material_cost: Decimal::ZERO,
+            wip_labor_cost: Decimal::ZERO,
+            wip_machine_cost: Decimal::ZERO,
+            wip_scrapped_cost: Decimal::ZERO,
+            wip_completed_fg_cost: Decimal::ZERO,
+            variance_posted: Decimal::ZERO,
+            wip_functional_balance: Decimal::ZERO,
+        };
+        mes.register_work_order(&*state.store(), &admin, wo_de.clone(), None)
+            .unwrap();
+        wo_de
+    };
+
+    let (addr, task) = spawn_server(state.clone()).await;
+
+    let buyer_us01 = [
+        ("X-Bomcad-Actor", "buyer-us01"),
+        ("X-Bomcad-Role", "buyer"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+    let admin_us01 = [
+        ("X-Bomcad-Actor", "admin-us01"),
+        ("X-Bomcad-Role", "admin"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+
+    // 1. RT3-P7-P0-01: Role::Buyer MUST get HTTP 403 for ANY raw po.* event via POST /api/events.
+    for ev_type in [
+        "po.drafted",
+        "po.approved",
+        "po.received",
+        "po.invoice_matched",
+        "po.closed",
+        "po.cancelled",
+    ] {
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/events",
+            &buyer_us01,
+            Some(&json!({
+                "company": "US01",
+                "plant": "US-01",
+                "aggregate_type": "po",
+                "aggregate_id": "PO-US02-001",
+                "event_type": ev_type,
+                "payload": {}
+            })),
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "Buyer raw {ev_type} via POST /api/events MUST return 403, got {st}: {body}"
+        );
+    }
+
+    // 2. RT3-P7-P0-02: Scoped Role::Admin MUST get HTTP 403 for raw mes.*/wms.*/pm.*/qm.*/ncr.*/capa.*/field.*/sales_order.*/so.* events.
+    for (agg, ev_type) in [
+        ("mes", "mes.mrb_gate_unlocked"),
+        ("mes", "mes.mrb_gate_rejected"),
+        ("mes", "mes.qa_passed"),
+        ("wms", "wms.bin_created"),
+        ("pm", "pm.work_order_created"),
+        ("qm", "qm.inspection_recorded"),
+        ("ncr", "ncr.dispositioned"),
+        ("capa", "capa.closed"),
+        ("field", "field.part_replaced"),
+        ("field", "field.asset_registered"),
+        ("sales_order", "sales_order.odata_created"),
+        ("so", "so.created"),
+    ] {
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/events",
+            &admin_us01,
+            Some(&json!({
+                "company": "US01",
+                "plant": "US-01",
+                "aggregate_type": agg,
+                "aggregate_id": format!("FORGED-{agg}"),
+                "event_type": ev_type,
+                "payload": {}
+            })),
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "Scoped Admin raw {ev_type} via POST /api/events MUST return 403, got {st}: {body}"
+        );
+    }
+
+    // 3. Defense-in-depth replay tests: directly inject forged cross-plant / cross-company events
+    //    into EventStore and verify every replay consumer ignores them!
+    // 3a. PO replay ignores duplicate `po.drafted` and cross-plant `po.cancelled` from US-01.
+    let mut forged_po = po_us02.clone();
+    forged_po.status = bomcad_procure::PoStatus::Draft;
+    state
+        .store()
+        .append(&[
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::new("US-02")),
+                "rogue",
+                "test",
+                "po",
+                "PO-US02-001",
+                "po.drafted",
+                serde_json::to_value(&forged_po).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::new("US-01")),
+                "rogue-us01",
+                "test",
+                "po",
+                "PO-US02-001",
+                "po.cancelled",
+                json!({ "cancelled_by": "rogue-us01", "reason": "cross-plant hijack" }),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::new("US-01")),
+                "rogue-us01",
+                "test",
+                "po",
+                "PO-US02-001",
+                "po.cancelled",
+                json!({ "malformed": true }),
+            ),
+        ])
+        .unwrap();
+    let replayed_po =
+        PurchaseOrder::replay_from_store_for_company(&*state.store(), &us01, "PO-US02-001")
+            .unwrap();
+    assert_eq!(
+        replayed_po.status,
+        bomcad_procure::PoStatus::Approved,
+        "duplicate po.drafted and cross-plant po.cancelled must be ignored on replay"
+    );
+
+    // 3b & 3c. QualityEngine and MesEngine replay ignore US01 cross-company NCR disposition
+    //          and MRB gate unlock targeting DE01 work order WO-DE-2026-P7 / NCR-DE-ISO-1.
+    let mut qe = QualityEngine::new("seed-qe");
+    let ncr_de = qe
+        .open_ncr(
+            &*state.store(),
+            &admin,
+            bomcad_quality::OpenNcrInput {
+                id: NcrId::new("NCR-DE-ISO-1"),
+                company: de01.clone(),
+                plant: PlantId::new("DE-01"),
+                inspection_record_id: None,
+                part_id: PartId::new("PACK-DE"),
+                revision: Revision::new("A"),
+                lot_id: None,
+                serial_no: Some(SerialNo::new("SN-DE-P7")),
+                affected_qty: Qty::each(1),
+                unit_cost: dec("100.00"),
+                currency: Currency::EUR,
+                source_inventory_account: bomcad_erp_core::accounts::INVENTORY_RAW.into(),
+                severity: NcrSeverity::Major,
+                description: "Crack".into(),
+                defect_codes: vec!["DEF-1".into()],
+                opened_at: d(2026, 6, 1),
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+    let de_key = bomcad_mes::ExecutionKey {
+        work_order_id: WorkOrderId::new("WO-DE-2026-P7"),
+        parent_serial: Some(SerialNo::new("SN-DE-P7")),
+        routing_step_seq: 10,
+    };
+    let quarantine_intent = bomcad_mes::QuarantineMovementIntent::for_ncr(
+        &wo_de,
+        10,
+        StorageLocation::new("MAIN"),
+        &ncr_de.ncr,
+        "Out of spec".into(),
+        d(2026, 6, 1),
+    );
+    state
+        .store()
+        .append(&[
+            EventEnvelope::new(
+                de01.clone(),
+                Some(PlantId::new("DE-01")),
+                "de-qa",
+                "test",
+                "mes",
+                "WO-DE-2026-P7",
+                "mes.qa_failed_ncr_locked",
+                json!({
+                    "key": de_key,
+                    "station_id": "STN-DE-P7",
+                    "inspection_record_id": "INSP-DE-P7",
+                    "ncr_id": "NCR-DE-ISO-1",
+                    "gate": { "blocked_by_ncr": "NCR-DE-ISO-1" },
+                    "quarantine_intent": quarantine_intent,
+                    "measured_at": "2026-06-01T10:00:00Z",
+                    "pre_lock_status": null,
+                    "updated_execution": null
+                }),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::new("US-01")),
+                "rogue-us-admin",
+                "test",
+                "mes",
+                "forged-mrb",
+                "mes.mrb_gate_unlocked",
+                json!({
+                    "key": de_key,
+                    "ncr_id": "NCR-DE-ISO-1",
+                    "disposition": "use_as_is",
+                    "gate": OperationGate::UnlockedByMrb {
+                        ncr_id: NcrId::new("NCR-DE-ISO-1"),
+                        disposition: Disposition::UseAsIs,
+                        decided_by: "rogue-us-admin".into(),
+                        rework_routing_id: None,
+                    },
+                    "unlocked_at": "2026-06-01T12:00:00Z"
+                }),
+            ),
+        ])
+        .unwrap();
+    let mut replayed_mes = MesEngine::new("verify-mes");
+    replayed_mes.replay_from_store(&*state.store(), None).unwrap();
+    assert!(
+        matches!(
+            replayed_mes.gates().get(&de_key),
+            Some(OperationGate::BlockedByNcr(_))
+        ),
+        "US01 mes.mrb_gate_unlocked MUST NOT unlock DE01 NCR gate, got {:?}",
+        replayed_mes.gates().get(&de_key)
+    );
+    state
+        .store()
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(PlantId::new("US-01")),
+            "rogue-us-admin",
+            "test",
+            "ncr",
+            "NCR-DE-ISO-1",
+            "ncr.dispositioned",
+            json!({
+                "ncr_id": "NCR-DE-ISO-1",
+                "decision": bomcad_quality::DispositionDecision {
+                    disposition: Disposition::UseAsIs,
+                    decided_by: "rogue-us-admin".into(),
+                    decided_at: d(2026, 6, 2),
+                    rationale: "cross-company tamper".into(),
+                    concession_approver: None,
+                    rework_routing_id: None,
+                    vendor_rma_ref: None,
+                    financial_impact: None,
+                },
+                "journal_entry_id": null
+            }),
+        )])
+        .unwrap();
+    let mut replayed_qe = QualityEngine::new("verify-qe");
+    replayed_qe.replay_from_store(&*state.store(), None).unwrap();
+    let ncr = replayed_qe.ncr(&NcrId::new("NCR-DE-ISO-1")).unwrap();
+    assert_eq!(
+        ncr.status,
+        bomcad_quality::NcrStatus::Open,
+        "US01 ncr.dispositioned MUST NOT modify DE01 NCR"
+    );
+
+    // 3d. OData sales_order hydration keeps legitimate DE01 order and ignores forged DE01 order
+    //     carrying a US01 envelope.
+    state
+        .store()
+        .append(&[
+            EventEnvelope::new(
+                de01.clone(),
+                Some(PlantId::new("DE-01")),
+                "de-sales",
+                "test",
+                "sales_order",
+                "SO-DE-LEGIT-P7",
+                "sales_order.odata_created",
+                json!({
+                    "SalesOrder": "SO-DE-LEGIT-P7",
+                    "SalesOrderType": "OR",
+                    "SalesOrganization": "DE01",
+                    "SoldToParty": "CUST-DE-1",
+                    "PurchaseOrderByCustomer": "LEGIT",
+                    "TransactionCurrency": "EUR",
+                    "TotalNetAmount": "1200.00",
+                    "OverallSDProcessStatus": "A",
+                    "Plant": "DE-01",
+                    "to_Item": []
+                }),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::new("US-01")),
+                "rogue-us-admin",
+                "test",
+                "sales_order",
+                "SO-DE-FORGED-P7",
+                "sales_order.odata_created",
+                json!({
+                    "SalesOrder": "SO-DE-FORGED-P7",
+                    "SalesOrderType": "OR",
+                    "SalesOrganization": "DE01",
+                    "SoldToParty": "CUST-DE-1",
+                    "PurchaseOrderByCustomer": "FORGED",
+                    "TransactionCurrency": "EUR",
+                    "TotalNetAmount": "9999.00",
+                    "OverallSDProcessStatus": "A",
+                    "Plant": "DE-01",
+                    "to_Item": []
+                }),
+            ),
+        ])
+        .unwrap();
+    // 3e. Field asset hydration ignores cross-company `field.part_replaced` targeting a DE01 asset.
+    let de_asset_seed = bomcad_field::InstalledAsset {
+        asset_id: "ASSET-DE-P7".into(),
+        serial_no: SerialNo::new("SN-DE-ASSET-P7"),
+        part_id: PartId::new("PACK-DE"),
+        revision: Revision::new("A"),
+        description: "DE Pack".into(),
+        company: de01.clone(),
+        plant: PlantId::new("DE-01"),
+        customer_id: bomcad_erp_core::CustomerId::new("CUST-DE-1"),
+        sales_order_id: None,
+        wbs_id: None,
+        site_location: bomcad_field::SiteLocation {
+            site_name: "Munich Plant".into(),
+            street: "Industriestr 1".into(),
+            city: "Munich".into(),
+            state: "BY".into(),
+            country_iso2: "DE".into(),
+            postal_code: "80331".into(),
+            coordinates: None,
+            operating_environment: None,
+        },
+        ship_date: d(2026, 6, 1),
+        warranty_end: d(2028, 6, 1),
+        status: bomcad_field::AssetStatus::InService,
+        git_commit: "deadbeef".into(),
+        assembly_3d_path: "pack.mesh".into(),
+        as_built_bom: vec![bomcad_field::AsBuiltComponent::new(
+            "pack/cell_01",
+            vec!["cell_01".into()],
+            "CELL-ORIG",
+            "A",
+            "Original Cell",
+            Qty::each(1),
+        )],
+        certificates: vec![],
+        service_history: vec![],
+    };
+    let forged_swap = bomcad_field::ServiceRecord {
+        service_id: "SRV-FORGED-P7".into(),
+        service_date: d(2026, 6, 2),
+        technician: "rogue-us-admin".into(),
+        action: bomcad_field::ServiceAction::PartReplaced,
+        picked_solid_or_part: None,
+        node_id: Some("pack/cell_01".into()),
+        old_part_id: Some(PartId::new("CELL-ORIG")),
+        new_part_id: Some(PartId::new("CELL-TAMPERED")),
+        new_revision: Some(Revision::new("Z")),
+        installed_lot_id: None,
+        installed_serial_no: None,
+        firmware_version: None,
+        quote_id: None,
+        notes: "cross-company forged swap".into(),
+    };
+    state
+        .store()
+        .append(&[
+            EventEnvelope::new(
+                de01.clone(),
+                Some(PlantId::new("DE-01")),
+                "de-field",
+                "test",
+                "field",
+                "SN-DE-ASSET-P7",
+                "field.asset_registered",
+                serde_json::to_value(&de_asset_seed).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::new("US-01")),
+                "rogue-us-admin",
+                "test",
+                "field",
+                "SN-DE-ASSET-P7",
+                "field.part_replaced",
+                serde_json::to_value(&forged_swap).unwrap(),
+            ),
+        ])
+        .unwrap();
+    let reopened = AppState::open(ServerConfig::new(ws.path())).unwrap();
+    assert_eq!(
+        reopened.inner.odata_dataset.sales_order_count(),
+        1,
+        "only the legitimate DE01 OData sales order should hydrate; forged US01->DE01 order MUST be ignored"
+    );
+    let de_asset = reopened
+        .inner
+        .field_assets
+        .read()
+        .unwrap()
+        .iter()
+        .find(|a| a.serial_no.as_str() == "SN-DE-ASSET-P7")
+        .cloned()
+        .expect("DE01 field asset should hydrate cleanly");
+    assert!(
+        de_asset.service_history.is_empty(),
+        "US01 field.part_replaced MUST NOT mutate DE01 field asset, got {:?}",
+        de_asset.service_history
+    );
+    assert_eq!(
+        de_asset.as_built_bom[0].part_id.as_str(),
+        "CELL-ORIG",
+        "US01 field.part_replaced MUST NOT overwrite DE01 as-built BOM"
     );
 
     task.abort();

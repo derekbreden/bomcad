@@ -140,25 +140,68 @@ fn translate_amount(amount: Decimal, rate: Decimal, reporting_currency: Currency
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum LayerOrigin {
-    External,
-    Ic {
-        seller: CompanyCode,
-        is_prior: bool,
-    },
+struct IcOriginKey {
+    seller: CompanyCode,
+    /// Original IC `part_id` recorded on the buyer's IC receipt (matching `stats` key).
+    origin_part: Option<PartId>,
+    is_prior: bool,
 }
 
 #[derive(Debug, Clone)]
 struct FifoInvLayer {
-    origin: LayerOrigin,
+    /// Remaining carrying value of this inventory layer in the buyer's local currency.
     remaining: Decimal,
+    /// Embodied IC receipt value inside `remaining`, keyed by original `(seller, origin_part, is_prior)`.
+    /// Direct external receipts have an empty map; direct IC receipts carry `{ key => remaining }`;
+    /// manufactured FG layers carry the proportional IC weights transferred through WIP (`1310`).
+    ic_weights: BTreeMap<IcOriginKey, Decimal>,
+    /// Journal entry ID that created this layer (for exact cross-period reversal removal).
+    source_entry_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WipPool {
+    /// Remaining carrying value in WIP (`1310`) for this work order / pool.
+    remaining: Decimal,
+    /// Embodied IC receipt weights currently held inside this WIP pool.
+    ic_weights: BTreeMap<IcOriginKey, Decimal>,
+    /// Chronological sequence number of first insertion for deterministic fallback ordering.
+    first_seq: usize,
 }
 
 #[derive(Debug, Clone)]
 enum InvExitKind {
     Cogs5000,
     Scrap5120,
-    StoDownstream(CompanyCode),
+    MfgVar5110,
+    StoDownstream {
+        downstream: CompanyCode,
+        downstream_part: Option<PartId>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum EntryFifoAction {
+    PushedStock {
+        part: Option<PartId>,
+        direct_ic_received: Vec<(IcOriginKey, Decimal)>,
+    },
+    PoppedExit {
+        part: Option<PartId>,
+        exit_kind: InvExitKind,
+        layers: Vec<FifoInvLayer>,
+    },
+    WipIn {
+        wip_key: String,
+        wip_added: Decimal,
+        ic_added: BTreeMap<IcOriginKey, Decimal>,
+        ic_exited_5110: BTreeMap<IcOriginKey, Decimal>,
+        popped_stock: Vec<(Option<PartId>, Vec<FifoInvLayer>)>,
+    },
+    WipOut {
+        relieved_pools: Vec<(String, Decimal, BTreeMap<IcOriginKey, Decimal>)>,
+        wip_exits: Vec<(InvExitKind, BTreeMap<IcOriginKey, Decimal>)>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -166,16 +209,234 @@ struct LayerExitStats {
     received: Decimal,
     exited_cogs_before: Decimal,
     exited_scrap_before: Decimal,
+    exited_mfg_var_before: Decimal,
     exited_cogs_in_period: Decimal,
     exited_scrap_in_period: Decimal,
-    exited_sto_before: BTreeMap<CompanyCode, Decimal>,
-    exited_sto_in_period: BTreeMap<CompanyCode, Decimal>,
+    exited_mfg_var_in_period: Decimal,
+    exited_sto_before: BTreeMap<(CompanyCode, Option<PartId>), Decimal>,
+    exited_sto_in_period: BTreeMap<(CompanyCode, Option<PartId>), Decimal>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ExitSplit {
     cogs_frac: Decimal,
     scrap_frac: Decimal,
+    mfg_var_frac: Decimal,
+}
+
+fn extract_wip_key(entry: &bomcad_erp_core::JournalEntry) -> String {
+    for line in &entry.lines {
+        if line.account.as_str() != accounts::INVENTORY_WIP {
+            continue;
+        }
+        let memo = line.memo.strip_prefix("REVERSAL: ").unwrap_or(&line.memo);
+        for prefix in [
+            "WO issue 261 ",
+            "WIP absorption ",
+            "WIP material kit issue for ",
+            "WIP clearance on completion of ",
+        ] {
+            if let Some(rest) = memo.strip_prefix(prefix) {
+                let key = rest.trim();
+                if !key.is_empty() {
+                    return key.to_string();
+                }
+            }
+        }
+        if (memo.starts_with("Direct labor applied op ")
+            || memo.starts_with("Machine overhead applied op ")
+            || memo.starts_with("Scrap relieved from WIP op "))
+            && let Some((_, rest)) = memo.rsplit_once(" on ")
+        {
+            let key = rest.trim();
+            if !key.is_empty() {
+                return key.to_string();
+            }
+        }
+    }
+    let ref_clean = entry
+        .reference
+        .strip_prefix("REV:")
+        .unwrap_or(&entry.reference)
+        .trim();
+    if !ref_clean.is_empty() {
+        return ref_clean.to_string();
+    }
+    for line in &entry.lines {
+        if line.account.as_str() == accounts::INVENTORY_WIP
+            && let Some(wbs) = &line.wbs
+        {
+            return format!("WBS:{wbs}");
+        }
+    }
+    "__DEFAULT_WIP__".to_string()
+}
+
+fn merge_ic_weights(
+    target: &mut BTreeMap<IcOriginKey, Decimal>,
+    src: &BTreeMap<IcOriginKey, Decimal>,
+) {
+    for (k, w) in src {
+        if !w.is_zero() {
+            *target.entry(k.clone()).or_insert(Decimal::ZERO) += *w;
+        }
+    }
+    target.retain(|_, w| *w > Decimal::ZERO);
+}
+
+fn split_ic_weights(
+    weights: &BTreeMap<IcOriginKey, Decimal>,
+    shares: &[Decimal],
+) -> Vec<BTreeMap<IcOriginKey, Decimal>> {
+    if shares.is_empty() {
+        return Vec::new();
+    }
+    if shares.len() == 1 {
+        return vec![weights.clone()];
+    }
+    let total: Decimal = shares.iter().copied().sum();
+    let mut out = vec![BTreeMap::new(); shares.len()];
+    if total <= Decimal::ZERO || weights.is_empty() {
+        return out;
+    }
+    for (k, total_w) in weights {
+        if *total_w <= Decimal::ZERO {
+            continue;
+        }
+        let mut rem = *total_w;
+        for (idx, share_amt) in shares.iter().enumerate() {
+            if rem <= Decimal::ZERO {
+                break;
+            }
+            let take = if idx + 1 == shares.len() {
+                rem
+            } else {
+                (*total_w * *share_amt / total)
+                    .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+                    .min(rem)
+            };
+            if take > Decimal::ZERO {
+                rem -= take;
+                *out[idx].entry(k.clone()).or_insert(Decimal::ZERO) += take;
+            }
+        }
+    }
+    out
+}
+
+fn pop_fifo_layers(
+    queue: &mut VecDeque<FifoInvLayer>,
+    mut take_exit: Decimal,
+) -> Vec<FifoInvLayer> {
+    let mut popped = Vec::new();
+    while take_exit > Decimal::ZERO {
+        let Some(front) = queue.front_mut() else {
+            break;
+        };
+        if front.remaining <= Decimal::ZERO {
+            queue.pop_front();
+            continue;
+        }
+        if take_exit >= front.remaining {
+            let full = queue.pop_front().unwrap();
+            take_exit -= full.remaining;
+            popped.push(full);
+        } else {
+            let take = take_exit;
+            let old_rem = front.remaining;
+            let mut taken_ic = BTreeMap::new();
+            for (k, w) in &mut front.ic_weights {
+                if *w <= Decimal::ZERO {
+                    continue;
+                }
+                let w_take = (*w * take / old_rem)
+                    .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+                    .min(*w);
+                if w_take > Decimal::ZERO {
+                    *w -= w_take;
+                    *taken_ic.entry(k.clone()).or_insert(Decimal::ZERO) += w_take;
+                }
+            }
+            front.ic_weights.retain(|_, w| *w > Decimal::ZERO);
+            front.remaining -= take;
+            take_exit = Decimal::ZERO;
+            popped.push(FifoInvLayer {
+                remaining: take,
+                ic_weights: taken_ic,
+                source_entry_id: front.source_entry_id.clone(),
+            });
+        }
+    }
+    popped
+}
+
+fn relieve_wip_pools(
+    wip_pools: &mut BTreeMap<String, WipPool>,
+    preferred_key: &str,
+    mut take_wip: Decimal,
+) -> (
+    Vec<(String, Decimal, BTreeMap<IcOriginKey, Decimal>)>,
+    BTreeMap<IcOriginKey, Decimal>,
+) {
+    let mut relieved = Vec::new();
+    let mut total_ic = BTreeMap::new();
+
+    let mut candidate_keys: Vec<String> = Vec::new();
+    if wip_pools
+        .get(preferred_key)
+        .is_some_and(|p| p.remaining > Decimal::ZERO)
+    {
+        candidate_keys.push(preferred_key.to_string());
+    }
+    let mut fallbacks: Vec<(usize, String)> = wip_pools
+        .iter()
+        .filter(|(k, p)| k.as_str() != preferred_key && p.remaining > Decimal::ZERO)
+        .map(|(k, p)| (p.first_seq, k.clone()))
+        .collect();
+    fallbacks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidate_keys.extend(fallbacks.into_iter().map(|(_, k)| k));
+
+    for key in candidate_keys {
+        if take_wip <= Decimal::ZERO {
+            break;
+        }
+        let Some(pool) = wip_pools.get_mut(&key) else {
+            continue;
+        };
+        if pool.remaining <= Decimal::ZERO {
+            continue;
+        }
+        let (amt_taken, ic_taken) = if take_wip >= pool.remaining {
+            let amt = pool.remaining;
+            let ic = std::mem::take(&mut pool.ic_weights);
+            pool.remaining = Decimal::ZERO;
+            (amt, ic)
+        } else {
+            let amt = take_wip;
+            let old_rem = pool.remaining;
+            let mut ic = BTreeMap::new();
+            for (k, w) in &mut pool.ic_weights {
+                if *w <= Decimal::ZERO {
+                    continue;
+                }
+                let w_take = (*w * amt / old_rem)
+                    .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven)
+                    .min(*w);
+                if w_take > Decimal::ZERO {
+                    *w -= w_take;
+                    *ic.entry(k.clone()).or_insert(Decimal::ZERO) += w_take;
+                }
+            }
+            pool.ic_weights.retain(|_, w| *w > Decimal::ZERO);
+            pool.remaining -= amt;
+            (amt, ic)
+        };
+        take_wip -= amt_taken;
+        merge_ic_weights(&mut total_ic, &ic_taken);
+        relieved.push((key, amt_taken, ic_taken));
+    }
+
+    (relieved, total_ic)
 }
 
 type LayerStatsKey = (CompanyCode, CompanyCode, Option<PartId>, bool);
@@ -197,6 +458,67 @@ struct FifoFlowTracker {
 }
 
 impl FifoFlowTracker {
+    fn record_ic_exit(
+        &mut self,
+        company: &CompanyCode,
+        ic_weights: &BTreeMap<IcOriginKey, Decimal>,
+        exit_kind: &InvExitKind,
+        is_before: bool,
+        sign: Decimal,
+    ) {
+        for (ic_key, w) in ic_weights {
+            let delta = *w * sign;
+            if delta.is_zero() {
+                continue;
+            }
+            let st = self
+                .stats
+                .entry((
+                    company.clone(),
+                    ic_key.seller.clone(),
+                    ic_key.origin_part.clone(),
+                    ic_key.is_prior,
+                ))
+                .or_default();
+            match exit_kind {
+                InvExitKind::Cogs5000 => {
+                    if is_before {
+                        st.exited_cogs_before += delta;
+                    } else {
+                        st.exited_cogs_in_period += delta;
+                    }
+                }
+                InvExitKind::Scrap5120 => {
+                    if is_before {
+                        st.exited_scrap_before += delta;
+                    } else {
+                        st.exited_scrap_in_period += delta;
+                    }
+                }
+                InvExitKind::MfgVar5110 => {
+                    if is_before {
+                        st.exited_mfg_var_before += delta;
+                    } else {
+                        st.exited_mfg_var_in_period += delta;
+                    }
+                }
+                InvExitKind::StoDownstream {
+                    downstream,
+                    downstream_part,
+                } => {
+                    let target = if is_before {
+                        &mut st.exited_sto_before
+                    } else {
+                        &mut st.exited_sto_in_period
+                    };
+                    *target
+                        .entry((downstream.clone(), downstream_part.clone()))
+                        .or_insert(Decimal::ZERO) += delta;
+                }
+            }
+        }
+    }
+
     fn ingest_company_entries(
         &mut self,
         company: &CompanyCode,
@@ -205,371 +527,907 @@ impl FifoFlowTracker {
         group_set: &BTreeSet<CompanyCode>,
     ) {
         // Cancel reversal pairs occurring within the same period bucket (< from or [from, to])
-        // so reversed receipts/sales leave zero ghost FIFO layers or false exits.
+        // so same-period reversed receipts/sales leave zero ghost FIFO layers or false exits,
+        // and index cross-period reversals (< from -> [from, to]) for exact layer undo/restore.
         let by_id: BTreeMap<&str, NaiveDate> = entries_to
             .iter()
             .map(|e| (e.id.as_str(), e.posting_date))
             .collect();
         let mut cancelled_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut cross_period_revs: BTreeMap<&str, &str> = BTreeMap::new();
         for e in entries_to {
             if let Some(orig_id) = &e.reverses_entry_id
                 && let Some(&orig_date) = by_id.get(orig_id.as_str())
-                && (orig_date < from) == (e.posting_date < from)
             {
-                cancelled_ids.insert(orig_id.as_str());
-                cancelled_ids.insert(e.id.as_str());
+                if (orig_date < from) == (e.posting_date < from) {
+                    cancelled_ids.insert(orig_id.as_str());
+                    cancelled_ids.insert(e.id.as_str());
+                } else if orig_date < from && e.posting_date >= from {
+                    cross_period_revs.insert(e.id.as_str(), orig_id.as_str());
+                }
             }
         }
 
-        let mut chrono_entries: Vec<(usize, &bomcad_erp_core::JournalEntry)> = entries_to
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !cancelled_ids.contains(e.id.as_str()))
-            .collect();
-        chrono_entries.sort_by(|(idx_a, a), (idx_b, b)| {
-            a.posting_date.cmp(&b.posting_date).then(idx_a.cmp(idx_b))
-        });
+        let mut by_date: BTreeMap<NaiveDate, Vec<&bomcad_erp_core::JournalEntry>> =
+            BTreeMap::new();
+        for e in entries_to {
+            if !cancelled_ids.contains(e.id.as_str()) {
+                by_date.entry(e.posting_date).or_default().push(e);
+            }
+        }
 
         let mut queues: BTreeMap<Option<PartId>, VecDeque<FifoInvLayer>> = BTreeMap::new();
+        let mut wip_pools: BTreeMap<String, WipPool> = BTreeMap::new();
+        let mut actions_by_entry: BTreeMap<String, Vec<EntryFifoAction>> = BTreeMap::new();
+        let mut seq_counter: usize = 0;
 
-        for (_, entry) in chrono_entries {
-            let is_before = entry.posting_date < from;
-            let sto_partners_in_entry: BTreeSet<Option<CompanyCode>> = entry
-                .lines
-                .iter()
-                .filter(|l| l.account.as_str() == accounts::INTERCOMPANY_SELLER_COGS)
-                .map(|l| l.partner_company.clone())
-                .collect();
+        for (_date, day_entries) in by_date {
+            // Partition same-day entries so cross-period reversals run first, pure stock receipts
+            // run before WIP manufacturing steps, multi-level WIP steps resolve causally, and
+            // pure stock exits / MR21 run after receipts and completions.
+            let mut stage0_revs = Vec::new();
+            let mut stage1_receipts = Vec::new();
+            let mut stage2_wip = Vec::new();
+            let mut stage3_exits_and_other = Vec::new();
 
-            let mut inv_net_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
-            let mut inv_by_part_partner: BTreeMap<(Option<PartId>, Option<CompanyCode>), Decimal> =
-                BTreeMap::new();
-            let mut cogs_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
-            let mut scrap_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
-            let mut sto_out_by_part_down: BTreeMap<(Option<PartId>, CompanyCode), Decimal> =
-                BTreeMap::new();
-            let mut has_only_inv_and_5110 = !entry.lines.is_empty();
-
-            for line in &entry.lines {
-                let code = line.account.as_str();
-                let is_inv = is_inventory_account(code)
-                    && code != accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM;
-                if !is_inv && code != accounts::MFG_USAGE_VARIANCE {
-                    has_only_inv_and_5110 = false;
+            for entry in day_entries {
+                if cross_period_revs.contains_key(entry.id.as_str()) {
+                    stage0_revs.push(entry);
+                    continue;
                 }
-                if is_inv {
-                    let net = line.functional_debit - line.functional_credit;
-                    if !net.is_zero() {
-                        *inv_net_by_part
-                            .entry(line.part_id.clone())
-                            .or_insert(Decimal::ZERO) += net;
-                        let is_seller_in_transit_clear = code == accounts::INTERCOMPANY_IN_TRANSIT
-                            && sto_partners_in_entry.contains(&line.partner_company);
-                        if !is_seller_in_transit_clear {
-                            *inv_by_part_partner
-                                .entry((line.part_id.clone(), line.partner_company.clone()))
+                let mut has_wip = false;
+                let mut has_pos_stock = false;
+                let mut has_neg_stock = false;
+                let mut has_5110 = false;
+                let mut stock_net_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+                for line in &entry.lines {
+                    let code = line.account.as_str();
+                    if code == accounts::INVENTORY_WIP {
+                        has_wip = true;
+                    } else if code == accounts::MFG_USAGE_VARIANCE {
+                        has_5110 = true;
+                    } else if is_inventory_account(code)
+                        && code != accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
+                    {
+                        let net = line.functional_debit - line.functional_credit;
+                        if !net.is_zero() {
+                            *stock_net_by_part
+                                .entry(line.part_id.clone())
                                 .or_insert(Decimal::ZERO) += net;
                         }
                     }
-                } else if code == accounts::COGS {
-                    let net = line.functional_debit - line.functional_credit;
-                    if !net.is_zero() {
-                        *cogs_by_part
-                            .entry(line.part_id.clone())
-                            .or_insert(Decimal::ZERO) += net;
-                        let target = if is_before {
-                            &mut self.total_ext_cogs_before_by_b
-                        } else {
-                            &mut self.total_ext_cogs_in_period_by_b
-                        };
-                        *target.entry(company.clone()).or_insert(Decimal::ZERO) += net;
+                }
+                for net in stock_net_by_part.values() {
+                    if *net > Decimal::ZERO {
+                        has_pos_stock = true;
+                    } else if *net < Decimal::ZERO {
+                        has_neg_stock = true;
                     }
-                } else if code == accounts::SCRAP_CYCLE_VARIANCE {
-                    let net = line.functional_debit - line.functional_credit;
-                    if !net.is_zero() {
-                        *scrap_by_part
-                            .entry(line.part_id.clone())
-                            .or_insert(Decimal::ZERO) += net;
-                    }
-                } else if code == accounts::INTERCOMPANY_SELLER_COGS {
-                    let net = line.functional_debit - line.functional_credit;
-                    if !net.is_zero()
-                        && let Some(downstream) = &line.partner_company
-                        && group_set.contains(downstream)
-                    {
-                        *sto_out_by_part_down
-                            .entry((line.part_id.clone(), downstream.clone()))
-                            .or_insert(Decimal::ZERO) += net;
-                        let target = if is_before {
-                            &mut self.total_sto_out_before_by_bd
-                        } else {
-                            &mut self.total_sto_out_in_period_by_bd
-                        };
-                        *target
-                            .entry((company.clone(), downstream.clone()))
-                            .or_insert(Decimal::ZERO) += net;
-                    }
+                }
+                if has_wip {
+                    stage2_wip.push(entry);
+                } else if has_pos_stock && !has_neg_stock && !has_5110 {
+                    stage1_receipts.push(entry);
+                } else {
+                    stage3_exits_and_other.push(entry);
                 }
             }
 
-            // Record entity-level scrap exits (only when inventory is actually credited).
-            let total_inv_net_entry: Decimal = inv_net_by_part.values().copied().sum();
-            let total_scrap_entry: Decimal = scrap_by_part.values().copied().sum();
-            if total_inv_net_entry < Decimal::ZERO && total_scrap_entry > Decimal::ZERO {
-                let scrap_exit = total_scrap_entry.min(-total_inv_net_entry);
-                let target = if is_before {
-                    &mut self.total_ext_scrap_before_by_b
-                } else {
-                    &mut self.total_ext_scrap_in_period_by_b
-                };
-                *target.entry(company.clone()).or_insert(Decimal::ZERO) += scrap_exit;
+            // Build ordered processing list for this day, resolving same-day WIP dependencies.
+            let mut ordered_day: Vec<&bomcad_erp_core::JournalEntry> = Vec::new();
+            ordered_day.extend(stage0_revs);
+            ordered_day.extend(stage1_receipts);
+
+            for entry in ordered_day.drain(..) {
+                seq_counter += 1;
+                self.process_single_entry(
+                    company,
+                    entry,
+                    from,
+                    group_set,
+                    &cross_period_revs,
+                    &mut queues,
+                    &mut wip_pools,
+                    &mut actions_by_entry,
+                    seq_counter,
+                );
             }
 
-            // 1. Handle MR21 standard-cost revaluations (inventory + 5110 only) by scaling existing layers.
-            if has_only_inv_and_5110 {
-                for (opt_part, net_inv) in &inv_net_by_part {
-                    if net_inv.is_zero() {
-                        continue;
+            // Process same-day WIP entries in causal order (issues into WIP before completions of
+            // the same WO, and multi-level BOM WOs as intermediate parts become available).
+            let mut pending_wip = stage2_wip;
+            while !pending_wip.is_empty() {
+                let pending_wip_in_keys: BTreeSet<String> = pending_wip
+                    .iter()
+                    .filter(|e| {
+                        let mut dr = Decimal::ZERO;
+                        let mut cr = Decimal::ZERO;
+                        for l in &e.lines {
+                            if l.account.as_str() == accounts::INVENTORY_WIP {
+                                dr += l.functional_debit;
+                                cr += l.functional_credit;
+                            }
+                        }
+                        dr > Decimal::ZERO && cr.is_zero()
+                    })
+                    .map(|e| extract_wip_key(e))
+                    .collect();
+
+                let mut chosen_idx: Option<usize> = None;
+                for (pos, e) in pending_wip.iter().enumerate() {
+                    let mut wip_dr = Decimal::ZERO;
+                    let mut wip_cr = Decimal::ZERO;
+                    let mut neg_parts: Vec<Option<PartId>> = Vec::new();
+                    let mut part_nets: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+                    for l in &e.lines {
+                        let c = l.account.as_str();
+                        if c == accounts::INVENTORY_WIP {
+                            wip_dr += l.functional_debit;
+                            wip_cr += l.functional_credit;
+                        } else if is_inventory_account(c)
+                            && c != accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
+                        {
+                            *part_nets.entry(l.part_id.clone()).or_insert(Decimal::ZERO) +=
+                                l.functional_debit - l.functional_credit;
+                        }
                     }
-                    if let Some(q) = queues.get_mut(opt_part) {
-                        let old_sum: Decimal = q.iter().map(|l| l.remaining).sum();
-                        if old_sum > Decimal::ZERO {
-                            let new_sum = (old_sum + *net_inv).max(Decimal::ZERO);
-                            let ratio = new_sum / old_sum;
-                            for layer in q.iter_mut() {
-                                let old_rem = layer.remaining;
-                                let new_rem = (old_rem * ratio).round_dp_with_strategy(
-                                    6,
-                                    RoundingStrategy::MidpointNearestEven,
-                                );
-                                let diff = new_rem - old_rem;
-                                layer.remaining = new_rem;
-                                if let LayerOrigin::Ic { seller, is_prior } = &layer.origin {
-                                    let st = self
-                                        .stats
-                                        .entry((
-                                            company.clone(),
-                                            seller.clone(),
-                                            opt_part.clone(),
-                                            *is_prior,
-                                        ))
-                                        .or_default();
-                                    st.received = (st.received + diff).max(Decimal::ZERO);
+                    for (p, net) in part_nets {
+                        if net < Decimal::ZERO {
+                            neg_parts.push(p);
+                        }
+                    }
+
+                    let is_ready = if wip_dr > Decimal::ZERO && wip_cr.is_zero() {
+                        neg_parts.is_empty()
+                            || neg_parts.iter().any(|p| {
+                                queues
+                                    .get(p)
+                                    .is_some_and(|q| q.iter().any(|l| l.remaining > Decimal::ZERO))
+                            })
+                    } else if wip_cr > Decimal::ZERO {
+                        let key = extract_wip_key(e);
+                        !pending_wip_in_keys.contains(&key)
+                            && wip_pools
+                                .get(&key)
+                                .is_some_and(|p| p.remaining > Decimal::ZERO)
+                    } else {
+                        true
+                    };
+
+                    if is_ready {
+                        chosen_idx = Some(pos);
+                        break;
+                    }
+                }
+
+                let pick = chosen_idx.unwrap_or_else(|| {
+                    // Fallback: prefer any pending WIP input before WIP output.
+                    pending_wip
+                        .iter()
+                        .position(|e| {
+                            e.lines
+                                .iter()
+                                .any(|l| {
+                                    l.account.as_str() == accounts::INVENTORY_WIP
+                                        && l.functional_debit > Decimal::ZERO
+                                })
+                        })
+                        .unwrap_or(0)
+                });
+                let entry = pending_wip.remove(pick);
+                seq_counter += 1;
+                self.process_single_entry(
+                    company,
+                    entry,
+                    from,
+                    group_set,
+                    &cross_period_revs,
+                    &mut queues,
+                    &mut wip_pools,
+                    &mut actions_by_entry,
+                    seq_counter,
+                );
+            }
+
+            for entry in stage3_exits_and_other {
+                seq_counter += 1;
+                self.process_single_entry(
+                    company,
+                    entry,
+                    from,
+                    group_set,
+                    &cross_period_revs,
+                    &mut queues,
+                    &mut wip_pools,
+                    &mut actions_by_entry,
+                    seq_counter,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_single_entry(
+        &mut self,
+        company: &CompanyCode,
+        entry: &bomcad_erp_core::JournalEntry,
+        from: NaiveDate,
+        group_set: &BTreeSet<CompanyCode>,
+        cross_period_revs: &BTreeMap<&str, &str>,
+        queues: &mut BTreeMap<Option<PartId>, VecDeque<FifoInvLayer>>,
+        wip_pools: &mut BTreeMap<String, WipPool>,
+        actions_by_entry: &mut BTreeMap<String, Vec<EntryFifoAction>>,
+        seq: usize,
+    ) {
+        let is_before = entry.posting_date < from;
+        let sto_partners_in_entry: BTreeSet<Option<CompanyCode>> = entry
+            .lines
+            .iter()
+            .filter(|l| l.account.as_str() == accounts::INTERCOMPANY_SELLER_COGS)
+            .map(|l| l.partner_company.clone())
+            .collect();
+
+        let mut stock_inv_net_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+        let mut inv_by_part_partner: BTreeMap<(Option<PartId>, Option<CompanyCode>), Decimal> =
+            BTreeMap::new();
+        let mut cogs_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+        let mut scrap_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+        let mut mfg_var_by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+        let mut sto_out_by_part_down: BTreeMap<(Option<PartId>, CompanyCode), Decimal> =
+            BTreeMap::new();
+        let mut wip_dr = Decimal::ZERO;
+        let mut wip_cr = Decimal::ZERO;
+        let mut has_wip_line = false;
+        let mut has_5110_line = false;
+        let mut mfg_var_net = Decimal::ZERO;
+        let mut has_only_stock_inv_and_5110 = !entry.lines.is_empty();
+
+        for line in &entry.lines {
+            let code = line.account.as_str();
+            if code == accounts::INVENTORY_WIP {
+                has_wip_line = true;
+                has_only_stock_inv_and_5110 = false;
+                wip_dr += line.functional_debit;
+                wip_cr += line.functional_credit;
+                continue;
+            }
+            let is_stock_inv = is_inventory_account(code)
+                && code != accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM;
+            if !is_stock_inv && code != accounts::MFG_USAGE_VARIANCE {
+                has_only_stock_inv_and_5110 = false;
+            }
+            if is_stock_inv {
+                let net = line.functional_debit - line.functional_credit;
+                if !net.is_zero() {
+                    *stock_inv_net_by_part
+                        .entry(line.part_id.clone())
+                        .or_insert(Decimal::ZERO) += net;
+                    let is_seller_in_transit_clear = code == accounts::INTERCOMPANY_IN_TRANSIT
+                        && sto_partners_in_entry.contains(&line.partner_company);
+                    if !is_seller_in_transit_clear {
+                        *inv_by_part_partner
+                            .entry((line.part_id.clone(), line.partner_company.clone()))
+                            .or_insert(Decimal::ZERO) += net;
+                    }
+                }
+            } else if code == accounts::MFG_USAGE_VARIANCE {
+                has_5110_line = true;
+                let net = line.functional_debit - line.functional_credit;
+                mfg_var_net += net;
+                if !net.is_zero() {
+                    *mfg_var_by_part
+                        .entry(line.part_id.clone())
+                        .or_insert(Decimal::ZERO) += net;
+                }
+            } else if code == accounts::COGS {
+                let net = line.functional_debit - line.functional_credit;
+                if !net.is_zero() {
+                    *cogs_by_part
+                        .entry(line.part_id.clone())
+                        .or_insert(Decimal::ZERO) += net;
+                    let target = if is_before {
+                        &mut self.total_ext_cogs_before_by_b
+                    } else {
+                        &mut self.total_ext_cogs_in_period_by_b
+                    };
+                    *target.entry(company.clone()).or_insert(Decimal::ZERO) += net;
+                }
+            } else if code == accounts::SCRAP_CYCLE_VARIANCE {
+                let net = line.functional_debit - line.functional_credit;
+                if !net.is_zero() {
+                    *scrap_by_part
+                        .entry(line.part_id.clone())
+                        .or_insert(Decimal::ZERO) += net;
+                }
+            } else if code == accounts::INTERCOMPANY_SELLER_COGS {
+                let net = line.functional_debit - line.functional_credit;
+                if !net.is_zero()
+                    && let Some(downstream) = &line.partner_company
+                    && group_set.contains(downstream)
+                {
+                    *sto_out_by_part_down
+                        .entry((line.part_id.clone(), downstream.clone()))
+                        .or_insert(Decimal::ZERO) += net;
+                    let target = if is_before {
+                        &mut self.total_sto_out_before_by_bd
+                    } else {
+                        &mut self.total_sto_out_in_period_by_bd
+                    };
+                    *target
+                        .entry((company.clone(), downstream.clone()))
+                        .or_insert(Decimal::ZERO) += net;
+                }
+            }
+        }
+
+        // Record entity-level scrap exits (and cross-period scrap reversals).
+        let total_inv_net_entry: Decimal =
+            stock_inv_net_by_part.values().copied().sum::<Decimal>() + (wip_dr - wip_cr);
+        let total_scrap_entry: Decimal = scrap_by_part.values().copied().sum();
+        if total_inv_net_entry < Decimal::ZERO && total_scrap_entry > Decimal::ZERO {
+            let scrap_exit = total_scrap_entry.min(-total_inv_net_entry);
+            let target = if is_before {
+                &mut self.total_ext_scrap_before_by_b
+            } else {
+                &mut self.total_ext_scrap_in_period_by_b
+            };
+            *target.entry(company.clone()).or_insert(Decimal::ZERO) += scrap_exit;
+        } else if total_inv_net_entry > Decimal::ZERO && total_scrap_entry < Decimal::ZERO {
+            let scrap_rev = (-total_scrap_entry).min(total_inv_net_entry);
+            let target = if is_before {
+                &mut self.total_ext_scrap_before_by_b
+            } else {
+                &mut self.total_ext_scrap_in_period_by_b
+            };
+            *target.entry(company.clone()).or_insert(Decimal::ZERO) -= scrap_rev;
+        }
+
+        // 0. Handle cross-period reversals (< from -> [from, to]) by exactly undoing the original
+        //    entry's FIFO/WIP actions: remove reversed receipt layers (eliminating zombie IC layers)
+        //    and restore reversed COGS/scrap/STO exits (emitting negative in-period exit stats so
+        //    Step 5c-i re-defers returned IC profit back into 1395).
+        if let Some(&orig_id) = cross_period_revs.get(entry.id.as_str())
+            && let Some(orig_actions) = actions_by_entry.get(orig_id).cloned()
+            && !orig_actions.is_empty()
+        {
+            for action in orig_actions.into_iter().rev() {
+                match action {
+                    EntryFifoAction::PushedStock {
+                        part,
+                        direct_ic_received,
+                    } => {
+                        let mut removed_ic: BTreeMap<IcOriginKey, Decimal> = BTreeMap::new();
+                        if let Some(q) = queues.get_mut(&part) {
+                            q.retain(|layer| {
+                                if layer.source_entry_id.as_deref() == Some(orig_id) {
+                                    merge_ic_weights(&mut removed_ic, &layer.ic_weights);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        for (ic_key, orig_amt) in direct_ic_received {
+                            let to_deduct = removed_ic
+                                .get(&ic_key)
+                                .copied()
+                                .unwrap_or(Decimal::ZERO)
+                                .min(orig_amt);
+                            if to_deduct > Decimal::ZERO
+                                && let Some(st) = self.stats.get_mut(&(
+                                    company.clone(),
+                                    ic_key.seller.clone(),
+                                    ic_key.origin_part.clone(),
+                                    ic_key.is_prior,
+                                ))
+                            {
+                                st.received = (st.received - to_deduct).max(Decimal::ZERO);
+                            }
+                        }
+                    }
+                    EntryFifoAction::PoppedExit {
+                        part,
+                        exit_kind,
+                        layers,
+                    } => {
+                        let q = queues.entry(part).or_default();
+                        for layer in layers.into_iter().rev() {
+                            self.record_ic_exit(
+                                company,
+                                &layer.ic_weights,
+                                &exit_kind,
+                                false,
+                                -Decimal::ONE,
+                            );
+                            q.push_front(layer);
+                        }
+                    }
+                    EntryFifoAction::WipIn {
+                        wip_key,
+                        wip_added,
+                        ic_added,
+                        ic_exited_5110,
+                        popped_stock,
+                    } => {
+                        if let Some(pool) = wip_pools.get_mut(&wip_key) {
+                            pool.remaining = (pool.remaining - wip_added).max(Decimal::ZERO);
+                            for (k, w) in ic_added {
+                                if let Some(cur) = pool.ic_weights.get_mut(&k) {
+                                    *cur = (*cur - w).max(Decimal::ZERO);
                                 }
                             }
-                            q.retain(|l| l.remaining > Decimal::ZERO);
+                            pool.ic_weights.retain(|_, w| *w > Decimal::ZERO);
+                        }
+                        if !ic_exited_5110.is_empty() {
+                            self.record_ic_exit(
+                                company,
+                                &ic_exited_5110,
+                                &InvExitKind::MfgVar5110,
+                                false,
+                                -Decimal::ONE,
+                            );
+                        }
+                        for (raw_part, layers) in popped_stock.into_iter().rev() {
+                            let q = queues.entry(raw_part).or_default();
+                            for layer in layers.into_iter().rev() {
+                                q.push_front(layer);
+                            }
+                        }
+                    }
+                    EntryFifoAction::WipOut {
+                        relieved_pools,
+                        wip_exits,
+                    } => {
+                        for (wip_key, amt, ic_w) in relieved_pools {
+                            let pool = wip_pools.entry(wip_key).or_insert_with(|| WipPool {
+                                first_seq: seq,
+                                ..Default::default()
+                            });
+                            pool.remaining += amt;
+                            merge_ic_weights(&mut pool.ic_weights, &ic_w);
+                        }
+                        for (exit_kind, ic_w) in wip_exits {
+                            self.record_ic_exit(company, &ic_w, &exit_kind, false, -Decimal::ONE);
                         }
                     }
                 }
+            }
+            return;
+        }
+
+        let mut recorded_actions: Vec<EntryFifoAction> = Vec::new();
+        let mut wip_consumed_neg_parts: BTreeSet<Option<PartId>> = BTreeSet::new();
+        let mut wip_produced_pos_parts: BTreeSet<Option<PartId>> = BTreeSet::new();
+
+        // Distinguish 261 WO usage-variance issues with planned_qty == 0 (DR 5110 / CR inv,
+        // no WIP line) from MR21 standard-cost revaluations (also non-WIP inv + 5110 only).
+        let is_261_usage_only = has_only_stock_inv_and_5110
+            && has_5110_line
+            && mfg_var_net > Decimal::ZERO
+            && entry.lines.iter().any(|l| {
+                let memo = l.memo.strip_prefix("REVERSAL: ").unwrap_or(&l.memo);
+                memo.starts_with("Inventory issue 261 ")
+                    || memo.starts_with("WO issue 261 ")
+                    || memo.starts_with("Mfg usage variance ")
+            })
+            && !entry.lines.iter().any(|l| {
+                let memo = l.memo.strip_prefix("REVERSAL: ").unwrap_or(&l.memo);
+                memo.contains("MR21") || memo.starts_with("Std cost ")
+            });
+
+        // 1. Handle MR21 standard-cost revaluations (non-WIP inventory + 5110 only) by scaling
+        //    layer carrying values while preserving original embodied IC receipt weights; if a
+        //    write-down reduces a layer's carrying value to zero, release its embodied IC weights
+        //    to MfgVar5110 before dropping it so 1395 never traps negative consolidated inventory.
+        if has_only_stock_inv_and_5110 && has_5110_line && !is_261_usage_only {
+            for (opt_part, net_inv) in &stock_inv_net_by_part {
+                if net_inv.is_zero() {
+                    continue;
+                }
+                if let Some(q) = queues.get_mut(opt_part) {
+                    let old_sum: Decimal = q.iter().map(|l| l.remaining).sum();
+                    if old_sum > Decimal::ZERO {
+                        let new_sum = (old_sum + *net_inv).max(Decimal::ZERO);
+                        let ratio = new_sum / old_sum;
+                        let mut dropped_layers: Vec<FifoInvLayer> = Vec::new();
+                        for layer in q.iter_mut() {
+                            let scaled = (layer.remaining * ratio)
+                                .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven);
+                            if scaled <= Decimal::ZERO {
+                                dropped_layers.push(layer.clone());
+                                layer.remaining = Decimal::ZERO;
+                            } else {
+                                layer.remaining = scaled;
+                            }
+                        }
+                        q.retain(|l| l.remaining > Decimal::ZERO);
+                        for layer in &dropped_layers {
+                            self.record_ic_exit(
+                                company,
+                                &layer.ic_weights,
+                                &InvExitKind::MfgVar5110,
+                                is_before,
+                                Decimal::ONE,
+                            );
+                        }
+                        if !dropped_layers.is_empty() {
+                            recorded_actions.push(EntryFifoAction::PoppedExit {
+                                part: opt_part.clone(),
+                                exit_kind: InvExitKind::MfgVar5110,
+                                layers: dropped_layers,
+                            });
+                        }
+                    }
+                }
+            }
+            if !recorded_actions.is_empty() {
+                actions_by_entry.insert(entry.id.clone(), recorded_actions);
+            }
+            return;
+        }
+
+        // 2. Handle WIP (1310) manufacturing flows (261 issues, labor/overhead, 101-WO FG receipts,
+        //    and direct WIP scrap / 5110 yield write-offs).
+        if has_wip_line {
+            let wip_key = extract_wip_key(entry);
+
+            // 2a. WIP Inputs (DR 1310): transfer popped raw/component IC weights into WIP pool,
+            //     splitting proportionally to MfgVar5110 when a 261 issue expenses excess usage
+            //     (DR 1310 + DR 5110 / CR inventory).
+            if wip_dr > Decimal::ZERO {
+                let mut total_popped_ic: BTreeMap<IcOriginKey, Decimal> = BTreeMap::new();
+                let mut popped_stock: Vec<(Option<PartId>, Vec<FifoInvLayer>)> = Vec::new();
+                let mut total_inv_out = Decimal::ZERO;
+                for (raw_part, net_inv) in &stock_inv_net_by_part {
+                    if *net_inv >= Decimal::ZERO {
+                        continue;
+                    }
+                    let inv_out = -*net_inv;
+                    total_inv_out += inv_out;
+                    if let Some(q) = queues.get_mut(raw_part) {
+                        let popped = pop_fifo_layers(q, inv_out);
+                        for l in &popped {
+                            merge_ic_weights(&mut total_popped_ic, &l.ic_weights);
+                        }
+                        if !popped.is_empty() {
+                            popped_stock.push((raw_part.clone(), popped));
+                        }
+                    }
+                    wip_consumed_neg_parts.insert(raw_part.clone());
+                }
+                let var_5110_dr =
+                    if total_inv_out > wip_dr && wip_cr.is_zero() && mfg_var_net > Decimal::ZERO {
+                        mfg_var_net.min(total_inv_out - wip_dr)
+                    } else {
+                        Decimal::ZERO
+                    };
+                let (ic_into_wip, ic_exited_5110) = if var_5110_dr > Decimal::ZERO {
+                    let split = split_ic_weights(&total_popped_ic, &[wip_dr, var_5110_dr]);
+                    (
+                        split.first().cloned().unwrap_or_default(),
+                        split.get(1).cloned().unwrap_or_default(),
+                    )
+                } else {
+                    (total_popped_ic, BTreeMap::new())
+                };
+                if !ic_exited_5110.is_empty() {
+                    self.record_ic_exit(
+                        company,
+                        &ic_exited_5110,
+                        &InvExitKind::MfgVar5110,
+                        is_before,
+                        Decimal::ONE,
+                    );
+                }
+                let pool = wip_pools.entry(wip_key.clone()).or_insert_with(|| WipPool {
+                    first_seq: seq,
+                    ..Default::default()
+                });
+                pool.remaining += wip_dr;
+                merge_ic_weights(&mut pool.ic_weights, &ic_into_wip);
+                recorded_actions.push(EntryFifoAction::WipIn {
+                    wip_key: wip_key.clone(),
+                    wip_added: wip_dr,
+                    ic_added: ic_into_wip,
+                    ic_exited_5110,
+                    popped_stock,
+                });
+            }
+
+            // 2b. WIP Outputs (CR 1310): transfer proportional embodied IC weights from WIP pool
+            //     into completed FG stock layers (101-WO) and/or WIP scrap (5120) / write-off (5110).
+            if wip_cr > Decimal::ZERO {
+                let (relieved_pools, taken_ic) = relieve_wip_pools(wip_pools, &wip_key, wip_cr);
+                let pos_stock_parts: Vec<(Option<PartId>, Decimal)> = stock_inv_net_by_part
+                    .iter()
+                    .filter(|(_, amt)| **amt > Decimal::ZERO)
+                    .map(|(p, amt)| (p.clone(), *amt))
+                    .collect();
+                let scrap_out = total_scrap_entry.max(Decimal::ZERO);
+                let cogs_out = cogs_by_part
+                    .values()
+                    .copied()
+                    .sum::<Decimal>()
+                    .max(Decimal::ZERO);
+
+                let mut dest_shares: Vec<Decimal> =
+                    pos_stock_parts.iter().map(|(_, a)| *a).collect();
+                let mut exit_kinds: Vec<InvExitKind> = Vec::new();
+                if cogs_out > Decimal::ZERO {
+                    dest_shares.push(cogs_out);
+                    exit_kinds.push(InvExitKind::Cogs5000);
+                }
+                if scrap_out > Decimal::ZERO {
+                    dest_shares.push(scrap_out);
+                    exit_kinds.push(InvExitKind::Scrap5120);
+                }
+                if dest_shares.is_empty() && mfg_var_net > Decimal::ZERO {
+                    dest_shares.push(mfg_var_net);
+                    exit_kinds.push(InvExitKind::MfgVar5110);
+                }
+
+                let split_weights = split_ic_weights(&taken_ic, &dest_shares);
+                let mut wip_exits: Vec<(InvExitKind, BTreeMap<IcOriginKey, Decimal>)> = Vec::new();
+                for (i, exit_kind) in exit_kinds.into_iter().enumerate() {
+                    let w_map = split_weights
+                        .get(pos_stock_parts.len() + i)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !w_map.is_empty() {
+                        self.record_ic_exit(company, &w_map, &exit_kind, is_before, Decimal::ONE);
+                        wip_exits.push((exit_kind, w_map));
+                    }
+                }
+                recorded_actions.push(EntryFifoAction::WipOut {
+                    relieved_pools,
+                    wip_exits,
+                });
+
+                for (i, (fg_part, fg_amt)) in pos_stock_parts.into_iter().enumerate() {
+                    let fg_ic = split_weights.get(i).cloned().unwrap_or_default();
+                    queues
+                        .entry(fg_part.clone())
+                        .or_default()
+                        .push_back(FifoInvLayer {
+                            remaining: fg_amt,
+                            ic_weights: fg_ic,
+                            source_entry_id: Some(entry.id.clone()),
+                        });
+                    recorded_actions.push(EntryFifoAction::PushedStock {
+                        part: fg_part.clone(),
+                        direct_ic_received: Vec::new(),
+                    });
+                    wip_produced_pos_parts.insert(fg_part);
+                }
+            }
+        }
+
+        // 3. Process net non-WIP inventory RECEIPTS (push onto FIFO queue).
+        for (opt_part, net_inv) in &stock_inv_net_by_part {
+            if *net_inv <= Decimal::ZERO || wip_produced_pos_parts.contains(opt_part) {
+                continue;
+            }
+            let mut pos_slices: Vec<(Option<CompanyCode>, Decimal)> = inv_by_part_partner
+                .iter()
+                .filter(|((p, _), amt)| p == opt_part && **amt > Decimal::ZERO)
+                .map(|((_, partner), amt)| (partner.clone(), *amt))
+                .collect();
+            if pos_slices.is_empty() {
+                pos_slices.push((None, *net_inv));
+            }
+            let slice_sum: Decimal = pos_slices.iter().map(|(_, a)| *a).sum();
+            let mut remaining_to_push = *net_inv;
+            let mut direct_ic_received: Vec<(IcOriginKey, Decimal)> = Vec::new();
+
+            for (idx, (opt_partner, amt)) in pos_slices.iter().enumerate() {
+                if remaining_to_push <= Decimal::ZERO {
+                    break;
+                }
+                let push_amt = if idx + 1 == pos_slices.len() || slice_sum == *net_inv {
+                    (*amt).min(remaining_to_push)
+                } else {
+                    (*net_inv * *amt / slice_sum).min(remaining_to_push)
+                };
+                if push_amt <= Decimal::ZERO {
+                    continue;
+                }
+                remaining_to_push -= push_amt;
+                let mut ic_weights = BTreeMap::new();
+                if let Some(seller) = opt_partner
+                    && group_set.contains(seller)
+                {
+                    let st = self
+                        .stats
+                        .entry((
+                            company.clone(),
+                            seller.clone(),
+                            opt_part.clone(),
+                            is_before,
+                        ))
+                        .or_default();
+                    st.received += push_amt;
+                    let key = IcOriginKey {
+                        seller: seller.clone(),
+                        origin_part: opt_part.clone(),
+                        is_prior: is_before,
+                    };
+                    ic_weights.insert(key.clone(), push_amt);
+                    direct_ic_received.push((key, push_amt));
+                }
+                queues
+                    .entry(opt_part.clone())
+                    .or_default()
+                    .push_back(FifoInvLayer {
+                        remaining: push_amt,
+                        ic_weights,
+                        source_entry_id: Some(entry.id.clone()),
+                    });
+            }
+            recorded_actions.push(EntryFifoAction::PushedStock {
+                part: opt_part.clone(),
+                direct_ic_received,
+            });
+        }
+
+        // 4. Process net non-WIP inventory EXITS (pop FIFO for COGS 5000, Scrap 5120, or Downstream STO 5055).
+        let single_part_entry = stock_inv_net_by_part.len() == 1;
+        for (opt_part, net_inv) in &stock_inv_net_by_part {
+            if *net_inv >= Decimal::ZERO || wip_consumed_neg_parts.contains(opt_part) {
+                continue;
+            }
+            let inv_out = -*net_inv;
+            let mut buckets: Vec<(InvExitKind, Decimal)> = Vec::new();
+
+            let cogs_amt = cogs_by_part
+                .get(opt_part)
+                .copied()
+                .or_else(|| {
+                    if single_part_entry && opt_part.is_some() {
+                        cogs_by_part.get(&None).copied()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(Decimal::ZERO);
+            if cogs_amt > Decimal::ZERO {
+                buckets.push((InvExitKind::Cogs5000, cogs_amt));
+            }
+
+            let scrap_amt = scrap_by_part
+                .get(opt_part)
+                .copied()
+                .or_else(|| {
+                    if single_part_entry && opt_part.is_some() {
+                        scrap_by_part.get(&None).copied()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(Decimal::ZERO);
+            if scrap_amt > Decimal::ZERO {
+                buckets.push((InvExitKind::Scrap5120, scrap_amt));
+            }
+
+            let mfg_var_amt = mfg_var_by_part
+                .get(opt_part)
+                .copied()
+                .or_else(|| {
+                    if single_part_entry && opt_part.is_some() {
+                        mfg_var_by_part.get(&None).copied()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(Decimal::ZERO);
+            if mfg_var_amt > Decimal::ZERO {
+                buckets.push((InvExitKind::MfgVar5110, mfg_var_amt));
+            }
+
+            let mut matched_sto_downs = false;
+            for ((p, downstream), amt) in &sto_out_by_part_down {
+                if p == opt_part && *amt > Decimal::ZERO {
+                    buckets.push((
+                        InvExitKind::StoDownstream {
+                            downstream: downstream.clone(),
+                            downstream_part: opt_part.clone(),
+                        },
+                        *amt,
+                    ));
+                    matched_sto_downs = true;
+                }
+            }
+            if !matched_sto_downs && single_part_entry && opt_part.is_some() {
+                for ((p, downstream), amt) in &sto_out_by_part_down {
+                    if p.is_none() && *amt > Decimal::ZERO {
+                        buckets.push((
+                            InvExitKind::StoDownstream {
+                                downstream: downstream.clone(),
+                                downstream_part: opt_part.clone(),
+                            },
+                            *amt,
+                        ));
+                    }
+                }
+            }
+
+            // If inventory credit was untagged (None) but expense carried a specific part_id,
+            // target that part's queue when present.
+            let mut target_part = opt_part.clone();
+            if buckets.is_empty() && opt_part.is_none() {
+                for (p, amt) in &cogs_by_part {
+                    if p.is_some() && *amt > Decimal::ZERO {
+                        target_part = p.clone();
+                        buckets.push((InvExitKind::Cogs5000, *amt));
+                    }
+                }
+                for (p, amt) in &scrap_by_part {
+                    if p.is_some() && *amt > Decimal::ZERO {
+                        target_part = p.clone();
+                        buckets.push((InvExitKind::Scrap5120, *amt));
+                    }
+                }
+                for (p, amt) in &mfg_var_by_part {
+                    if p.is_some() && *amt > Decimal::ZERO {
+                        target_part = p.clone();
+                        buckets.push((InvExitKind::MfgVar5110, *amt));
+                    }
+                }
+                for ((p, downstream), amt) in &sto_out_by_part_down {
+                    if p.is_some() && *amt > Decimal::ZERO {
+                        target_part = p.clone();
+                        buckets.push((
+                            InvExitKind::StoDownstream {
+                                downstream: downstream.clone(),
+                                downstream_part: p.clone(),
+                            },
+                            *amt,
+                        ));
+                    }
+                }
+            }
+
+            let bucket_sum: Decimal = buckets.iter().map(|(_, a)| *a).sum();
+            if bucket_sum <= Decimal::ZERO {
                 continue;
             }
 
-            // 2. Process net inventory RECEIPTS (push onto FIFO queue).
-            for (opt_part, net_inv) in &inv_net_by_part {
-                if *net_inv <= Decimal::ZERO {
+            let mut rem_total = inv_out;
+            for (idx, (exit_kind, amt)) in buckets.iter().enumerate() {
+                if rem_total <= Decimal::ZERO {
+                    break;
+                }
+                let take_exit = if idx + 1 == buckets.len() {
+                    rem_total
+                } else {
+                    (inv_out * *amt / bucket_sum).min(rem_total)
+                };
+                rem_total -= take_exit;
+
+                let Some(queue) = queues.get_mut(&target_part) else {
                     continue;
+                };
+                let popped = pop_fifo_layers(queue, take_exit);
+                for layer in &popped {
+                    self.record_ic_exit(
+                        company,
+                        &layer.ic_weights,
+                        exit_kind,
+                        is_before,
+                        Decimal::ONE,
+                    );
                 }
-                let mut pos_slices: Vec<(Option<CompanyCode>, Decimal)> = inv_by_part_partner
-                    .iter()
-                    .filter(|((p, _), amt)| p == opt_part && **amt > Decimal::ZERO)
-                    .map(|((_, partner), amt)| (partner.clone(), *amt))
-                    .collect();
-                if pos_slices.is_empty() {
-                    pos_slices.push((None, *net_inv));
-                }
-                let slice_sum: Decimal = pos_slices.iter().map(|(_, a)| *a).sum();
-                let mut remaining_to_push = *net_inv;
-                for (idx, (opt_partner, amt)) in pos_slices.iter().enumerate() {
-                    if remaining_to_push <= Decimal::ZERO {
-                        break;
-                    }
-                    let push_amt = if idx + 1 == pos_slices.len() || slice_sum == *net_inv {
-                        (*amt).min(remaining_to_push)
-                    } else {
-                        (*net_inv * *amt / slice_sum).min(remaining_to_push)
-                    };
-                    if push_amt <= Decimal::ZERO {
-                        continue;
-                    }
-                    remaining_to_push -= push_amt;
-                    let origin = match opt_partner {
-                        Some(seller) if group_set.contains(seller) => {
-                            let st = self
-                                .stats
-                                .entry((
-                                    company.clone(),
-                                    seller.clone(),
-                                    opt_part.clone(),
-                                    is_before,
-                                ))
-                                .or_default();
-                            st.received += push_amt;
-                            LayerOrigin::Ic {
-                                seller: seller.clone(),
-                                is_prior: is_before,
-                            }
-                        }
-                        _ => LayerOrigin::External,
-                    };
-                    queues
-                        .entry(opt_part.clone())
-                        .or_default()
-                        .push_back(FifoInvLayer {
-                            origin,
-                            remaining: push_amt,
-                        });
+                if !popped.is_empty() {
+                    recorded_actions.push(EntryFifoAction::PoppedExit {
+                        part: target_part.clone(),
+                        exit_kind: exit_kind.clone(),
+                        layers: popped,
+                    });
                 }
             }
+        }
 
-            // 3. Process net inventory EXITS (pop FIFO for COGS 5000, Scrap 5120, or Downstream STO 5055).
-            let single_part_entry = inv_net_by_part.len() == 1;
-            for (opt_part, net_inv) in &inv_net_by_part {
-                if *net_inv >= Decimal::ZERO {
-                    continue;
-                }
-                let inv_out = -*net_inv;
-                let mut buckets: Vec<(InvExitKind, Decimal)> = Vec::new();
-
-                let cogs_amt = cogs_by_part
-                    .get(opt_part)
-                    .copied()
-                    .or_else(|| {
-                        if single_part_entry && opt_part.is_some() {
-                            cogs_by_part.get(&None).copied()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(Decimal::ZERO);
-                if cogs_amt > Decimal::ZERO {
-                    buckets.push((InvExitKind::Cogs5000, cogs_amt));
-                }
-
-                let scrap_amt = scrap_by_part
-                    .get(opt_part)
-                    .copied()
-                    .or_else(|| {
-                        if single_part_entry && opt_part.is_some() {
-                            scrap_by_part.get(&None).copied()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(Decimal::ZERO);
-                if scrap_amt > Decimal::ZERO {
-                    buckets.push((InvExitKind::Scrap5120, scrap_amt));
-                }
-
-                let mut matched_sto_downs = false;
-                for ((p, downstream), amt) in &sto_out_by_part_down {
-                    if p == opt_part && *amt > Decimal::ZERO {
-                        buckets.push((InvExitKind::StoDownstream(downstream.clone()), *amt));
-                        matched_sto_downs = true;
-                    }
-                }
-                if !matched_sto_downs && single_part_entry && opt_part.is_some() {
-                    for ((p, downstream), amt) in &sto_out_by_part_down {
-                        if p.is_none() && *amt > Decimal::ZERO {
-                            buckets.push((InvExitKind::StoDownstream(downstream.clone()), *amt));
-                        }
-                    }
-                }
-
-                // If inventory credit was untagged (None) but expense carried a specific part_id,
-                // target that part's queue when present.
-                let mut target_part = opt_part.clone();
-                if buckets.is_empty() && opt_part.is_none() {
-                    for (p, amt) in &cogs_by_part {
-                        if p.is_some() && *amt > Decimal::ZERO {
-                            target_part = p.clone();
-                            buckets.push((InvExitKind::Cogs5000, *amt));
-                        }
-                    }
-                    for (p, amt) in &scrap_by_part {
-                        if p.is_some() && *amt > Decimal::ZERO {
-                            target_part = p.clone();
-                            buckets.push((InvExitKind::Scrap5120, *amt));
-                        }
-                    }
-                    for ((p, downstream), amt) in &sto_out_by_part_down {
-                        if p.is_some() && *amt > Decimal::ZERO {
-                            target_part = p.clone();
-                            buckets.push((InvExitKind::StoDownstream(downstream.clone()), *amt));
-                        }
-                    }
-                }
-
-                let bucket_sum: Decimal = buckets.iter().map(|(_, a)| *a).sum();
-                if bucket_sum <= Decimal::ZERO {
-                    continue;
-                }
-
-                let mut rem_total = inv_out;
-                for (idx, (exit_kind, amt)) in buckets.iter().enumerate() {
-                    if rem_total <= Decimal::ZERO {
-                        break;
-                    }
-                    let mut take_exit = if idx + 1 == buckets.len() {
-                        rem_total
-                    } else {
-                        (inv_out * *amt / bucket_sum).min(rem_total)
-                    };
-                    rem_total -= take_exit;
-
-                    let Some(queue) = queues.get_mut(&target_part) else {
-                        continue;
-                    };
-                    while take_exit > Decimal::ZERO {
-                        let Some(front) = queue.front_mut() else {
-                            break;
-                        };
-                        let take = take_exit.min(front.remaining);
-                        front.remaining -= take;
-                        take_exit -= take;
-                        if let LayerOrigin::Ic { seller, is_prior } = &front.origin {
-                            let st = self
-                                .stats
-                                .entry((
-                                    company.clone(),
-                                    seller.clone(),
-                                    target_part.clone(),
-                                    *is_prior,
-                                ))
-                                .or_default();
-                            match exit_kind {
-                                InvExitKind::Cogs5000 => {
-                                    if is_before {
-                                        st.exited_cogs_before += take;
-                                    } else {
-                                        st.exited_cogs_in_period += take;
-                                    }
-                                }
-                                InvExitKind::Scrap5120 => {
-                                    if is_before {
-                                        st.exited_scrap_before += take;
-                                    } else {
-                                        st.exited_scrap_in_period += take;
-                                    }
-                                }
-                                InvExitKind::StoDownstream(downstream) => {
-                                    if is_before {
-                                        *st.exited_sto_before
-                                            .entry(downstream.clone())
-                                            .or_insert(Decimal::ZERO) += take;
-                                    } else {
-                                        *st.exited_sto_in_period
-                                            .entry(downstream.clone())
-                                            .or_insert(Decimal::ZERO) += take;
-                                    }
-                                }
-                            }
-                        }
-                        if front.remaining.is_zero() {
-                            queue.pop_front();
-                        }
-                    }
-                }
-            }
+        if !recorded_actions.is_empty() {
+            actions_by_entry.insert(entry.id.clone(), recorded_actions);
         }
     }
 }
@@ -604,14 +1462,16 @@ fn compute_fifo_exits(
             }
             let mut cogs_out = st.exited_cogs_before;
             let mut scrap_out = st.exited_scrap_before;
-            for (downstream, amt) in &st.exited_sto_before {
+            let mut mfg_var_out = st.exited_mfg_var_before;
+            for ((downstream, down_part), amt) in &st.exited_sto_before {
                 if *amt > Decimal::ZERO && group_set.contains(downstream) {
                     let d_split = prev
-                        .get(&(downstream.clone(), buyer.clone(), opt_part.clone()))
+                        .get(&(downstream.clone(), buyer.clone(), down_part.clone()))
                         .copied()
                         .unwrap_or_default();
                     cogs_out += *amt * d_split.cogs_frac;
                     scrap_out += *amt * d_split.scrap_frac;
+                    mfg_var_out += *amt * d_split.mfg_var_frac;
                 }
             }
             let cogs_frac = (cogs_out / st.received)
@@ -620,11 +1480,15 @@ fn compute_fifo_exits(
             let scrap_frac = (scrap_out / st.received)
                 .max(Decimal::ZERO)
                 .min((Decimal::ONE - cogs_frac).max(Decimal::ZERO));
+            let mfg_var_frac = (mfg_var_out / st.received)
+                .max(Decimal::ZERO)
+                .min((Decimal::ONE - cogs_frac - scrap_frac).max(Decimal::ZERO));
             before_splits.insert(
                 (buyer.clone(), seller.clone(), opt_part.clone()),
                 ExitSplit {
                     cogs_frac,
                     scrap_frac,
+                    mfg_var_frac,
                 },
             );
         }
@@ -641,14 +1505,16 @@ fn compute_fifo_exits(
             }
             let mut cogs_out = st.exited_cogs_in_period;
             let mut scrap_out = st.exited_scrap_in_period;
-            for (downstream, amt) in &st.exited_sto_in_period {
+            let mut mfg_var_out = st.exited_mfg_var_in_period;
+            for ((downstream, down_part), amt) in &st.exited_sto_in_period {
                 if *amt > Decimal::ZERO && group_set.contains(downstream) {
                     let d_split = prev
-                        .get(&(downstream.clone(), buyer.clone(), opt_part.clone()))
+                        .get(&(downstream.clone(), buyer.clone(), down_part.clone()))
                         .copied()
                         .unwrap_or_default();
                     cogs_out += *amt * d_split.cogs_frac;
                     scrap_out += *amt * d_split.scrap_frac;
+                    mfg_var_out += *amt * d_split.mfg_var_frac;
                 }
             }
             let cogs_frac = (cogs_out / st.received)
@@ -657,17 +1523,23 @@ fn compute_fifo_exits(
             let scrap_frac = (scrap_out / st.received)
                 .max(Decimal::ZERO)
                 .min((Decimal::ONE - cogs_frac).max(Decimal::ZERO));
+            let mfg_var_frac = (mfg_var_out / st.received)
+                .max(Decimal::ZERO)
+                .min((Decimal::ONE - cogs_frac - scrap_frac).max(Decimal::ZERO));
             cur_splits.insert(
                 (buyer.clone(), seller.clone(), opt_part.clone()),
                 ExitSplit {
                     cogs_frac,
                     scrap_frac,
+                    mfg_var_frac,
                 },
             );
         }
     }
 
     // 3. In-period ([from, to]) exit splits for prior-period (is_prior == true) IC receipts.
+    //    Signed fractions allow negative adjustments when prior-period external sales/scrap are
+    //    returned/reversed in the current period, re-deferring unrealized IC markup back to 1395.
     let mut prior_in_period_splits: BTreeMap<(CompanyCode, CompanyCode, Option<PartId>), ExitSplit> =
         BTreeMap::new();
     for _ in 0..max_iters {
@@ -678,40 +1550,70 @@ fn compute_fifo_exits(
             }
             let mut cogs_out = st.exited_cogs_in_period;
             let mut scrap_out = st.exited_scrap_in_period;
-            for (downstream, amt) in &st.exited_sto_before {
+            let mut mfg_var_out = st.exited_mfg_var_in_period;
+            for ((downstream, down_part), amt) in &st.exited_sto_before {
                 if *amt > Decimal::ZERO && group_set.contains(downstream) {
                     let d_split = prev
-                        .get(&(downstream.clone(), buyer.clone(), opt_part.clone()))
+                        .get(&(downstream.clone(), buyer.clone(), down_part.clone()))
                         .copied()
                         .unwrap_or_default();
                     cogs_out += *amt * d_split.cogs_frac;
                     scrap_out += *amt * d_split.scrap_frac;
+                    mfg_var_out += *amt * d_split.mfg_var_frac;
                 }
             }
-            for (downstream, amt) in &st.exited_sto_in_period {
+            for ((downstream, down_part), amt) in &st.exited_sto_in_period {
                 if *amt > Decimal::ZERO && group_set.contains(downstream) {
                     let d_split = cur_splits
-                        .get(&(downstream.clone(), buyer.clone(), opt_part.clone()))
+                        .get(&(downstream.clone(), buyer.clone(), down_part.clone()))
                         .copied()
                         .unwrap_or_default();
                     cogs_out += *amt * d_split.cogs_frac;
                     scrap_out += *amt * d_split.scrap_frac;
+                    mfg_var_out += *amt * d_split.mfg_var_frac;
                 }
             }
             let b_split = before_splits
                 .get(&(buyer.clone(), seller.clone(), opt_part.clone()))
                 .copied()
                 .unwrap_or_default();
-            let rem_cap = (Decimal::ONE - b_split.cogs_frac - b_split.scrap_frac).max(Decimal::ZERO);
-            let cogs_frac = (cogs_out / st.received).max(Decimal::ZERO).min(rem_cap);
-            let scrap_frac = (scrap_out / st.received)
-                .max(Decimal::ZERO)
-                .min((rem_cap - cogs_frac).max(Decimal::ZERO));
+            let mut cogs_frac = (cogs_out / st.received)
+                .max(-b_split.cogs_frac)
+                .min((Decimal::ONE - b_split.cogs_frac).max(Decimal::ZERO));
+            let mut scrap_frac = (scrap_out / st.received)
+                .max(-b_split.scrap_frac)
+                .min((Decimal::ONE - b_split.scrap_frac).max(Decimal::ZERO));
+            let mut mfg_var_frac = (mfg_var_out / st.received)
+                .max(-b_split.mfg_var_frac)
+                .min((Decimal::ONE - b_split.mfg_var_frac).max(Decimal::ZERO));
+            let cum_total = b_split.cogs_frac
+                + b_split.scrap_frac
+                + b_split.mfg_var_frac
+                + cogs_frac
+                + scrap_frac
+                + mfg_var_frac;
+            if cum_total > Decimal::ONE {
+                let mut excess = cum_total - Decimal::ONE;
+                if mfg_var_frac > Decimal::ZERO {
+                    let cut = mfg_var_frac.min(excess);
+                    mfg_var_frac -= cut;
+                    excess -= cut;
+                }
+                if excess > Decimal::ZERO && scrap_frac > Decimal::ZERO {
+                    let cut = scrap_frac.min(excess);
+                    scrap_frac -= cut;
+                    excess -= cut;
+                }
+                if excess > Decimal::ZERO {
+                    cogs_frac = (cogs_frac - excess).max(-b_split.cogs_frac);
+                }
+            }
             prior_in_period_splits.insert(
                 (buyer.clone(), seller.clone(), opt_part.clone()),
                 ExitSplit {
                     cogs_frac,
                     scrap_frac,
+                    mfg_var_frac,
                 },
             );
         }
@@ -751,6 +1653,7 @@ fn compute_fifo_exits(
                     ExitSplit {
                         cogs_frac: cf,
                         scrap_frac: (Decimal::ONE - cf).max(Decimal::ZERO),
+                        mfg_var_frac: Decimal::ZERO,
                     }
                 } else {
                     ExitSplit::default()
@@ -816,6 +1719,7 @@ fn sto_part_exit_split(
         let mut weight_sum = Decimal::ZERO;
         let mut cogs_sum = Decimal::ZERO;
         let mut scrap_sum = Decimal::ZERO;
+        let mut mfg_var_sum = Decimal::ZERO;
         for part in part_set {
             let recv = stats
                 .get(&(buyer.clone(), seller.clone(), Some(part.clone()), is_prior))
@@ -829,16 +1733,21 @@ fn sto_part_exit_split(
                 weight_sum += recv;
                 cogs_sum += recv * sp.cogs_frac;
                 scrap_sum += recv * sp.scrap_frac;
+                mfg_var_sum += recv * sp.mfg_var_frac;
             }
         }
         return if weight_sum > Decimal::ZERO {
-            let cf = (cogs_sum / weight_sum).max(Decimal::ZERO).min(Decimal::ONE);
+            let cf = (cogs_sum / weight_sum).max(-Decimal::ONE).min(Decimal::ONE);
             let sf = (scrap_sum / weight_sum)
-                .max(Decimal::ZERO)
-                .min((Decimal::ONE - cf).max(Decimal::ZERO));
+                .max(-Decimal::ONE)
+                .min(Decimal::ONE);
+            let mf = (mfg_var_sum / weight_sum)
+                .max(-Decimal::ONE)
+                .min(Decimal::ONE);
             ExitSplit {
                 cogs_frac: cf,
                 scrap_frac: sf,
+                mfg_var_frac: mf,
             }
         } else {
             ExitSplit::default()
@@ -864,12 +1773,38 @@ fn scaled_profit(profit: Decimal, frac: Decimal, reporting_currency: Currency) -
         Decimal::ZERO
     } else if frac == Decimal::ONE {
         profit
+    } else if frac == -Decimal::ONE {
+        -profit
     } else {
         (profit * frac).round_dp_with_strategy(
             reporting_currency.minor_units(),
             RoundingStrategy::MidpointNearestEven,
         )
     }
+}
+
+fn realize_three_way(
+    profit: Decimal,
+    split: ExitSplit,
+    exact_target: Option<Decimal>,
+    reporting_currency: Currency,
+) -> (Decimal, Decimal, Decimal) {
+    let mut rc = scaled_profit(profit, split.cogs_frac, reporting_currency);
+    let mut rs = scaled_profit(profit, split.scrap_frac, reporting_currency);
+    let mut rm = scaled_profit(profit, split.mfg_var_frac, reporting_currency);
+    if let Some(target) = exact_target {
+        if !split.mfg_var_frac.is_zero() {
+            rm = target - rc - rs;
+        } else if !split.scrap_frac.is_zero() {
+            rs = target - rc;
+            rm = Decimal::ZERO;
+        } else if !split.cogs_frac.is_zero() {
+            rc = target;
+            rs = Decimal::ZERO;
+            rm = Decimal::ZERO;
+        }
+    }
+    (rc, rs, rm)
 }
 
 /// Pairs standalone `5055` (SalesDelivery 601 Seller IC COGS with NO `4050` in the same JE)
@@ -1066,6 +2001,66 @@ impl FinanceEngine {
             Decimal,
         > = BTreeMap::new();
 
+        // Cross-period reversed physical IC STOs (< from reversed in [from, to]), tracked
+        // separately so opening unrealized profit (at opening_rate) and Period 2 reversal P&L
+        // (at original transaction hist_rate) cancel cleanly with any FX difference routed to CTA 3200
+        // instead of leaving a phantom opening_rate - hist_rate residual in 1395.
+        let mut prior_rev_ic_sto_seller_profit_open: BTreeMap<
+            (CompanyCode, CompanyCode, Option<PartId>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut prior_rev_ic_sto_ppv_open: BTreeMap<
+            (CompanyCode, CompanyCode, Option<PartId>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut cur_rev_ic_sto_rev_by_pair_part: BTreeMap<
+            (CompanyCode, CompanyCode, Option<PartId>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut cur_rev_ic_sto_cogs_by_pair_part: BTreeMap<
+            (CompanyCode, CompanyCode, Option<PartId>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut cur_rev_ic_sto_ppv_by_pair_part: BTreeMap<
+            (CompanyCode, CompanyCode, Option<PartId>),
+            Decimal,
+        > = BTreeMap::new();
+        // Cross-period reversed standalone IC AR (4050) / standalone 601 (5055) / buyer IC COGS (5050)
+        // buckets so standalone two-JE IC sales reversed across periods isolate cleanly into Step 5c-0.
+        let mut cur_rev_ic_inv_rev_by_pair: BTreeMap<(CompanyCode, Option<CompanyCode>), Decimal> =
+            BTreeMap::new();
+        let mut cur_rev_ic_buyer_cogs_by_pair: BTreeMap<(CompanyCode, Option<CompanyCode>), Decimal> =
+            BTreeMap::new();
+        let mut cur_rev_ic_standalone_seller_cogs_by_pair: BTreeMap<
+            (CompanyCode, Option<CompanyCode>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut prior_rev_ic_inv_rev_by_pair: BTreeMap<(CompanyCode, Option<CompanyCode>), Decimal> =
+            BTreeMap::new();
+        let mut prior_rev_ic_buyer_cogs_by_pair: BTreeMap<
+            (CompanyCode, Option<CompanyCode>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut prior_rev_ic_standalone_seller_cogs_by_pair: BTreeMap<
+            (CompanyCode, Option<CompanyCode>),
+            Decimal,
+        > = BTreeMap::new();
+        let mut prior_rev_local_standalone_inv_rev_by_pair: BTreeMap<
+            (CompanyCode, CompanyCode),
+            Decimal,
+        > = BTreeMap::new();
+        let mut prior_rev_local_standalone_cogs_by_pair: BTreeMap<
+            (CompanyCode, CompanyCode),
+            Decimal,
+        > = BTreeMap::new();
+        let mut opening_rate_by_company: BTreeMap<CompanyCode, Decimal> = BTreeMap::new();
+        let mut rev_standalone_parts_by_pair: BTreeMap<(CompanyCode, CompanyCode), BTreeSet<PartId>> =
+            BTreeMap::new();
+        let mut prior_rev_standalone_parts_by_pair: BTreeMap<
+            (CompanyCode, CompanyCode),
+            BTreeSet<PartId>,
+        > = BTreeMap::new();
+
         // Chronological FIFO physical inventory / COGS / scrap / downstream STO layer tracker
         // in each buyer's local functional currency.
         let mut fifo_tracker = FifoFlowTracker::default();
@@ -1084,6 +2079,7 @@ impl FinanceEngine {
                 .pred_opt()
                 .and_then(|d| fx_table.rate(func_ccy, reporting_currency, d).ok())
                 .unwrap_or(average_rate);
+            opening_rate_by_company.insert(company.clone(), opening_rate);
 
             let local_is = self.income_statement(store, company, from, to)?;
             let local_bs = self.balance_sheet(store, company, to)?;
@@ -1102,6 +2098,20 @@ impl FinanceEngine {
                 BTreeMap::new();
             let mut entity_ic_sto_ppv_rep: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
                 BTreeMap::new();
+            let mut entity_rev_ic_sto_rev_rep: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
+                BTreeMap::new();
+            let mut entity_rev_ic_sto_cogs_rep: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
+                BTreeMap::new();
+            let mut entity_rev_ic_sto_ppv_rep: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
+                BTreeMap::new();
+            let mut entity_rev_ic_inv_rev_rep: BTreeMap<Option<CompanyCode>, Decimal> =
+                BTreeMap::new();
+            let mut entity_rev_ic_buyer_cogs_rep: BTreeMap<Option<CompanyCode>, Decimal> =
+                BTreeMap::new();
+            let mut entity_rev_ic_standalone_seller_cogs_rep: BTreeMap<
+                Option<CompanyCode>,
+                Decimal,
+            > = BTreeMap::new();
             let mut local_ic_ppv_in_period = Decimal::ZERO;
 
             let mut prior_local_ic_inv_rev: BTreeMap<Option<CompanyCode>, Decimal> =
@@ -1116,6 +2126,20 @@ impl FinanceEngine {
                 BTreeMap::new();
             let mut prior_local_ic_sto_ppv: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
                 BTreeMap::new();
+            let mut prior_rev_local_ic_sto_rev: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
+                BTreeMap::new();
+            let mut prior_rev_local_ic_sto_cogs: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
+                BTreeMap::new();
+            let mut prior_rev_local_ic_sto_ppv: BTreeMap<(CompanyCode, Option<PartId>), Decimal> =
+                BTreeMap::new();
+            let mut prior_rev_local_ic_inv_rev: BTreeMap<Option<CompanyCode>, Decimal> =
+                BTreeMap::new();
+            let mut prior_rev_local_ic_buyer_cogs: BTreeMap<Option<CompanyCode>, Decimal> =
+                BTreeMap::new();
+            let mut prior_rev_local_ic_standalone_seller_cogs: BTreeMap<
+                Option<CompanyCode>,
+                Decimal,
+            > = BTreeMap::new();
 
             // Historical equity translation & prior unclosed NI (< from).
             let mut entity_non_cta_eq_rep: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
@@ -1129,6 +2153,20 @@ impl FinanceEngine {
                 .iter()
                 .map(|e| (e.id.clone(), e.posting_date))
                 .collect();
+
+            // Identify cross-period reversal pairs (< from reversed in [from, to]).
+            let mut cross_period_rev_orig_ids: BTreeSet<String> = BTreeSet::new();
+            let mut cross_period_rev_entry_ids: BTreeSet<String> = BTreeSet::new();
+            for e in &entries_to {
+                if e.posting_date >= from
+                    && let Some(orig_id) = &e.reverses_entry_id
+                    && let Some(&orig_date) = entry_posting_dates.get(orig_id)
+                    && orig_date < from
+                {
+                    cross_period_rev_orig_ids.insert(orig_id.clone());
+                    cross_period_rev_entry_ids.insert(e.id.clone());
+                }
+            }
 
             fifo_tracker.ingest_company_entries(company, &entries_to, from, &group_set);
 
@@ -1144,6 +2182,10 @@ impl FinanceEngine {
                     .unwrap_or(average_rate);
                 let in_period = entry.posting_date >= from && entry.posting_date <= to;
                 let before_period = entry.posting_date < from;
+                let is_cross_period_rev_orig =
+                    before_period && cross_period_rev_orig_ids.contains(&entry.id);
+                let is_cross_period_rev_entry =
+                    in_period && cross_period_rev_entry_ids.contains(&entry.id);
 
                 // Identify partners that have seller-side STO COGS (5055) and/or IC revenue (4050)
                 // in this journal entry so same-JE physical STOs are strictly separated from
@@ -1229,9 +2271,31 @@ impl FinanceEngine {
                                     }
                                     _ => None,
                                 };
-                                *entity_ic_sto_rev_rep
-                                    .entry((line.partner_company.clone(), eff_part))
+                                if is_cross_period_rev_entry
+                                    && let Some(buyer) = &line.partner_company
+                                    && group_set.contains(buyer)
+                                {
+                                    *entity_rev_ic_sto_rev_rep
+                                        .entry((buyer.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += rep_amt;
+                                } else {
+                                    *entity_ic_sto_rev_rep
+                                        .entry((line.partner_company.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += rep_amt;
+                                }
+                            } else if is_cross_period_rev_entry
+                                && let Some(buyer) = &line.partner_company
+                                && group_set.contains(buyer)
+                            {
+                                *entity_rev_ic_inv_rev_rep
+                                    .entry(line.partner_company.clone())
                                     .or_insert(Decimal::ZERO) += rep_amt;
+                                if let Some(part) = &line.part_id {
+                                    rev_standalone_parts_by_pair
+                                        .entry((company.clone(), buyer.clone()))
+                                        .or_default()
+                                        .insert(part.clone());
+                                }
                             } else {
                                 *entity_ic_inv_rev_rep
                                     .entry(line.partner_company.clone())
@@ -1253,9 +2317,31 @@ impl FinanceEngine {
                                     }
                                     _ => None,
                                 };
-                                *prior_local_ic_sto_rev
-                                    .entry((line.partner_company.clone(), eff_part))
+                                if is_cross_period_rev_orig
+                                    && let Some(buyer) = &line.partner_company
+                                    && group_set.contains(buyer)
+                                {
+                                    *prior_rev_local_ic_sto_rev
+                                        .entry((buyer.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += amt;
+                                } else {
+                                    *prior_local_ic_sto_rev
+                                        .entry((line.partner_company.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += amt;
+                                }
+                            } else if is_cross_period_rev_orig
+                                && let Some(buyer) = &line.partner_company
+                                && group_set.contains(buyer)
+                            {
+                                *prior_rev_local_ic_inv_rev
+                                    .entry(line.partner_company.clone())
                                     .or_insert(Decimal::ZERO) += amt;
+                                if let Some(part) = &line.part_id {
+                                    prior_rev_standalone_parts_by_pair
+                                        .entry((company.clone(), buyer.clone()))
+                                        .or_default()
+                                        .insert(part.clone());
+                                }
                             } else {
                                 *prior_local_ic_inv_rev
                                     .entry(line.partner_company.clone())
@@ -1274,13 +2360,31 @@ impl FinanceEngine {
                         let amt = line.functional_debit - line.functional_credit;
                         if in_period {
                             let rep_amt = translate_amount(amt, hist_rate, reporting_currency);
-                            *entity_ic_buyer_cogs_rep
-                                .entry(line.partner_company.clone())
-                                .or_insert(Decimal::ZERO) += rep_amt;
+                            if is_cross_period_rev_entry
+                                && let Some(seller) = &line.partner_company
+                                && group_set.contains(seller)
+                            {
+                                *entity_rev_ic_buyer_cogs_rep
+                                    .entry(line.partner_company.clone())
+                                    .or_insert(Decimal::ZERO) += rep_amt;
+                            } else {
+                                *entity_ic_buyer_cogs_rep
+                                    .entry(line.partner_company.clone())
+                                    .or_insert(Decimal::ZERO) += rep_amt;
+                            }
                         } else if before_period {
-                            *prior_local_ic_buyer_cogs
-                                .entry(line.partner_company.clone())
-                                .or_insert(Decimal::ZERO) += amt;
+                            if is_cross_period_rev_orig
+                                && let Some(seller) = &line.partner_company
+                                && group_set.contains(seller)
+                            {
+                                *prior_rev_local_ic_buyer_cogs
+                                    .entry(line.partner_company.clone())
+                                    .or_insert(Decimal::ZERO) += amt;
+                            } else {
+                                *prior_local_ic_buyer_cogs
+                                    .entry(line.partner_company.clone())
+                                    .or_insert(Decimal::ZERO) += amt;
+                            }
                         }
                     } else if code == accounts::INTERCOMPANY_SELLER_COGS {
                         let amt = line.functional_debit - line.functional_credit;
@@ -1294,9 +2398,31 @@ impl FinanceEngine {
                                     }
                                     _ => None,
                                 };
-                                *entity_ic_sto_cogs_rep
-                                    .entry((line.partner_company.clone(), eff_part))
+                                if is_cross_period_rev_entry
+                                    && let Some(buyer) = &line.partner_company
+                                    && group_set.contains(buyer)
+                                {
+                                    *entity_rev_ic_sto_cogs_rep
+                                        .entry((buyer.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += rep_amt;
+                                } else {
+                                    *entity_ic_sto_cogs_rep
+                                        .entry((line.partner_company.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += rep_amt;
+                                }
+                            } else if is_cross_period_rev_entry
+                                && let Some(buyer) = &line.partner_company
+                                && group_set.contains(buyer)
+                            {
+                                *entity_rev_ic_standalone_seller_cogs_rep
+                                    .entry(line.partner_company.clone())
                                     .or_insert(Decimal::ZERO) += rep_amt;
+                                if let Some(part) = &line.part_id {
+                                    rev_standalone_parts_by_pair
+                                        .entry((company.clone(), buyer.clone()))
+                                        .or_default()
+                                        .insert(part.clone());
+                                }
                             } else {
                                 *entity_ic_standalone_seller_cogs_rep
                                     .entry(line.partner_company.clone())
@@ -1310,15 +2436,6 @@ impl FinanceEngine {
                                         .insert(part.clone());
                                 }
                             }
-                            if let Some(buyer) = &line.partner_company
-                                && let Some(part) = &line.part_id
-                                && !is_same_je_sto
-                            {
-                                standalone_parts_by_pair
-                                    .entry((company.clone(), buyer.clone()))
-                                    .or_default()
-                                    .insert(part.clone());
-                            }
                         } else if before_period {
                             if is_same_je_sto {
                                 let eff_part = match entry_sto_part_mode.get(&line.partner_company) {
@@ -1327,9 +2444,31 @@ impl FinanceEngine {
                                     }
                                     _ => None,
                                 };
-                                *prior_local_ic_sto_cogs
-                                    .entry((line.partner_company.clone(), eff_part))
+                                if is_cross_period_rev_orig
+                                    && let Some(buyer) = &line.partner_company
+                                    && group_set.contains(buyer)
+                                {
+                                    *prior_rev_local_ic_sto_cogs
+                                        .entry((buyer.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += amt;
+                                } else {
+                                    *prior_local_ic_sto_cogs
+                                        .entry((line.partner_company.clone(), eff_part))
+                                        .or_insert(Decimal::ZERO) += amt;
+                                }
+                            } else if is_cross_period_rev_orig
+                                && let Some(buyer) = &line.partner_company
+                                && group_set.contains(buyer)
+                            {
+                                *prior_rev_local_ic_standalone_seller_cogs
+                                    .entry(line.partner_company.clone())
                                     .or_insert(Decimal::ZERO) += amt;
+                                if let Some(part) = &line.part_id {
+                                    prior_rev_standalone_parts_by_pair
+                                        .entry((company.clone(), buyer.clone()))
+                                        .or_default()
+                                        .insert(part.clone());
+                                }
                             } else {
                                 *prior_local_ic_standalone_seller_cogs
                                     .entry(line.partner_company.clone())
@@ -1352,13 +2491,25 @@ impl FinanceEngine {
                         if in_period {
                             local_ic_ppv_in_period += amt;
                             let rep_amt = translate_amount(amt, hist_rate, reporting_currency);
-                            *entity_ic_sto_ppv_rep
-                                .entry((seller.clone(), line.part_id.clone()))
-                                .or_insert(Decimal::ZERO) += rep_amt;
+                            if is_cross_period_rev_entry {
+                                *entity_rev_ic_sto_ppv_rep
+                                    .entry((seller.clone(), line.part_id.clone()))
+                                    .or_insert(Decimal::ZERO) += rep_amt;
+                            } else {
+                                *entity_ic_sto_ppv_rep
+                                    .entry((seller.clone(), line.part_id.clone()))
+                                    .or_insert(Decimal::ZERO) += rep_amt;
+                            }
                         } else if before_period {
-                            *prior_local_ic_sto_ppv
-                                .entry((seller.clone(), line.part_id.clone()))
-                                .or_insert(Decimal::ZERO) += amt;
+                            if is_cross_period_rev_orig {
+                                *prior_rev_local_ic_sto_ppv
+                                    .entry((seller.clone(), line.part_id.clone()))
+                                    .or_insert(Decimal::ZERO) += amt;
+                            } else {
+                                *prior_local_ic_sto_ppv
+                                    .entry((seller.clone(), line.part_id.clone()))
+                                    .or_insert(Decimal::ZERO) += amt;
+                            }
                         }
                     } else if is_inventory_account(code)
                         && code != accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
@@ -1443,6 +2594,70 @@ impl FinanceEngine {
                         .entry((seller.clone(), company.clone(), part.clone()))
                         .or_insert(Decimal::ZERO) +=
                         translate_amount(*pbal, opening_rate, reporting_currency);
+                }
+            }
+            {
+                let mut rev_keys: BTreeSet<(CompanyCode, Option<PartId>)> = BTreeSet::new();
+                rev_keys.extend(prior_rev_local_ic_sto_rev.keys().cloned());
+                rev_keys.extend(prior_rev_local_ic_sto_cogs.keys().cloned());
+                for (buyer, part) in rev_keys {
+                    let lrev = prior_rev_local_ic_sto_rev
+                        .get(&(buyer.clone(), part.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let lcogs = prior_rev_local_ic_sto_cogs
+                        .get(&(buyer.clone(), part.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let lprofit = lrev - lcogs;
+                    if !lprofit.is_zero() {
+                        *prior_rev_ic_sto_seller_profit_open
+                            .entry((company.clone(), buyer, part))
+                            .or_insert(Decimal::ZERO) +=
+                            translate_amount(lprofit, opening_rate, reporting_currency);
+                    }
+                }
+                for ((seller, part), pbal) in &prior_rev_local_ic_sto_ppv {
+                    if !pbal.is_zero() {
+                        *prior_rev_ic_sto_ppv_open
+                            .entry((seller.clone(), company.clone(), part.clone()))
+                            .or_insert(Decimal::ZERO) +=
+                            translate_amount(*pbal, opening_rate, reporting_currency);
+                    }
+                }
+                for (partner, pbal) in &prior_rev_local_ic_inv_rev {
+                    if !pbal.is_zero() {
+                        *prior_rev_ic_inv_rev_by_pair
+                            .entry((company.clone(), partner.clone()))
+                            .or_insert(Decimal::ZERO) +=
+                            translate_amount(*pbal, opening_rate, reporting_currency);
+                        if let Some(buyer) = partner {
+                            *prior_rev_local_standalone_inv_rev_by_pair
+                                .entry((company.clone(), buyer.clone()))
+                                .or_insert(Decimal::ZERO) += *pbal;
+                        }
+                    }
+                }
+                for (partner, pbal) in &prior_rev_local_ic_buyer_cogs {
+                    if !pbal.is_zero() {
+                        *prior_rev_ic_buyer_cogs_by_pair
+                            .entry((company.clone(), partner.clone()))
+                            .or_insert(Decimal::ZERO) +=
+                            translate_amount(*pbal, opening_rate, reporting_currency);
+                    }
+                }
+                for (partner, pbal) in &prior_rev_local_ic_standalone_seller_cogs {
+                    if !pbal.is_zero() {
+                        *prior_rev_ic_standalone_seller_cogs_by_pair
+                            .entry((company.clone(), partner.clone()))
+                            .or_insert(Decimal::ZERO) +=
+                            translate_amount(*pbal, opening_rate, reporting_currency);
+                        if let Some(buyer) = partner {
+                            *prior_rev_local_standalone_cogs_by_pair
+                                .entry((company.clone(), buyer.clone()))
+                                .or_insert(Decimal::ZERO) += *pbal;
+                        }
+                    }
                 }
             }
 
@@ -1550,6 +2765,14 @@ impl FinanceEngine {
                         ic_ppv_sum += *rep_amt;
                     }
                 }
+                for ((seller, part), rep_amt) in &entity_rev_ic_sto_ppv_rep {
+                    if !rep_amt.is_zero() {
+                        *cur_rev_ic_sto_ppv_by_pair_part
+                            .entry((seller.clone(), company.clone(), part.clone()))
+                            .or_insert(Decimal::ZERO) += *rep_amt;
+                        ic_ppv_sum += *rep_amt;
+                    }
+                }
                 let total_ppv_rep = rep_ext_ppv + ic_ppv_sum;
                 if !total_ppv_rep.is_zero() {
                     *cons_pnl
@@ -1575,6 +2798,22 @@ impl FinanceEngine {
                         ic_rev_sum += *rep_amt;
                     }
                 }
+                for ((buyer, part), rep_amt) in &entity_rev_ic_sto_rev_rep {
+                    if !rep_amt.is_zero() {
+                        *cur_rev_ic_sto_rev_by_pair_part
+                            .entry((company.clone(), buyer.clone(), part.clone()))
+                            .or_insert(Decimal::ZERO) += *rep_amt;
+                        ic_rev_sum += *rep_amt;
+                    }
+                }
+                for (partner, rep_amt) in &entity_rev_ic_inv_rev_rep {
+                    if !rep_amt.is_zero() {
+                        *cur_rev_ic_inv_rev_by_pair
+                            .entry((company.clone(), partner.clone()))
+                            .or_insert(Decimal::ZERO) += *rep_amt;
+                        ic_rev_sum += *rep_amt;
+                    }
+                }
                 if !ic_rev_sum.is_zero() {
                     *cons_pnl
                         .entry(AccountCode::from(accounts::INTERCOMPANY_REVENUE))
@@ -1586,6 +2825,14 @@ impl FinanceEngine {
                 for (partner, rep_amt) in &entity_ic_buyer_cogs_rep {
                     if !rep_amt.is_zero() {
                         *ic_buyer_cogs_by_pair
+                            .entry((company.clone(), partner.clone()))
+                            .or_insert(Decimal::ZERO) += *rep_amt;
+                        ic_buyer_cogs_sum += *rep_amt;
+                    }
+                }
+                for (partner, rep_amt) in &entity_rev_ic_buyer_cogs_rep {
+                    if !rep_amt.is_zero() {
+                        *cur_rev_ic_buyer_cogs_by_pair
                             .entry((company.clone(), partner.clone()))
                             .or_insert(Decimal::ZERO) += *rep_amt;
                         ic_buyer_cogs_sum += *rep_amt;
@@ -1607,9 +2854,25 @@ impl FinanceEngine {
                         ic_seller_cogs_sum += *rep_amt;
                     }
                 }
+                for ((buyer, part), rep_amt) in &entity_rev_ic_sto_cogs_rep {
+                    if !rep_amt.is_zero() {
+                        *cur_rev_ic_sto_cogs_by_pair_part
+                            .entry((company.clone(), buyer.clone(), part.clone()))
+                            .or_insert(Decimal::ZERO) += *rep_amt;
+                        ic_seller_cogs_sum += *rep_amt;
+                    }
+                }
                 for (partner, rep_amt) in &entity_ic_standalone_seller_cogs_rep {
                     if !rep_amt.is_zero() {
                         *ic_standalone_seller_cogs_by_pair
+                            .entry((company.clone(), partner.clone()))
+                            .or_insert(Decimal::ZERO) += *rep_amt;
+                        ic_seller_cogs_sum += *rep_amt;
+                    }
+                }
+                for (partner, rep_amt) in &entity_rev_ic_standalone_seller_cogs_rep {
+                    if !rep_amt.is_zero() {
+                        *cur_rev_ic_standalone_seller_cogs_by_pair
                             .entry((company.clone(), partner.clone()))
                             .or_insert(Decimal::ZERO) += *rep_amt;
                         ic_seller_cogs_sum += *rep_amt;
@@ -1660,6 +2923,155 @@ impl FinanceEngine {
             *cons_equity
                 .entry(AccountCode::from(accounts::CTA_FX_TRANSLATION))
                 .or_insert(Decimal::ZERO) += cons_cta;
+        }
+
+        // Pair cross-period reversed standalone SalesDelivery 601 (5055) with cross-period
+        // reversed standalone IC AR Revenue (4050) and route paired reversals into Step 5c-0
+        // so opening_rate - hist_rate FX differences flow cleanly into CTA instead of 1395.
+        {
+            let mut cur_rev_sto_rev_temp: BTreeMap<StoPartKey, Decimal> = BTreeMap::new();
+            let mut cur_rev_sto_cogs_temp: BTreeMap<StoPartKey, Decimal> = BTreeMap::new();
+            let mut cur_rev_untagged_temp: BTreeMap<(CompanyCode, CompanyCode), BTreeSet<PartId>> =
+                BTreeMap::new();
+            let reclassify_rev_5055 = pair_separate_sto_revenue_and_cogs(
+                &group_set,
+                &mut cur_rev_ic_inv_rev_by_pair,
+                &mut cur_rev_sto_rev_temp,
+                &cur_rev_ic_buyer_cogs_by_pair,
+                &mut cur_rev_ic_standalone_seller_cogs_by_pair,
+                &mut cur_rev_sto_cogs_temp,
+                &rev_standalone_parts_by_pair,
+                &mut cur_rev_untagged_temp,
+            );
+            for (_seller, _buyer, seller_cogs) in reclassify_rev_5055 {
+                *cons_pnl
+                    .entry(AccountCode::from(accounts::INTERCOMPANY_SELLER_COGS))
+                    .or_insert(Decimal::ZERO) -= seller_cogs;
+                *cons_pnl
+                    .entry(AccountCode::from(accounts::COGS))
+                    .or_insert(Decimal::ZERO) += seller_cogs;
+            }
+            for ((seller, opt_buyer, part), amt) in cur_rev_sto_rev_temp {
+                if !amt.is_zero()
+                    && let Some(buyer) = opt_buyer
+                {
+                    *cur_rev_ic_sto_rev_by_pair_part
+                        .entry((seller, buyer, part))
+                        .or_insert(Decimal::ZERO) += amt;
+                }
+            }
+            for ((seller, opt_buyer, part), amt) in cur_rev_sto_cogs_temp {
+                if !amt.is_zero()
+                    && let Some(buyer) = opt_buyer
+                {
+                    *cur_rev_ic_sto_cogs_by_pair_part
+                        .entry((seller, buyer, part))
+                        .or_insert(Decimal::ZERO) += amt;
+                }
+            }
+            // Merge any unpaired cross-period reversal standalone balances back into active buckets.
+            for (k, amt) in cur_rev_ic_inv_rev_by_pair {
+                if !amt.is_zero() {
+                    *ic_inv_rev_by_pair.entry(k).or_insert(Decimal::ZERO) += amt;
+                }
+            }
+            for (k, amt) in cur_rev_ic_buyer_cogs_by_pair {
+                if !amt.is_zero() {
+                    *ic_buyer_cogs_by_pair.entry(k).or_insert(Decimal::ZERO) += amt;
+                }
+            }
+            for (k, amt) in cur_rev_ic_standalone_seller_cogs_by_pair {
+                if !amt.is_zero() {
+                    *ic_standalone_seller_cogs_by_pair
+                        .entry(k)
+                        .or_insert(Decimal::ZERO) += amt;
+                }
+            }
+
+            let mut prior_rev_sto_rev_temp: BTreeMap<StoPartKey, Decimal> = BTreeMap::new();
+            let mut prior_rev_sto_cogs_temp: BTreeMap<StoPartKey, Decimal> = BTreeMap::new();
+            let mut prior_rev_untagged_temp: BTreeMap<(CompanyCode, CompanyCode), BTreeSet<PartId>> =
+                BTreeMap::new();
+            let _ = pair_separate_sto_revenue_and_cogs(
+                &group_set,
+                &mut prior_rev_ic_inv_rev_by_pair,
+                &mut prior_rev_sto_rev_temp,
+                &prior_rev_ic_buyer_cogs_by_pair,
+                &mut prior_rev_ic_standalone_seller_cogs_by_pair,
+                &mut prior_rev_sto_cogs_temp,
+                &prior_rev_standalone_parts_by_pair,
+                &mut prior_rev_untagged_temp,
+            );
+            let mut prior_rev_paired_keys: BTreeSet<(CompanyCode, CompanyCode, Option<PartId>)> =
+                BTreeSet::new();
+            for ((seller, opt_buyer, part), amt) in &prior_rev_sto_rev_temp {
+                if !amt.is_zero()
+                    && let Some(buyer) = opt_buyer
+                {
+                    prior_rev_paired_keys.insert((seller.clone(), buyer.clone(), part.clone()));
+                }
+            }
+            for ((seller, opt_buyer, part), amt) in &prior_rev_sto_cogs_temp {
+                if !amt.is_zero()
+                    && let Some(buyer) = opt_buyer
+                {
+                    prior_rev_paired_keys.insert((seller.clone(), buyer.clone(), part.clone()));
+                }
+            }
+            for (seller, buyer, part) in prior_rev_paired_keys {
+                let buyer_5050 = prior_rev_ic_buyer_cogs_by_pair
+                    .get(&(buyer.clone(), Some(seller.clone())))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let profit_open = if buyer_5050.is_zero()
+                    && let Some(&open_rate) = opening_rate_by_company.get(&seller)
+                {
+                    let lrev = prior_rev_local_standalone_inv_rev_by_pair
+                        .get(&(seller.clone(), buyer.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let lcogs = prior_rev_local_standalone_cogs_by_pair
+                        .get(&(seller.clone(), buyer.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    translate_amount(lrev - lcogs, open_rate, reporting_currency)
+                } else {
+                    let rev_rep = prior_rev_sto_rev_temp
+                        .get(&(seller.clone(), Some(buyer.clone()), part.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let cogs_rep = prior_rev_sto_cogs_temp
+                        .get(&(seller.clone(), Some(buyer.clone()), part.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    rev_rep - cogs_rep
+                };
+                if !profit_open.is_zero() {
+                    *prior_rev_ic_sto_seller_profit_open
+                        .entry((seller, buyer, part))
+                        .or_insert(Decimal::ZERO) += profit_open;
+                }
+            }
+            // Merge any unpaired prior cross-period reversal standalone balances back into prior active buckets.
+            for (k, amt) in prior_rev_ic_inv_rev_by_pair {
+                if !amt.is_zero() {
+                    *prior_ic_inv_rev_by_pair.entry(k).or_insert(Decimal::ZERO) += amt;
+                }
+            }
+            for (k, amt) in prior_rev_ic_buyer_cogs_by_pair {
+                if !amt.is_zero() {
+                    *prior_ic_buyer_cogs_by_pair
+                        .entry(k)
+                        .or_insert(Decimal::ZERO) += amt;
+                }
+            }
+            for (k, amt) in prior_rev_ic_standalone_seller_cogs_by_pair {
+                if !amt.is_zero() {
+                    *prior_ic_standalone_seller_cogs_by_pair
+                        .entry(k)
+                        .or_insert(Decimal::ZERO) += amt;
+                }
+            }
         }
 
         // Pair standalone SalesDelivery 601 (5055) with standalone IC AR Revenue (4050) for the
@@ -1901,12 +3313,116 @@ impl FinanceEngine {
 
         // 5c. Physical Intercompany STO Elimination (IFRS 10 / ASC 810):
         // Compute chronological FIFO opening (< from) and in-period ([from, to]) exit splits
-        // across external COGS (5000), scrap/write-off (5120), and multi-hop downstream STO chains.
+        // across external COGS (5000), scrap/write-off (5120), WIP manufacturing (261/101-WO/5110),
+        // and multi-hop downstream STO chains.
         let fifo_exits = compute_fifo_exits(&fifo_tracker, companies, &group_set);
+        let mut sto_elim_by_pair: BTreeMap<(CompanyCode, CompanyCode), Decimal> = BTreeMap::new();
+
+        // 5c-0. Cross-period reversed physical IC STOs (< from reversed in [from, to]):
+        // Eliminate opening unrealized profit from `cons_prior_ni` (at opening_rate), eliminate
+        // the current-period reversal P&L lines (at original transaction hist_rate), and route any
+        // `opening_rate - hist_rate` FX translation difference through CTA (`3200`) rather than `1395`.
+        let mut rev_sto_keys: BTreeSet<(CompanyCode, CompanyCode, Option<PartId>)> =
+            BTreeSet::new();
+        for (k, amt) in &prior_rev_ic_sto_seller_profit_open {
+            if !amt.is_zero() {
+                rev_sto_keys.insert(k.clone());
+            }
+        }
+        for (k, amt) in &cur_rev_ic_sto_rev_by_pair_part {
+            if !amt.is_zero() {
+                rev_sto_keys.insert(k.clone());
+            }
+        }
+        for (k, amt) in &cur_rev_ic_sto_cogs_by_pair_part {
+            if !amt.is_zero() {
+                rev_sto_keys.insert(k.clone());
+            }
+        }
+        for (seller, buyer, opt_part) in &rev_sto_keys {
+            let key = (seller.clone(), buyer.clone(), opt_part.clone());
+            let prior_seller_profit_open = prior_rev_ic_sto_seller_profit_open
+                .get(&key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let mut prior_ppv_open = prior_rev_ic_sto_ppv_open
+                .get(&key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if opt_part.is_none() {
+                for ((ps, pb, pp), amt) in &prior_rev_ic_sto_ppv_open {
+                    if ps == seller
+                        && pb == buyer
+                        && pp.is_some()
+                        && !rev_sto_keys.contains(&(seller.clone(), buyer.clone(), pp.clone()))
+                    {
+                        prior_ppv_open += *amt;
+                    }
+                }
+            }
+            let prior_profit_open = prior_seller_profit_open - prior_ppv_open;
+
+            let cur_rev = cur_rev_ic_sto_rev_by_pair_part
+                .get(&key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let cur_cogs = cur_rev_ic_sto_cogs_by_pair_part
+                .get(&key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let mut cur_ppv = cur_rev_ic_sto_ppv_by_pair_part
+                .get(&key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if opt_part.is_none() {
+                for ((ps, pb, pp), amt) in &cur_rev_ic_sto_ppv_by_pair_part {
+                    if ps == seller
+                        && pb == buyer
+                        && pp.is_some()
+                        && !rev_sto_keys.contains(&(seller.clone(), buyer.clone(), pp.clone()))
+                    {
+                        cur_ppv += *amt;
+                    }
+                }
+            }
+            let cur_rev_profit_hist = cur_rev - cur_cogs - cur_ppv;
+
+            if !prior_profit_open.is_zero() {
+                cons_prior_ni -= prior_profit_open;
+            }
+            if !cur_rev.is_zero() {
+                *cons_pnl
+                    .entry(AccountCode::from(accounts::INTERCOMPANY_REVENUE))
+                    .or_insert(Decimal::ZERO) -= cur_rev;
+                ic_rev_eliminated += cur_rev;
+                *sto_elim_by_pair
+                    .entry((seller.clone(), buyer.clone()))
+                    .or_insert(Decimal::ZERO) += cur_rev;
+            }
+            if !cur_cogs.is_zero() {
+                *cons_pnl
+                    .entry(AccountCode::from(accounts::INTERCOMPANY_SELLER_COGS))
+                    .or_insert(Decimal::ZERO) -= cur_cogs;
+                ic_cogs_eliminated += cur_cogs;
+            }
+            if !cur_ppv.is_zero() {
+                *cons_pnl
+                    .entry(AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE))
+                    .or_insert(Decimal::ZERO) -= cur_ppv;
+                ic_cogs_eliminated += cur_ppv;
+            }
+            let cta_fx_diff = prior_profit_open + cur_rev_profit_hist;
+            if !cta_fx_diff.is_zero() {
+                cons_cta += cta_fx_diff;
+                *cons_equity
+                    .entry(AccountCode::from(accounts::CTA_FX_TRANSLATION))
+                    .or_insert(Decimal::ZERO) += cta_fx_diff;
+            }
+        }
 
         // 5c-i. Carry forward prior-period (< from) unrealized IC inventory profit per (seller, buyer, part)
         // (including buyer StandardCost IC 5100 PPV) so Period 2+ Balance Sheets eliminate unsold
-        // prior-period IC markup without cross-part bleeding.
+        // prior-period IC markup without cross-part bleeding, and re-defer returned IC goods (RMA).
         let mut prior_sto_keys: BTreeSet<(CompanyCode, CompanyCode, Option<PartId>)> =
             BTreeSet::new();
         for ((seller, opt_buyer, opt_part), amt) in &prior_ic_sto_rev_by_pair_part {
@@ -1960,14 +3476,12 @@ impl FinanceEngine {
                 &fifo_exits.before_splits,
                 &fifo_exits.entity_before,
             );
-            let before_total_frac = (before_split.cogs_frac + before_split.scrap_frac)
-                .max(Decimal::ZERO)
-                .min(Decimal::ONE);
+            let before_total_frac =
+                (before_split.cogs_frac + before_split.scrap_frac + before_split.mfg_var_frac)
+                    .max(Decimal::ZERO)
+                    .min(Decimal::ONE);
             let realized_before = scaled_profit(prior_profit, before_total_frac, reporting_currency);
             let unrealized_at_opening = prior_profit - realized_before;
-            if unrealized_at_opening.is_zero() {
-                continue;
-            }
 
             let in_period_split = sto_part_exit_split(
                 seller,
@@ -1979,27 +3493,31 @@ impl FinanceEngine {
                 &fifo_exits.prior_in_period_splits,
                 &fifo_exits.entity_in_period,
             );
-            let rem_opening_frac = (Decimal::ONE - before_total_frac).max(Decimal::ZERO);
-            let (realized_cogs_in_period, realized_scrap_in_period) =
-                if rem_opening_frac > Decimal::ZERO {
-                    let cogs_share = (in_period_split.cogs_frac / rem_opening_frac)
-                        .max(Decimal::ZERO)
-                        .min(Decimal::ONE);
-                    let scrap_share = (in_period_split.scrap_frac / rem_opening_frac)
-                        .max(Decimal::ZERO)
-                        .min((Decimal::ONE - cogs_share).max(Decimal::ZERO));
-                    let rc = scaled_profit(unrealized_at_opening, cogs_share, reporting_currency);
-                    let rs = if cogs_share + scrap_share == Decimal::ONE {
-                        unrealized_at_opening - rc
-                    } else {
-                        scaled_profit(unrealized_at_opening, scrap_share, reporting_currency)
-                    };
-                    (rc, rs)
-                } else {
-                    (Decimal::ZERO, Decimal::ZERO)
-                };
-            let unrealized_at_closing =
-                unrealized_at_opening - realized_cogs_in_period - realized_scrap_in_period;
+            if unrealized_at_opening.is_zero()
+                && in_period_split.cogs_frac.is_zero()
+                && in_period_split.scrap_frac.is_zero()
+                && in_period_split.mfg_var_frac.is_zero()
+            {
+                continue;
+            }
+
+            let ending_total_frac = before_total_frac
+                + in_period_split.cogs_frac
+                + in_period_split.scrap_frac
+                + in_period_split.mfg_var_frac;
+            let exact_target = if ending_total_frac == Decimal::ONE {
+                Some(unrealized_at_opening)
+            } else if ending_total_frac.is_zero() {
+                Some(-realized_before)
+            } else {
+                None
+            };
+            let (realized_cogs_in_period, realized_scrap_in_period, realized_mfg_var_in_period) =
+                realize_three_way(prior_profit, in_period_split, exact_target, reporting_currency);
+            let unrealized_at_closing = unrealized_at_opening
+                - realized_cogs_in_period
+                - realized_scrap_in_period
+                - realized_mfg_var_in_period;
 
             cons_prior_ni -= unrealized_at_opening;
             if !realized_cogs_in_period.is_zero() {
@@ -2013,6 +3531,12 @@ impl FinanceEngine {
                     .entry(AccountCode::from(accounts::SCRAP_CYCLE_VARIANCE))
                     .or_insert(Decimal::ZERO) -= realized_scrap_in_period;
                 ic_cogs_eliminated += realized_scrap_in_period;
+            }
+            if !realized_mfg_var_in_period.is_zero() {
+                *cons_pnl
+                    .entry(AccountCode::from(accounts::MFG_USAGE_VARIANCE))
+                    .or_insert(Decimal::ZERO) -= realized_mfg_var_in_period;
+                ic_cogs_eliminated += realized_mfg_var_in_period;
             }
             if !unrealized_at_closing.is_zero() {
                 *cons_assets
@@ -2074,7 +3598,6 @@ impl FinanceEngine {
             }
         }
 
-        let mut sto_elim_by_pair: BTreeMap<(CompanyCode, CompanyCode), Decimal> = BTreeMap::new();
         for (seller, buyer, opt_part) in &sto_keys {
             let sto_rev = ic_sto_rev_by_pair_part
                 .get(&(seller.clone(), Some(buyer.clone()), opt_part.clone()))
@@ -2134,16 +3657,17 @@ impl FinanceEngine {
                         &fifo_exits.cur_splits,
                         &fifo_exits.entity_in_period,
                     );
-                    let realized_cogs =
-                        scaled_profit(ic_profit, exit_split.cogs_frac, reporting_currency);
-                    let realized_scrap = if exit_split.cogs_frac + exit_split.scrap_frac
-                        == Decimal::ONE
-                    {
-                        ic_profit - realized_cogs
+                    let total_exit =
+                        exit_split.cogs_frac + exit_split.scrap_frac + exit_split.mfg_var_frac;
+                    let exact_target = if total_exit == Decimal::ONE {
+                        Some(ic_profit)
                     } else {
-                        scaled_profit(ic_profit, exit_split.scrap_frac, reporting_currency)
+                        None
                     };
-                    let unrealized_profit = ic_profit - realized_cogs - realized_scrap;
+                    let (realized_cogs, realized_scrap, realized_mfg_var) =
+                        realize_three_way(ic_profit, exit_split, exact_target, reporting_currency);
+                    let unrealized_profit =
+                        ic_profit - realized_cogs - realized_scrap - realized_mfg_var;
 
                     if !realized_cogs.is_zero() {
                         *cons_pnl
@@ -2156,6 +3680,12 @@ impl FinanceEngine {
                             .entry(AccountCode::from(accounts::SCRAP_CYCLE_VARIANCE))
                             .or_insert(Decimal::ZERO) -= realized_scrap;
                         ic_cogs_eliminated += realized_scrap;
+                    }
+                    if !realized_mfg_var.is_zero() {
+                        *cons_pnl
+                            .entry(AccountCode::from(accounts::MFG_USAGE_VARIANCE))
+                            .or_insert(Decimal::ZERO) -= realized_mfg_var;
+                        ic_cogs_eliminated += realized_mfg_var;
                     }
                     if !unrealized_profit.is_zero() {
                         *cons_assets

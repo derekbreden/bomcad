@@ -366,9 +366,36 @@ pub fn schedule_finite_capacity(
             let nominal_cap = Decimal::from(wc.daily_capacity_minutes);
             let nominal_order_cap = nominal_cap.min(max_physical_order_day_min);
 
+            if active_min > Decimal::ZERO {
+                if nominal_order_cap <= Decimal::ZERO {
+                    return Err(ErpError::Validation(format!(
+                        "work center '{}' has zero daily capacity for order '{}' op {}",
+                        wc.id, job.order_id, op.seq
+                    )));
+                }
+                let min_nominal_days = active_min.checked_div(nominal_order_cap).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "order '{}' op {} active duration ratio overflow",
+                        job.order_id, op.seq
+                    ))
+                })?;
+                if min_nominal_days > Decimal::from(3650) {
+                    return Err(ErpError::Validation(format!(
+                        "order '{}' op {} requires {} nominal working days on work center '{}', exceeding the 3650-day (10-year) APS horizon",
+                        job.order_id,
+                        op.seq,
+                        min_nominal_days.ceil(),
+                        wc.id
+                    )));
+                }
+            }
+
             // 1. Unconstrained infinite-capacity load placement (reveals peak demand overloads).
-            let mut u_date =
-                next_working_or_override_day(wc, cur_unconstrained_date, &config.capacity_overrides);
+            let mut u_date = next_working_or_override_day(
+                wc,
+                cur_unconstrained_date,
+                &config.capacity_overrides,
+            )?;
             let mut u_elapsed_today = if u_date == cur_unconstrained_date {
                 cur_unconstrained_elapsed
             } else {
@@ -376,7 +403,15 @@ pub fn schedule_finite_capacity(
             };
             let mut u_rem = active_min;
             let mut u_end_elapsed = u_elapsed_today;
+            let mut u_search_days = 0u32;
             while u_rem > Decimal::ZERO {
+                u_search_days += 1;
+                if u_search_days > 3650 {
+                    return Err(ErpError::Validation(format!(
+                        "work center '{}' unconstrained loading exceeded 10-year (3650-day) APS horizon for order '{}'",
+                        wc.id, job.order_id
+                    )));
+                }
                 let rem_shift = (nominal_order_cap - u_elapsed_today).max(Decimal::ZERO);
                 if rem_shift > Decimal::ZERO {
                     let take = u_rem.min(rem_shift);
@@ -399,11 +434,12 @@ pub fn schedule_finite_capacity(
                     })?;
                 }
                 if u_rem > Decimal::ZERO {
-                    u_date = next_working_or_override_day(
-                        wc,
-                        u_date + Duration::days(1),
-                        &config.capacity_overrides,
-                    );
+                    let next_day = checked_next_day(
+                        u_date,
+                        &format!("unconstrained load for order '{}' on '{}'", job.order_id, wc.id),
+                    )?;
+                    u_date =
+                        next_working_or_override_day(wc, next_day, &config.capacity_overrides)?;
                     u_elapsed_today = Decimal::ZERO;
                 }
             }
@@ -419,7 +455,7 @@ pub fn schedule_finite_capacity(
             let mut search_days = 0u32;
 
             if f_rem.is_zero() {
-                let d = next_working_or_override_day(wc, f_date, &config.capacity_overrides);
+                let d = next_working_or_override_day(wc, f_date, &config.capacity_overrides)?;
                 op_start = Some(d);
                 op_end = Some(d);
                 op_end_elapsed = if d == cur_finite_date {
@@ -451,7 +487,10 @@ pub fn schedule_finite_capacity(
                             outage_hit_wc = Some((wc.id.clone(), f_date));
                         }
                     }
-                    f_date += Duration::days(1);
+                    f_date = checked_next_day(
+                        f_date,
+                        &format!("finite load for order '{}' on '{}'", job.order_id, wc.id),
+                    )?;
                     continue;
                 }
 
@@ -499,7 +538,10 @@ pub fn schedule_finite_capacity(
                     f_rem -= take;
                 }
                 if f_rem > Decimal::ZERO {
-                    f_date += Duration::days(1);
+                    f_date = checked_next_day(
+                        f_date,
+                        &format!("finite load for order '{}' on '{}'", job.order_id, wc.id),
+                    )?;
                 }
             }
 
@@ -517,12 +559,15 @@ pub fn schedule_finite_capacity(
             // empty work center is never miscounted as queueing wait.
             let nominal_base_date =
                 if !nominal_order_cap.is_zero() && cur_finite_elapsed >= nominal_order_cap {
-                    cur_finite_date + Duration::days(1)
+                    checked_next_day(
+                        cur_finite_date,
+                        &format!("nominal start for order '{}' on '{}'", job.order_id, wc.id),
+                    )?
                 } else {
                     cur_finite_date
                 };
             let nominal_op_start =
-                next_working_or_override_day(wc, nominal_base_date, &config.capacity_overrides);
+                next_working_or_override_day(wc, nominal_base_date, &config.capacity_overrides)?;
             let start_wait_days = wc
                 .calendar
                 .working_days_between(nominal_op_start, op_start)
@@ -599,6 +644,12 @@ pub fn schedule_finite_capacity(
             .min(max_physical_order_day_min);
 
             if queue_days > 0 {
+                if queue_days > 3650 {
+                    return Err(ErpError::Validation(format!(
+                        "order '{}' op {} queue duration ({queue_days} days) exceeds 3650-day APS horizon",
+                        job.order_id, op.seq
+                    )));
+                }
                 cur_unconstrained_date = wc
                     .calendar
                     .add_working_days(unconstrained_op_end, queue_days);
@@ -607,7 +658,10 @@ pub fn schedule_finite_capacity(
                 cur_finite_elapsed = Decimal::ZERO;
             } else {
                 if !nominal_order_cap.is_zero() && u_end_elapsed >= nominal_order_cap {
-                    cur_unconstrained_date = unconstrained_op_end + Duration::days(1);
+                    cur_unconstrained_date = checked_next_day(
+                        unconstrained_op_end,
+                        &format!("unconstrained op handoff for order '{}' on '{}'", job.order_id, wc.id),
+                    )?;
                     cur_unconstrained_elapsed = Decimal::ZERO;
                 } else {
                     cur_unconstrained_date = unconstrained_op_end;
@@ -615,7 +669,10 @@ pub fn schedule_finite_capacity(
                 }
 
                 if !end_day_cap.is_zero() && op_end_elapsed >= end_day_cap {
-                    cur_finite_date = op_end + Duration::days(1);
+                    cur_finite_date = checked_next_day(
+                        op_end,
+                        &format!("finite op handoff for order '{}' on '{}'", job.order_id, wc.id),
+                    )?;
                     cur_finite_elapsed = Decimal::ZERO;
                 } else {
                     cur_finite_date = op_end;
@@ -834,11 +891,17 @@ fn effective_capacity_minutes(
     }
 }
 
+fn checked_next_day(date: NaiveDate, ctx: &str) -> ErpResult<NaiveDate> {
+    date.checked_add_signed(Duration::days(1)).ok_or_else(|| {
+        ErpError::Validation(format!("{ctx}: calendar date overflow beyond {date}"))
+    })
+}
+
 fn next_working_or_override_day(
     wc: &WorkCenter,
     mut date: NaiveDate,
     overrides: &BTreeMap<(WorkCenterId, NaiveDate), u32>,
-) -> NaiveDate {
+) -> ErpResult<NaiveDate> {
     for _ in 0..3650 {
         if wc.calendar.is_working_day(date)
             || overrides
@@ -847,11 +910,17 @@ fn next_working_or_override_day(
                 .unwrap_or(0)
                 > 0
         {
-            return date;
+            return Ok(date);
         }
-        date += Duration::days(1);
+        date = checked_next_day(
+            date,
+            &format!("work center '{}' next working day search", wc.id),
+        )?;
     }
-    date
+    Err(ErpError::Validation(format!(
+        "work center '{}' has no working day or capacity override within 10 years starting {}",
+        wc.id, date
+    )))
 }
 
 fn round_pct(val: Decimal) -> Decimal {

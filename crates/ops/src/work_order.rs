@@ -1,7 +1,8 @@
 use std::fmt;
 
 use bomcad_erp_core::{
-    CompanyCode, Currency, PartId, PlantId, Qty, Revision, StorageLocation, WbsId,
+    CompanyCode, Currency, ErpError, ErpResult, PartId, PlantId, Qty, Revision, StorageLocation,
+    WbsId,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -82,11 +83,42 @@ pub struct ComponentReservation {
 
 impl ComponentReservation {
     pub fn remaining_qty(&self) -> Decimal {
-        (self.required_qty.value - self.issued_qty).max(Decimal::ZERO)
+        self.required_qty
+            .value
+            .saturating_sub(self.issued_qty)
+            .max(Decimal::ZERO)
+    }
+
+    pub fn checked_remaining_qty(&self) -> ErpResult<Decimal> {
+        let rem = self
+            .required_qty
+            .value
+            .checked_sub(self.issued_qty)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "component reservation '{}' remaining_qty numeric overflow ({} - {})",
+                    self.part_id, self.required_qty.value, self.issued_qty
+                ))
+            })?;
+        Ok(rem.max(Decimal::ZERO))
     }
 
     pub fn planned_cost(&self) -> Decimal {
-        self.required_qty.value * self.unit_standard_cost
+        self.required_qty
+            .value
+            .saturating_mul(self.unit_standard_cost)
+    }
+
+    pub fn checked_planned_cost(&self) -> ErpResult<Decimal> {
+        self.required_qty
+            .value
+            .checked_mul(self.unit_standard_cost)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "component reservation '{}' planned cost numeric overflow ({} * {})",
+                    self.part_id, self.required_qty.value, self.unit_standard_cost
+                ))
+            })
     }
 }
 
@@ -225,51 +257,79 @@ pub struct WorkOrder {
 
 impl WorkOrder {
     pub fn total_wip_in(&self) -> Decimal {
-        self.wip_material_cost + self.wip_labor_cost + self.wip_machine_cost
+        self.wip_material_cost
+            .saturating_add(self.wip_labor_cost)
+            .saturating_add(self.wip_machine_cost)
+    }
+
+    pub fn checked_total_wip_in(&self) -> ErpResult<Decimal> {
+        self.wip_material_cost
+            .checked_add(self.wip_labor_cost)
+            .and_then(|v| v.checked_add(self.wip_machine_cost))
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' total WIP input cost numeric overflow",
+                    self.id
+                ))
+            })
     }
 
     pub fn current_wip_balance(&self) -> Decimal {
         self.total_wip_in()
-            - self.wip_scrapped_cost
-            - self.wip_completed_fg_cost
-            - self.variance_posted
+            .saturating_sub(self.wip_scrapped_cost)
+            .saturating_sub(self.wip_completed_fg_cost)
+            .saturating_sub(self.variance_posted)
+    }
+
+    pub fn checked_current_wip_balance(&self) -> ErpResult<Decimal> {
+        self.checked_total_wip_in()?
+            .checked_sub(self.wip_scrapped_cost)
+            .and_then(|v| v.checked_sub(self.wip_completed_fg_cost))
+            .and_then(|v| v.checked_sub(self.variance_posted))
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "work order '{}' WIP balance numeric overflow",
+                    self.id
+                ))
+            })
     }
 
     pub fn remaining_qty_to_produce(&self) -> Decimal {
-        (self.planned_qty.value - self.completed_qty - self.scrapped_qty).max(Decimal::ZERO)
+        self.planned_qty
+            .value
+            .saturating_sub(self.completed_qty)
+            .saturating_sub(self.scrapped_qty)
+            .max(Decimal::ZERO)
     }
 
     pub fn total_actual_labor_minutes(&self) -> Decimal {
         self.confirmations
             .iter()
-            .map(|c| c.actual_labor_minutes)
-            .sum()
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.actual_labor_minutes))
     }
 
     pub fn total_actual_machine_minutes(&self) -> Decimal {
         self.confirmations
             .iter()
-            .map(|c| c.actual_machine_minutes)
-            .sum()
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.actual_machine_minutes))
     }
 
     pub fn time_summary(&self, routing: &Routing) -> OrderTimeSummary {
-        let planned_setup: Decimal = routing.operations.iter().map(|o| o.setup_minutes).sum();
-        let planned_run: Decimal = routing
+        let planned_setup: Decimal = routing
             .operations
             .iter()
-            .map(|o| o.run_minutes_per_unit * self.planned_qty.value)
-            .sum();
+            .fold(Decimal::ZERO, |acc, o| acc.saturating_add(o.setup_minutes));
+        let planned_run: Decimal = routing.operations.iter().fold(Decimal::ZERO, |acc, o| {
+            acc.saturating_add(o.run_minutes_per_unit.saturating_mul(self.planned_qty.value))
+        });
         let actual_setup: Decimal = self
             .confirmations
             .iter()
-            .map(|c| c.actual_setup_minutes)
-            .sum();
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.actual_setup_minutes));
         let actual_run: Decimal = self
             .confirmations
             .iter()
-            .map(|c| c.actual_run_minutes)
-            .sum();
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.actual_run_minutes));
         let actual_labor = self.total_actual_labor_minutes();
         let actual_machine = self.total_actual_machine_minutes();
         OrderTimeSummary {
@@ -279,8 +339,8 @@ impl WorkOrder {
             actual_run_minutes: actual_run,
             actual_labor_minutes: actual_labor,
             actual_machine_minutes: actual_machine,
-            setup_variance_minutes: actual_setup - planned_setup,
-            run_variance_minutes: actual_run - planned_run,
+            setup_variance_minutes: actual_setup.saturating_sub(planned_setup),
+            run_variance_minutes: actual_run.saturating_sub(planned_run),
         }
     }
 }

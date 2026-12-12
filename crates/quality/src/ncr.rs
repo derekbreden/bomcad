@@ -152,7 +152,11 @@ pub struct Ncr {
 
 impl Ncr {
     pub fn total_quarantined_value(&self) -> Money {
-        Money::new(self.affected_qty.value * self.unit_cost, self.currency).rounded()
+        Money::new(
+            self.affected_qty.value.saturating_mul(self.unit_cost),
+            self.currency,
+        )
+        .rounded()
     }
 
     pub fn checked_total_quarantined_value(&self) -> bomcad_erp_core::ErpResult<Money> {

@@ -3557,3 +3557,105 @@ fn regression_rt4_p1_04_canonical_b1_cycle_and_diamond_dag_cad_audit_linear_time
         mismatch.description
     );
 }
+
+#[test]
+fn regression_rt4_p6_p1_04_deep_bom_chain_no_stack_overflow_and_overlapping_cycles_break_cleanly() {
+    let as_of = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+    // 1) 15,000-node linear STPO BOM chain executed on a standard 2 MiB thread must NOT overflow stack!
+    let handle = std::thread::Builder::new()
+        .name("deep-bom-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+                .with_company("US01", Currency::USD)
+                .with_plant("US-01", "US01");
+            for i in 0..15_000usize {
+                s4.stpo.push(StpoRow {
+                    stlnr: format!("B{i}"),
+                    matnr: format!("N_{i}"),
+                    idnrk: format!("N_{}", i + 1),
+                    menge: dec("1"),
+                    meins: "EA".into(),
+                    dumps: String::new(),
+                    datuv: None,
+                    datub: None,
+                    posnr: "0010".into(),
+                    werks: "US-01".into(),
+                });
+            }
+            let snap = SapLandscapeSnapshot::new("DEEP-15K", as_of).with_s4(s4);
+            let report = federate_and_audit(&snap, &InMemoryEventStore::new())
+                .expect("audit 15k linear BOM chain");
+            assert!(
+                !report.anomalies.iter().any(|a| a.code == "BOM-CYCLE"),
+                "acyclic 15k linear chain must have 0 BOM-CYCLE anomalies"
+            );
+        })
+        .expect("spawn 2 MiB thread");
+    handle
+        .join()
+        .expect("15,000-node BOM chain must not stack-overflow on a 2 MiB stack");
+
+    // 2) Overlapping cycle {A->D, D->C, C->B, B->D, D->E, E->B}:
+    //    Removing the closing edge reported by BOM-CYCLE MUST eliminate ALL cycles (zero residual cycles)!
+    let mut s4_ov = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    for (idx, (p, c)) in [
+        ("A", "D"),
+        ("D", "C"),
+        ("C", "B"),
+        ("B", "D"),
+        ("D", "E"),
+        ("E", "B"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        s4_ov.stpo.push(StpoRow {
+            stlnr: format!("OV{idx}"),
+            matnr: (*p).into(),
+            idnrk: (*c).into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        });
+    }
+    let snap_ov = SapLandscapeSnapshot::new("OVERLAP-CYC", as_of).with_s4(s4_ov.clone());
+    let rep_ov = federate_and_audit(&snap_ov, &InMemoryEventStore::new()).expect("audit overlap");
+    let cyc_anomalies: Vec<_> = rep_ov
+        .anomalies
+        .iter()
+        .filter(|a| a.code == "BOM-CYCLE")
+        .collect();
+    assert!(!cyc_anomalies.is_empty());
+
+    // Simulate cutting the closing edge of every reported BOM-CYCLE path and re-auditing.
+    let mut cut_edges: Vec<(String, String)> = Vec::new();
+    for a in cyc_anomalies {
+        let tail = a.description.rsplit_once(": ").unwrap().1.trim();
+        let nodes: Vec<&str> = tail.split("->").map(str::trim).collect();
+        cut_edges.push((
+            nodes[nodes.len() - 2].to_string(),
+            nodes[nodes.len() - 1].to_string(),
+        ));
+    }
+    s4_ov
+        .stpo
+        .retain(|r| !cut_edges.contains(&(r.matnr.clone(), r.idnrk.clone())));
+    let rep_after = federate_and_audit(
+        &SapLandscapeSnapshot::new("OVERLAP-AFTER", as_of).with_s4(s4_ov),
+        &InMemoryEventStore::new(),
+    )
+    .expect("re-audit after breaking back-edges");
+    assert!(
+        !rep_after.anomalies.iter().any(|a| a.code == "BOM-CYCLE"),
+        "removing reported back-edges {cut_edges:?} must eliminate ALL overlapping cycles, remaining: {:?}",
+        rep_after.anomalies
+    );
+}

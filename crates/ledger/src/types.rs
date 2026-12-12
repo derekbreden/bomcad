@@ -256,7 +256,13 @@ impl PartValuationConfig {
                     qty.unit
                 )));
             }
-            return Ok(Qty::new((qty.value * *factor).normalize(), self.base_unit));
+            let converted = qty.value.checked_mul(*factor).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "unit conversion overflow for {} ({} * {})",
+                    qty.unit, qty.value, factor
+                ))
+            })?;
+            return Ok(Qty::new(converted.normalize(), self.base_unit));
         }
         qty.convert_to(self.base_unit)
     }

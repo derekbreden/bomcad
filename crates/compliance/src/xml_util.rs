@@ -81,13 +81,137 @@ pub fn openssl_bin() -> &'static str {
     }
 }
 
+const GOBD_ALLOWED_DOCTYPE_INNER: &str = "DataSet SYSTEM \"gdpdu-01-08-2002.dtd\"";
+
+/// Rejects unsafe XML declarations (`<!DOCTYPE`, `<!ENTITY`, internal DTD subsets, NUL bytes,
+/// invalid UTF-8, or non-ASCII-compatible encodings) BEFORE invoking `xmllint`.
+///
+/// When `allowed_external_doctype` is `Some(expected_inner)` (DE GoBD `index.xml` DTD validation
+/// only), a single `<!DOCTYPE <expected_inner>>` with no internal subset (`[`) and no `<!ENTITY`
+/// declarations is permitted.
+pub fn reject_unsafe_xml_declarations(
+    xml: &[u8],
+    allowed_external_doctype: Option<&str>,
+) -> Result<(), String> {
+    if xml.contains(&0) {
+        return Err(
+            "[XML-Security] NUL bytes are forbidden in XML documents (XXE/encoding protection)"
+                .into(),
+        );
+    }
+    let text = std::str::from_utf8(xml).map_err(|_| {
+        "[XML-Security] XML document must be valid UTF-8 (XXE/encoding protection)".to_string()
+    })?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+
+    // Lexical pre-scan (case-insensitive) so malformed syntax that aborts quick-xml before
+    // emitting Event::DocType can never smuggle <!DOCTYPE or <!ENTITY into xmllint.
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("<!ENTITY") {
+        return Err(
+            "[XML-Security] <!ENTITY> declarations are forbidden (XXE/entity-expansion protection)"
+                .into(),
+        );
+    }
+
+    let expected_full = allowed_external_doctype.map(|inner| format!("<!DOCTYPE {inner}>"));
+    let mut search_from = 0usize;
+    let mut raw_doctype_count = 0usize;
+    while let Some(rel) = upper[search_from..].find("<!DOCTYPE") {
+        let pos = search_from + rel;
+        raw_doctype_count += 1;
+        match expected_full.as_deref() {
+            None => {
+                return Err(
+                    "[XML-Security] <!DOCTYPE> declarations are forbidden (XXE/entity-expansion protection)"
+                        .into(),
+                );
+            }
+            Some(expected) => {
+                if raw_doctype_count > 1 {
+                    return Err(
+                        "[XML-Security] multiple <!DOCTYPE> declarations are forbidden".into(),
+                    );
+                }
+                let rest = &text[pos..];
+                if !rest.starts_with(expected) {
+                    return Err(format!(
+                        "[XML-Security] forbidden <!DOCTYPE> declaration; only exact `{expected}` without internal subset is allowed"
+                    ));
+                }
+                search_from = pos + expected.len();
+            }
+        }
+    }
+
+    // Structured quick_xml token scan (catches Event::DocType and non-ASCII-compatible encoding decls).
+    let mut reader = quick_xml::Reader::from_str(text);
+    let mut doctype_events = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(quick_xml::events::Event::Decl(decl)) => {
+                if let Some(enc_res) = decl.encoding() {
+                    let enc_bytes = enc_res
+                        .map_err(|_| "[XML-Security] invalid XML encoding declaration".to_string())?;
+                    let enc = String::from_utf8_lossy(&enc_bytes).trim().to_ascii_lowercase();
+                    if !matches!(
+                        enc.as_str(),
+                        "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1"
+                    ) {
+                        return Err(format!(
+                            "[XML-Security] unsupported XML encoding '{enc}'; only UTF-8/ASCII/ISO-8859-1 is permitted"
+                        ));
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::DocType(dt)) => {
+                doctype_events += 1;
+                let inner = String::from_utf8_lossy(dt.as_ref());
+                let trimmed = inner.trim();
+                match allowed_external_doctype {
+                    None => {
+                        return Err(
+                            "[XML-Security] <!DOCTYPE> declarations are forbidden (XXE/entity-expansion protection)"
+                                .into(),
+                        );
+                    }
+                    Some(expected) => {
+                        if doctype_events > 1
+                            || trimmed.contains('[')
+                            || trimmed.contains(']')
+                            || trimmed.to_ascii_uppercase().contains("<!ENTITY")
+                            || trimmed != expected
+                        {
+                            return Err(format!(
+                                "[XML-Security] forbidden <!DOCTYPE> declaration; only exact `<!DOCTYPE {expected}>` without internal subset is allowed"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // Malformed XML with no <!DOCTYPE>/<!ENTITY> (already verified above):
+                // let xmllint report normal syntax errors.
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates XML well-formedness offline (`xmllint --nonet --noout -`).
 pub fn validate_well_formed_xml(xml: &[u8]) -> ErpResult<XmlLintOutcome> {
-    run_xmllint(xml, &["--nonet", "--noout", "-"], None)
+    run_xmllint(xml, &["--nonet", "--noout", "-"], None, None)
 }
 
 /// Canonicalizes an XML document or fragment using W3C Canonical XML 1.0 (`xmllint --nonet --c14n -`).
 pub fn canonicalize_xml_c14n(xml_fragment: &str) -> ErpResult<Vec<u8>> {
+    if let Err(msg) = reject_unsafe_xml_declarations(xml_fragment.as_bytes(), None) {
+        return Err(ErpError::Validation(msg));
+    }
     let mut child = Command::new("xmllint")
         .args(["--nonet", "--c14n", "-"])
         .stdin(Stdio::piped())
@@ -130,6 +254,7 @@ pub fn validate_xsd(xml: &[u8], xsd_path: &Path, catalog_path: &Path) -> ErpResu
         xml,
         &["--nonet", "--noout", "--schema", &xsd_path.to_string_lossy(), "-"],
         Some(catalog_path),
+        None,
     )
 }
 
@@ -157,6 +282,7 @@ pub fn validate_dtd(xml: &[u8], dtd_path: &Path, catalog_path: &Path) -> ErpResu
             "-",
         ],
         Some(catalog_path),
+        Some(GOBD_ALLOWED_DOCTYPE_INNER),
     )
 }
 
@@ -182,6 +308,7 @@ pub fn validate_schematron(
             "-",
         ],
         Some(catalog_path),
+        None,
     )
 }
 
@@ -189,7 +316,14 @@ fn run_xmllint(
     xml: &[u8],
     args: &[&str],
     catalog_path: Option<&Path>,
+    allowed_external_doctype: Option<&str>,
 ) -> ErpResult<XmlLintOutcome> {
+    if let Err(msg) = reject_unsafe_xml_declarations(xml, allowed_external_doctype) {
+        return Ok(XmlLintOutcome {
+            valid: false,
+            errors: vec![msg],
+        });
+    }
     let mut cmd = Command::new("xmllint");
     cmd.args(args)
         .stdin(Stdio::piped())
