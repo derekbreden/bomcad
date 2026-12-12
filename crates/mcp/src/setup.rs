@@ -56,6 +56,10 @@ pub struct SetupLine {
     pub note: Option<&'static str>,
     /// The line runs the `bomcad` command, so it works only where that is installed.
     pub needs_command: bool,
+    /// Optional commands to install the first-party 3D viewer plugin for this app.
+    pub plugin_text: Option<&'static str>,
+    /// One sentence describing what the first-party plugin adds.
+    pub plugin_note: Option<&'static str>,
 }
 
 /// The server name every app is given.
@@ -106,7 +110,18 @@ pub fn setup_lines(port: u16, token: &str, command: &str) -> Vec<SetupLine> {
                 ),
             };
             let needs_command = app == AgentApp::ClaudeDesktop;
-            SetupLine { app, paste, text, note, needs_command }
+            let (plugin_text, plugin_note) = match app {
+                AgentApp::Codex => (
+                    Some("codex plugin marketplace add derekbreden/bomcad\ncodex plugin add bomcad@bomcad-local"),
+                    Some("Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D thread panel, and the bomcad-3d skill. Needs the bomcad command installed; start a new Codex session afterwards."),
+                ),
+                AgentApp::Antigravity => (
+                    Some("agy plugin install ./plugin"),
+                    Some("Run from the bomcad checkout. Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D side panel, and the bomcad-3d skill. Needs the bomcad command installed."),
+                ),
+                _ => (None, None),
+            };
+            SetupLine { app, paste, text, note, needs_command, plugin_text, plugin_note }
         })
         .collect()
 }
@@ -136,5 +151,12 @@ mod tests {
             "claude mcp add --scope user --transport http bomcad http://127.0.0.1:48123/mcp \
              --header \"Authorization: Bearer 0123456789abcdef0123456789abcdef\""
         );
+        let codex = lines.iter().find(|l| l.app == AgentApp::Codex).unwrap();
+        assert!(codex.plugin_text.unwrap().contains("codex plugin add bomcad@bomcad-local"));
+        assert!(codex.plugin_note.is_some());
+        let agy = lines.iter().find(|l| l.app == AgentApp::Antigravity).unwrap();
+        assert!(agy.plugin_text.unwrap().contains("agy plugin install"));
+        assert!(agy.plugin_note.is_some());
+        assert!(lines[0].plugin_text.is_none());
     }
 }

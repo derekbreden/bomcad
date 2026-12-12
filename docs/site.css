@@ -409,8 +409,60 @@ footer.site nav { font-size: inherit; }
 .viewer-gate:disabled { cursor: progress; }
 .viewer-done { left: 0.65rem; top: 0.65rem; border: 0; font-size: 0.82rem; padding: 0.45rem 0.85rem; }
 .readout, .demo .error, .demo noscript { grid-column: 1 / -1; }
-.readout pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.5rem 0 0; background: var(--panel); }
+.readout pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.5rem 0 0; background: var(--sunk); }
 .readout code { overflow-wrap: anywhere; }
+.demo-links { display: flex; flex-wrap: wrap; gap: 0.5rem 1.35rem; }
+.prompt-preview {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 1rem;
+  padding: 1rem 1.15rem;
+  display: grid;
+  gap: 0.75rem;
+}
+.prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.pick-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.7rem;
+  border-radius: 999px;
+  background: var(--sunk);
+  border: 1px solid var(--rule);
+  font: 550 0.85rem/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.pick-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #ffb224; flex-shrink: 0; }
+.prompt-badge { font-size: 0.82rem; color: var(--soft); }
+.prompt-form { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.prompt-form input {
+  flex: 1 1 14rem;
+  min-width: 0;
+  font: inherit;
+  font-size: 0.94rem;
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.55rem;
+  border: 1px solid var(--rule);
+  background: var(--ground);
+  color: var(--ink);
+}
+.prompt-form button {
+  border: 0;
+  border-radius: 0.55rem;
+  padding: 0.45rem 0.95rem;
+  font-size: 0.9rem;
+  font-weight: 580;
+  background: var(--action);
+  color: var(--action-ink);
+}
+.prompt-reply {
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.7rem;
+  background: var(--sunk);
+  border-left: 3px solid var(--link);
+  font-size: 0.94rem;
+}
+.prompt-reply p { margin: 0 0 0.35rem; }
+.pick-raw summary { cursor: pointer; font-size: 0.86rem; color: var(--soft); }
 .error:empty { display: none; }
 
 /* Building from source */
@@ -428,6 +480,38 @@ footer.site nav { font-size: inherit; }
 .commands code { overflow-wrap: anywhere; }
 .setup { margin-block: 3rem; padding-top: 2rem; border-top: 1px solid var(--rule); }
 .setup h3, .install summary { font-size: 1.25rem; font-weight: 620; letter-spacing: -0.02em; }
+.ecosystem-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem 1.5rem;
+  margin: 1rem 0 1.15rem;
+  padding: 0.85rem 1rem;
+  border-radius: 0.8rem;
+  background: var(--sunk);
+  border: 1px solid var(--rule);
+  font-size: 0.9rem;
+}
+.ecosystem-grid h4 { margin: 0 0 0.4rem; font-size: 0.9rem; font-weight: 640; color: var(--ink); }
+.ecosystem-grid ul { margin: 0; padding-left: 1.1rem; color: var(--soft); }
+.ecosystem-grid li + li { margin-top: 0.25rem; }
+.cmd-tabs { display: inline-flex; gap: 0.35rem; }
+.cmd-tabs button {
+  padding: 0.22rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  color: #adbec1;
+  border: 1px solid transparent;
+}
+.cmd-tabs button[aria-selected="true"] {
+  background: #ffffff1c;
+  border-color: #ffffff26;
+  color: #fff;
+  text-decoration: none;
+}
+.cmd-tabs button:hover { text-decoration: none; color: #fff; }
+@media (max-width: 34rem) {
+  .ecosystem-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .install details { border-top: 1px solid var(--rule); padding-top: 1.5rem; }
 .install summary { cursor: pointer; }
 .install details p { margin-top: 1rem; }

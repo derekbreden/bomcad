@@ -55,7 +55,7 @@ headers.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">attribute</th><th scope="col">values</th><th scope="col"></th></tr></thead>
 <tbody>
-<tr><td><code>src</code></td><td>URL</td><td>A flat scene file (versions 2 and 3) or a GLB. Changing it loads the new file.</td></tr>
+<tr><td><code>src</code></td><td>URL</td><td>A flat scene file (versions 2 and 3), a GLB, or a binary/ASCII STL. Changing it loads the new file.</td></tr>
 <tr><td><code>mode</code></td><td><code>select</code> (default), <code>pick</code></td><td>What a click does. The component also draws a toggle for it.</td></tr>
 <tr><td><code>theme</code></td><td><code>auto</code> (default), <code>light</code>, <code>dark</code></td><td><code>auto</code> follows the page's <code>prefers-color-scheme</code>.</td></tr>
 <tr><td><code>transparent</code></td><td>boolean</td><td>No background: the page shows through.</td></tr>
@@ -112,6 +112,8 @@ search to those bodies.</p>
 <tbody>
 <tr><td><code>find(text, {az, el}?)</code></td><td>As the <code>find</code> attribute. Returns the <code>find</code> event's detail.</td></tr>
 <tr><td><code>frame(names?)</code></td><td>Frames the named bodies, or everything.</td></tr>
+<tr><td><code>loadBytes(bytes, {file, name}?)</code></td><td>Decodes a <code>Uint8Array</code> or <code>ArrayBuffer</code> (<code>.mesh</code>, <code>.glb</code>, or <code>.stl</code>) directly without a network fetch.</td></tr>
+<tr><td><code>only(names)</code></td><td>Keeps the named bodies solid and turns the rest to x-ray.</td></tr>
 <tr><td><code>highlight(names)</code></td><td>Lights the named bodies.</td></tr>
 <tr><td><code>xray(names)</code></td><td>Turns the named bodies to x-ray.</td></tr>
 <tr><td><code>select(name)</code></td><td>Selects a body, as a click does.</td></tr>

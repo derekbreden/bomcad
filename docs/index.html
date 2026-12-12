@@ -182,8 +182,8 @@
       <div class="explain">
         <h2 id="site-title">Take a closer look.</h2>
         <p>Drag to rotate the pump mount. Select the bracket to see it through the other parts.</p>
-        <p>Switch to <strong>Pick</strong> and choose a face or edge. Paste the selection into your agent’s chat and ask, “What does this touch? Show me the clearance.”</p>
-        <p><a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
+        <p>Switch to <strong>Pick</strong> and click any face or edge. With the <a href="#plugin">Antigravity and Codex plugin</a>, your pick attaches straight to your prompt as a pill — try the loop below.</p>
+        <p class="demo-links"><a class="more" href="#plugin">Install the agent plugin</a> <a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
       </div>
       <div id="viewer-box">
         <img class="poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy"
@@ -193,8 +193,24 @@
       </div>
       <noscript>Turn on JavaScript to rotate the model and pick a face.</noscript>
       <div class="readout" hidden>
-        <strong id="pick-label">Last pick</strong>
-        <pre aria-labelledby="pick-label" aria-live="polite"><code id="pick-line"></code></pre>
+        <div class="prompt-preview">
+          <div class="prompt-head">
+            <span class="pick-pill"><span class="pick-dot" aria-hidden="true"></span><span id="pick-summary"></span></span>
+            <span class="prompt-badge">Plugin prompt preview</span>
+          </div>
+          <form class="prompt-form" id="prompt-form">
+            <input id="prompt-input" type="text" autocomplete="off" aria-label="Question about the picked geometry" />
+            <button type="submit">Ask agent</button>
+          </form>
+          <div class="prompt-reply" id="prompt-reply" aria-live="polite" hidden>
+            <p id="prompt-answer"></p>
+            <a id="prompt-link" class="more" href="#"></a>
+          </div>
+          <details class="pick-raw">
+            <summary>Exact pick text sent to the agent</summary>
+            <pre aria-labelledby="pick-summary" aria-live="polite"><code id="pick-line"></code></pre>
+          </details>
+        </div>
       </div>
       <p class="error" role="status"></p>
     </div>
@@ -243,11 +259,48 @@ scripts/build-app.sh --release
 open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre>
       </div>
     </div>
-    <div class="setup" id="connect">
-      <h3>Connect your coding agent</h3>
+    <div class="setup" id="plugin">
       <div>
-        <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>. Copy the setup line for your agent app. The built-in MCP server gives it read-only access to the project folders you’ve opened.</p>
-        <p>Pick a face or edge on your Mac. Choose <strong>Ask your agent…</strong>, click <strong>Copy for Agent</strong> and paste into your chat. Your agent gets the exact spot you meant.</p>
+        <h3>First-party agent plugin</h3>
+        <p>Open <code>.mesh</code>, <code>.glb</code> and <code>.stl</code> files in interactive 3D tabs inside <strong>Antigravity</strong> and <strong>Codex</strong>, let your agent update the side panel as it edits geometry, and attach picked faces straight to your prompt.</p>
+        <div class="ecosystem-grid">
+          <div>
+            <h4>Inside your agent</h4>
+            <ul>
+              <li>3D file tabs for <code>.mesh</code>, <code>.glb</code>, <code>.stl</code></li>
+              <li>Live <code>Bomcad 3D</code> side panel</li>
+              <li>Click a face to attach a pick pill</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Bomcad for Mac</h4>
+            <ul>
+              <li>Multi-million-triangle assemblies</li>
+              <li>Fit clearance sections &amp; Print re-slicing</li>
+              <li>Materials, stock and PDF guides</li>
+            </ul>
+          </div>
+        </div>
+        <p><a class="more" href="reference/plugin/">Plugin reference</a></p>
+      </div>
+      <div class="commands plugin-commands">
+        <div>
+          <span class="cmd-tabs" role="tablist" aria-label="Plugin host">
+            <button type="button" role="tab" aria-selected="true" data-plugin-host="codex">Codex</button>
+            <button type="button" role="tab" aria-selected="false" data-plugin-host="antigravity">Antigravity</button>
+          </span>
+          <button id="copy-plugin" type="button" hidden>Copy commands</button>
+        </div>
+        <pre><code id="plugin-commands">cargo install --path crates/cli
+codex plugin marketplace add derekbreden/bomcad
+codex plugin add bomcad@bomcad-local</code></pre>
+      </div>
+    </div>
+    <div class="setup" id="connect">
+      <h3>Connect via Bomcad for Mac</h3>
+      <div>
+        <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong> and copy the setup line for Claude Code, Codex, Antigravity, OpenCode, VS Code, Cursor or Claude Desktop. The built-in MCP server gives read-only access to the project folders you’ve opened — and in Antigravity and Codex, Settings also offers the first-party plugin right below the connection line.</p>
+        <p>From the Mac app, pick any face or edge and choose <strong>Ask your agent…</strong> to share the exact geometry and a view link.</p>
         <p><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
       </div>
     </div>
@@ -269,11 +322,11 @@ bomcad --root examples/pump-mount checks</code></pre>
     </div>
     <figure>
       <!-- model shares -->
-      <figcaption>Share of 35 source commits by model</figcaption>
+      <figcaption>Share of 36 source commits by model</figcaption>
       <ul role="list">
-        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/e534223411e1ab5df41941c6f0383d036fcc2916"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -78.18315,-62.34898 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">30 commits</span><strong>85.7%</strong></a></li>
-        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/c1f3f79a3fd57a0a5d96382502b05657ee30a382"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-78.18315,-62.34898 A100,100 0 0,1 -17.85569,-98.39296 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">4 commits</span><strong>11.4%</strong></a></li>
-        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/868dcb626f22ade6063ed8857643422269e8fb83"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-17.85569,-98.39296 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">1 commit</span><strong>2.9%</strong></a></li>
+        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/e534223411e1ab5df41941c6f0383d036fcc2916"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -86.60254,-50.00000 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">30 commits</span><strong>83.3%</strong></a></li>
+        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/c1f3f79a3fd57a0a5d96382502b05657ee30a382"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-86.60254,-50.00000 A100,100 0 0,1 -34.20201,-93.96926 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">4 commits</span><strong>11.1%</strong></a></li>
+        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/13c405cfa70a6dab3e9d6faaa18770b30e9dbd58"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-34.20201,-93.96926 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">2 commits</span><strong>5.6%</strong></a></li>
       </ul>
       <!-- end model shares -->
       <p class="credit-hint">Choose a model to see its latest contribution.</p>
@@ -361,6 +414,7 @@ async function explore() {
     viewer.addEventListener("error", unavailable, { once: true });
     viewer.addEventListener("pick", ({ detail }) => {
       document.querySelector("#pick-line").textContent = detail.text;
+      showPickPrompt(detail);
       readout.hidden = false;
     });
     box.insertBefore(viewer, gate);
@@ -368,6 +422,118 @@ async function explore() {
   } catch {
     unavailable();
   }
+}
+
+const pickSummary = document.querySelector("#pick-summary");
+const promptForm = document.querySelector("#prompt-form");
+const promptInput = document.querySelector("#prompt-input");
+const promptReply = document.querySelector("#prompt-reply");
+const promptAnswer = document.querySelector("#prompt-answer");
+const promptLink = document.querySelector("#prompt-link");
+let activePick = null;
+
+function summarizePick(detail) {
+  const solid = detail.solid || "solid";
+  const p = detail.pick;
+  if (!p) return solid;
+  if (p.kind === "plane") return `${solid} · plane`;
+  if (p.kind === "cylinder") return `${solid} · cyl r=${Number(p.r).toFixed(2)} mm`;
+  if (p.kind === "circle") return `${solid} · circle ⌀${Number(p.d).toFixed(2)} mm`;
+  if (p.kind === "arc") return `${solid} · arc r=${Number(p.r).toFixed(2)} mm`;
+  if (p.kind === "straight") return `${solid} · edge ${Number(p.length).toFixed(2)} mm`;
+  return `${solid} · ${p.kind}`;
+}
+
+function answerForPick(detail) {
+  const solid = (detail?.solid || "").toLowerCase();
+  if (solid.includes("cover")) {
+    return {
+      question: "How much clearance does this have?",
+      answer: "Minimum clearance from cover to pump is 1.50 mm — passes your 1.00 mm rule with 0.50 mm to spare.",
+      linkText: "Open Fit in Bomcad",
+      href: "open/#fit/pump+cover?project=pump-mount",
+    };
+  }
+  if (solid.includes("pump")) {
+    return {
+      question: "What does this clear and by how much?",
+      answer: "Pump clears bracket by 0.20 mm (target 0.05–0.30 mm, passes) and clears the vented cover by 1.50 mm.",
+      linkText: "Open Fit in Bomcad",
+      href: "open/#fit/pump-on-bracket?project=pump-mount",
+    };
+  }
+  if (solid.includes("bracket")) {
+    return {
+      question: "Is this bracket print still up to date?",
+      answer: "Bracket (PM-0003) clears the pump by 0.20 mm and matches its 156-layer slice in prints/bracket.gcode.3mf.",
+      linkText: "Open Print in Bomcad",
+      href: "open/#print/PM-0003?project=pump-mount",
+    };
+  }
+  if (solid.includes("screw")) {
+    return {
+      question: "How many of these do I need for 10 units?",
+      answer: "M4 screw (PM-0005) is used twice per mount — 20 screws for a 10-unit build, rolled up in the BOM.",
+      linkText: "Open Materials in Bomcad",
+      href: "open/#build/PM-0001?project=pump-mount&quantity=10",
+    };
+  }
+  return {
+    question: "What touches this part and do all checks pass?",
+    answer: "Base plate (PM-0002) supports the bracket and pump assembly; all 8 project checks currently pass.",
+    linkText: "Open Checks in Bomcad",
+    href: "open/#check?project=pump-mount",
+  };
+}
+
+function showPickPrompt(detail) {
+  activePick = detail;
+  const info = answerForPick(detail);
+  pickSummary.textContent = summarizePick(detail);
+  promptInput.value = info.question;
+  promptAnswer.textContent = info.answer;
+  promptLink.textContent = info.linkText;
+  promptLink.href = info.href;
+  promptReply.hidden = false;
+}
+
+promptForm?.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!activePick) return;
+  const info = answerForPick(activePick);
+  promptAnswer.textContent = info.answer;
+  promptLink.textContent = info.linkText;
+  promptLink.href = info.href;
+  promptReply.hidden = false;
+});
+
+const pluginSnippets = {
+  codex: "cargo install --path crates/cli\ncodex plugin marketplace add derekbreden/bomcad\ncodex plugin add bomcad@bomcad-local",
+  antigravity: "cargo install --path crates/cli\nagy plugin install ./plugin",
+};
+const pluginCode = document.querySelector("#plugin-commands");
+const pluginTabs = document.querySelectorAll("[data-plugin-host]");
+pluginTabs.forEach(tab => {
+  tab.addEventListener("click", () => {
+    const host = tab.dataset.pluginHost;
+    pluginTabs.forEach(t => t.setAttribute("aria-selected", String(t === tab)));
+    if (pluginCode && pluginSnippets[host]) pluginCode.textContent = pluginSnippets[host];
+  });
+});
+
+function wireCopy(button, target) {
+  if (!button || !target) return;
+  button.hidden = !navigator.clipboard?.writeText;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(target.textContent);
+      button.textContent = "Copied";
+    } catch {
+      window.getSelection().selectAllChildren(target);
+      button.textContent = "Select and copy";
+    }
+    setTimeout(() => { button.textContent = "Copy commands"; }, 2200);
+  });
 }
 
 gate.hidden = false;
@@ -382,19 +548,8 @@ done.addEventListener("click", () => {
   gate.focus({ preventScroll: true });
 });
 
-const copy = document.querySelector("#copy-commands");
-const commands = document.querySelector("#build-commands");
-copy.hidden = !navigator.clipboard?.writeText;
-copy.addEventListener("click", async () => {
-  try {
-    await navigator.clipboard.writeText(commands.textContent);
-    copy.textContent = "Copied";
-  } catch {
-    window.getSelection().selectAllChildren(commands);
-    copy.textContent = "Select and copy";
-  }
-  setTimeout(() => { copy.textContent = "Copy commands"; }, 2200);
-});
+wireCopy(document.querySelector("#copy-commands"), document.querySelector("#build-commands"));
+wireCopy(document.querySelector("#copy-plugin"), pluginCode);
 </script>
 </body>
 </html>

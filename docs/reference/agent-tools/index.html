@@ -48,6 +48,9 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 <tr><td><code>checks</code></td><td>Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; <code>measure: true</code> measures now and waits.</td></tr>
 <tr><td><code>pick</code></td><td>What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it.</td></tr>
 <tr><td><code>reference</code></td><td>The full text of a format: <code>project</code> (<a href="../projects/"><code>PROJECT.md</code></a>), <code>rules</code>, <code>links</code>, <code>picks</code>, <code>requests</code> (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>).</td></tr>
+<tr><td><code>view_3d</code></td><td>Opens or updates the interactive 3D MCP App side panel (<code>ui://bomcad/viewer.html</code>) for a project model or scene file, with pick mode and a link to Bomcad for Mac.</td></tr>
+<tr><td><code>open_model_file</code></td><td>Host-invoked custom file viewer (<code>ui://bomcad/file-viewer.html</code>) for <code>.mesh</code>, <code>.glb</code>, and <code>.stl</code> files in MCP App hosts (Antigravity, Codex).</td></tr>
+<tr><td><code>viewer_bytes</code></td><td>App-only helper (<code>visibility: ["app"]</code>) that streams base64 geometry bytes to the interactive 3D viewer iframe without storing large payloads in the chat transcript.</td></tr>
 </tbody>
 </table></div>
 <p>A failed call is a tool error whose first line says what happened and whose second says what to

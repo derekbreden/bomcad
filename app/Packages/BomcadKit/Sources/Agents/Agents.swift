@@ -77,6 +77,29 @@ public struct AgentsSettingsView: View {
                         }
                     }
                 }
+                if let line = model.chosenLine, let pluginText = line.pluginText {
+                    Section("First-party 3D plugin") {
+                        Text(pluginText)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .firstTextBaseline) {
+                            if let pluginNote = line.pluginNote {
+                                Text(pluginNote)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            CopyButton(text: pluginText)
+                        }
+                        if let docs = URL(string: "https://bomcad.com/reference/plugin/") {
+                            Link("Plugin reference", destination: docs)
+                                .font(.callout)
+                        }
+                    }
+                }
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: Spacing.xxs) {

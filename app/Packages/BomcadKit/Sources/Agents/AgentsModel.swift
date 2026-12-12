@@ -17,12 +17,18 @@ public struct SetupLine: Decodable, Sendable, Identifiable, Hashable {
     public let note: String?
     /// The line runs the `bomcad` command, so it works only where that is installed.
     public let needsCommand: Bool
+    /// Optional commands to install the first-party 3D viewer plugin for this agent app.
+    public let pluginText: String?
+    /// One sentence describing what the first-party plugin adds.
+    public let pluginNote: String?
 
     public var id: String { app }
 
     enum CodingKeys: String, CodingKey {
         case app, name, paste, file, text, note
         case needsCommand = "needs_command"
+        case pluginText = "plugin_text"
+        case pluginNote = "plugin_note"
     }
 
     /// One sentence on where the text goes.

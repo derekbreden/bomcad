@@ -1,22 +1,57 @@
-# Bomcad Plugin (Antigravity & Codex)
+# Agent plugin
 
-Inspect `.mesh`, `.glb`, and `.stl` CAD files directly inside **Antigravity** and **Codex**, push live 3D views into the side panel from your agent, pick faces/edges straight into your next prompt, and jump to **Bomcad for Mac** in one click for large assemblies, Fit, and Print.
+The first-party Bomcad plugin puts `<bomcad-viewer>` directly inside **Antigravity** and **Codex**: click a CAD file to inspect it in a 3D tab, let your agent push updated views into a side panel as it edits geometry, click a face or edge to attach its exact pick to your next prompt, and jump to **Bomcad for Mac** in one click when you need native views.
 
-## Surfaces
+## What it adds
 
-- **Custom file viewer (`.mesh`, `.glb`, `.stl`)**: Clicking a model file opens `<bomcad-viewer>` directly inside a viewer tab.
-- **Side / thread panel (`Bomcad 3D`)**: Agents call `view_3d` to open or update a 3D model beside the conversation (including `.step`, `.3mf`, and `.obj` converted on the fly by `bomcad`).
-- **Pick → Prompt**: Switch to **Pick**, click any face or edge, and attach it to your next prompt or ask your agent directly from the viewer bar.
+| Surface | What it does |
+| --- | --- |
+| **Custom file viewer** | Claims `.mesh`, `.glb`, and `.stl` files so clicking a model opens an interactive 3D tab with Bomcad's icon. In Codex, editing the file reloads the view in place. |
+| **Side / thread panel (`Bomcad 3D`)** | Your agent calls `view_3d` to open or update a model beside the chat (`.mesh`, `.glb`, `.stl`, plus `.step`, `.3mf`, and `.obj` converted on the fly by `bomcad`). Opening the panel manually lets you drop a local model onto the stage. |
+| **Pick → Prompt** | Switch to **Pick**, click a face or edge, and click **Attach to prompt** to add a context pill or type a question in the inline **Ask…** bar. |
+| **Open in Bomcad ↗** | Hands the current view off to Bomcad for Mac via its `bomcad.com/open` link. |
 
-## Prerequisites
+## Inside your agent vs. Bomcad for Mac
 
-Install the `bomcad` CLI binary (the plugin launcher looks in `~/.local/bin/bomcad`, `~/.cargo/bin/bomcad`, and `PATH`):
+- **Inside your coding agent**: fast visual inspection without switching windows, agent-driven updates as geometry changes, and click-to-attach picks. Geometry payloads in the inline viewer are capped at **10 MiB** to match host limits.
+- **Bomcad for Mac**: multi-million-triangle assemblies, interactive Fit clearance sections and seated/apart views, Print toolpath playback and Bambu Studio re-slicing, Materials and stock planning, and PDF guides.
+
+## Install
+
+First install the `bomcad` command (the plugin launcher looks in `~/.local/bin/bomcad`, `~/.cargo/bin/bomcad`, and `PATH`):
 
 ```sh
 cargo install --path crates/cli
 ```
 
-## Rebuild the viewer bundle
+### Codex
+
+Install straight from GitHub:
+
+```sh
+codex plugin marketplace add derekbreden/bomcad
+codex plugin add bomcad@bomcad-local
+```
+
+Start a new Codex session to activate the plugin.
+
+### Antigravity
+
+From a local checkout of the repository:
+
+```sh
+agy plugin install ./plugin
+```
+
+The plugin also works when connected to **Bomcad for Mac** over its local HTTP server (**Settings › Agents**), while installing the plugin adds the custom tab icon, the `bomcad-3d` skill, starter prompts, and standalone `bomcad mcp` access when the Mac app is closed.
+
+## Other agent apps
+
+In **Claude Desktop**, `bomcad mcp` renders standard MCP App inline and expandable views. In **Claude Code** CLI and **OpenCode**, the exact same server provides all read-only MCP tools (`project`, `parts`, `bom`, `measure`, `compare`, `fit`, `print`, `checks`, `pick`, `picture`, and `link`) with plain-text and PNG replies.
+
+## Rebuilding the viewer bundle
+
+The single-file viewer HTML lives in `web/mcp-app/` and is embedded into the `bomcad` binary at compile time (override live with `BOMCAD_VIEWER_HTML=/path/to/viewer.html` while iterating):
 
 ```sh
 (cd web/mcp-app && npm ci && npm run build)

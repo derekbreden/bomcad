@@ -46,7 +46,7 @@ The scene file is extra: the two example scenes are 58 KB and 207 KB.
 
 | attribute | values | |
 |---|---|---|
-| `src` | URL | A flat scene file (versions 2 and 3) or a GLB. Changing it loads the new file. |
+| `src` | URL | A flat scene file (versions 2 and 3), a GLB, or a binary/ASCII STL. Changing it loads the new file. |
 | `mode` | `select` (default), `pick` | What a click does. The component also draws a toggle for it. |
 | `theme` | `auto` (default), `light`, `dark` | `auto` follows the page's `prefers-color-scheme`. |
 | `transparent` | boolean | No background: the page shows through. |
@@ -113,6 +113,8 @@ search to those bodies.
 |---|---|
 | `find(text, {az, el}?)` | As the `find` attribute. Returns the `find` event's detail. |
 | `frame(names?)` | Frames the named bodies, or everything. |
+| `loadBytes(bytes, {file, name}?)` | Decodes a `Uint8Array` or `ArrayBuffer` (`.mesh`, `.glb`, or `.stl`) directly without a network fetch. |
+| `only(names)` | Keeps the named bodies solid and turns the rest to x-ray. |
 | `highlight(names)` | Lights the named bodies. |
 | `xray(names)` | Turns the named bodies to x-ray. |
 | `select(name)` | Selects a body, as a click does. |

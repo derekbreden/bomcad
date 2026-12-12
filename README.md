@@ -57,6 +57,21 @@ Without the app, run the command as the agent app's MCP server over stdio:
 claude mcp add bomcad -- bomcad mcp
 ```
 
+### First-party plugin (Antigravity & Codex)
+
+Install the [agent plugin](plugin/README.md) to open `.mesh`, `.glb` and `.stl` files directly in 3D tabs, let your agent update a live `Bomcad 3D` side panel, and attach picked faces straight to your prompt:
+
+```sh
+cargo install --path crates/cli
+
+# Codex (directly from GitHub)
+codex plugin marketplace add derekbreden/bomcad
+codex plugin add bomcad@bomcad-local
+
+# Antigravity (from this checkout)
+agy plugin install ./plugin
+```
+
 ## On your project's own site
 
 [`web/viewer`](web/viewer) is `<bomcad-viewer>`, an element that shows a scene in a web page.
@@ -79,6 +94,7 @@ It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/RE
 | `crates/service` `tools` `mcp` `cli` `ffi` | One set of requests, answered to agents (MCP, command line) and to the app. |
 | `app/` | The Mac app. |
 | `web/viewer` | A web component that shows a scene in a page. |
+| `web/mcp-app` `plugin/` | The first-party MCP App 3D file viewer and side-panel plugin for Antigravity and Codex. |
 | `step/` | Reads STEP files through OpenCascade. |
 | `examples/` | The pump-mount sample and test scenes. |
 | `docs/` | bomcad.com. `python3 scripts/build-site.py` makes its reference pages and copies the viewer into `docs/viewer/`. |
@@ -88,7 +104,7 @@ It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/RE
 [Links](crates/link/LINKS.md) · [Picks](crates/pick/GRAMMAR.md) ·
 [Projects](crates/project/PROJECT.md) · [Agent tools](crates/tools/TOOLS.md) ·
 [Commands](crates/cli/COMMANDS.md) · [File formats](crates/io/FORMATS.md) ·
-[Fit](crates/fit/FIT.md) · [Print](crates/print/PRINT.md)
+[Fit](crates/fit/FIT.md) · [Print](crates/print/PRINT.md) · [Agent plugin](plugin/README.md)
 
 The same pages, rendered: [bomcad.com/reference](https://bomcad.com/reference/).
 

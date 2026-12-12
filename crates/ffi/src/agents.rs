@@ -228,7 +228,17 @@ impl Agents {
                     Paste::Command => ("command", Value::Null),
                     Paste::ConfigFile(file) => ("file", json!(file)),
                 };
-                json!({ "app": app_id(line.app), "name": line.app.name(), "paste": paste, "file": file, "text": line.text, "note": line.note, "needs_command": line.needs_command })
+                json!({
+                    "app": app_id(line.app),
+                    "name": line.app.name(),
+                    "paste": paste,
+                    "file": file,
+                    "text": line.text,
+                    "note": line.note,
+                    "needs_command": line.needs_command,
+                    "plugin_text": line.plugin_text,
+                    "plugin_note": line.plugin_note,
+                })
             })
             .collect();
         Ok(json!({ "lines": lines }))

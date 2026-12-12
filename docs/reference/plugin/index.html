@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent plugin · bomcad reference</title>
+<meta name="description" content="First-party 3D file viewer and side panel for Antigravity and Codex.">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+<nav aria-label="Site"><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-it-adds">What it adds</a></li><li><a href="#inside-your-agent-vs-bomcad-for-mac">Inside your agent vs. Bomcad for Mac</a></li><li><a href="#install">Install</a></li><li><a href="#other-agent-apps">Other agent apps</a></li><li><a href="#rebuilding-the-viewer-bundle">Rebuilding the viewer bundle</a></li></ol></nav>
+<article>
+<h1 id="agent-plugin">Agent plugin</h1>
+<p>The first-party Bomcad plugin puts <code>&lt;bomcad-viewer&gt;</code> directly inside <strong>Antigravity</strong> and <strong>Codex</strong>: click a CAD file to inspect it in a 3D tab, let your agent push updated views into a side panel as it edits geometry, click a face or edge to attach its exact pick to your next prompt, and jump to <strong>Bomcad for Mac</strong> in one click when you need native views.</p>
+<h2 id="what-it-adds"><a class="anchor" href="#what-it-adds">What it adds</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Surface</th><th scope="col">What it does</th></tr></thead>
+<tbody>
+<tr><td><strong>Custom file viewer</strong></td><td>Claims <code>.mesh</code>, <code>.glb</code>, and <code>.stl</code> files so clicking a model opens an interactive 3D tab with Bomcad's icon. In Codex, editing the file reloads the view in place.</td></tr>
+<tr><td>**Side / thread panel (<code>Bomcad 3D</code>)**</td><td>Your agent calls <code>view_3d</code> to open or update a model beside the chat (<code>.mesh</code>, <code>.glb</code>, <code>.stl</code>, plus <code>.step</code>, <code>.3mf</code>, and <code>.obj</code> converted on the fly by <code>bomcad</code>). Opening the panel manually lets you drop a local model onto the stage.</td></tr>
+<tr><td><strong>Pick → Prompt</strong></td><td>Switch to <strong>Pick</strong>, click a face or edge, and click <strong>Attach to prompt</strong> to add a context pill or type a question in the inline <strong>Ask…</strong> bar.</td></tr>
+<tr><td><strong>Open in Bomcad ↗</strong></td><td>Hands the current view off to Bomcad for Mac via its <code>bomcad.com/open</code> link.</td></tr>
+</tbody>
+</table></div>
+<h2 id="inside-your-agent-vs-bomcad-for-mac"><a class="anchor" href="#inside-your-agent-vs-bomcad-for-mac">Inside your agent vs. Bomcad for Mac</a></h2>
+<ul><li><strong>Inside your coding agent</strong>: fast visual inspection without switching windows, agent-driven updates as geometry changes, and click-to-attach picks. Geometry payloads in the inline viewer are capped at <strong>10 MiB</strong> to match host limits.</li>
+<li><strong>Bomcad for Mac</strong>: multi-million-triangle assemblies, interactive Fit clearance sections and seated/apart views, Print toolpath playback and Bambu Studio re-slicing, Materials and stock planning, and PDF guides.</li></ul>
+<h2 id="install"><a class="anchor" href="#install">Install</a></h2>
+<p>First install the <code>bomcad</code> command (the plugin launcher looks in <code>~/.local/bin/bomcad</code>, <code>~/.cargo/bin/bomcad</code>, and <code>PATH</code>):</p>
+<pre><code class="language-sh">cargo install --path crates/cli</code></pre>
+<h3 id="codex"><a class="anchor" href="#codex">Codex</a></h3>
+<p>Install straight from GitHub:</p>
+<pre><code class="language-sh">codex plugin marketplace add derekbreden/bomcad
+codex plugin add bomcad@bomcad-local</code></pre>
+<p>Start a new Codex session to activate the plugin.</p>
+<h3 id="antigravity"><a class="anchor" href="#antigravity">Antigravity</a></h3>
+<p>From a local checkout of the repository:</p>
+<pre><code class="language-sh">agy plugin install ./plugin</code></pre>
+<p>The plugin also works when connected to <strong>Bomcad for Mac</strong> over its local HTTP server (<strong>Settings › Agents</strong>), while installing the plugin adds the custom tab icon, the <code>bomcad-3d</code> skill, starter prompts, and standalone <code>bomcad mcp</code> access when the Mac app is closed.</p>
+<h2 id="other-agent-apps"><a class="anchor" href="#other-agent-apps">Other agent apps</a></h2>
+<p>In <strong>Claude Desktop</strong>, <code>bomcad mcp</code> renders standard MCP App inline and expandable views. In <strong>Claude Code</strong> CLI and <strong>OpenCode</strong>, the exact same server provides all read-only MCP tools (<code>project</code>, <code>parts</code>, <code>bom</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>picture</code>, and <code>link</code>) with plain-text and PNG replies.</p>
+<h2 id="rebuilding-the-viewer-bundle"><a class="anchor" href="#rebuilding-the-viewer-bundle">Rebuilding the viewer bundle</a></h2>
+<p>The single-file viewer HTML lives in <code>web/mcp-app/</code> and is embedded into the <code>bomcad</code> binary at compile time (override live with <code>BOMCAD_VIEWER_HTML=/path/to/viewer.html</code> while iterating):</p>
+<pre><code class="language-sh">(cd web/mcp-app &amp;&amp; npm ci &amp;&amp; npm run build)</code></pre>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/plugin/README.md"><code>plugin/README.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../../privacy/">Privacy</a> · <a href="../../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
+</div>
+</footer>
+</body>
+</html>
