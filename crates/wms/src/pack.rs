@@ -1,0 +1,746 @@
+//! Handling Units (`HandlingUnit` / LPN), real GS1 SSCC-18 Mod-10 check digits,
+//! cartonization packing engine, and `ShipmentManifest` emission.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use bomcad_erp_core::{CompanyCode, LotId, PartId, PlantId, SerialNo, Unit};
+use bomcad_ledger::StockBucket;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{WmsError, WmsResult};
+
+/// Computes the standard GS1 Mod-10 check digit for any GS1 numeric payload
+/// (e.g., 17-digit SSCC stem, 13-digit GTIN-14 stem, 12-digit GTIN-13 stem).
+///
+/// Per GS1 General Specifications §7.9.1: starting from the rightmost data digit and moving left,
+/// multiply alternating digits by weights `3, 1, 3, 1, ...`, sum the products, and compute
+/// `(10 - (sum % 10)) % 10`.
+pub fn compute_gs1_mod10_check_digit(digits: &str) -> WmsResult<u8> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WmsError::InvalidSscc18 {
+            raw: digits.to_string(),
+            reason: "GS1 Mod-10 input must be non-empty ASCII digits".into(),
+        });
+    }
+    let mut sum: u32 = 0;
+    for (idx_from_right, byte) in digits.bytes().rev().enumerate() {
+        let d = (byte - b'0') as u32;
+        let weight = if idx_from_right % 2 == 0 { 3 } else { 1 };
+        sum += d * weight;
+    }
+    Ok(((10 - (sum % 10)) % 10) as u8)
+}
+
+/// Validates a complete GS1 key (including its trailing Mod-10 check digit) of expected `len`.
+pub fn validate_gs1_mod10(code: &str, expected_len: usize) -> WmsResult<()> {
+    if code.len() != expected_len || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WmsError::InvalidBarcode {
+            raw: code.to_string(),
+            reason: format!("expected {expected_len} ASCII digits"),
+        });
+    }
+    let stem = &code[..expected_len - 1];
+    let actual = code.as_bytes()[expected_len - 1] - b'0';
+    let expected = compute_gs1_mod10_check_digit(stem)?;
+    if actual != expected {
+        return Err(WmsError::InvalidBarcode {
+            raw: code.to_string(),
+            reason: format!("GS1 Mod-10 check digit mismatch: expected {expected}, got {actual}"),
+        });
+    }
+    Ok(())
+}
+
+/// Validated 18-digit GS1 Serial Shipping Container Code (`SSCC-18`, GS1-128 AI `(00)`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Sscc18(String);
+
+impl Sscc18 {
+    /// Generates a valid 18-digit GS1 SSCC-18 from an extension digit (`0..=9`),
+    /// GS1 company prefix (`4..=12` ASCII digits), and numeric serial reference.
+    pub fn generate(
+        extension_digit: u8,
+        company_prefix: &str,
+        serial_reference: u64,
+    ) -> WmsResult<Self> {
+        if extension_digit > 9 {
+            return Err(WmsError::InvalidSscc18 {
+                raw: extension_digit.to_string(),
+                reason: "extension digit must be 0..=9".into(),
+            });
+        }
+        if !(4..=12).contains(&company_prefix.len())
+            || !company_prefix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(WmsError::InvalidSscc18 {
+                raw: company_prefix.to_string(),
+                reason: "GS1 company prefix must be 4..=12 ASCII digits".into(),
+            });
+        }
+
+        let serial_width = 16 - company_prefix.len();
+        let serial_str = format!("{serial_reference:0serial_width$}");
+        if serial_str.len() > serial_width {
+            return Err(WmsError::InvalidSscc18 {
+                raw: serial_str,
+                reason: format!(
+                    "serial reference {serial_reference} exceeds {serial_width} available digits"
+                ),
+            });
+        }
+
+        let stem = format!("{extension_digit}{company_prefix}{serial_str}");
+        debug_assert_eq!(stem.len(), 17);
+        let check = compute_gs1_mod10_check_digit(&stem)?;
+        Ok(Self(format!("{stem}{check}")))
+    }
+
+    /// Parses and verifies an 18-digit SSCC-18 (accepts bare 18 digits or `(00)<18 digits>`).
+    pub fn parse(raw: &str) -> WmsResult<Self> {
+        let trimmed = raw.trim();
+        let body = trimmed.strip_prefix("(00)").unwrap_or(trimmed);
+        if body.len() != 18 || !body.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(WmsError::InvalidSscc18 {
+                raw: raw.to_string(),
+                reason: "SSCC-18 must contain exactly 18 ASCII digits".into(),
+            });
+        }
+        let stem = &body[..17];
+        let actual = body.as_bytes()[17] - b'0';
+        let expected = compute_gs1_mod10_check_digit(stem)?;
+        if actual != expected {
+            return Err(WmsError::InvalidSscc18 {
+                raw: raw.to_string(),
+                reason: format!("invalid GS1 Mod-10 check digit: expected {expected}, got {actual}"),
+            });
+        }
+        Ok(Self(body.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn check_digit(&self) -> u8 {
+        self.0.as_bytes()[17] - b'0'
+    }
+
+    /// Human-readable GS1-128 representation `(00)<18 digits>`.
+    pub fn gs1_128(&self) -> String {
+        format!("(00){}", self.0)
+    }
+}
+
+impl fmt::Display for Sscc18 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Physical packaging container category for a [`HandlingUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandlingUnitKind {
+    Carton,
+    Pallet,
+    Crate,
+    Tote,
+    Envelope,
+}
+
+impl HandlingUnitKind {
+    /// Default GS1 SSCC extension digit convention (`0` = case/carton, `1` = pallet, `2` = crate).
+    pub fn default_extension_digit(self) -> u8 {
+        match self {
+            Self::Carton | Self::Tote | Self::Envelope => 0,
+            Self::Pallet => 1,
+            Self::Crate => 2,
+        }
+    }
+}
+
+/// Lifecycle state of a [`HandlingUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandlingUnitStatus {
+    Open,
+    Closed,
+    Shipped,
+}
+
+/// Outer carton / pallet dimensions in centimeters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CartonDimensionsCm {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub length_cm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub width_cm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub height_cm: Decimal,
+}
+
+impl CartonDimensionsCm {
+    pub fn new(length_cm: Decimal, width_cm: Decimal, height_cm: Decimal) -> WmsResult<Self> {
+        let d = Self {
+            length_cm,
+            width_cm,
+            height_cm,
+        };
+        d.validate()?;
+        Ok(d)
+    }
+
+    pub fn validate(&self) -> WmsResult<()> {
+        if self.length_cm <= Decimal::ZERO
+            || self.width_cm <= Decimal::ZERO
+            || self.height_cm <= Decimal::ZERO
+        {
+            return Err(WmsError::Validation(format!(
+                "carton dimensions must be positive, got {}x{}x{} cm",
+                self.length_cm, self.width_cm, self.height_cm
+            )));
+        }
+        Ok(())
+    }
+
+    /// Exact exterior volume in cubic meters (`m^3`).
+    pub fn volume_m3(&self) -> Decimal {
+        ((self.length_cm * self.width_cm * self.height_cm) / Decimal::from(1_000_000)).normalize()
+    }
+}
+
+/// Standard carton / pallet specification used to construct handling units and run cartonization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CartonSpec {
+    pub spec_id: String,
+    pub kind: HandlingUnitKind,
+    pub dimensions_cm: CartonDimensionsCm,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tare_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_gross_weight_kg: Decimal,
+}
+
+impl CartonSpec {
+    pub fn new(
+        spec_id: impl Into<String>,
+        kind: HandlingUnitKind,
+        dimensions_cm: CartonDimensionsCm,
+        tare_weight_kg: Decimal,
+        max_gross_weight_kg: Decimal,
+    ) -> WmsResult<Self> {
+        dimensions_cm.validate()?;
+        if tare_weight_kg < Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "tare_weight_kg cannot be negative, got {tare_weight_kg}"
+            )));
+        }
+        if max_gross_weight_kg <= tare_weight_kg {
+            return Err(WmsError::Validation(format!(
+                "max_gross_weight_kg ({max_gross_weight_kg}) must exceed tare_weight_kg ({tare_weight_kg})"
+            )));
+        }
+        Ok(Self {
+            spec_id: spec_id.into(),
+            kind,
+            dimensions_cm,
+            tare_weight_kg,
+            max_gross_weight_kg,
+        })
+    }
+
+    pub fn max_net_weight_kg(&self) -> Decimal {
+        self.max_gross_weight_kg - self.tare_weight_kg
+    }
+}
+
+/// Packed item line inside a [`HandlingUnit`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlingUnitItem {
+    pub part_id: PartId,
+    pub bucket: StockBucket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_no: Option<SerialNo>,
+    pub unit: Unit,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_weight_kg: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_id: Option<String>,
+}
+
+/// Numbered shipping container / pallet (`HU-0001`, GS1 `SSCC-18`) tracking dimensions,
+/// tare/net/gross weight, weight limit enforcement, and packed line items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlingUnit {
+    /// Human-readable license plate number (e.g. `HU-0001`).
+    pub lpn: String,
+    /// Validated GS1 18-digit SSCC barcode with Mod-10 check digit.
+    pub sscc18: Sscc18,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub kind: HandlingUnitKind,
+    pub status: HandlingUnitStatus,
+    pub dimensions_cm: CartonDimensionsCm,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tare_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_gross_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gross_weight_kg: Decimal,
+    pub wave_ids: BTreeSet<String>,
+    pub items: Vec<HandlingUnitItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_no: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipped_at: Option<DateTime<Utc>>,
+}
+
+impl HandlingUnit {
+    /// Canonical LPN barcode representation (`LPN:HU-0001`).
+    pub fn lpn_barcode(&self) -> String {
+        format!("LPN:{}", self.lpn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sequence_no: u64,
+        company_prefix: &str,
+        company: impl Into<CompanyCode>,
+        plant: impl Into<PlantId>,
+        spec: &CartonSpec,
+        created_at: DateTime<Utc>,
+    ) -> WmsResult<Self> {
+        spec.dimensions_cm.validate()?;
+        if sequence_no == 0 {
+            return Err(WmsError::Validation(
+                "handling unit sequence_no must be >= 1".into(),
+            ));
+        }
+        let lpn = format!("HU-{sequence_no:04}");
+        let sscc18 = Sscc18::generate(
+            spec.kind.default_extension_digit(),
+            company_prefix,
+            sequence_no,
+        )?;
+        Ok(Self {
+            lpn,
+            sscc18,
+            company: company.into(),
+            plant: plant.into(),
+            kind: spec.kind,
+            status: HandlingUnitStatus::Open,
+            dimensions_cm: spec.dimensions_cm,
+            tare_weight_kg: spec.tare_weight_kg,
+            max_gross_weight_kg: spec.max_gross_weight_kg,
+            net_weight_kg: Decimal::ZERO,
+            gross_weight_kg: spec.tare_weight_kg,
+            wave_ids: BTreeSet::new(),
+            items: Vec::new(),
+            carrier: None,
+            tracking_no: None,
+            created_at,
+            shipped_at: None,
+        })
+    }
+
+    pub fn remaining_weight_capacity_kg(&self) -> Decimal {
+        (self.max_gross_weight_kg - self.gross_weight_kg).max(Decimal::ZERO)
+    }
+
+    pub fn total_units(&self) -> Decimal {
+        self.items
+            .iter()
+            .fold(Decimal::ZERO, |acc, item| acc + item.qty)
+    }
+
+    /// Packs `item` into this handling unit, strictly enforcing `max_gross_weight_kg` and status.
+    pub fn pack_item(&mut self, item: HandlingUnitItem) -> WmsResult<()> {
+        if self.status != HandlingUnitStatus::Open {
+            return Err(WmsError::InvalidHandlingUnitState {
+                lpn: self.lpn.clone(),
+                reason: format!("cannot pack into {:?} handling unit", self.status),
+            });
+        }
+        if item.qty <= Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "packed qty must be positive, got {}",
+                item.qty
+            )));
+        }
+        if item.net_weight_kg < Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "packed net_weight_kg cannot be negative, got {}",
+                item.net_weight_kg
+            )));
+        }
+        let proposed_gross = self.gross_weight_kg + item.net_weight_kg;
+        if proposed_gross > self.max_gross_weight_kg {
+            return Err(WmsError::CartonWeightLimitExceeded {
+                lpn: self.lpn.clone(),
+                current_gross_kg: self.gross_weight_kg,
+                added_kg: item.net_weight_kg,
+                max_gross_kg: self.max_gross_weight_kg,
+            });
+        }
+
+        if let Some(wid) = &item.wave_id {
+            self.wave_ids.insert(wid.clone());
+        }
+
+        if let Some(existing) = self.items.iter_mut().find(|x| {
+            x.part_id == item.part_id
+                && x.bucket == item.bucket
+                && x.lot_id == item.lot_id
+                && x.serial_no == item.serial_no
+                && x.unit == item.unit
+                && x.wave_id == item.wave_id
+        }) {
+            existing.qty += item.qty;
+            existing.net_weight_kg += item.net_weight_kg;
+        } else {
+            self.items.push(item.clone());
+        }
+
+        self.net_weight_kg += item.net_weight_kg;
+        self.gross_weight_kg = self.tare_weight_kg + self.net_weight_kg;
+        Ok(())
+    }
+
+    /// Seals an open non-empty handling unit before handover to carrier.
+    pub fn close(&mut self) -> WmsResult<()> {
+        if self.status != HandlingUnitStatus::Open {
+            return Err(WmsError::InvalidHandlingUnitState {
+                lpn: self.lpn.clone(),
+                reason: format!("cannot close {:?} handling unit", self.status),
+            });
+        }
+        if self.items.is_empty() {
+            return Err(WmsError::InvalidHandlingUnitState {
+                lpn: self.lpn.clone(),
+                reason: "cannot close an empty handling unit".into(),
+            });
+        }
+        self.status = HandlingUnitStatus::Closed;
+        Ok(())
+    }
+
+    /// Marks the handling unit shipped with carrier & tracking number.
+    pub fn mark_shipped(
+        &mut self,
+        carrier: impl Into<String>,
+        tracking_no: impl Into<String>,
+        shipped_at: DateTime<Utc>,
+    ) -> WmsResult<()> {
+        if self.status == HandlingUnitStatus::Shipped {
+            return Err(WmsError::InvalidHandlingUnitState {
+                lpn: self.lpn.clone(),
+                reason: "handling unit is already shipped".into(),
+            });
+        }
+        if self.items.is_empty() {
+            return Err(WmsError::InvalidHandlingUnitState {
+                lpn: self.lpn.clone(),
+                reason: "cannot ship an empty handling unit".into(),
+            });
+        }
+        let carrier = carrier.into();
+        let tracking_no = tracking_no.into();
+        if carrier.trim().is_empty() {
+            return Err(WmsError::Validation("carrier cannot be empty".into()));
+        }
+        if tracking_no.trim().is_empty() {
+            return Err(WmsError::Validation("tracking_no cannot be empty".into()));
+        }
+        // Re-verify SSCC-18 check digit before dispatch.
+        Sscc18::parse(self.sscc18.as_str())?;
+        self.carrier = Some(carrier);
+        self.tracking_no = Some(tracking_no);
+        self.shipped_at = Some(shipped_at);
+        self.status = HandlingUnitStatus::Shipped;
+        Ok(())
+    }
+}
+
+/// Input line to the multi-carton [`plan_cartonization`] packer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CartonizeLine {
+    pub part_id: PartId,
+    pub bucket: StockBucket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    pub unit: Unit,
+    pub qty_units: u64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unit_volume_m3: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_id: Option<String>,
+}
+
+/// Deterministically packs `lines` into numbered handling units (`HU-0001`, `HU-0002`, ...)
+/// with valid GS1 SSCC-18 barcodes, respecting both `spec.max_gross_weight_kg` (including tare)
+/// and `spec.dimensions_cm.volume_m3()`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_cartonization(
+    company: impl Into<CompanyCode>,
+    plant: impl Into<PlantId>,
+    company_prefix: &str,
+    starting_seq: u64,
+    spec: &CartonSpec,
+    lines: &[CartonizeLine],
+    created_at: DateTime<Utc>,
+) -> WmsResult<Vec<HandlingUnit>> {
+    if lines.is_empty() {
+        return Err(WmsError::Validation(
+            "cartonization requires at least one item line".into(),
+        ));
+    }
+    let company = company.into();
+    let plant = plant.into();
+    let max_net_kg = spec.max_net_weight_kg();
+    let max_vol_m3 = spec.dimensions_cm.volume_m3();
+
+    let mut cartons: Vec<(HandlingUnit, Decimal)> = Vec::new(); // (HU, used_volume_m3)
+    let mut next_seq = starting_seq;
+
+    for line in lines {
+        if line.qty_units == 0 {
+            return Err(WmsError::Validation(format!(
+                "cartonize line for '{}' must have qty_units > 0",
+                line.part_id
+            )));
+        }
+        if line.unit_weight_kg < Decimal::ZERO || line.unit_volume_m3 < Decimal::ZERO {
+            return Err(WmsError::Validation(format!(
+                "cartonize line for '{}' cannot have negative weight or volume",
+                line.part_id
+            )));
+        }
+        if line.unit_weight_kg > max_net_kg {
+            return Err(WmsError::CartonWeightLimitExceeded {
+                lpn: format!("SPEC:{}", spec.spec_id),
+                current_gross_kg: spec.tare_weight_kg,
+                added_kg: line.unit_weight_kg,
+                max_gross_kg: spec.max_gross_weight_kg,
+            });
+        }
+        if line.unit_volume_m3 > max_vol_m3 {
+            return Err(WmsError::Validation(format!(
+                "single unit of '{}' ({} m3) exceeds carton '{}' volume ({} m3)",
+                line.part_id, line.unit_volume_m3, spec.spec_id, max_vol_m3
+            )));
+        }
+
+        let mut remaining = line.qty_units;
+        while remaining > 0 {
+            let mut placed = false;
+            for (hu, used_vol) in &mut cartons {
+                let rem_w = hu.remaining_weight_capacity_kg();
+                let rem_v = (max_vol_m3 - *used_vol).max(Decimal::ZERO);
+                let fit_w = if line.unit_weight_kg.is_zero() {
+                    remaining
+                } else {
+                    (rem_w / line.unit_weight_kg)
+                        .floor()
+                        .to_u64()
+                        .unwrap_or(0)
+                };
+                let fit_v = if line.unit_volume_m3.is_zero() {
+                    remaining
+                } else {
+                    (rem_v / line.unit_volume_m3)
+                        .floor()
+                        .to_u64()
+                        .unwrap_or(0)
+                };
+                let take = remaining.min(fit_w).min(fit_v);
+                if take > 0 {
+                    let take_dec = Decimal::from(take);
+                    hu.pack_item(HandlingUnitItem {
+                        part_id: line.part_id.clone(),
+                        bucket: line.bucket.clone(),
+                        lot_id: line.lot_id.clone(),
+                        serial_no: None,
+                        unit: line.unit,
+                        qty: take_dec,
+                        net_weight_kg: line.unit_weight_kg * take_dec,
+                        wave_id: line.wave_id.clone(),
+                    })?;
+                    *used_vol += line.unit_volume_m3 * take_dec;
+                    remaining -= take;
+                    placed = true;
+                    break;
+                }
+            }
+
+            if !placed {
+                let hu = HandlingUnit::new(
+                    next_seq,
+                    company_prefix,
+                    company.clone(),
+                    plant.clone(),
+                    spec,
+                    created_at,
+                )?;
+                next_seq += 1;
+                cartons.push((hu, Decimal::ZERO));
+            }
+        }
+    }
+
+    Ok(cartons.into_iter().map(|(hu, _)| hu).collect())
+}
+
+/// Summary row for a single handling unit on a [`ShipmentManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestHandlingUnit {
+    pub lpn: String,
+    pub sscc18: Sscc18,
+    pub kind: HandlingUnitKind,
+    pub dimensions_cm: CartonDimensionsCm,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tare_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub net_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub gross_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub volume_m3: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_no: Option<String>,
+    pub items: Vec<HandlingUnitItem>,
+}
+
+/// Canonical carrier dispatch manifest summarizing packed/shipped handling units,
+/// GS1 SSCC-18 labels, carton weights & dimensions, and total part quantities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipmentManifest {
+    pub manifest_id: String,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub carrier: String,
+    pub tracking_numbers: Vec<String>,
+    pub wave_ids: Vec<String>,
+    pub handling_units: Vec<ManifestHandlingUnit>,
+    pub total_cartons: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_tare_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_net_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_gross_weight_kg: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_volume_m3: Decimal,
+    pub total_units_by_part: BTreeMap<PartId, Decimal>,
+    pub generated_at: DateTime<Utc>,
+}
+
+/// Builds a verified [`ShipmentManifest`] across one or more [`HandlingUnit`]s.
+pub fn build_shipment_manifest(
+    manifest_id: impl Into<String>,
+    company: impl Into<CompanyCode>,
+    plant: impl Into<PlantId>,
+    carrier: impl Into<String>,
+    handling_units: &[&HandlingUnit],
+    generated_at: DateTime<Utc>,
+) -> WmsResult<ShipmentManifest> {
+    let manifest_id = manifest_id.into();
+    let carrier = carrier.into();
+    if manifest_id.trim().is_empty() {
+        return Err(WmsError::Validation("manifest_id cannot be empty".into()));
+    }
+    if carrier.trim().is_empty() {
+        return Err(WmsError::Validation("carrier cannot be empty".into()));
+    }
+    if handling_units.is_empty() {
+        return Err(WmsError::Validation(
+            "shipment manifest requires at least one handling unit".into(),
+        ));
+    }
+
+    let mut sorted_hus: Vec<&HandlingUnit> = handling_units.to_vec();
+    sorted_hus.sort_by(|a, b| a.lpn.cmp(&b.lpn));
+
+    let mut tracking_numbers = Vec::new();
+    let mut wave_set: BTreeSet<String> = BTreeSet::new();
+    let mut manifest_hus = Vec::with_capacity(sorted_hus.len());
+    let mut total_tare_weight_kg = Decimal::ZERO;
+    let mut total_net_weight_kg = Decimal::ZERO;
+    let mut total_gross_weight_kg = Decimal::ZERO;
+    let mut total_volume_m3 = Decimal::ZERO;
+    let mut total_units_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+
+    for hu in sorted_hus {
+        if hu.items.is_empty() {
+            return Err(WmsError::InvalidHandlingUnitState {
+                lpn: hu.lpn.clone(),
+                reason: "cannot include empty handling unit in shipment manifest".into(),
+            });
+        }
+        Sscc18::parse(hu.sscc18.as_str())?;
+        if let Some(t) = &hu.tracking_no
+            && !tracking_numbers.contains(t)
+        {
+            tracking_numbers.push(t.clone());
+        }
+        for wid in &hu.wave_ids {
+            wave_set.insert(wid.clone());
+        }
+        let vol = hu.dimensions_cm.volume_m3();
+        total_tare_weight_kg += hu.tare_weight_kg;
+        total_net_weight_kg += hu.net_weight_kg;
+        total_gross_weight_kg += hu.gross_weight_kg;
+        total_volume_m3 += vol;
+
+        for item in &hu.items {
+            *total_units_by_part
+                .entry(item.part_id.clone())
+                .or_insert(Decimal::ZERO) += item.qty;
+        }
+
+        manifest_hus.push(ManifestHandlingUnit {
+            lpn: hu.lpn.clone(),
+            sscc18: hu.sscc18.clone(),
+            kind: hu.kind,
+            dimensions_cm: hu.dimensions_cm,
+            tare_weight_kg: hu.tare_weight_kg,
+            net_weight_kg: hu.net_weight_kg,
+            gross_weight_kg: hu.gross_weight_kg,
+            volume_m3: vol,
+            tracking_no: hu.tracking_no.clone(),
+            items: hu.items.clone(),
+        });
+    }
+
+    Ok(ShipmentManifest {
+        manifest_id,
+        company: company.into(),
+        plant: plant.into(),
+        carrier,
+        tracking_numbers,
+        wave_ids: wave_set.into_iter().collect(),
+        total_cartons: manifest_hus.len(),
+        handling_units: manifest_hus,
+        total_tare_weight_kg,
+        total_net_weight_kg,
+        total_gross_weight_kg,
+        total_volume_m3,
+        total_units_by_part,
+        generated_at,
+    })
+}

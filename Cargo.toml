@@ -8,6 +8,7 @@ members = [
     "crates/ecm", "crates/configurator", "crates/eto", "crates/sales", "crates/field", "crates/sap-bridge",
     "crates/volttrack-sim", "crates/server",
     "crates/compliance-global", "crates/docs-pdf",
+    "crates/wms", "crates/mes", "crates/maintenance", "crates/wire",
 ]
 resolver = "2"
 
@@ -78,6 +79,10 @@ bomcad-sap-bridge = { path = "crates/sap-bridge" }
 bomcad-server = { path = "crates/server" }
 bomcad-compliance-global = { path = "crates/compliance-global" }
 bomcad-docs-pdf = { path = "crates/docs-pdf" }
+bomcad-wms = { path = "crates/wms" }
+bomcad-mes = { path = "crates/mes" }
+bomcad-maintenance = { path = "crates/maintenance" }
+bomcad-wire = { path = "crates/wire" }
 
 [profile.release]
 debug = 0

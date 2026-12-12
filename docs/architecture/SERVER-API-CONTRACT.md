@@ -109,3 +109,37 @@ JSON API endpoints (every response is `{ "ok": true, "data": ... }` or `{ "ok": 
 }
 ```
 
+## 4. Phase 2 Expansion Endpoints (Waves 5–7)
+
+- **Printable PDFs & Hybrid PDF/A-3b (`crates/docs-pdf`)**:
+  - `GET /api/docs/catalog` -> lists generated/available printable PDFs (`po`, `packing-slip`, `commercial-invoice`, `coc`, `hybrid-facturx`, `traveler`)
+  - `GET /api/docs/pdf/{kind}` -> streams real `application/pdf` bytes (e.g. `po`, `packing-slip`, `commercial-invoice`, `coc`, `hybrid-facturx`, `traveler`)
+- **7-Country Global Compliance (`US`, `DE`, `MX` + `Pagos 2.0`/Cancel, `FR` Factur-X/FEC, `IT` FatturaPA, `BR` NF-e 4.00, `IN` GST e-Invoice)**:
+  - `GET /api/compliance/artifacts` & `GET /api/compliance/artifact/{id}/xml` & `POST /api/compliance/validate` cover ALL 7 jurisdictions (XML, JSON, FEC TXT, PDF/A-3b).
+- **WMS (`crates/wms`)**:
+  - `GET  /api/wms/overview` -> zones, bins, occupancy, active waves, handling units (SSCC-18 LPNs)
+  - `POST /api/wms/putaway` -> `{ part_id, lot_id, qty, weight_kg, bucket }` -> directed bin recommendation
+  - `POST /api/wms/scan` -> `{ command, ... }` -> live mobile/tablet barcode scan transaction (`ConfirmPutaway`, `ConfirmPick`, `CycleCountScan`, `PackToHandlingUnit`, `ShipHandlingUnit`)
+- **3D Shop-Floor MES Kiosk (`crates/mes`)**:
+  - `GET  /api/mes/stations` -> stations, dispatch queue, active work orders, linked `.mesh` URLs & 3D clearance overlay specs
+  - `POST /api/mes/operation` -> `{ station_id, work_order_id, operation_seq, action: "start"|"pause"|"resume"|"complete" }` -> live labor timer & efficiency
+  - `POST /api/mes/genealogy` -> `{ work_order_id, parent_serial, component_part, child_lot_or_serial, qty, solid_name }` -> binds child lot/serial to parent assembly
+  - `POST /api/mes/qa` -> `{ work_order_id, parent_serial, characteristic, measured_value, unit }` -> live in-process QA check (auto-locks operation & opens NCR on out-of-tolerance!)
+- **Plant Maintenance (`crates/maintenance`)**:
+  - `GET  /api/maintenance/overview` -> equipment list, meters, due PM orders, active breakdowns
+  - `POST /api/maintenance/meter` -> `{ equipment_id, delta_hours, delta_cycles }` -> updates meter & evaluates due PM orders
+  - `POST /api/maintenance/breakdown` -> `{ equipment_id, duration_hours, reason }` -> reports breakdown & runs REAL `bomcad-mrp` finite-capacity APS CTP impact simulation!
+- **Enterprise Wire Protocols (`crates/wire`)**:
+  - `GET  /api/wire/samples` -> live EDI X12 (`850`/`855`/`856`/`810`), SAP IDoc (`MATMAS05`/`BOMMAT04`/`ORDERS05`/`INVOIC02`), and OData v4 entity URLs
+  - `POST /api/wire/parse` -> `{ protocol: "x12"|"idoc", payload: "..." }` -> live parse & validate wire message
+  - `GET  /sap/opu/odata4/bomcad/$metadata` + `/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product`, `API_BILL_OF_MATERIAL_SRV/MaterialBOM`, `API_SALES_ORDER_SRV/A_SalesOrder`, `API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder`, `API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader` -> mounted live S/4HANA OData v4 router!
+- **Agentic ERP Copilots & Human Approval Queue (`crates/copilots`)**:
+  - `GET  /api/copilots/queue` -> lists all `PendingApproval`, `Approved`, `Executed`, and `Rejected` proposals with full evidence & RBAC metadata
+  - `POST /api/copilots/run/shortage` -> runs live Shortage/Reschedule Copilot (What-If MRP + real `bomcad-fit` 3D substitute verification + enqueues draft PO/STO proposals)
+  - `POST /api/copilots/run/invoice-match` -> runs live XML/EDI Invoice 3-Way Match Copilot (`xmllint`/signature + PO↔GR↔Invoice match + enqueues AP or exception proposals)
+  - `POST /api/copilots/run/sap-repair` -> runs live SAP S/4+B1 Dirty-Data Repair Copilot (enqueues safe remediation proposals)
+  - `POST /api/copilots/proposals/{id}/approve` -> human role-gated approval (`Agent` role strictly rejected with HTTP 403!)
+  - `POST /api/copilots/proposals/{id}/reject` -> human role-gated rejection with reason
+  - `POST /api/copilots/proposals/{id}/execute` -> idempotent execution of approved proposal (double-execution strictly rejected!)
+
+

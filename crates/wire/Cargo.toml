@@ -1,0 +1,28 @@
+[package]
+name = "bomcad-wire"
+description = "Enterprise wire protocols: ANSI EDI X12 (850/855/856/810), SAP IDoc (MATMAS05/BOMMAT04/ORDERS05/INVOIC02), and SAP S/4HANA OData v4 bridge/router."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+quick-xml.workspace = true
+axum.workspace = true
+tokio.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-procure.workspace = true
+bomcad-sales.workspace = true
+bomcad-sap-bridge.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

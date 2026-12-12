@@ -1,0 +1,23 @@
+[package]
+name = "bomcad-maintenance"
+description = "Plant Maintenance (SAP PM): equipment meters, dual-trigger PM schedules, spare reservations, and breakdown-to-APS outage propagation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ops.workspace = true
+bomcad-mrp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

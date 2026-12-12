@@ -1,0 +1,29 @@
+[package]
+name = "bomcad-mes"
+description = "3D Shop-Floor Manufacturing Execution System (MES): kiosk dispatch, live bomcad-fit clearance overlay, labor capture, serial/lot genealogy, and in-process QA/NCR gates."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-ledger.workspace = true
+bomcad-scene.workspace = true
+bomcad-query.workspace = true
+bomcad-fit.workspace = true
+bomcad-ops.workspace = true
+bomcad-quality.workspace = true
+bomcad-field.workspace = true
+
+[dev-dependencies]
+bomcad-manifold.workspace = true
+tempfile.workspace = true

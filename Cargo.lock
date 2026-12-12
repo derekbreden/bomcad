@@ -618,6 +618,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bomcad-maintenance"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-mrp",
+ "bomcad-ops",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "bomcad-manifold"
 version = "0.1.0"
 dependencies = [
@@ -632,6 +648,28 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
  "serde_json",
+]
+
+[[package]]
+name = "bomcad-mes"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-field",
+ "bomcad-fit",
+ "bomcad-ledger",
+ "bomcad-manifold",
+ "bomcad-ops",
+ "bomcad-quality",
+ "bomcad-query",
+ "bomcad-scene",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -997,6 +1035,42 @@ dependencies = [
  "bomcad-query",
  "bomcad-scene",
  "serde_json",
+]
+
+[[package]]
+name = "bomcad-wire"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bomcad-erp-core",
+ "bomcad-procure",
+ "bomcad-sales",
+ "bomcad-sap-bridge",
+ "chrono",
+ "quick-xml",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
+name = "bomcad-wms"
+version = "0.1.0"
+dependencies = [
+ "bomcad-erp-core",
+ "bomcad-ledger",
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
