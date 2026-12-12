@@ -246,25 +246,31 @@ export async function renderConfigurator(stage, ctx, isStale) {
   let selections = initSelectionsForFamily(families[0]);
   let lastQuote = null;
   let lastError = null;
-  let busy = false;
+  let isConfiguring = false;
+  let configureSeq = 0;
   let activeDetailTab = "fit";
 
   const currentFamily = () => families.find((f) => familyKey(f) === activeFamilyCode) || families[0];
 
   const renderVerdict = () => {
-    if (lastError) {
-      return errorBanner(lastError, { context: "Configuration / Verification Request Failed" });
-    }
-    if (busy && !lastQuote) {
+    if (isConfiguring) {
       return `
-        <div class="banner banner-info">
+        <div class="verdict-banner verdict-evaluating" role="status" aria-live="polite">
           <div>
-            <div class="banner-title">Solving constraints &amp; running real 3D <code>bomcad-fit</code>…</div>
-            <div>Building watertight parametric solids and verifying every physical clearance.</div>
+            <div class="verdict-headline">Evaluating 3D fit for selected configuration…</div>
+            <div style="margin-top: 3px;">
+              Solving declarative constraints, rebuilding watertight parametric solids, and running live <code>bomcad-fit</code> clearance checks.
+            </div>
           </div>
-          <div class="spinner"></div>
+          <div class="row">
+            <div class="spinner"></div>
+            ${badge("Evaluating", "info")}
+          </div>
         </div>
       `;
+    }
+    if (lastError) {
+      return errorBanner(lastError, { context: "Configuration / Verification Request Failed" });
     }
     if (!lastQuote) {
       return emptyState("Configure parameters to run live 3D verification", "Click any preset or Verify & Quote to generate a live 3D .mesh and run bomcad-fit.");
@@ -552,8 +558,8 @@ export async function renderConfigurator(stage, ctx, isStale) {
 
     const runBtn = stage.querySelector("#cpq-run-btn");
     if (runBtn) {
-      runBtn.disabled = busy;
-      runBtn.textContent = busy ? "Verifying 3D Fit…" : "Configure & Verify 3D Fit";
+      runBtn.disabled = isConfiguring;
+      runBtn.textContent = isConfiguring ? "Evaluating 3D Fit…" : "Configure & Verify 3D Fit";
     }
 
     const fitCount = lastQuote?.fit_results?.length ?? 0;
@@ -584,7 +590,7 @@ export async function renderConfigurator(stage, ctx, isStale) {
     const meshUrl = resolveMeshUrl(lastQuote?.mesh_url);
     const viewer = stage.querySelector("#cpq-viewer");
     const facts = stage.querySelector("#cpq-viewer-facts");
-    if (viewer && meshUrl && meshUrl !== lastMeshUrl) {
+    if (!isConfiguring && viewer && meshUrl && meshUrl !== lastMeshUrl) {
       lastMeshUrl = meshUrl;
       if (facts) {
         facts.classList.remove("text-danger");
@@ -799,26 +805,27 @@ export async function renderConfigurator(stage, ctx, isStale) {
     syncResultPanels();
   };
 
-  let runTicket = 0;
   async function runConfigure() {
-    const ticket = ++runTicket;
-    busy = true;
+    const seq = ++configureSeq;
+    const familyId = activeFamilyCode;
+    const snapshotSelections = { ...selections };
+    isConfiguring = true;
     lastError = null;
     syncResultPanels();
 
     try {
       const result = await ctx.api.configuratorConfigure({
-        family_id: activeFamilyCode,
-        selections,
+        family_id: familyId,
+        selections: snapshotSelections,
       });
-      if (isStale() || ticket !== runTicket) return;
+      if (isStale() || seq !== configureSeq) return;
       lastQuote = result;
-      busy = false;
+      isConfiguring = false;
       syncResultPanels();
     } catch (err) {
-      if (isStale() || ticket !== runTicket) return;
+      if (isStale() || seq !== configureSeq) return;
       lastError = err;
-      busy = false;
+      isConfiguring = false;
       syncResultPanels();
     }
   }

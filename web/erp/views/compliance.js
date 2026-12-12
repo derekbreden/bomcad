@@ -311,7 +311,7 @@ export async function renderCompliance(stage, ctx, isStale) {
 
       ${lastValidationBanner}
 
-      <div class="kpi-grid">
+      <div class="kpi-grid kpi-grid-5">
         ${kpiCard({
           label: "7-Country Pass Rate",
           value: artifacts.length ? fmtPct(rate, 1) : "—",
@@ -328,10 +328,13 @@ export async function renderCompliance(stage, ctx, isStale) {
       <div class="card" style="border-color: var(--accent-border);">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Printable Documents &amp; Hybrid PDF/A-3b Center (<code>/api/docs/pdf/*</code>)</h2>
+            <h2 class="card-title">Printable Documents &amp; Hybrid PDF/A-3b Center</h2>
             <div class="card-subtitle">Pure-Rust PDF 1.7 &amp; PDF/A-3b hybrid documents with vector QR codes, Code128B barcodes, and embedded Factur-X EN 16931 CII XML</div>
           </div>
-          ${badge(`${pdfCatalog.length} Live PDFs`, "accent")}
+          <div class="row">
+            <span class="endpoint-pill">/api/docs/pdf/*</span>
+            ${badge(`${pdfCatalog.length} Live PDFs`, "accent")}
+          </div>
         </div>
         <div class="card-body">
           ${docsError ? `<div class="muted" style="margin-bottom: 8px; font-size: 11.5px;">Catalog endpoint note: ${esc(docsError.message)} — direct <code>/api/docs/pdf/*</code> links remain active.</div>` : ""}
@@ -371,6 +374,9 @@ export async function renderCompliance(stage, ctx, isStale) {
             <h2 class="card-title">7-Country Statutory Artifacts (${visible.length} / ${artifacts.length})</h2>
             <div class="card-subtitle">${esc(activeCountryMeta?.desc || "Click any row to inspect syntax-highlighted XML/JSON/FEC source or trigger live re-validation")}</div>
           </div>
+          ${badge(`${activeCountries} Jurisdictions`, "neutral")}
+        </div>
+        <div class="card-toolbar">
           <div class="chip-row" role="tablist" aria-label="Jurisdiction filter">
             ${chips.map((c) => {
               const cnt = c.code === "ALL" ? artifacts.length : (countByJur.get(c.code) || 0);

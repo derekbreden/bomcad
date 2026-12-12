@@ -78,7 +78,7 @@ use bomcad_procure::{
 };
 use bomcad_quality::{InspectionPlanId, InspectionRecord, InspectionStage, InspectionVerdict};
 use bomcad_sap_bridge::{
-    AuditSummary, B1Extract, FederationAuditReport, RescueTransferPlan, S4Extract,
+    AnomalyCategory, AuditSummary, B1Extract, FederationAuditReport, RescueTransferPlan, S4Extract,
     SapLandscapeSnapshot, ShadowAnomaly, ShadowAuditResult, run_shadow_audit,
 };
 use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
@@ -225,6 +225,7 @@ impl Erp {
             &company_codes,
             &ctx.fx_table,
             ctx.fiscal_year,
+            ctx.reporting_currency,
         );
 
         // Live MRP summary if MRP input exists.
@@ -1315,6 +1316,13 @@ impl Erp {
             .map(|y| y as i32)
             .unwrap_or_else(|| Utc::now().year());
 
+        let reporting_currency = state_json
+            .as_ref()
+            .and_then(|v| v.pointer("/fiscal_year_summary/consolidation_currency"))
+            .and_then(Value::as_str)
+            .and_then(|s| Currency::new(s).ok())
+            .unwrap_or(Currency::USD);
+
         let companies: Vec<CompanyProfile> = extract_state_field(state_json.as_ref(), "companies")
             .unwrap_or_default();
         let plants: Vec<PlantProfile> = extract_state_field(state_json.as_ref(), "plants")
@@ -1353,6 +1361,7 @@ impl Erp {
             workspace_name,
             mode,
             fiscal_year,
+            reporting_currency,
             store,
             companies,
             plants,
@@ -1437,6 +1446,7 @@ struct WorkspaceContext {
     workspace_name: String,
     mode: String,
     fiscal_year: i32,
+    reporting_currency: Currency,
     store: Box<dyn EventStore>,
     companies: Vec<CompanyProfile>,
     plants: Vec<PlantProfile>,
@@ -1540,22 +1550,19 @@ fn compute_live_consolidation(
     companies: &[CompanyCode],
     fx_table: &FxTable,
     fiscal_year: i32,
+    reporting_currency: Currency,
 ) -> Option<Value> {
     if companies.is_empty() {
         return None;
     }
-    let mut min_date: Option<NaiveDate> = None;
-    let mut max_date: Option<NaiveDate> = None;
     let mut companies_with_journals: BTreeSet<CompanyCode> = BTreeSet::new();
 
     for ev in events {
         if ev.aggregate_type == "journal"
             && (ev.event_type == "journal.posted" || ev.event_type == "journal.reversed")
-            && let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload.clone())
+            && serde_json::from_value::<JournalEntry>(ev.payload.clone()).is_ok()
         {
             companies_with_journals.insert(ev.company.clone());
-            min_date = Some(min_date.map_or(je.posting_date, |d| d.min(je.posting_date)));
-            max_date = Some(max_date.map_or(je.posting_date, |d| d.max(je.posting_date)));
         }
     }
 
@@ -1568,14 +1575,17 @@ fn compute_live_consolidation(
         return None;
     }
 
-    let from = min_date
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(fiscal_year, 1, 1).unwrap_or(NaiveDate::MIN));
-    let to = max_date
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(fiscal_year, 12, 31).unwrap_or(from));
+    let yr = if (1970..=2100).contains(&fiscal_year) {
+        fiscal_year
+    } else {
+        2026
+    };
+    let from = NaiveDate::from_ymd_opt(yr, 1, 1).expect("valid Jan 1");
+    let to = NaiveDate::from_ymd_opt(yr, 12, 31).expect("valid Dec 31");
 
     let engine = FinanceEngine::new("bomcad-ffi");
     let report = engine
-        .consolidate_group(store, &active_companies, Currency::USD, fx_table, from, to)
+        .consolidate_group(store, &active_companies, reporting_currency, fx_table, from, to)
         .ok()?;
 
     let entities: Vec<Value> = report
@@ -1691,9 +1701,18 @@ fn load_live_sap_snapshot(
         return None;
     }
 
+    let as_of = ctx
+        .state_sap_audit
+        .as_ref()
+        .and_then(|v| v.pointer("/graph/as_of_date"))
+        .and_then(Value::as_str)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .or_else(|| NaiveDate::from_ymd_opt(ctx.fiscal_year, 12, 31))
+        .unwrap_or_else(|| Utc::now().date_naive());
+
     let mut snapshot = SapLandscapeSnapshot::new(
         format!("ffi-live-{}", ctx.workspace_name),
-        Utc::now().date_naive(),
+        as_of,
     )
     .with_fx_table(ctx.fx_table.clone());
 
@@ -1714,6 +1733,18 @@ fn load_live_sap_snapshot(
     loaded_any.then_some(snapshot)
 }
 
+fn parse_state_sap_audit(
+    val: &Value,
+) -> Option<(AuditSummary, Vec<ShadowAnomaly>, Vec<RescueTransferPlan>)> {
+    if let Ok(fed) = serde_json::from_value::<FederationAuditReport>(val.clone()) {
+        return Some((fed.summary, fed.anomalies, fed.rescue_plans));
+    }
+    if let Ok(audit) = serde_json::from_value::<ShadowAuditResult>(val.clone()) {
+        return Some((audit.summary, audit.anomalies, audit.rescue_plans));
+    }
+    None
+}
+
 fn load_sap_audit(
     ws_path: &Path,
     ctx: &WorkspaceContext,
@@ -1725,7 +1756,49 @@ fn load_sap_audit(
 )> {
     // 1. Live CSV audit directly from `<workspace>/sap/s4/` and `<workspace>/sap/b1/`.
     if let Some(snapshot) = load_live_sap_snapshot(ws_path, ctx) {
-        let result = run_shadow_audit(&snapshot);
+        let mut result = run_shadow_audit(&snapshot);
+
+        // Merge additional CAD-drift / AVC federation anomalies from `state/erp_state.json`
+        // that cannot be derived from raw SAP CSV tables alone, then recompute summary counts.
+        if let Some(state_val) = ctx.state_sap_audit.as_ref()
+            && let Some((_, state_anomalies, _)) = parse_state_sap_audit(state_val)
+        {
+            let mut seen: BTreeSet<(String, String, String)> = result
+                .anomalies
+                .iter()
+                .map(|a| (a.code.clone(), a.record_id.clone(), a.description.clone()))
+                .collect();
+            let mut added_any = false;
+            for anomaly in state_anomalies {
+                let is_cad_or_avc = anomaly.category == AnomalyCategory::CadErpDrift
+                    || anomaly.code.starts_with("CAD-")
+                    || anomaly.code.starts_with("AVC-")
+                    || anomaly.code.starts_with("LOVC-");
+                if !is_cad_or_avc {
+                    continue;
+                }
+                let key = (
+                    anomaly.code.clone(),
+                    anomaly.record_id.clone(),
+                    anomaly.description.clone(),
+                );
+                if seen.insert(key) {
+                    if let Some(plan) = anomaly.rescue_plan.clone()
+                        && !result.rescue_plans.contains(&plan)
+                    {
+                        result.rescue_plans.push(plan);
+                    }
+                    result.anomalies.push(anomaly);
+                    added_any = true;
+                }
+            }
+            if added_any {
+                result.anomalies.sort_by_key(|a| a.category);
+                result.summary =
+                    AuditSummary::from_findings(&result.anomalies, &result.rescue_plans);
+            }
+        }
+
         return Some((
             "live_csv".into(),
             result.summary,
@@ -1736,23 +1809,8 @@ fn load_sap_audit(
 
     // 2. Fallback to serialized ShadowAuditResult or FederationAuditReport in state/erp_state.json.
     let val = ctx.state_sap_audit.as_ref()?;
-    if let Ok(fed) = serde_json::from_value::<FederationAuditReport>(val.clone()) {
-        return Some((
-            "state_snapshot".into(),
-            fed.summary,
-            fed.anomalies,
-            fed.rescue_plans,
-        ));
-    }
-    if let Ok(audit) = serde_json::from_value::<ShadowAuditResult>(val.clone()) {
-        return Some((
-            "state_snapshot".into(),
-            audit.summary,
-            audit.anomalies,
-            audit.rescue_plans,
-        ));
-    }
-    None
+    let (summary, anomalies, rescue_plans) = parse_state_sap_audit(val)?;
+    Some(("state_snapshot".into(), summary, anomalies, rescue_plans))
 }
 
 fn load_s4_extract_from_dir(dir: &Path, ctx: &WorkspaceContext) -> Option<S4Extract> {
@@ -1871,13 +1929,13 @@ fn load_s4_extract_from_dir(dir: &Path, ctx: &WorkspaceContext) -> Option<S4Extr
         ext.acdoca = rows;
         any_file = true;
     }
-    if let Some(csv) = read_csv_ci(dir, "variant_tables")
+    if let Some(csv) = read_csv_ci(dir, "variant_tables").or_else(|| read_csv_ci(dir, "lovc_tables"))
         && let Ok(rows) = S4Extract::parse_variant_tables_csv(&csv)
     {
         ext.variant_tables = rows;
         any_file = true;
     }
-    if let Some(csv) = read_csv_ci(dir, "variant_deps")
+    if let Some(csv) = read_csv_ci(dir, "variant_deps").or_else(|| read_csv_ci(dir, "lovc_deps"))
         && let Ok(rows) = S4Extract::parse_variant_deps_csv(&csv)
     {
         ext.variant_deps = rows;
@@ -2731,7 +2789,29 @@ fn validate_workspace_compliance(
                 }
             }
             ComplianceRoute::FrFec => {
-                let report = validate_fec_export(&filename, &text);
+                let report = match std::str::from_utf8(&bytes) {
+                    Ok(content) => {
+                        let base = Path::new(&filename)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&filename);
+                        let fec_name = if base.contains("FEC") && base.len() >= 24 {
+                            base
+                        } else if let Some(hint) = meta
+                            .map(|m| m.invoice_id.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if hint.contains("FEC") { hint } else { base }
+                        } else {
+                            base
+                        };
+                        validate_fec_export(fec_name, content)
+                    }
+                    Err(e) => failed_validation(
+                        "fr-fec",
+                        format!("FR FEC file '{filename}' is not valid UTF-8: {e}"),
+                    ),
+                };
                 build_verified_artifact(
                     meta,
                     &rel,

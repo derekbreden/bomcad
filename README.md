@@ -98,7 +98,7 @@ It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/RE
 
 ## From folder to global ERP (Horizon 4)
 
-The same project folder scales from a solo bench to a multi-plant enterprise without splitting CAD from operations. Engineering masters stay in Git while operational events flow through one append-only `EventStore` — conflict-free sharded JSONL + SQLite WAL index at Tier 1 (`JsonlSqliteStore`, verified read-only on `homesodamachine.com`: 2,320 events, 0 discrepancies, `$0.00` spend delta), graduating via one command (`bomcad erp graduate`) to an ACID SQLite WAL or Postgres server at Tiers 2–4.
+The same project folder scales from a solo bench to a multi-plant enterprise without splitting CAD from operations. Engineering masters stay in Git while operational events flow through one append-only `EventStore` — conflict-free sharded JSONL + SQLite WAL index at Tier 1 (`JsonlSqliteStore`, verified read-only on `homesodamachine.com`: 2,320 events, 0 discrepancies, `$0.00` spend delta, plus a live 25-unit batch build plan), graduating via one command (`bomcad erp graduate`) to an ACID SQLite WAL or Postgres server at Tiers 2–4.
 
 ### Browser ERP Workbench & live server (`bomcad serve`)
 
@@ -106,7 +106,7 @@ The same project folder scales from a solo bench to a multi-plant enterprise wit
 bomcad serve --workspace <dir>
 ```
 
-Serves the zero-build 9-view **Browser ERP Workbench** (`web/erp/`) with embedded `<bomcad-viewer>` 3D stages, live Server-Sent Events (`/api/stream`), header-enforced RBAC (`X-Bomcad-Role`), and live Rust engines for Stock Ledger (`MATDOC`), Universal Journal (`ACDOCA`), time-phased `MD04` MRP + what-if branching, 3D Variant CPQ, ETO/ECO blast radius, multi-plant ATP/CTP, SAP S/4 + B1 shadow audits, US/DE/MX statutory compliance, and 3D field digital twins. Open the same workspace natively in Bomcad for Mac under **Enterprise ERP** or launch the browser workbench straight from the toolbar.
+Serves the zero-build 12-view **Browser ERP Workbench** (`web/erp/`) with a 6-Persona Cockpit (`Engineer`, `Buyer`, `Planner`, `Shop Floor`, `CFO`, `MX Sales`), embedded `<bomcad-viewer>` 3D stages, live Server-Sent Events (`/api/stream`), header-enforced RBAC (`X-Bomcad-Role`), live mounted S/4HANA OData v4 endpoints (`/sap/opu/odata4/bomcad/*`), and live Rust engines for Stock Ledger (`MATDOC`), Universal Journal (`ACDOCA`), time-phased `MD04` MRP + what-if branching, 3D Variant CPQ, ETO/ECO blast radius, multi-plant ATP/CTP, SAP S/4 + B1 shadow audits, 7-country statutory compliance + 6 pure-Rust printable PDF / hybrid PDF/A-3b templates, 3D field digital twins, touch-friendly 3D MES kiosk, WMS + Plant Maintenance, EDI X12 / SAP IDoc wire adapters, and Agentic ERP Copilots with an event-sourced Human Approval Queue. Open the same workspace natively in Bomcad for Mac under **Enterprise ERP** or launch the browser workbench straight from the toolbar.
 
 ### Run the 3-plant VoltTrack FY2026 digital twin
 
@@ -115,11 +115,11 @@ cargo run -p bomcad-volttrack-sim -- --out ./volttrack
 bomcad serve --workspace ./volttrack
 ```
 
-Generates a complete, reconciled 12-month enterprise workspace spanning three legal entities — `US01` (Omaha, S/4HANA, USD), `DE01` (Weil am Rhein, S/4HANA, EUR), and `MX01` (Monterrey, SAP Business One, MXN) — with 583 events, 7 watertight `.mesh` assemblies, `0.00` trial-balance / balance-sheet / stock-GL / USD group-consolidation variance across 6 intercompany eliminations, 10/10 offline `xmllint` + OpenSSL statutory validations (US sales tax, DE XRechnung 3.0 / Peppol BIS 3.0 / GoBD, MX SAT CFDI 4.0 + `TimbreFiscalDigital` 1.1), 26 SAP S/4+B1 anomalies across all 6 failure categories, live `bomcad-fit` CPQ clash blocking, 3D ECO blast radius, ETO port-crane EVM, and 12-year 3D spare-part resolution.
+Generates a complete, reconciled 12-month enterprise workspace spanning three legal entities — `US01` (Omaha, S/4HANA, USD), `DE01` (Weil am Rhein, S/4HANA, EUR), and `MX01` (Monterrey, SAP Business One, MXN) — with 650 events, 12/12 closed periods, 7 watertight `.mesh` assemblies, `0.00` trial-balance / balance-sheet / stock-GL / USD group-consolidation variance (`$5,132,108.43` assets == L+E) across 9 automatic intercompany eliminations, **17/17** offline `xmllint` + OpenSSL + JSON Schema statutory validations across **7 countries** (US sales tax, DE XRechnung 3.0 / Peppol BIS 3.0 / GoBD, MX SAT CFDI 4.0 + Pagos 2.0 + Cancellation, FR Factur-X 1.07 CII + 18-col DGFiP FEC, IT FatturaPA v1.2.2, BR SEFAZ NF-e 4.00, IN NIC GST e-Invoice v1.1), 6 real printable PDF / hybrid PDF/A-3b documents, 8 EDI X12 & SAP IDoc wire payloads, 14 WMS bins, 3 3D MES stations, 3 PM assets, 26 SAP S/4+B1 anomalies across all 6 failure categories, live `bomcad-fit` CPQ clash blocking, 3D ECO blast radius, ETO port-crane EVM, and 12.5-year 3D spare-part resolution.
 
 ### `bomcad erp` commands & `erp_*` MCP agent tools
 
-Every Horizon 4 workflow is scriptable from the CLI and exposed read-only over MCP (`bomcad mcp`):
+Every Horizon 4 workflow is scriptable from the CLI and exposed over MCP (`bomcad mcp`):
 
 ```sh
 bomcad erp families                                            # list configurable 3D CPQ families (VT-MCR, HSM-CFG)
@@ -130,7 +130,7 @@ bomcad erp validate-compliance ./volttrack/compliance/mx-cfdi-domestic-2026-001.
 bomcad erp graduate ./solo-project --out ./factory/server.sqlite
 ```
 
-Connected agents receive six read-only ERP operator tools alongside the geometry tools: `erp_overview`, `erp_configure`, `erp_what_if`, `erp_atp`, `erp_pick_spare`, and `erp_reconcile_hsm` ([agent tools reference](crates/tools/TOOLS.md)).
+Connected agents receive ten ERP operator & copilot tools alongside the geometry tools: six read-only tools (`erp_overview`, `erp_configure`, `erp_what_if`, `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`) plus four human-gated Agentic Copilot tools (`erp_copilot_shortage`, `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`) ([agent tools reference](crates/tools/TOOLS.md)).
 
 ## Layout
 
@@ -139,9 +139,11 @@ Connected agents receive six read-only ERP operator tools alongside the geometry
 | `crates/scene` `io` `query` `manifold` `pick` `render` `wasm` | Geometry: read files, measure, name what was pointed at, draw. |
 | `crates/print` `fit` `compare` `project` `link` `stage-*` | Sliced prints, fits, 3D diffs, project folders, links and staged renderers. |
 | `crates/service` `tools` `mcp` `cli` `ffi` | One set of requests, answered to agents (MCP, command line) and to the app. |
-| `crates/erp-core` `ledger` `finance` `procure` `ops` `mrp` `quality` `compliance` | Horizon 1 ERP spine: event stores (`JsonlSqliteStore`, `SqliteWalServerStore`, Postgres spec), `MATDOC` stock ledger, Universal Journal & consolidation, procurement/3-way match, shop floor, sub-100 ms `MD04` MRP + APS, unified QM/NCR/CAPA, and US/DE/MX schema-validated statutory compliance. |
+| `crates/erp-core` `ledger` `finance` `procure` `ops` `mrp` `quality` | Horizon 1 ERP spine: event stores (`JsonlSqliteStore`, `SqliteWalServerStore`, Postgres spec), `MATDOC` stock ledger, Universal Journal & IAS 21 consolidation, procurement/3-way match, shop floor, sub-100 ms `MD04` MRP + APS, and unified digital+physical QM/NCR/CAPA. |
+| `crates/compliance` `compliance-global` `docs-pdf` | 7-country official-schema statutory compliance (US, DE, MX + Pagos/Cancel, FR Factur-X/FEC, IT FatturaPA, BR NF-e 4.00, IN GST e-Invoice) and pure-Rust PDF 1.7 / hybrid PDF/A-3b document engine (PO, packing slip, commercial invoice, CoC, hybrid Factur-X, QR traveler). |
 | `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | Horizon 2–4 differentiators: 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, 20-year as-built 3D field digital twins, and SAP S/4HANA + Business One shadow-diff federation. |
-| `crates/volttrack-sim` `crates/server` `web/erp` | 3-plant US/DE/MX FY2026 digital twin generator, `bomcad serve` Axum HTTP + SSE + RBAC server, and the zero-build 9-view Browser ERP Workbench. |
+| `crates/wms` `mes` `maintenance` `wire` `copilots` | Warehouse Management (directed putaway, waves, SSCC-18, barcode), 3D Shop-Floor MES kiosk, Plant Maintenance bridged to APS, ANSI EDI X12 / SAP IDoc / S/4 OData v4 wire adapters, and 3 RBAC human-gated Agentic ERP Copilots. |
+| `crates/volttrack-sim` `crates/server` `web/erp` | 3-plant US/DE/MX FY2026 digital twin generator, `bomcad serve` Axum HTTP + SSE + OData v4 + RBAC server, and the zero-build 12-view Browser ERP Workbench. |
 | `app/` | The Mac app (including the native SwiftUI Enterprise ERP workbench and Metal 3D stage). |
 | `web/viewer` | A web component that shows a scene in a page. |
 | `web/mcp-app` `plugin/` | The first-party plugin: the MCP App 3D file viewer and side panel for Antigravity and Codex, and the tools and skill for Claude Code. |

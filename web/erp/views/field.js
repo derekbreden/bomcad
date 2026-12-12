@@ -269,23 +269,39 @@ export async function renderField(stage, ctx, isStale) {
       });
     }
 
-    // Update meta strip & service history
+    // Update compact 1-line Asset metadata strip with clickable Quote Ready summary pill
     const metaHost = stage.querySelector("#field-asset-meta");
     if (metaHost) {
       const site = asset.site_location || {};
+      const hops = resolution?.supersession_chain || resolution?.hops || [];
+      const quote = resolution?.quote || {};
+      const ccy = quote.currency || "USD";
+      const quotePillHtml = pickBusy
+        ? badge("Resolving ECO Quote…", "info")
+        : resolution && quote.subtotal != null
+          ? `<button type="button" class="field-quote-pill" id="field-jump-quote" title="Scroll to ECO-resolved spare parts quote">
+               Quote Ready: ${esc(fmtMoney(quote.subtotal, ccy))} · ${hops.length}-Hop ECO ↓
+             </button>`
+          : "";
       metaHost.innerHTML = `
-        <div class="row-between">
-          <div class="row">
-            <span class="mono" style="font-size: 14px; font-weight: 700;">${esc(asset.serial_no)}</span>
+        <div class="row-between" style="gap: 10px;">
+          <div class="row" style="gap: 6px;">
+            <span class="mono" style="font-size: 13.5px; font-weight: 700;">${esc(asset.serial_no)}</span>
             ${badge(fmtEnum(asset.status), statusTone(asset.status))}
             ${badge(`${asset.part_id} Rev ${asset.revision}`, "neutral")}
             ${asset.git_commit ? badge(`Git ${String(asset.git_commit).slice(0, 8)}`, "info") : ""}
           </div>
-          <div class="mono muted" style="font-size: 11.5px;">
-            Shipped ${esc(fmtDate(asset.ship_date))} · Warranty End ${esc(fmtDate(asset.warranty_end))} · ${esc([site.site_name, site.city, site.country_iso2].filter(Boolean).join(", "))}
+          <div class="row" style="gap: 10px;">
+            <span class="mono muted" style="font-size: 11.5px;">
+              Shipped ${esc(fmtDate(asset.ship_date))} · ${esc([site.site_name, site.city, site.country_iso2].filter(Boolean).join(", "))}
+            </span>
+            ${quotePillHtml}
           </div>
         </div>
       `;
+      metaHost.querySelector("#field-jump-quote")?.addEventListener("click", () => {
+        stage.querySelector("#field-resolution-host")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      });
     }
 
     const histHost = stage.querySelector("#field-service-history");
@@ -419,18 +435,17 @@ export async function renderField(stage, ctx, isStale) {
     </div>
 
     <div class="card">
-      <div class="card-body" id="field-asset-meta"></div>
+      <div class="field-meta-bar" id="field-asset-meta"></div>
     </div>
 
-    <div id="field-resolution-host"></div>
-
-    <div class="grid-split-wide">
+    <!-- Hero 2-Column 3D Field Digital Twin — ABOVE THE FOLD -->
+    <div class="field-hero-grid">
       <div class="stack">
         ${viewerHostHtml({
           id: "field-viewer",
           src: assetMeshUrl(initialAsset),
           mode: "pick",
-          height: 450,
+          height: 410,
           theme: ctx.theme,
           subtitle: "Pick mode active: click any face on the shipped 3D model to resolve spares via ECO supersessions",
         })}
@@ -440,14 +455,18 @@ export async function renderField(stage, ctx, isStale) {
         <div class="card-header">
           <div>
             <h2 class="card-title">As-Built Shipped Component Tree</h2>
-            <div class="card-subtitle">Click any component row to highlight in 3D &amp; run <code>POST /api/field/pick-spare</code></div>
+            <div class="card-subtitle">Click any component row to highlight in 3D &amp; resolve ECO spares</div>
           </div>
+          <span class="endpoint-pill">POST /api/field/pick-spare</span>
         </div>
-        <div class="card-body" style="max-height: 460px; overflow-y: auto;">
+        <div class="card-body" style="max-height: 415px; overflow-y: auto;">
           <div class="tree-list" id="field-bom-tree"></div>
         </div>
       </div>
     </div>
+
+    <!-- ECO-Resolved Spare Parts Quote + Multi-Hop Supersession Chain -->
+    <div id="field-resolution-host"></div>
 
     <div id="field-service-history"></div>
   `;

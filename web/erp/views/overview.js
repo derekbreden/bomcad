@@ -83,12 +83,22 @@ export async function renderOverview(stage, ctx, isStale) {
 
   const totalEvents = pick(ov, "total_events", "event_count") ?? ctx.health?.event_count;
   const stockValuationRaw = pick(ov, "total_stock_valuation", "stock_valuation", "inventory_valuation");
-  const stockValuationDisplay = Array.isArray(stockValuationRaw)
-    ? (stockValuationRaw.length
-        ? `${stockValuationRaw.filter((s) => s.is_reconciled !== false).length}/${stockValuationRaw.length} Entities · ${stockValuationRaw.reduce((n, s) => n + (s.active_positions || 0), 0)} Pools`
-        : "—")
+  const stockArray = Array.isArray(stockValuationRaw) ? stockValuationRaw : null;
+  const stockReconciledCount = stockArray
+    ? stockArray.filter((s) => s.is_reconciled !== false).length
+    : 0;
+  const stockTotalPools = stockArray
+    ? stockArray.reduce((n, s) => n + (s.active_positions || 0), 0)
+    : 0;
+  const stockValuationDisplay = stockArray
+    ? (stockArray.length ? `${stockReconciledCount}/${stockArray.length} Reconciled` : "—")
     : (stockValuationRaw != null ? fmtMoney(stockValuationRaw, ccy) : "—");
   const allStockReconciled = ov.all_stock_reconciled !== false;
+  const stockValuationMeta = stockArray && stockArray.length
+    ? (allStockReconciled
+        ? `${stockTotalPools} MATDOC pools · GL 0.00 proof`
+        : `${stockTotalPools} MATDOC pools · check subledger variance`)
+    : (allStockReconciled ? "MATDOC == GL 0.00 Proof" : "Check subledger variance");
   const consolidatedRevenue =
     pick(ov, "consolidated_revenue", "revenue") ??
     ov.consolidation?.total_revenue ??
@@ -280,6 +290,16 @@ export async function renderOverview(stage, ctx, isStale) {
         ? Boolean(report.is_clean)
         : discrepancies === 0;
 
+    const hsmCards = hasMetrics
+      ? [
+          kpiCard({ label: "Real SKUs", value: report.parts_total != null ? fmtNum(report.parts_total, 0) : "—", meta: report.bom_edges != null ? `${report.bom_edges} BOM edges · depth ${report.bom_max_depth ?? "—"}` : "Live hardware catalog" }),
+          kpiCard({ label: "Verified Spend", value: spendVal ? fmtMoney(spendVal, "USD") : "—", meta: report.purchase_spend_delta ? `Delta: ${fmtMoney(report.purchase_spend_delta, "USD")}` : "Exact-cent purchase reconciliation", tone: "pass" }),
+          report.stock_resources_total != null ? kpiCard({ label: "Stock Resources", value: fmtNum(report.stock_resources_total, 0), meta: `${report.stock_events_total ?? "—"} stock events` }) : "",
+          report.events_ingested != null ? kpiCard({ label: "Ingested Events", value: fmtNum(report.events_ingested, 0), meta: "Read-only isolated EventStore", tone: "accent" }) : "",
+          report.fitted_checks_total != null ? kpiCard({ label: "Physical Fit Checks", value: fmtNum(report.fitted_checks_total, 0), meta: `${report.fitted_unique_materials ?? "—"} materials verified`, tone: "info" }) : "",
+        ].filter(Boolean)
+      : [];
+
     return `
       <div class="card">
         <div class="card-header">
@@ -296,12 +316,8 @@ export async function renderOverview(stage, ctx, isStale) {
         </div>
         <div class="card-body">
           ${hasMetrics ? `
-            <div class="kpi-grid">
-              ${kpiCard({ label: "Real SKUs", value: report.parts_total != null ? fmtNum(report.parts_total, 0) : "—", meta: report.bom_edges != null ? `${report.bom_edges} BOM edges · depth ${report.bom_max_depth ?? "—"}` : "Live hardware catalog" })}
-              ${kpiCard({ label: "Verified Spend", value: spendVal ? fmtMoney(spendVal, "USD") : "—", meta: report.purchase_spend_delta ? `Delta: ${fmtMoney(report.purchase_spend_delta, "USD")}` : "Exact-cent purchase reconciliation", tone: "pass" })}
-              ${report.stock_resources_total != null ? kpiCard({ label: "Stock Resources", value: fmtNum(report.stock_resources_total, 0), meta: `${report.stock_events_total ?? "—"} stock events` }) : ""}
-              ${report.events_ingested != null ? kpiCard({ label: "Ingested Events", value: fmtNum(report.events_ingested, 0), meta: "Read-only isolated EventStore", tone: "accent" }) : ""}
-              ${report.fitted_checks_total != null ? kpiCard({ label: "Physical Fit Checks", value: fmtNum(report.fitted_checks_total, 0), meta: `${report.fitted_unique_materials ?? "—"} materials verified`, tone: "info" }) : ""}
+            <div class="kpi-grid${hsmCards.length === 5 ? " kpi-grid-5" : hsmCards.length === 3 ? " kpi-grid-3" : ""}">
+              ${hsmCards.join("")}
             </div>
           ` : `
             <p class="muted" style="margin: 0;">
@@ -348,7 +364,7 @@ export async function renderOverview(stage, ctx, isStale) {
       ${kpiCard({
         label: "Inventory Subledger",
         value: stockValuationDisplay,
-        meta: allStockReconciled ? "MATDOC == GL 0.00 Proof" : "Check subledger variance",
+        meta: stockValuationMeta,
         tone: allStockReconciled ? "pass" : "danger",
       })}
       ${kpiCard({

@@ -57,6 +57,10 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 <tr><td><code>erp_atp</code></td><td>Live multi-plant Available-to-Promise / Capable-to-Promise (<code>evaluate_atp_ctp</code>) across all plants, live StockLedger unrestricted stock, scheduled receipts, and intercompany STO transfer lanes.</td></tr>
 <tr><td><code>erp_pick_spare</code></td><td>Read-only 3D-solid-pick spare-parts resolver walking multi-hop ECO supersession chains and required retrofit adapter kits on a shipped <code>InstalledAsset</code> to build a priced spare-parts quote (<code>4200</code>).</td></tr>
 <tr><td><code>erp_reconcile_hsm</code></td><td>Live strictly read-only reconciliation of a <code>homesodamachine</code> hardware ledger into an isolated temporary event store verifying acyclic BOM integrity and exact-cent spend reconciliation.</td></tr>
+<tr><td><code>erp_copilot_shortage</code></td><td>Live read-only Shortage / Reschedule + 3D Substitute Fit Copilot running branchable MRP What-If simulations and real <code>bomcad-fit</code> 3D clearance/interference checks in an isolated fork to return draft proposals and 3D fit evidence.</td></tr>
+<tr><td><code>erp_copilot_invoice_match</code></td><td>Live read-only XML / EDI / IDoc Supplier Invoice 3-Way Match Copilot validating XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 <code>810</code>, or SAP IDoc <code>INVOIC02</code> payloads against workspace Purchase Orders and Goods Receipts in an isolated fork.</td></tr>
+<tr><td><code>erp_copilot_sap_repair</code></td><td>Live read-only SAP S/4HANA + Business One Dirty-Data Repair Copilot auditing workspace SAP extracts and synthesizing human-approval-gated repair proposals in an isolated fork.</td></tr>
+<tr><td><code>erp_approval_queue</code></td><td>Inspects all <code>pending_approval</code>, <code>approved</code>, <code>executed</code>, and <code>rejected</code> autonomous ERP copilot proposals replayed live from a workspace's <code>EventStore</code> with RBAC metadata and evidence.</td></tr>
 </tbody>
 </table></div>
 <p>A failed call is a tool error whose first line says what happened and whose second says what to

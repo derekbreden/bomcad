@@ -27,6 +27,23 @@ import {
   viewerHostHtml,
 } from "../lib/ui.js";
 
+function formatCompactVolume(val) {
+  const n = toNum(val);
+  if (!Number.isFinite(n)) return { value: "—", exactMm3: "" };
+  const abs = Math.abs(n);
+  if (abs >= 100000) {
+    const cm3 = n / 1000;
+    const cm3Digits = Math.abs(cm3 - Math.round(cm3)) < 0.05 ? 0 : 1;
+    const exactDigits = Math.abs(n - Math.round(n)) < 0.05 ? 0 : 1;
+    return {
+      value: `${cm3.toLocaleString("en-US", { minimumFractionDigits: cm3Digits, maximumFractionDigits: cm3Digits })} cm³`,
+      exactMm3: fmtMm3(n, exactDigits),
+    };
+  }
+  const digits = Math.abs(n - Math.round(n)) < 0.05 ? 0 : 1;
+  return { value: fmtMm3(n, digits), exactMm3: "" };
+}
+
 function normalizeEtoProjects(raw) {
   const list = Array.isArray(raw) ? raw : (raw?.projects || raw?.eto_projects || []);
   return list.map((item) => {
@@ -414,10 +431,21 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                 ${geom ? badge(geom.shape_changed ? "Shape Changed" : "No Shape Change", geom.shape_changed ? "warn" : "pass") : ""}
               </div>
               <div class="card-body stack" style="gap: 10px;">
-                ${geom ? `
-                  <div class="kpi-grid">
-                    ${kpiCard({ label: "Added Volume", value: geom.added_mm3 != null ? fmtMm3(geom.added_mm3) : "—", meta: `${geom.added_count ?? 0} added solids`, tone: "info" })}
-                    ${kpiCard({ label: "Removed Volume", value: geom.removed_mm3 != null ? fmtMm3(geom.removed_mm3) : "—", meta: `${geom.removed_count ?? 0} removed solids`, tone: "warn" })}
+                ${geom ? (() => {
+                  const addedVol = formatCompactVolume(geom.added_mm3);
+                  const removedVol = formatCompactVolume(geom.removed_mm3);
+                  const addedMeta = [
+                    addedVol.exactMm3,
+                    `${geom.added_count ?? 0} added solids`,
+                  ].filter(Boolean).join(" · ");
+                  const removedMeta = [
+                    removedVol.exactMm3,
+                    `${geom.removed_count ?? 0} removed solids`,
+                  ].filter(Boolean).join(" · ");
+                  return `
+                  <div class="grid-3 eco-delta-grid">
+                    ${kpiCard({ label: "Added Volume", value: addedVol.value, meta: addedMeta, tone: "info" })}
+                    ${kpiCard({ label: "Removed Volume", value: removedVol.value, meta: removedMeta, tone: "warn" })}
                     ${kpiCard({ label: "Max Displacement", value: fmtMm(geom.moved_mm), meta: `Surface dev ${fmtMm(geom.surface_moved_mm)}`, tone: toNum(geom.moved_mm, 0) > 0 ? "danger" : "pass" })}
                   </div>
                   <div class="row" style="gap: 6px;">
@@ -426,7 +454,8 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                     ${(geom.added_solids || []).map((s) => badge(`Added: ${s}`, "pass")).join("")}
                     ${(geom.removed_solids || []).map((s) => badge(`Removed: ${s}`, "danger")).join("")}
                   </div>
-                ` : emptyState("No 3D geometry comparison attached to this ECO")}
+                `;
+                })() : emptyState("No 3D geometry comparison attached to this ECO")}
               </div>
             </div>
 
@@ -437,7 +466,7 @@ export async function renderEtoEcm(stage, ctx, isStale) {
                 ${eco.wbs_id ? badge(`WBS ${eco.wbs_id}`, "info") : ""}
               </div>
               <div class="card-body">
-                <div class="kpi-grid">
+                <div class="grid-2">
                   ${kpiCard({ label: "Total Exposure", value: fmtMoney(fin.total_financial_exposure, ccy), meta: `Transition cost ${fmtMoney(fin.total_transition_cost, ccy)}`, tone: "danger" })}
                   ${kpiCard({ label: "Scrap Write-Off", value: fmtMoney(fin.scrap_writeoff, ccy), meta: `Rework ${fmtMoney(fin.rework_cost, ccy)}`, tone: toNum(fin.scrap_writeoff, 0) > 0 ? "danger" : "pass" })}
                   ${kpiCard({ label: "Open PO Exposure", value: fmtMoney(fin.po_exposure, ccy), meta: `Amend Δ ${fmtMoney(fin.po_amendment_cost_delta, ccy, { signed: true })}`, tone: "warn" })}

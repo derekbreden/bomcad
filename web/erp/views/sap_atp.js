@@ -368,10 +368,13 @@ export async function renderSapAtp(stage, ctx, isStale) {
       <div class="card" style="border-color: var(--accent-border);">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Live Multi-Plant ATP / Finite-Capacity CTP Tester (<code>POST /api/sales/atp</code>)</h2>
+            <h2 class="card-title">Live Multi-Plant ATP / Finite-Capacity CTP Tester</h2>
             <div class="card-subtitle">Test live cross-plant promising — prove regional <code>MX-01</code> can promise transferable stock from <code>US-01</code> / <code>DE-01</code></div>
           </div>
-          ${badge("Real-Time Multi-Entity ATP", "accent")}
+          <div class="row">
+            <span class="endpoint-pill">POST /api/sales/atp</span>
+            ${badge("Real-Time Multi-Entity ATP", "accent")}
+          </div>
         </div>
         <div class="card-body">
           <form id="atp-form" class="form-grid" style="align-items: end;">
@@ -568,7 +571,7 @@ export async function renderSapAtp(stage, ctx, isStale) {
     return `
       ${wireError ? errorBanner(wireError, { context: "Could not load /api/wire/samples" }) : ""}
 
-      <div class="kpi-grid">
+      <div class="kpi-grid kpi-grid-3">
         ${kpiCard({ label: "ANSI X12 EDI Samples", value: String(x12Samples.length), meta: "850 PO · 855 Ack · 856 ASN · 810 Invoice", tone: "accent" })}
         ${kpiCard({ label: "SAP IDoc Samples", value: String(idocSamples.length), meta: "MATMAS05 · BOMMAT04 · ORDERS05 · INVOIC02", tone: "info" })}
         ${kpiCard({ label: "Live OData v4 Routes", value: String(wireData.odataEndpoints.length), meta: "/sap/opu/odata4/bomcad/* ($metadata + 5 APIs)", tone: "pass" })}
@@ -578,12 +581,15 @@ export async function renderSapAtp(stage, ctx, isStale) {
       <div class="card" style="border-color: var(--accent-border);">
         <div class="card-header">
           <div>
-            <h2 class="card-title">EDI X12 &amp; SAP IDoc Live Inspector &amp; Parser (<code>POST /api/wire/parse</code>)</h2>
+            <h2 class="card-title">EDI X12 &amp; SAP IDoc Live Inspector &amp; Parser</h2>
             <div class="card-subtitle">Click any live generated sample to inspect raw wire segments and parse/validate through <code>crates/wire</code></div>
           </div>
-          <div class="segmented">
-            <button type="button" class="${wireProtocol === "x12" ? "active" : ""}" data-wire-proto="x12">ANSI X12 EDI</button>
-            <button type="button" class="${wireProtocol === "idoc" ? "active" : ""}" data-wire-proto="idoc">SAP IDoc</button>
+          <div class="row">
+            <span class="endpoint-pill">POST /api/wire/parse</span>
+            <div class="segmented">
+              <button type="button" class="${wireProtocol === "x12" ? "active" : ""}" data-wire-proto="x12">ANSI X12 EDI</button>
+              <button type="button" class="${wireProtocol === "idoc" ? "active" : ""}" data-wire-proto="idoc">SAP IDoc</button>
+            </div>
           </div>
         </div>
         <div class="card-body stack" style="gap: 12px;">
@@ -636,10 +642,13 @@ export async function renderSapAtp(stage, ctx, isStale) {
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Live SAP S/4HANA OData v4 Explorer (<code>/sap/opu/odata4/bomcad/...</code>)</h2>
+            <h2 class="card-title">Live SAP S/4HANA OData v4 Explorer</h2>
             <div class="card-subtitle">Query mounted EDMX <code>$metadata</code> and all 5 S/4HANA entity sets with real recursive-descent <code>$filter</code> / <code>$orderby</code> / <code>$top</code> / <code>$expand</code></div>
           </div>
-          ${badge("OData v4.0 Live", "info")}
+          <div class="row">
+            <span class="endpoint-pill">/sap/opu/odata4/bomcad/...</span>
+            ${badge("OData v4.0 Live", "info")}
+          </div>
         </div>
         <div class="card-body stack" style="gap: 12px;">
           <div class="chip-row">

@@ -29,7 +29,7 @@ import {
 
 const STATUS_FILTERS = [
   { id: "ALL", label: "All" },
-  { id: "PendingApproval", label: "PendingApproval" },
+  { id: "PendingApproval", label: "Pending Approval" },
   { id: "Approved", label: "Approved" },
   { id: "Executed", label: "Executed" },
   { id: "Rejected", label: "Rejected" },
@@ -226,7 +226,7 @@ export async function renderCopilots(stage, ctx, isStale) {
       actionBanner = banner({
         tone: "pass",
         title: `Copilot Run Complete (${fmtEnum(kind)})`,
-        message: `Live analysis finished and enqueued ${addedCount} proposal(s) into the Human Approval Queue as PendingApproval.`,
+        message: `Live analysis finished and enqueued ${addedCount} proposal(s) into the Human Approval Queue as Pending Approval.`,
       });
       ctx.toast(`Copilot enqueued ${addedCount} proposal(s)`, "pass");
       await loadQueue();
@@ -448,7 +448,10 @@ export async function renderCopilots(stage, ctx, isStale) {
             <h2 class="card-title">Live Human Approval Queue (${visible.length} / ${proposals.length})</h2>
             <div class="card-subtitle">Event-sourced <code>copilot.*</code> proposals with full 3D clearance, MrpDiff, XML schema, and SAP anomaly evidence</div>
           </div>
-          <div class="chip-row">
+          ${badge(`${counts.PendingApproval} Pending`, counts.PendingApproval > 0 ? "warn" : "pass")}
+        </div>
+        <div class="card-toolbar">
+          <div class="chip-row" role="tablist" aria-label="Filter proposals by status">
             ${STATUS_FILTERS.map((f) => `
               <button type="button" class="chip ${statusFilter === f.id ? "active" : ""}" data-q-filter="${esc(f.id)}">
                 <span>${esc(f.label)}</span>
@@ -475,7 +478,7 @@ export async function renderCopilots(stage, ctx, isStale) {
               <article class="proposal-card ${cardTone}" data-proposal-id="${esc(prop.id)}">
                 <div class="row-between">
                   <div class="row" style="gap: 6px;">
-                    ${badge(st, statusTone(st))}
+                    ${badge(fmtEnum(st), statusTone(st))}
                     ${badge(fmtEnum(prop.copilot_kind), "accent")}
                     ${badge(fmtEnum(prop.severity), statusTone(prop.severity))}
                     <span class="mono muted" style="font-size: 11px;">${esc(prop.id)} · ${esc(prop.company)}${prop.plant ? `/${esc(prop.plant)}` : ""}</span>

@@ -177,14 +177,51 @@ export function fmtClockSeconds(totalSeconds) {
   return [hrs, mins, secs].map((v) => String(v).padStart(2, "0")).join(":");
 }
 
+const ENUM_LABELS = {
+  saps4hana: "SAP S/4HANA",
+  s4hana: "SAP S/4HANA",
+  sapbusinessone: "SAP Business One",
+  businessone: "SAP Business One",
+  arap: "IC AR / AP",
+  revenuecogs: "IC Revenue / COGS",
+  pendingapproval: "Pending Approval",
+  invoicethreewaymatch: "Invoice 3-Way Match",
+  invoicematch: "Invoice 3-Way Match",
+  shortagesubstitute: "Shortage + 3D Fit",
+  shortagereschedule: "Shortage + 3D Fit",
+  shortage: "Shortage + 3D Fit",
+  sapdirtydatarepair: "SAP Data Repair",
+  saprepair: "SAP Data Repair",
+  intercompanysto: "Intercompany STO",
+  cncmill: "CNC Mill",
+  printer3d: "3D Printer",
+  scheduledpm: "Scheduled PM",
+  noninterchangeable: "Non-Interchangeable",
+  dropin: "Drop-In",
+  adapterkitrequired: "Adapter Kit Required",
+  salesorder: "Sales Order",
+  purchaseorder: "Purchase Order",
+  workorder: "Work Order",
+  localstock: "Local Stock",
+  blockedbyncr: "Blocked by NCR",
+};
+
 /**
- * Formats Rust snake_case or tagged-enum serde values into readable labels.
+ * Formats Rust snake_case, PascalCase, or tagged-enum serde values into readable labels.
  */
 export function fmtEnum(val) {
   if (val === null || val === undefined) return "—";
   if (typeof val === "string") {
-    return val
+    const trimmed = val.trim();
+    if (!trimmed) return "—";
+    const key = trimmed.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    if (ENUM_LABELS[key]) return ENUM_LABELS[key];
+    return trimmed
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
       .replaceAll("_", " ")
+      .replace(/\s+/g, " ")
+      .trim()
       .replace(/\b\w/g, (c) => c.toUpperCase());
   }
   if (typeof val === "object") {

@@ -298,14 +298,17 @@ export async function renderMrp(stage, ctx, isStale) {
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Branchable What-If Simulation (<code>POST /api/mrp/what-if</code>)</h2>
+            <h2 class="card-title">Branchable What-If Simulation</h2>
             <div class="card-subtitle">Inject a rush customer order, supplier lead-time spike, or work-center outage without mutating live ERP state</div>
           </div>
-          ${badge("Read-Only Fork", "accent")}
+          <div class="row">
+            <span class="endpoint-pill">POST /api/mrp/what-if</span>
+            ${badge("Read-Only Fork", "accent")}
+          </div>
         </div>
         <div class="card-body">
           <form id="mrp-whatif-form" class="stack" style="gap: 12px;">
-            <div class="form-grid">
+            <div class="form-grid mrp-whatif-grid">
               <div class="field">
                 <label for="wi-name">Scenario Name</label>
                 <input type="text" id="wi-name" value="Rush Order + Lead-Time Spike" required>

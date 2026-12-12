@@ -595,10 +595,13 @@ export async function renderWmsPm(stage, ctx, isStale) {
         <div class="card" style="border-color: var(--accent-border);">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Directed Putaway Calculator (<code>POST /api/wms/putaway</code>)</h2>
+              <h2 class="card-title">Directed Putaway Calculator</h2>
               <div class="card-subtitle">Scores ABC velocity, zone isolation (Q-Stock / Quarantine), hazmat, and weight/volume fit</div>
             </div>
-            ${badge("Deterministic Scoring", "accent")}
+            <div class="row">
+              <span class="endpoint-pill">POST /api/wms/putaway</span>
+              ${badge("Deterministic Scoring", "accent")}
+            </div>
           </div>
           <div class="card-body">
             <form id="wms-putaway-form" class="stack" style="gap: 10px;">
@@ -657,10 +660,13 @@ export async function renderWmsPm(stage, ctx, isStale) {
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Mobile Barcode Scan Terminal (<code>POST /api/wms/scan</code>)</h2>
+              <h2 class="card-title">Mobile Barcode Scan Terminal</h2>
               <div class="card-subtitle">Execute live RF handheld Putaway, Pick, Cycle Count, Pack-to-HU, and Ship transactions</div>
             </div>
-            ${badge("GS1-128 / LPN / BIN", "info")}
+            <div class="row">
+              <span class="endpoint-pill">POST /api/wms/scan</span>
+              ${badge("GS1-128 / LPN / BIN", "info")}
+            </div>
           </div>
           <div class="card-body stack" style="gap: 12px;">
             <form id="wms-scan-form" class="stack" style="gap: 10px;">
@@ -934,8 +940,9 @@ export async function renderWmsPm(stage, ctx, isStale) {
                 const st = String(eq.status || "operational").toLowerCase();
                 const cardCls = st.includes("breakdown") ? "status-down" : st.includes("scheduled_pm") ? "status-pm" : "";
                 const linkedPlan = p.pmPlans.find((pl) => pl.equipment_id === eq.equipment_id) || null;
-                const hrInterval = planHourInterval(linkedPlan);
-                const cycInterval = planCycleInterval(linkedPlan);
+                const dueEval = p.dueEvaluations.find((d) => d.equipment_id === eq.equipment_id) || null;
+                const hrInterval = planHourInterval(linkedPlan) ?? toNum(eq.pm_threshold_hours, null);
+                const cycInterval = planCycleInterval(linkedPlan) ?? toNum(eq.pm_threshold_cycles, null);
                 const hrsSince = linkedPlan
                   ? Math.max(0, toNum(eq.runtime_hours, 0) - toNum(linkedPlan.last_completed_hours, 0))
                   : toNum(eq.runtime_hours, 0);
@@ -944,12 +951,21 @@ export async function renderWmsPm(stage, ctx, isStale) {
                   ? Math.max(0, toNum(eq.cycle_count, 0) - toNum(linkedPlan.last_completed_cycles, 0))
                   : toNum(eq.cycle_count, 0);
                 const cycPct = cycInterval ? (cycSince / cycInterval) * 100 : null;
+                const isPmOverdue =
+                  Boolean(dueEval?.is_due || dueEval?.overdue) ||
+                  (hrInterval != null && hrInterval > 0 && hrsSince >= hrInterval) ||
+                  (eq.pm_threshold_hours != null && toNum(eq.runtime_hours, 0) >= toNum(eq.pm_threshold_hours, Infinity)) ||
+                  (cycInterval != null && cycInterval > 0 && cycSince >= cycInterval) ||
+                  (eq.pm_threshold_cycles != null && toNum(eq.cycle_count, 0) >= toNum(eq.pm_threshold_cycles, Infinity));
 
                 return `
                   <div class="pm-equip-card ${cardCls}">
                     <div class="row-between">
                       <strong class="mono" style="font-size: 13.5px;">${esc(eq.equipment_id)}</strong>
-                      ${badge(fmtEnum(eq.status), statusTone(eq.status))}
+                      <div class="row" style="gap: 5px;">
+                        ${isPmOverdue ? badge("PM Overdue", "warn") : ""}
+                        ${badge(fmtEnum(eq.status), statusTone(eq.status))}
+                      </div>
                     </div>
                     <div style="font-weight: 600;">${esc(eq.name)}</div>
                     <div class="row" style="gap: 5px;">
@@ -994,9 +1010,10 @@ export async function renderWmsPm(stage, ctx, isStale) {
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Log Runtime Meter Update (<code>POST /api/maintenance/meter</code>)</h2>
+              <h2 class="card-title">Log Runtime Meter Update</h2>
               <div class="card-subtitle">Monotonic runtime hours &amp; cycle delta · Auto-evaluates dual-trigger PM plans</div>
             </div>
+            <span class="endpoint-pill">POST /api/maintenance/meter</span>
           </div>
           <div class="card-body stack" style="gap: 10px;">
             <form id="pm-meter-form" class="stack" style="gap: 10px;">
@@ -1031,10 +1048,13 @@ export async function renderWmsPm(stage, ctx, isStale) {
         <div class="card" style="border-color: var(--danger-border);">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Simulate CNC Breakdown → Live APS Impact (<code>POST /api/maintenance/breakdown</code>)</h2>
+              <h2 class="card-title">Simulate CNC Breakdown → Live APS Impact</h2>
               <div class="card-subtitle">Injects real WorkCenter outage into <code>bomcad-mrp</code> finite-capacity APS and computes exact shifted CTP dates</div>
             </div>
-            ${badge("Live APS Bridge", "danger")}
+            <div class="row">
+              <span class="endpoint-pill">POST /api/maintenance/breakdown</span>
+              ${badge("Live APS Bridge", "danger")}
+            </div>
           </div>
           <div class="card-body stack" style="gap: 10px;">
             <form id="pm-breakdown-form" class="stack" style="gap: 10px;">

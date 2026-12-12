@@ -1290,3 +1290,52 @@ async fn live_readonly_homesodamachine_workspace_and_reconciliation() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn erp_convenience_routes_redirect_to_root_when_spa_mounted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let web_dir = tmp.path().join("web_erp");
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><html><body><script type=\"module\" src=\"./app.js\"></script></body></html>",
+    )
+    .unwrap();
+
+    let state = AppState::open(ServerConfig::new(tmp.path()).with_web_dir(Some(web_dir)))
+        .expect("open AppState with web_dir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = serve_on_listener(listener, state).await;
+    });
+
+    for path in ["/erp", "/erp/"] {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let head = String::from_utf8_lossy(&raw);
+        let status_line = head.lines().next().unwrap_or("");
+        assert!(
+            status_line.contains(" 307 "),
+            "expected 307 Temporary Redirect on {path}, got: {head}"
+        );
+        assert!(
+            head.lines().any(|l| {
+                l.split_once(':')
+                    .is_some_and(|(k, v)| k.eq_ignore_ascii_case("location") && v.trim() == "/")
+            }),
+            "expected Location: / on {path}, got: {head}"
+        );
+    }
+
+    let (st, ct, body) = http_request(addr, "GET", "/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(ct.contains("text/html"), "unexpected content-type: {ct}");
+    assert!(String::from_utf8_lossy(&body).contains("./app.js"));
+
+    server_task.abort();
+}

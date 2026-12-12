@@ -8,7 +8,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bomcad_erp_core::{
@@ -144,6 +144,10 @@ pub fn build_router(state: AppState) -> Router {
 
     if web_erp_dir.is_none() {
         router = router.route("/", get(fallback_status_page));
+    } else {
+        router = router
+            .route("/erp", get(|| async { Redirect::temporary("/") }))
+            .route("/erp/", get(|| async { Redirect::temporary("/") }));
     }
 
     let mut app = router.with_state(state).merge(odata);

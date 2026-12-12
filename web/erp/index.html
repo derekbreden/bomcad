@@ -92,6 +92,21 @@
     <!-- Main Workbench Body -->
     <div class="workbench-body">
       <nav id="sidebar" class="sidebar" aria-label="ERP Modules">
+        <div class="persona-cockpit" role="group" aria-label="Persona Cockpit">
+          <div class="persona-cockpit-header">
+            <span class="nav-heading">Persona Cockpit</span>
+            <span id="persona-active-tag" class="persona-active-tag mono">Admin</span>
+          </div>
+          <div class="persona-grid">
+            <button type="button" class="persona-btn" data-persona="engineer" title="Role: Engineer · Home: 3D Variant CPQ">Engineer</button>
+            <button type="button" class="persona-btn" data-persona="buyer" title="Role: Buyer · Home: Stock Ledger &amp; HSM">Buyer</button>
+            <button type="button" class="persona-btn" data-persona="planner" title="Role: Planner · Home: MRP (MD04)">Planner</button>
+            <button type="button" class="persona-btn" data-persona="shop_floor" title="Role: Shop Floor · Home: 3D MES Kiosk">Shop Floor</button>
+            <button type="button" class="persona-btn" data-persona="cfo" title="Role: Accountant · Home: Financials">CFO</button>
+            <button type="button" class="persona-btn" data-persona="mx_sales" title="Role: Sales · Entity: MX01 · Home: SAP ATP">MX Sales</button>
+          </div>
+        </div>
+
         <div class="nav-group">
           <div class="nav-heading">Command</div>
           <a class="nav-item" href="#overview" data-route="overview">
@@ -115,7 +130,7 @@
             <span class="nav-label">Stock Ledger &amp; HSM</span>
           </a>
           <a class="nav-item" href="#eto-ecm" data-route="eto-ecm">
-            <span class="nav-idx">06</span>
+            <span class="nav-idx">05</span>
             <span class="nav-label">ETO Projects &amp; 3D ECO</span>
           </a>
         </div>
@@ -123,19 +138,19 @@
         <div class="nav-group">
           <div class="nav-heading">Finance &amp; Compliance</div>
           <a class="nav-item" href="#finance" data-route="finance">
-            <span class="nav-idx">05</span>
+            <span class="nav-idx">06</span>
             <span class="nav-label">Journal &amp; Financials</span>
           </a>
           <a class="nav-item" href="#compliance" data-route="compliance">
-            <span class="nav-idx">08</span>
-            <span class="nav-label">7-Country Compliance &amp; PDFs</span>
+            <span class="nav-idx">07</span>
+            <span class="nav-label">Compliance &amp; PDFs</span>
           </a>
         </div>
 
         <div class="nav-group">
           <div class="nav-heading">Federation &amp; Lifecycle</div>
           <a class="nav-item" href="#sap-atp" data-route="sap-atp">
-            <span class="nav-idx">07</span>
+            <span class="nav-idx">08</span>
             <span class="nav-label">SAP Audit, ATP &amp; Wire</span>
           </a>
           <a class="nav-item" href="#field" data-route="field">

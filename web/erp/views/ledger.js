@@ -227,13 +227,13 @@ export async function renderLedger(stage, ctx, isStale) {
           </div>
         ` : ""}
 
-        <!-- Stock Positions & FIFO Cost Layers -->
-        <div class="grid-split-wide">
+        <!-- Stock Positions & FIFO Cost Layers (Stacked Full-Width Cards) -->
+        <div class="stack">
           <div class="card">
             <div class="card-header">
               <div>
                 <h2 class="card-title">Live MATDOC Stock Positions (${filteredPositions.length})</h2>
-                <div class="card-subtitle">Click any row to inspect open FIFO cost layers</div>
+                <div class="card-subtitle">Click any row to inspect open FIFO cost layers below</div>
               </div>
               <div class="chip-row">
                 ${[
@@ -296,13 +296,14 @@ export async function renderLedger(stage, ctx, isStale) {
                 <div class="card-subtitle mono">
                   ${activePos
                     ? `${esc((activePos.key || activePos).part_id)} · ${esc((activePos.key || activePos).plant)} · ${esc(fmtEnum(activePos.valuation_method))}`
-                    : "Select a stock position"}
+                    : "Select a stock position above"}
                 </div>
               </div>
+              ${activePos ? badge(`${(activePos.layers || []).length} open layer(s)`, "accent") : ""}
             </div>
             <div class="card-body-flush">
               ${activePos?.layers?.length ? `
-                <div class="table-wrap" style="max-height: 360px; overflow-y: auto;">
+                <div class="table-wrap" style="max-height: 320px; overflow-y: auto;">
                   <table class="data-table">
                     <thead>
                       <tr>
@@ -314,19 +315,23 @@ export async function renderLedger(stage, ctx, isStale) {
                       </tr>
                     </thead>
                     <tbody>
-                      ${activePos.layers.map((l) => `
-                        <tr>
-                          <td class="mono">${esc(fmtDate(l.received_at || l.posting_date))}</td>
-                          <td class="mono muted">${esc(l.reference || l.source_reference || l.layer_id || "—")}</td>
-                          <td class="num mono">${esc(fmtQty(l.remaining_qty))}</td>
-                          <td class="num mono">${esc(fmtMoney(l.unit_cost, activePos.currency))}</td>
-                          <td class="num mono"><strong>${esc(fmtMoney(l.remaining_value, activePos.currency))}</strong></td>
-                        </tr>
-                      `).join("")}
+                      ${activePos.layers.map((l) => {
+                        const rawRef = String(l.reference || l.source_reference || l.layer_id || "—");
+                        const displayRef = rawRef.replaceAll("|", " | ");
+                        return `
+                          <tr>
+                            <td class="mono">${esc(fmtDate(l.received_at || l.posting_date))}</td>
+                            <td class="mono muted layer-ref" title="${esc(rawRef)}">${esc(displayRef)}</td>
+                            <td class="num mono">${esc(fmtQty(l.remaining_qty))}</td>
+                            <td class="num mono">${esc(fmtMoney(l.unit_cost, activePos.currency))}</td>
+                            <td class="num mono"><strong>${esc(fmtMoney(l.remaining_value, activePos.currency))}</strong></td>
+                          </tr>
+                        `;
+                      }).join("")}
                     </tbody>
                   </table>
                 </div>
-              ` : emptyState("No open FIFO cost layers", "Click any stock position on the left to inspect its open valuation layers.")}
+              ` : emptyState("No open FIFO cost layers", "Click any stock position above to inspect its open valuation layers.")}
             </div>
           </div>
         </div>
@@ -473,7 +478,7 @@ export async function renderLedger(stage, ctx, isStale) {
           </div>
         </div>
         <div class="card-body stack">
-          <div class="kpi-grid">
+          <div class="kpi-grid kpi-grid-3">
             ${kpiCard({ label: "Parts / SKUs", value: fmtNum(r.parts_total, 0), meta: `${r.bom_assemblies ?? "—"} assemblies · ${r.bom_edges ?? "—"} edges · depth ${r.bom_max_depth ?? "—"}`, tone: "accent" })}
             ${kpiCard({ label: "Computed Spend", value: fmtMoney(r.purchase_spend_computed, "USD"), meta: `Declared ${fmtMoney(r.purchase_spend_summary_declared, "USD")} · Δ ${fmtMoney(r.purchase_spend_delta, "USD")}`, tone: deltaZero ? "pass" : "danger" })}
             ${kpiCard({ label: "Stock Resources", value: fmtNum(r.stock_resources_total, 0), meta: `${r.stock_events_total ?? "—"} stock events · ${r.orders_total ?? "—"} orders` })}

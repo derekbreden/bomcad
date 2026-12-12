@@ -33,6 +33,128 @@ const ROUTES = {
   copilots: { title: "Agentic Copilots & Human Approval Queue", render: renderCopilots },
 };
 
+const PERSONAS = {
+  engineer: {
+    id: "engineer",
+    label: "Engineer",
+    role: "engineer",
+    entity: "",
+    home: "configurator",
+    focus: ["configurator", "eto-ecm", "field"],
+  },
+  buyer: {
+    id: "buyer",
+    label: "Buyer",
+    role: "buyer",
+    entity: "",
+    home: "ledger",
+    focus: ["ledger", "copilots", "overview"],
+  },
+  planner: {
+    id: "planner",
+    label: "Planner",
+    role: "planner",
+    entity: "",
+    home: "mrp",
+    focus: ["mrp", "wms-pm", "sap-atp"],
+  },
+  shop_floor: {
+    id: "shop_floor",
+    label: "Shop Floor",
+    role: "shop_floor",
+    entity: "",
+    home: "mes",
+    focus: ["mes", "wms-pm"],
+  },
+  cfo: {
+    id: "cfo",
+    label: "CFO",
+    role: "accountant",
+    entity: "",
+    home: "finance",
+    focus: ["finance", "compliance", "overview"],
+  },
+  mx_sales: {
+    id: "mx_sales",
+    label: "MX Sales",
+    role: "sales",
+    entity: "MX01",
+    home: "sap-atp",
+    focus: ["sap-atp", "field", "configurator"],
+  },
+};
+
+function resolveActivePersonaId(role, entity) {
+  if (role === "sales" && entity === "MX01") return "mx_sales";
+  for (const p of Object.values(PERSONAS)) {
+    if (p.id === "mx_sales") continue;
+    if (p.role === role) return p.id;
+  }
+  return "";
+}
+
+function syncPersonaUi(explicitId = null) {
+  const activeId = explicitId !== null ? explicitId : resolveActivePersonaId(state.role, state.entity);
+  const persona = activeId ? PERSONAS[activeId] : null;
+  const focusSet = new Set(persona?.focus || []);
+
+  document.querySelectorAll(".persona-btn[data-persona]").forEach((btn) => {
+    const isActive = btn.dataset.persona === activeId;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+  });
+
+  document.querySelectorAll(".nav-item[data-route]").forEach((el) => {
+    el.classList.toggle("persona-focus", focusSet.has(el.dataset.route));
+  });
+
+  const tag = document.getElementById("persona-active-tag");
+  if (tag) {
+    const roleLabel = ROLES.find((r) => r.id === state.role)?.label || state.role;
+    tag.textContent = persona ? persona.label : roleLabel;
+  }
+}
+
+function activatePersona(personaId) {
+  const persona = PERSONAS[personaId];
+  if (!persona) return;
+
+  state.role = persona.role;
+  state.entity = persona.entity;
+  localStorage.setItem("bomcad.erp.role", state.role);
+  localStorage.setItem("bomcad.erp.entity", state.entity);
+
+  const roleSel = document.getElementById("role-select");
+  if (roleSel) roleSel.value = state.role;
+
+  const entitySel = document.getElementById("entity-select");
+  if (entitySel) {
+    if (persona.entity && !Array.from(entitySel.options).some((opt) => opt.value === persona.entity)) {
+      const opt = document.createElement("option");
+      opt.value = persona.entity;
+      opt.textContent = persona.entity;
+      entitySel.appendChild(opt);
+    }
+    entitySel.value = persona.entity;
+  }
+
+  const actorBadge = document.getElementById("actor-badge");
+  if (actorBadge) actorBadge.textContent = getActorForRole(state.role);
+
+  syncPersonaUi(persona.id);
+  showToast(
+    `Persona: ${persona.label} · Role: ${state.role}${state.entity ? ` · Entity: ${state.entity}` : " · All Entities"}`,
+    "pass",
+    { key: "role", durationMs: 2200 },
+  );
+
+  if (parseRoute() === persona.home) {
+    renderActiveRoute();
+  } else {
+    location.hash = `#${persona.home}`;
+  }
+}
+
 const state = {
   route: "overview",
   role: localStorage.getItem("bomcad.erp.role") || "admin",
@@ -75,14 +197,20 @@ async function ensureViewerComponent() {
 }
 
 // --- Toast & Drawer Helpers ---
-function showToast(message, tone = "neutral") {
+function showToast(message, tone = "neutral", { key = "", durationMs = 3600 } = {}) {
   const region = document.getElementById("toast-region");
   if (!region) return;
+  if (key) {
+    for (const prev of region.querySelectorAll("[data-toast-key]")) {
+      if (prev.dataset.toastKey === key) prev.remove();
+    }
+  }
   const el = document.createElement("div");
   el.className = `toast ${tone === "danger" ? "toast-danger" : tone === "pass" ? "toast-pass" : ""}`;
+  if (key) el.dataset.toastKey = key;
   el.textContent = message;
   region.appendChild(el);
-  setTimeout(() => el.remove(), 3600);
+  setTimeout(() => el.remove(), durationMs);
 }
 
 function openDrawer({ title, subtitle = "", html = "", rawText = "" }) {
@@ -179,6 +307,7 @@ function populateEntitySelector(companies) {
     sel.value = "";
     state.entity = "";
   }
+  syncPersonaUi();
 }
 
 // --- Live SSE Ticker ---
@@ -311,7 +440,8 @@ function wireControls() {
       state.role = roleSel.value;
       localStorage.setItem("bomcad.erp.role", state.role);
       if (actorBadge) actorBadge.textContent = getActorForRole(state.role);
-      showToast(`Active RBAC header: X-Bomcad-Role: ${state.role}`, "pass");
+      syncPersonaUi();
+      showToast(`Active RBAC header: X-Bomcad-Role: ${state.role}`, "pass", { key: "role", durationMs: 2200 });
       renderActiveRoute();
     });
   }
@@ -321,9 +451,15 @@ function wireControls() {
     entitySel.addEventListener("change", () => {
       state.entity = entitySel.value;
       localStorage.setItem("bomcad.erp.entity", state.entity);
+      syncPersonaUi();
       renderActiveRoute();
     });
   }
+
+  document.querySelectorAll(".persona-btn[data-persona]").forEach((btn) => {
+    btn.addEventListener("click", () => activatePersona(btn.dataset.persona));
+  });
+  syncPersonaUi();
 
   document.getElementById("theme-toggle")?.addEventListener("click", () => {
     applyTheme(state.theme === "dark" ? "light" : "dark");

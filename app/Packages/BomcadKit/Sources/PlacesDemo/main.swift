@@ -140,9 +140,13 @@ private enum ErpProofRunner {
                 try capture(window, to: overviewPath)
                 print("[PROOF] captured \(overviewPath)")
 
-                // 2. Verify live erp.ledger + erp.mrp via FFI
-                await model.loadLedger()
-                await model.loadMrp()
+                // 2. Ledger & MRP (MD04)
+                model.section = .ledgerMrp
+                await waitUntil(timeout: 30) {
+                    if case .loading = model.ledger { return false }
+                    if case .loading = model.mrp { return false }
+                    return true
+                }
                 guard let led = model.ledger.value else {
                     throw ProofError("erp.ledger failed: \(String(describing: model.ledger.error))")
                 }
@@ -151,6 +155,10 @@ private enum ErpProofRunner {
                 }
                 print("[PROOF] erp.ledger OK: companies=\(led.companies.count) allReconciled=\(led.allReconciled) events=\(led.eventCount)")
                 print("[PROOF] erp.mrp OK: hasData=\(mrp.hasMrpData) plannedOrders=\(mrp.plannedOrders.count) exceptions=\(mrp.exceptions.count) md04Lists=\(mrp.md04Lists.count) workCenters=\(mrp.workCenterLoads.count)")
+                try await settleUI(window)
+                let ledgerMrpPath = "\(args.outDir)/\(args.prefix)-ledger-mrp.png"
+                try capture(window, to: ledgerMrpPath)
+                print("[PROOF] captured \(ledgerMrpPath)")
 
                 // 3. 3D Variant CPQ
                 model.section = .configurator
@@ -188,6 +196,21 @@ private enum ErpProofRunner {
                 let auditPath = "\(args.outDir)/\(args.prefix)-audit.png"
                 try capture(window, to: auditPath)
                 print("[PROOF] captured \(auditPath)")
+
+                // 5. Agentic Copilots & Printable Docs
+                model.section = .copilotsDocs
+                await waitUntil(timeout: 30) {
+                    if case .loading = model.copilots { return false }
+                    return true
+                }
+                guard let cop = model.copilots.value else {
+                    throw ProofError("erp.copilots failed: \(String(describing: model.copilots.error))")
+                }
+                print("[PROOF] erp.copilots OK: proposals=\(cop.proposals.count) pending=\(cop.summary.pendingApproval) pdfDocs=\(cop.documents.count)")
+                try await settleUI(window)
+                let copilotsPath = "\(args.outDir)/\(args.prefix)-copilots.png"
+                try capture(window, to: copilotsPath)
+                print("[PROOF] captured \(copilotsPath)")
 
                 exit(0)
             } catch {

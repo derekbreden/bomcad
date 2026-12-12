@@ -1,6 +1,7 @@
 import Design
 import Engine
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import Places
@@ -899,4 +900,113 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
         #expect(audit.sap.summary.rescuePlanCount >= 1)
         #expect(audit.compliance.passedCount > 0)
     }
+}
+
+// MARK: - Cycle 1 Native macOS UX Redesign Tests
+
+@MainActor
+@Test func erpWorkbenchCycle1FormattersAndInteractiveFilters() async throws {
+    // 1. FX rate 4-decimal formatting (never wraps long floats like 0.05376344086)
+    #expect(formatFxRate("0.05376344086") == "0.0538")
+    #expect(formatFxRate("1.125") == "1.1250")
+    #expect(formatFxRate("1") == "1.0000")
+    #expect(formatFxRate("1.10459945") == "1.1046")
+    #expect(formatFxRate("0.05553016") == "0.0555")
+
+    // 2. Consistent grouped currency formatting (2 fractional digits + "," separators)
+    #expect(fmtGroupedMoney("17960.00", currency: "EUR") == "17,960.00 EUR")
+    #expect(fmtGroupedMoney("12116.00") == "12,116.00")
+    #expect(fmtGroupedMoney("99500.00") == "99,500.00")
+    #expect(fmtGroupedMoney("0.00") == "0.00")
+    #expect(fmtGroupedMoney("-1830.17", currency: "USD") == "-1,830.17 USD")
+    #expect(fmtGroupedMoney("4200") == "4,200.00")
+
+    // 3. Stock bucket badge labels & semantic tints
+    let unres = formatStockBucket("unrestricted")
+    #expect(unres.label == "Unrestricted")
+    #expect(unres.tint == Palette.pass)
+    let qStock = formatStockBucket("q_stock")
+    #expect(qStock.label == "Q-Stock")
+    #expect(qStock.tint == Palette.marine)
+    let projectQ = formatStockBucket("project_q_stock:WBS-ETO-01")
+    #expect(projectQ.label == "Q-Stock")
+    #expect(projectQ.wbs == "WBS-ETO-01")
+    let quar = formatStockBucket("quarantine")
+    #expect(quar.label == "Quarantine")
+    #expect(quar.tint == Palette.fail)
+    let transit = formatStockBucket("in_transit")
+    #expect(transit.label == "In-Transit")
+    #expect(transit.tint == Palette.warning)
+
+    // 4. APS work-center load bar tinting (< 90% teal, >= 90% amber/orange, overloaded red)
+    #expect(workCenterLoadTint(peakFiniteLoadPct: "82.3", overloadedDays: 0) == Palette.marine)
+    #expect(workCenterLoadTint(peakFiniteLoadPct: "89.9", overloadedDays: 0) == Palette.marine)
+    #expect(workCenterLoadTint(peakFiniteLoadPct: "90.0", overloadedDays: 0) == Palette.warning)
+    #expect(workCenterLoadTint(peakFiniteLoadPct: "100.0", overloadedDays: 0) == Palette.warning)
+    #expect(workCenterLoadTint(peakFiniteLoadPct: "100.0", overloadedDays: 1) == Palette.fail)
+
+    // 5. Statutory compliance raw slug display titles
+    #expect(formatComplianceDisplayTitle("br-nfe-4.00-proc-xml") == "Brazil SEFAZ NF-e 4.00 XML")
+    #expect(formatComplianceDisplayTitle("in-gst-einvoice-1.1-irp-signed-json") == "India NIC GST e-Invoice v1.1 JSON")
+    #expect(formatComplianceDisplayTitle("eu-vat-oss-2.0-xml") == "EU VAT Oss 2.0 XML")
+    #expect(formatComplianceDisplayTitle("XRechnung 3.0 (UBL 2.1)") == "XRechnung 3.0 (UBL 2.1)")
+
+    // 6. Interactive country filter on ErpWorkbenchModel
+    let model = ErpWorkbenchModel(
+        workspacePath: "/tmp/volttrack",
+        requests: scriptedRequests([
+            "erp.audit": auditFixture,
+            "erp.copilots": copilotsFixture,
+        ])
+    )
+    await model.loadAudit()
+    #expect(model.complianceCountryFilter == "ALL")
+    #expect(model.filteredComplianceArtifacts.count == 3)
+    model.selectComplianceCountry("MX")
+    #expect(model.complianceCountryFilter == "MX")
+    #expect(model.filteredComplianceArtifacts.map(\.jurisdiction) == ["MX"])
+    model.selectComplianceCountry("MX") // clicking active country toggles back to ALL
+    #expect(model.complianceCountryFilter == "ALL")
+    #expect(model.filteredComplianceArtifacts.count == 3)
+    model.selectComplianceCountry("DE")
+    #expect(model.filteredComplianceArtifacts.map(\.jurisdiction) == ["DE"])
+    model.selectComplianceCountry("ALL")
+    #expect(model.filteredComplianceArtifacts.count == 3)
+
+    // 7. Printable PDF card title cleanup + S/N extraction onto monospace reference row
+    let cocJson = #"""
+    {
+      "kind": "coc",
+      "title": "Certificate of Conformance COC-VT-MCR-2026-001 (S/N VT-MCR-2026-0001)",
+      "subtitle": "Serialized lot genealogy, live BOMCAD 3D fit clearances (mm), QA sign-off",
+      "standard": "PDF 1.7",
+      "default_filename": "coc-vt-mcr-2026-001.pdf",
+      "existing_path": null,
+      "existing_bytes": null,
+      "embedded_xml_name": null,
+      "reference_id": "COC-VT-MCR-2026-001"
+    }
+    """#
+    let cocDoc = try JSONDecoder().decode(ErpCopilotsReport.PrintableDocument.self, from: Data(cocJson.utf8))
+    let cocDisplay = formatPrintableDocumentDisplay(cocDoc)
+    #expect(cocDisplay.title == "Certificate of Conformance (CoC)")
+    #expect(cocDisplay.referenceLine == "COC-VT-MCR-2026-001 · S/N VT-MCR-2026-0001")
+
+    await model.loadCopilots()
+    let docs = try #require(model.copilots.value?.documents)
+    #expect(docs.map { formatPrintableDocumentDisplay($0).title } == [
+        "Purchase Order",
+        "Shipment Packing Slip",
+        "Customs Commercial Invoice",
+        "Certificate of Conformance (CoC)",
+        "Hybrid Factur-X Invoice",
+        "Shop-Floor QR Traveler",
+    ])
+
+    // 8. Expandable Inspect Evidence toggle state on proposals
+    #expect(model.expandedProposalIds.isEmpty)
+    model.toggleProposalEvidence("PROP-001")
+    #expect(model.expandedProposalIds.contains("PROP-001"))
+    model.toggleProposalEvidence("PROP-001")
+    #expect(!model.expandedProposalIds.contains("PROP-001"))
 }

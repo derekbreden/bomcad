@@ -825,5 +825,233 @@ await test("Phase 2 SAP Audit & ATP exposes Enterprise Wire tab (EDI X12, SAP ID
   }
 });
 
+// 11. Cycle 1 UX Redesign assertions
+await test("Cycle 1: Sidebar numbering is cleanly 01..12 in exact visual order and 6-Persona Cockpit is wired", () => {
+  const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
+  const navIndices = [...html.matchAll(/<span class="nav-idx">(\d+)<\/span>/g)].map((m) => m[1]);
+  assert.deepEqual(
+    navIndices,
+    ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"],
+    `Sidebar numbering out of order: ${navIndices.join(", ")}`,
+  );
+  for (const persona of ["engineer", "buyer", "planner", "shop_floor", "cfo", "mx_sales"]) {
+    assert.match(html, new RegExp(`data-persona="${persona}"`), `Missing Persona Cockpit button '${persona}'`);
+  }
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  assert.ok(appSrc.includes("persona-focus") && appSrc.includes("activatePersona"), "app.js must wire persona focus dots and activation");
+});
+
+await test("Cycle 1: CSS defines 4-col KPI grid, 3-col PDF grid, responsive <=960px topbar, 360px workspace pill, and active pill contrast", () => {
+  const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
+  assert.match(css, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/, "Missing explicit 4-col desktop .kpi-grid");
+  assert.match(css, /\.pdf-grid\s*\{[\s\S]*?repeat\(3,\s*minmax\(0,\s*1fr\)\)/, "Missing symmetric 3-col .pdf-grid");
+  assert.match(css, /\.workspace-pill\s*\{[\s\S]*?max-width:\s*360px/, "Missing 360px desktop .workspace-pill max-width");
+  assert.match(css, /@media\s*\(max-width:\s*960px\)/, "Missing <=960px tablet topbar responsive media query");
+  assert.match(css, /\.chip\.active\s+\.muted[\s\S]*?rgba\(255,\s*255,\s*255,\s*0\.86\)/, "Missing active pill .muted contrast rule");
+});
+
+await test("Cycle 1: lib/format.js fmtEnum maps SAP, Intercompany, and Copilot enums to clean human labels", async () => {
+  const { fmtEnum } = await import(pathToFileURL(path.join(ERP_ROOT, "lib/format.js")).href);
+  assert.equal(fmtEnum("sap_s4_hana"), "SAP S/4HANA");
+  assert.equal(fmtEnum("SapS4Hana"), "SAP S/4HANA");
+  assert.equal(fmtEnum("sap_business_one"), "SAP Business One");
+  assert.equal(fmtEnum("SapBusinessOne"), "SAP Business One");
+  assert.equal(fmtEnum("ar_ap"), "IC AR / AP");
+  assert.equal(fmtEnum("ArAp"), "IC AR / AP");
+  assert.equal(fmtEnum("revenue_cogs"), "IC Revenue / COGS");
+  assert.equal(fmtEnum("RevenueCogs"), "IC Revenue / COGS");
+  assert.equal(fmtEnum("PendingApproval"), "Pending Approval");
+  assert.equal(fmtEnum("pending_approval"), "Pending Approval");
+  assert.equal(fmtEnum("InvoiceThreeWayMatch"), "Invoice 3-Way Match");
+  assert.equal(fmtEnum("invoice_three_way_match"), "Invoice 3-Way Match");
+  assert.equal(fmtEnum("ShortageSubstitute"), "Shortage + 3D Fit");
+  assert.equal(fmtEnum("SapDirtyDataRepair"), "SAP Data Repair");
+});
+
+await test("Cycle 1: Configurator ignores out-of-order stale responses and shows evaluating banner while in flight", async () => {
+  const { renderConfigurator } = await import(pathToFileURL(path.join(ERP_ROOT, "views/configurator.js")).href);
+  const resolvers = [];
+  const listenersBySelector = new Map();
+  let html = "";
+  const children = new Map();
+  const makeChild = (id) => ({
+    id,
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    addEventListener(ev, fn) {
+      if (!listenersBySelector.has(`#${id}:${ev}`)) listenersBySelector.set(`#${id}:${ev}`, []);
+      listenersBySelector.get(`#${id}:${ev}`).push(fn);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+  const presetBtn = {
+    dataset: { preset: "vt-clash-compact" },
+    handlers: [],
+    addEventListener(ev, fn) { if (ev === "click") this.handlers.push(fn); },
+  };
+  const stage = {
+    get innerHTML() { return html; },
+    set innerHTML(v) { html = String(v); },
+    querySelector(sel) {
+      if (sel && sel.startsWith("#")) {
+        if (!children.has(sel)) children.set(sel, makeChild(sel.slice(1)));
+        return children.get(sel);
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-preset]") return [presetBtn];
+      return [];
+    },
+  };
+  const raceApi = {
+    configuratorFamilies: serverShapedApi.configuratorFamilies,
+    configuratorConfigure: (payload) => new Promise((resolve) => {
+      resolvers.push({ payload, resolve });
+    }),
+  };
+
+  const bootPromise = renderConfigurator(stage, makeCtxStub(raceApi), () => false);
+  // Wait microtasks so initial configure request #1 is in flight
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(resolvers.length, 1, "Initial configure call should be in flight");
+  assert.ok(
+    children.get("#cpq-verdict-host").innerHTML.includes("Evaluating 3D fit for selected configuration"),
+    "In-flight configure should show Evaluating 3D fit banner",
+  );
+
+  // Trigger preset click -> fires request #2 while #1 is still in flight
+  presetBtn.handlers.forEach((fn) => fn());
+  assert.equal(resolvers.length, 2, "Preset click should dispatch configure call #2");
+  assert.ok(
+    children.get("#cpq-verdict-host").innerHTML.includes("Evaluating 3D fit for selected configuration"),
+    "New preset click should immediately show Evaluating 3D fit banner",
+  );
+
+  // Resolve request #2 FIRST (blocked_by_geometry)
+  resolvers[1].resolve({
+    status: "blocked_by_geometry",
+    family_id: "VT-MCR",
+    fit_results: [{ spec_id: "FIT-CLASH", name: "Motor Clash", passed: false, gap_mm: -12.5, interference_mm3: 4800 }],
+    violations: [{ name: "Motor Clash", gap_mm: -12.5, interference_mm3: 4800 }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(
+    children.get("#cpq-verdict-host").innerHTML.includes("BLOCKED BY 3D GEOMETRY"),
+    "Request #2 blocked verdict should render",
+  );
+
+  // Now resolve stale request #1 LATE with status: verified — MUST BE IGNORED!
+  resolvers[0].resolve({
+    status: "verified",
+    family_id: "VT-MCR",
+    fit_results: [{ spec_id: "FIT-OK", name: "Motor Clear", passed: true, gap_mm: 18.0, interference_mm3: 0 }],
+    violations: [],
+  });
+  await bootPromise;
+  assert.ok(
+    children.get("#cpq-verdict-host").innerHTML.includes("BLOCKED BY 3D GEOMETRY"),
+    "Stale request #1 must NOT overwrite request #2 blocked verdict",
+  );
+  assert.ok(
+    !children.get("#cpq-verdict-host").innerHTML.includes("VERIFIED — READY TO QUOTE"),
+    "Stale verified banner must never replace clashing preset verdict",
+  );
+});
+
+await test("Cycle 1: MES & Field place live 3D heroes above the fold, PM flags overdue equipment, and card <h2> titles have zero raw endpoint clutter", async () => {
+  // MES above-the-fold order + Op:/QA: labels
+  const { renderMes } = await import(pathToFileURL(path.join(ERP_ROOT, "views/mes.js")).href);
+  const mesStage = makeStageStub();
+  const cleanup = await renderMes(mesStage, makeCtxStub(serverShapedApi), () => false);
+  const mesShell = mesStage.innerHTML;
+  assert.ok(mesShell.indexOf("mes-hero-grid") < mesShell.indexOf("mes-kpi-host"), "MES 3D Hero stage must appear before KPI summary strip");
+  const mesAll = mesStage.allRenderedHtml;
+  assert.ok(mesAll.includes("Op: Paused") && mesAll.includes("QA: Pending"), "MES console must display clearly labeled Op: and QA: badges");
+  if (typeof cleanup === "function") cleanup();
+
+  // Field above-the-fold order + clickable quote summary pill
+  const { renderField } = await import(pathToFileURL(path.join(ERP_ROOT, "views/field.js")).href);
+  const fieldStage = makeStageStub();
+  await renderField(fieldStage, makeCtxStub(serverShapedApi), () => false);
+  assert.ok(
+    fieldStage.innerHTML.indexOf("field-hero-grid") < fieldStage.innerHTML.indexOf("field-resolution-host"),
+    "Field 3D Hero stage must appear before ECO spare quote card",
+  );
+  assert.ok(fieldStage.allRenderedHtml.includes("Quote Ready:") && fieldStage.allRenderedHtml.includes("3-Hop ECO"), "Field meta bar should render Quote Ready summary pill");
+
+  // PM Overdue badge on EQ-CNC-US01 (512.5h >= 500h)
+  const wmsPmSrc = fs.readFileSync(path.join(ERP_ROOT, "views/wms_pm.js"), "utf8");
+  assert.ok(wmsPmSrc.includes('badge("PM Overdue", "warn")'), "PM equipment cards must render amber PM Overdue badge when meter >= threshold");
+
+  // Zero raw HTTP endpoint clutter inside <h2 class="card-title"> across all views
+  for (const [relPath] of expectedViews) {
+    const src = fs.readFileSync(path.join(ERP_ROOT, relPath), "utf8");
+    const h2Matches = [...src.matchAll(/<h2\s+class="card-title"[^>]*>([\s\S]*?)<\/h2>/g)];
+    for (const m of h2Matches) {
+      assert.ok(
+        !/POST\s+\/api\/|\/api\/docs\/pdf\/|\/sap\/opu\/odata4\//.test(m[1]),
+        `Raw endpoint clutter found inside <h2 class="card-title"> in ${relPath}: ${m[1]}`,
+      );
+    }
+  }
+});
+
+await test("Cycle 2: Precision polishes (sidebar label, Overview KPI, ECO cm3 formatting, tablet dropdowns, MRP grid, MES badge alignment, toast dedup)", async () => {
+  // 1. Sidebar item 07 unclipped label
+  const html = fs.readFileSync(path.join(ERP_ROOT, "index.html"), "utf8");
+  assert.ok(html.includes('<span class="nav-label">Compliance &amp; PDFs</span>'), "Sidebar item 07 should be renamed to 'Compliance & PDFs'");
+
+  // 2. Overview Inventory Subledger KPI
+  const { renderOverview } = await import(pathToFileURL(path.join(ERP_ROOT, "views/overview.js")).href);
+  const ovStage = makeStageStub();
+  const ovCleanup = await renderOverview(ovStage, makeCtxStub(serverShapedApi), () => false);
+  assert.ok(ovStage.allRenderedHtml.includes("1/1 Reconciled"), "Overview should show concise 'X/Y Reconciled' value");
+  assert.ok(ovStage.allRenderedHtml.includes("4 MATDOC pools · GL 0.00 proof"), "Overview should show pool count and GL proof in meta");
+  if (typeof ovCleanup === "function") ovCleanup();
+
+  // 3. ECO large volume cm³ formatting (with exact mm³ in meta)
+  const { renderEtoEcm } = await import(pathToFileURL(path.join(ERP_ROOT, "views/eto_ecm.js")).href);
+  const ecoApi = {
+    etoProjects: async () => ({ projects: [] }),
+    ecos: async () => ({
+      items: [{
+        eco: { id: "ECO-BIG", part_id: "VT-DRUM", from_rev: "A", to_rev: "B", title: "Big Rib", description: "Rib", reason: "safety", interchangeability: { kind: "non_interchangeable" }, status: "approved", currency: "USD" },
+        blast_report: {
+          geometry: { shape_changed: true, added_mm3: 1683100.0, removed_mm3: 269720.0, moved_mm: 4.5, surface_moved_mm: 4.5, added_count: 1, removed_count: 0, changed_solids: ["drum"], summary_text: "Changed" },
+          financial_impact: { currency: "USD", scrap_writeoff: "0", rework_cost: "0", po_exposure: "0", po_amendment_cost_delta: "0", unit_cost_delta: "0", total_transition_cost: "0", total_financial_exposure: "0" },
+          bom_diff: { bom_cost_delta: "0", diffs: [] },
+          affected_stock: [],
+          affected_po_lines: [],
+          affected_work_orders: [],
+        },
+        before_mesh_url: "/cad/b.mesh",
+        after_mesh_url: "/cad/a.mesh",
+      }],
+    }),
+  };
+  const ecoStage = makeStageStub();
+  await renderEtoEcm(ecoStage, makeCtxStub(ecoApi), () => false);
+  assert.ok(ecoStage.allRenderedHtml.includes("1,683.1 cm³") && ecoStage.allRenderedHtml.includes("269.7 cm³"), "ECO >=100k mm³ volumes should format compactly as cm³");
+  assert.ok(ecoStage.allRenderedHtml.includes("1,683,100 mm³"), "ECO exact mm³ should remain visible in meta");
+  assert.ok(ecoStage.allRenderedHtml.includes("eco-delta-grid"), "ECO delta cards should carry eco-delta-grid class");
+
+  // 4-6. CSS rules for tablet dropdowns, MRP What-If grid, and MES clearance header
+  const css = fs.readFileSync(path.join(ERP_ROOT, "styles.css"), "utf8");
+  assert.match(css, /#role-select\s*\{\s*max-width:\s*138px/, "Tablet <=960px #role-select should be max-width 138px");
+  assert.match(css, /#entity-select\s*\{\s*max-width:\s*145px/, "Tablet <=960px #entity-select should be max-width 145px");
+  assert.match(css, /\.mrp-whatif-grid\s*\{\s*grid-template-columns:\s*1\.65fr\s+1\.15fr\s+0\.65fr\s+1\.05fr\s+0\.85fr\s+1fr/, "Missing proportional MRP What-If grid");
+  assert.match(css, /\.mes-clearance-card-header\s*\{[\s\S]*?align-items:\s*flex-start/, "Missing aligned MES clearance card header");
+
+  // 7. Toast deduplication on role/persona switch
+  const appSrc = fs.readFileSync(path.join(ERP_ROOT, "app.js"), "utf8");
+  assert.ok(appSrc.includes("data-toast-key") && appSrc.includes('key: "role"') && appSrc.includes("durationMs: 2200"), "app.js must de-stack role/persona toasts with 2200ms auto-dismiss");
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

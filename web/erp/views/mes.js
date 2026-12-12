@@ -158,32 +158,52 @@ function formatChildLotSerial(val) {
 }
 
 function gateInfo(gate) {
-  if (!gate) return { blocked: false, unlocked: false, label: "Pending QA", ncrId: "" };
+  if (!gate) return { blocked: false, unlocked: false, label: "Pending QA", shortLabel: "Pending", ncrId: "" };
   if (typeof gate === "string") {
     const low = gate.toLowerCase();
     if (low.includes("blocked") || low.includes("ncr") || low.includes("reject")) {
-      return { blocked: true, unlocked: false, label: fmtEnum(gate), ncrId: "" };
+      return { blocked: true, unlocked: false, label: fmtEnum(gate), shortLabel: fmtEnum(gate), ncrId: "" };
     }
     if (low.includes("unlock") || low.includes("pass")) {
-      return { blocked: false, unlocked: true, label: fmtEnum(gate), ncrId: "" };
+      return { blocked: false, unlocked: true, label: fmtEnum(gate), shortLabel: "Passed", ncrId: "" };
     }
-    return { blocked: false, unlocked: false, label: fmtEnum(gate), ncrId: "" };
+    const clean = fmtEnum(gate);
+    return { blocked: false, unlocked: false, label: clean, shortLabel: clean, ncrId: "" };
   }
   if (typeof gate === "object") {
     if ("blocked_by_ncr" in gate) {
-      return { blocked: true, unlocked: false, label: `Blocked by NCR (${gate.blocked_by_ncr})`, ncrId: String(gate.blocked_by_ncr) };
+      return {
+        blocked: true,
+        unlocked: false,
+        label: `Blocked by NCR (${gate.blocked_by_ncr})`,
+        shortLabel: `NCR (${gate.blocked_by_ncr})`,
+        ncrId: String(gate.blocked_by_ncr),
+      };
     }
     if ("rejected_by_mrb" in gate) {
-      return { blocked: true, unlocked: false, label: `Rejected by MRB (${gate.rejected_by_mrb?.ncr_id || ""})`, ncrId: String(gate.rejected_by_mrb?.ncr_id || "") };
+      return {
+        blocked: true,
+        unlocked: false,
+        label: `Rejected by MRB (${gate.rejected_by_mrb?.ncr_id || ""})`,
+        shortLabel: "MRB Rejected",
+        ncrId: String(gate.rejected_by_mrb?.ncr_id || ""),
+      };
     }
     if ("unlocked" in gate) {
-      return { blocked: false, unlocked: true, label: "QA Passed — Unlocked", ncrId: "" };
+      return { blocked: false, unlocked: true, label: "QA Passed — Unlocked", shortLabel: "Passed", ncrId: "" };
     }
     if ("unlocked_by_mrb" in gate) {
-      return { blocked: false, unlocked: true, label: `MRB Unlocked (${gate.unlocked_by_mrb?.ncr_id || ""})`, ncrId: "" };
+      return {
+        blocked: false,
+        unlocked: true,
+        label: `MRB Unlocked (${gate.unlocked_by_mrb?.ncr_id || ""})`,
+        shortLabel: "MRB Unlocked",
+        ncrId: "",
+      };
     }
   }
-  return { blocked: false, unlocked: false, label: fmtEnum(gate), ncrId: "" };
+  const fallback = fmtEnum(gate);
+  return { blocked: false, unlocked: false, label: fallback, shortLabel: fallback, ncrId: "" };
 }
 
 function computeElapsedSeconds(execution) {
@@ -365,20 +385,18 @@ export async function renderMes(stage, ctx, isStale) {
       return emptyState("No shop-floor MES stations registered", "GET /api/mes/stations returned an empty station list.");
     }
     return `
-      <div class="kiosk-station-grid">
+      <div class="mes-station-strip" role="tablist" aria-label="Shop-Floor Kiosk Stations">
         ${stations.map((st) => {
           const isSel = st.station_id === selectedStationId;
           const qCount = stationQueue(st.station_id).length;
           return `
-            <button type="button" class="kiosk-station-btn ${isSel ? "active" : ""}" data-mes-station="${esc(st.station_id)}">
-              <div class="row-between" style="width: 100%;">
-                <strong class="mono" style="font-size: 13.5px;">${esc(st.station_id)}</strong>
+            <button type="button" class="mes-station-pill ${isSel ? "active" : ""}" data-mes-station="${esc(st.station_id)}" role="tab" aria-selected="${isSel ? "true" : "false"}">
+              <div class="row-between" style="width: 100%; gap: 6px;">
+                <strong class="mono" style="font-size: 12.5px;">${esc(st.station_id)}</strong>
                 ${badge(`${qCount} queued`, isSel ? "accent" : "neutral")}
               </div>
-              <div style="font-size: 12.5px; font-weight: 500;">${esc(st.display_name || st.name || st.station_id)}</div>
-              <div class="mono muted" style="font-size: 11px;">
-                ${esc(st.plant || "")} · WC ${esc(st.work_center_id || "—")}
-                ${st.active_operator ? ` · Op ${esc(st.active_operator)}` : ""}
+              <div class="mes-station-sub" title="${esc(st.display_name || st.name || st.station_id)}">
+                ${esc(st.display_name || st.name || st.station_id)} · <span class="mono">${esc(st.plant || "")}</span>
               </div>
             </button>
           `;
@@ -453,81 +471,82 @@ export async function renderMes(stage, ctx, isStale) {
     const eff = ex?.labor_efficiency_pct != null ? fmtPct(ex.labor_efficiency_pct, 1) : "—";
 
     return `
-      <div class="stack" style="gap: 12px;">
+      <div class="stack" style="gap: 10px;">
         ${gate.blocked ? `
-          <div class="ncr-lock-banner" role="alert">
+          <div class="ncr-lock-banner" role="alert" style="padding: 11px 14px;">
             <div>
-              <div class="ncr-lock-title">NCR LOCK ACTIVE — OPERATION GATE BLOCKED</div>
-              <div>
+              <div class="ncr-lock-title" style="font-size: 14px;">NCR LOCK ACTIVE — OPERATION GATE BLOCKED</div>
+              <div style="font-size: 12px;">
                 Work order <strong class="mono">${esc(item?.work_order_id || "")}</strong> step
                 <strong class="mono">${esc(item?.routing_step_seq ?? 10)}</strong> is locked by
-                <strong class="mono">${esc(gate.ncrId || gate.label)}</strong>. QA MRB disposition is required before completing or advancing downstream.
+                <strong class="mono">${esc(gate.ncrId || gate.label)}</strong>. QA MRB disposition required.
               </div>
             </div>
             ${badge("BLOCKED BY NCR", "danger")}
           </div>
         ` : ""}
 
-        <div class="kiosk-timer-bar">
-          <div>
-            <div class="control-label">Live Labor &amp; Machine Execution Timer</div>
-            <div class="kiosk-clock" id="mes-live-clock">${esc(fmtClockSeconds(elapsedSec))}</div>
-            <div class="mono muted" style="font-size: 11.5px; margin-top: 3px;">
+        <div class="kiosk-timer-bar" style="padding: 11px 14px; gap: 10px;">
+          <div style="min-width: 0;">
+            <div class="control-label">Execution Console · Live Timer</div>
+            <div class="kiosk-clock" id="mes-live-clock" style="font-size: 28px;">${esc(fmtClockSeconds(elapsedSec))}</div>
+            <div class="mono muted" style="font-size: 11px; margin-top: 2px;">
               ${esc(st?.station_id || "—")} · ${esc(item?.work_order_id || "No WO")} · Step ${esc(item?.routing_step_seq ?? item?.operation_seq ?? "—")}
-              ${ex?.operator_id ? ` · Operator: ${esc(ex.operator_id)}` : ""}
+              ${ex?.operator_id ? ` · ${esc(ex.operator_id)}` : ""}
             </div>
           </div>
 
-          <div class="row" style="gap: 10px;">
-            <div class="kpi-card" style="padding: 8px 12px; min-width: 118px;">
-              <div class="kpi-label">Target</div>
-              <div class="kpi-value" style="font-size: 16px;">${esc(fmtNum(targetMin, 1))}m</div>
-            </div>
-            <div class="kpi-card" style="padding: 8px 12px; min-width: 118px;">
-              <div class="kpi-label">Actual Labor</div>
-              <div class="kpi-value" style="font-size: 16px;">${esc(actualLabor)}m</div>
-            </div>
-            <div class="kpi-card tone-${toNum(ex?.labor_efficiency_pct, 100) >= 95 ? "pass" : "warn"}" style="padding: 8px 12px; min-width: 118px;">
-              <div class="kpi-label">Efficiency</div>
-              <div class="kpi-value" style="font-size: 16px;">${esc(eff)}</div>
-            </div>
-            <div class="stack" style="gap: 4px; align-items: flex-end;">
-              ${badge(fmtEnum(status), statusTone(status))}
-              ${badge(gate.label, gate.blocked ? "danger" : gate.unlocked ? "pass" : "neutral")}
-            </div>
+          <div class="row" style="gap: 6px; align-items: center;">
+            ${badge(`Op: ${fmtEnum(status)}`, statusTone(status))}
+            ${badge(`QA: ${gate.shortLabel || gate.label}`, gate.blocked ? "danger" : gate.unlocked ? "pass" : "warn")}
           </div>
         </div>
 
-        <div class="form-grid" style="align-items: end;">
+        <div class="mes-console-metrics">
+          <div class="kpi-card" style="padding: 8px 10px;">
+            <div class="kpi-label">Target</div>
+            <div class="kpi-value" style="font-size: 15.5px;">${esc(fmtNum(targetMin, 1))}m</div>
+          </div>
+          <div class="kpi-card" style="padding: 8px 10px;">
+            <div class="kpi-label">Actual</div>
+            <div class="kpi-value" style="font-size: 15.5px;">${esc(actualLabor)}m</div>
+          </div>
+          <div class="kpi-card tone-${toNum(ex?.labor_efficiency_pct, 100) >= 95 ? "pass" : "warn"}" style="padding: 8px 10px;">
+            <div class="kpi-label">Efficiency</div>
+            <div class="kpi-value" style="font-size: 15.5px;">${esc(eff)}</div>
+          </div>
+        </div>
+
+        <div class="mes-console-inputs">
           <div class="field">
             <label for="mes-op-serial">Parent Unit Serial No</label>
             <input type="text" id="mes-op-serial" class="kiosk-input mono" value="${esc(opForm.parent_serial)}" placeholder="SN-WO-001">
           </div>
           <div class="field">
-            <label for="mes-op-good">Good Qty (on Complete)</label>
+            <label for="mes-op-reason">Pause Reason</label>
+            <input type="text" id="mes-op-reason" class="kiosk-input" value="${esc(opForm.pause_reason)}">
+          </div>
+          <div class="field">
+            <label for="mes-op-good">Good Qty (Complete)</label>
             <input type="number" id="mes-op-good" class="kiosk-input mono" min="0" step="1" value="${esc(opForm.good_qty)}">
           </div>
           <div class="field">
             <label for="mes-op-scrap">Scrap Qty</label>
             <input type="number" id="mes-op-scrap" class="kiosk-input mono" min="0" step="1" value="${esc(opForm.scrap_qty)}">
           </div>
-          <div class="field">
-            <label for="mes-op-reason">Pause Reason</label>
-            <input type="text" id="mes-op-reason" class="kiosk-input" value="${esc(opForm.pause_reason)}">
-          </div>
         </div>
 
-        <div class="kiosk-timer-actions">
-          <button type="button" class="btn kiosk-btn-lg btn-primary" data-mes-op="start" ${opBusy || !item ? "disabled" : ""}>
+        <div class="mes-console-actions">
+          <button type="button" class="btn mes-op-btn btn-primary" data-mes-op="start" ${opBusy || !item ? "disabled" : ""}>
             ▶ Start
           </button>
-          <button type="button" class="btn kiosk-btn-lg kiosk-btn-warn" data-mes-op="pause" ${opBusy || !item ? "disabled" : ""}>
+          <button type="button" class="btn mes-op-btn kiosk-btn-warn" data-mes-op="pause" ${opBusy || !item ? "disabled" : ""}>
             ❚❚ Pause
           </button>
-          <button type="button" class="btn kiosk-btn-lg btn-subtle" data-mes-op="resume" ${opBusy || !item ? "disabled" : ""}>
+          <button type="button" class="btn mes-op-btn btn-subtle" data-mes-op="resume" ${opBusy || !item ? "disabled" : ""}>
             ↻ Resume
           </button>
-          <button type="button" class="btn kiosk-btn-lg kiosk-btn-pass" data-mes-op="complete" ${opBusy || !item ? "disabled" : ""}>
+          <button type="button" class="btn mes-op-btn kiosk-btn-pass" data-mes-op="complete" ${opBusy || !item ? "disabled" : ""}>
             ✓ Complete
           </button>
         </div>
@@ -545,52 +564,42 @@ export async function renderMes(stage, ctx, isStale) {
     const overall = String(overlay?.overall_status || (items.some((i) => normalizeLight(i) === "red") ? "red" : items.some((i) => normalizeLight(i) === "amber") ? "amber" : "green")).toLowerCase();
 
     return `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">Live <code>bomcad-fit</code> 3D Clearance Overlays</h2>
-            <div class="card-subtitle">Tap any card to isolate &amp; inspect the mating pair in the 3D viewer</div>
-          </div>
+      <div class="mes-clearance-strip">
+        <div class="row-between">
+          <span class="control-label">Live <code>bomcad-fit</code> 3D Clearances · Tap to Isolate</span>
           ${badge(`OVERALL ${overall.toUpperCase()}`, overall === "red" ? "danger" : overall === "amber" ? "warn" : "pass")}
         </div>
-        <div class="card-body stack" style="gap: 10px;">
-          ${items.length ? items.map((c, idx) => {
-            const light = normalizeLight(c);
-            const moving = Array.isArray(c.moving_solids) ? c.moving_solids : [];
-            const mating = Array.isArray(c.mating_solids) ? c.mating_solids : [];
-            const measured = c.least_clearance_mm ?? c.gap_mm;
-            const targetMin = c.target_min_mm ?? (Array.isArray(c.target_gap_mm) ? c.target_gap_mm[0] : null);
-            const targetMax = c.target_max_mm ?? (Array.isArray(c.target_gap_mm) ? c.target_gap_mm[1] : null);
-            const interference = toNum(c.interference_mm3, 0);
-            const tone = light === "red" ? "danger" : light === "amber" ? "warn" : "pass";
+        ${items.length ? `
+          <div class="mes-clearance-grid">
+            ${items.map((c, idx) => {
+              const light = normalizeLight(c);
+              const moving = Array.isArray(c.moving_solids) ? c.moving_solids : [];
+              const mating = Array.isArray(c.mating_solids) ? c.mating_solids : [];
+              const measured = c.least_clearance_mm ?? c.gap_mm;
+              const targetMin = c.target_min_mm ?? (Array.isArray(c.target_gap_mm) ? c.target_gap_mm[0] : null);
+              const targetMax = c.target_max_mm ?? (Array.isArray(c.target_gap_mm) ? c.target_gap_mm[1] : null);
+              const interference = toNum(c.interference_mm3, 0);
+              const tone = light === "red" ? "danger" : light === "amber" ? "warn" : "pass";
 
-            return `
-              <div class="clearance-card light-${light}" data-mes-fit-idx="${idx}" role="button" tabindex="0" title="Isolate solids in 3D viewer">
-                <div class="row-between">
-                  <div>
-                    <strong>${esc(c.label || c.name || c.fit_id || `Fit ${idx + 1}`)}</strong>
-                    <span class="mono muted" style="font-size: 11px; margin-left: 6px;">${esc(c.fit_id || "")}</span>
-                  </div>
-                  <div class="row" style="gap: 5px;">
+              return `
+                <div class="clearance-card light-${light}" style="padding: 8px 11px; gap: 3px;" data-mes-fit-idx="${idx}" role="button" tabindex="0" title="${esc(c.summary || "Isolate solids in 3D viewer")}">
+                  <div class="mes-clearance-card-header">
+                    <strong style="font-size: 12px;">${esc(c.label || c.name || c.fit_id || `Fit ${idx + 1}`)}</strong>
                     ${badge(light.toUpperCase(), tone)}
-                    ${c.fit_state ? badge(fmtEnum(c.fit_state), tone) : ""}
+                  </div>
+                  <div class="row-between mono" style="font-size: 11.5px;">
+                    <span><strong class="text-${tone}">${measured != null ? esc(fmtMm(measured)) : "Spec Ready"}</strong></span>
+                    <span class="muted">req ${targetMin != null ? esc(fmtMm(targetMin)) : "—"}${targetMax != null ? `..${esc(fmtMm(targetMax))}` : "+"}</span>
+                  </div>
+                  <div class="mono muted" style="font-size: 10.5px;">
+                    ${esc(moving.join("+") || "—")} ↔ ${esc(mating.join("+") || "—")}
+                    ${interference > 0 ? ` · <span class="text-danger">${esc(fmtMm3(interference))}</span>` : ""}
                   </div>
                 </div>
-                <div class="mono muted" style="font-size: 11.5px;">
-                  ${esc(moving.join("+") || "—")} ↔ ${esc(mating.join("+") || "—")}
-                </div>
-                <div class="row-between mono" style="font-size: 12px;">
-                  <span>Measured: <strong class="text-${tone}">${measured != null ? esc(fmtMm(measured)) : "Spec Ready"}</strong></span>
-                  <span class="muted">
-                    Target: ${targetMin != null ? esc(fmtMm(targetMin)) : "—"}${targetMax != null ? ` .. ${esc(fmtMm(targetMax))}` : "+"}
-                  </span>
-                </div>
-                ${interference > 0 ? `<div class="mono text-danger" style="font-size: 11.5px;">Interference: <strong>${esc(fmtMm3(interference))}</strong></div>` : ""}
-                ${c.summary ? `<div style="font-size: 11.5px; color: var(--fg-2);">${esc(c.summary)}</div>` : ""}
-              </div>
-            `;
-          }).join("") : emptyState("No 3D clearance overlay items for this step", "Select a station with linked bomcad-fit step targets.")}
-        </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `<div class="muted" style="font-size: 12px; padding: 6px 2px;">No 3D clearance overlay targets for this step.</div>`}
       </div>
     `;
   }
@@ -886,56 +895,51 @@ export async function renderMes(stage, ctx, isStale) {
       <div>
         <h1 class="view-title">3D Shop-Floor MES Kiosk</h1>
         <p class="view-subtitle">
-          Glove/tablet touch terminal · Live 3D assembly + <code>bomcad-fit</code> clearance overlays, labor timers, barcode genealogy, and QA NCR gates
+          Glove-friendly touch terminal · Live 3D assembly, clearance overlays, labor timers, genealogy &amp; QA gates
         </p>
       </div>
       <div class="view-actions">
-        <button type="button" class="btn kiosk-btn btn-subtle" id="mes-preview-traveler">
+        <button type="button" class="btn btn-subtle btn-sm" style="min-height: 38px;" id="mes-preview-traveler">
           Preview Traveler PDF
         </button>
-        <a class="btn kiosk-btn btn-primary" id="mes-print-traveler" href="${esc(travelerUrl)}" target="_blank" rel="noopener">
+        <a class="btn btn-primary btn-sm" style="min-height: 38px;" id="mes-print-traveler" href="${esc(travelerUrl)}" target="_blank" rel="noopener">
           Print QR Shop-Floor Traveler (PDF)
         </a>
       </div>
     </div>
 
-    <div id="mes-kpi-host"></div>
+    <!-- Compact Horizontal Station Selector Strip -->
+    <div id="mes-stations-host"></div>
 
-    <!-- Station Selector -->
-    <div class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">Shop-Floor Kiosk Stations</h2>
-          <div class="card-subtitle">Tap a physical work station to switch active dispatch queue &amp; 3D assembly instructions</div>
-        </div>
-        ${badge("Touch Kiosk Mode ≥44px", "accent")}
-      </div>
-      <div class="card-body" id="mes-stations-host"></div>
-    </div>
-
-    <!-- Live Operation Timer & Execution Controls -->
-    <div class="card" style="border-color: var(--accent-border);">
-      <div class="card-body" id="mes-timer-host"></div>
-    </div>
-
-    <!-- Live 3D Assembly beside Live bomcad-fit Green/Amber/Red Clearance Overlays -->
-    <div class="kiosk-3d-layout">
-      <div class="stack">
+    <!-- Hero 2-Column 3D MES Stage — ABOVE THE FOLD on Desktop & Tablet -->
+    <div class="mes-hero-grid">
+      <div class="stack" style="gap: 10px;">
         ${viewerHostHtml({
           id: "mes-viewer",
           src: "",
           mode: "select",
-          height: 440,
+          height: 390,
           theme: ctx.theme,
-          subtitle: "Tap a solid in 3D to auto-fill Genealogy solid_name · Orbit/zoom with touch or mouse",
+          subtitle: "Tap solid to bind genealogy · Drag to orbit",
         })}
-        <div class="row">
-          <button type="button" class="btn kiosk-btn btn-subtle" id="mes-highlight-step">Highlight Step Solids</button>
-          <button type="button" class="btn kiosk-btn btn-subtle" id="mes-reset-3d">Reset 3D Camera</button>
+        <div class="row-between">
+          <div class="row" style="gap: 6px;">
+            <button type="button" class="btn btn-subtle btn-sm" style="min-height: 36px;" id="mes-highlight-step">Highlight Step Solids</button>
+            <button type="button" class="btn btn-subtle btn-sm" style="min-height: 36px;" id="mes-reset-3d">Reset 3D Camera</button>
+          </div>
+          ${badge("Touch Kiosk ≥48px", "accent")}
         </div>
+        <div id="mes-overlay-host"></div>
       </div>
-      <div id="mes-overlay-host"></div>
+
+      <!-- Touch-Friendly Execution Console -->
+      <div class="card" style="border-color: var(--accent-border);">
+        <div class="card-body" id="mes-timer-host"></div>
+      </div>
     </div>
+
+    <!-- 4-Card KPI Summary Strip (below Hero 3D+HMI Stage) -->
+    <div id="mes-kpi-host"></div>
 
     <!-- Active Work Order Queue -->
     <div class="card">
@@ -954,9 +958,12 @@ export async function renderMes(stage, ctx, isStale) {
         <div class="card-header">
           <div>
             <h2 class="card-title">Barcode Serial / Lot Genealogy Scan</h2>
-            <div class="card-subtitle">Live <code>POST /api/mes/genealogy</code> · Binds child component serial/lot to parent as-built tree</div>
+            <div class="card-subtitle">Binds child component serial/lot directly to the parent as-built tree</div>
           </div>
-          ${badge("Birth Certificate", "info")}
+          <div class="row">
+            <span class="endpoint-pill">POST /api/mes/genealogy</span>
+            ${badge("Birth Certificate", "info")}
+          </div>
         </div>
         <div class="card-body stack" style="gap: 12px;">
           <form id="mes-genealogy-form" class="stack" style="gap: 10px;">
@@ -1002,9 +1009,12 @@ export async function renderMes(stage, ctx, isStale) {
         <div class="card-header">
           <div>
             <h2 class="card-title">In-Process QA Measurement Entry</h2>
-            <div class="card-subtitle">Live <code>POST /api/mes/qa</code> · Out-of-tolerance reading triggers instant RED NCR Lock + SAP 322 Quarantine</div>
+            <div class="card-subtitle">Out-of-tolerance reading triggers instant RED NCR Lock + SAP 322 Quarantine</div>
           </div>
-          ${badge("Auto-NCR Gate", "warn")}
+          <div class="row">
+            <span class="endpoint-pill">POST /api/mes/qa</span>
+            ${badge("Auto-NCR Gate", "warn")}
+          </div>
         </div>
         <div class="card-body stack" style="gap: 12px;">
           <form id="mes-qa-form" class="stack" style="gap: 10px;">

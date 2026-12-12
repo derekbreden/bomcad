@@ -2420,3 +2420,315 @@ fn rt3_p9_p1_01_ffi_compliance_honors_metadata_root_element_and_fails_missing_fi
 
     unsafe { bc_engine_free(engine) };
 }
+
+#[test]
+fn erp_ffi_wave9_parity_fec_consolidation_date_and_sap_cad_drift() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws-parity");
+    let cache = tmp.path().join("cache");
+    let comp_dir = ws.join("compliance");
+    let sap_s4_dir = ws.join("sap").join("s4");
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(&comp_dir).unwrap();
+    fs::create_dir_all(&sap_s4_dir).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    // 1. Live SQLite event store with journals ending in March (2026-03-15), while FX table spans
+    //    Jan 1 .. Dec 31. Consolidation must use the full fiscal year (2026-01-01..=2026-12-31)
+    //    matching bomcad-server to the exact cent.
+    let store = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+    let admin = Actor::system_admin("parity-admin");
+    let fin = FinanceEngine::new("parity-test");
+    fin.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-DE-REV-01".into(),
+            company: CompanyCode::new("DE01"),
+            posting_date: d(2026, 3, 15),
+            document_date: d(2026, 3, 15),
+            period: FiscalPeriod::new(2026, 3).unwrap(),
+            reference: "INV-DE-001".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec(1000), Currency::EUR, "Customer cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec(1000), Currency::EUR, "Sales"),
+            ],
+            posted_by: "parity-admin".into(),
+        },
+    )
+    .unwrap();
+    fin.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-US-REV-01".into(),
+            company: CompanyCode::new("US01"),
+            posting_date: d(2026, 3, 15),
+            document_date: d(2026, 3, 15),
+            period: FiscalPeriod::new(2026, 3).unwrap(),
+            reference: "INV-US-001".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec(500), Currency::USD, "Customer cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec(500), Currency::USD, "Sales"),
+            ],
+            posted_by: "parity-admin".into(),
+        },
+    )
+    .unwrap();
+
+    let fx_rates = vec![
+        FxRate {
+            from: Currency::EUR,
+            to: Currency::USD,
+            rate: Decimal::new(108, 2),
+            as_of: d(2026, 1, 1),
+            source: "ECB".into(),
+        },
+        FxRate {
+            from: Currency::EUR,
+            to: Currency::USD,
+            rate: Decimal::new(110, 2),
+            as_of: d(2026, 3, 15),
+            source: "ECB".into(),
+        },
+        FxRate {
+            from: Currency::EUR,
+            to: Currency::USD,
+            rate: Decimal::new(120, 2),
+            as_of: d(2026, 12, 31),
+            source: "ECB".into(),
+        },
+    ];
+    let mut fx_table = bomcad_erp_core::FxTable::new();
+    for r in &fx_rates {
+        fx_table.insert(r.clone()).unwrap();
+    }
+    let expected_cons = fin
+        .consolidate_group(
+            &store,
+            &[CompanyCode::new("DE01"), CompanyCode::new("US01")],
+            Currency::USD,
+            &fx_table,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+        )
+        .unwrap();
+
+    // 2. Valid FR DGFiP FEC written to non-canonical disk filename `fr-fec-2026.txt`, with canonical
+    //    FEC filename carried in `compliance_records[].invoice_id` (matching volttrack-workspace).
+    let fec_je = JournalEntry {
+        id: "JE-FR-FEC-01".into(),
+        company: CompanyCode::new("FR01"),
+        posting_date: d(2026, 7, 15),
+        document_date: d(2026, 7, 15),
+        period: FiscalPeriod::new(2026, 7).unwrap(),
+        reference: "FR-FX-2026-0001".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit("411000", dec(1200), Currency::EUR, "Client TTC"),
+            JournalLine::credit("707000", dec(1000), Currency::EUR, "Ventes HT"),
+            JournalLine::credit("445710", dec(200), Currency::EUR, "TVA 20%"),
+        ],
+        posted_by: "parity-admin".into(),
+    };
+    let fec_bundle = generate_fec_export(&FecExportRequest {
+        siren: "732829320".into(),
+        closing_date: d(2026, 12, 31),
+        company: CompanyCode::new("FR01"),
+        journal_entries: vec![fec_je],
+        entry_metadata: BTreeMap::from([(
+            "JE-FR-FEC-01".into(),
+            FecJournalMetadata {
+                journal_code: "VE".into(),
+                journal_lib: "Journal des Ventes".into(),
+                valid_date: Some(d(2026, 7, 15)),
+                comp_aux_num: None,
+                comp_aux_lib: None,
+                ecriture_let: None,
+                date_let: None,
+            },
+        )]),
+        account_labels: BTreeMap::new(),
+    })
+    .unwrap();
+    assert_eq!(fec_bundle.filename, "732829320FEC20261231.txt");
+    fs::write(comp_dir.join("fr-fec-2026.txt"), &fec_bundle.content).unwrap();
+
+    // 3. Live SAP S/4 CSV with 1 master-data anomaly + state sap_audit carrying the same CSV
+    //    anomaly plus 3 CAD-drift anomalies (which cannot be derived from CSVs alone).
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.mara.push(MaraRow {
+        matnr: "VT-BAD-UOM".into(),
+        mtart: "ROH".into(),
+        meins: "SPOOLS".into(),
+        maktx: "Invalid UoM material".into(),
+        brgew: dec(1),
+        gewei: "KG".into(),
+    });
+    let s4_csv = S4CsvBundle::from_extract(&s4).unwrap();
+    fs::write(sap_s4_dir.join("MARA.csv"), &s4_csv.mara).unwrap();
+
+    let state_sap_audit = bomcad_sap_bridge::ShadowAuditResult {
+        anomalies: vec![
+            bomcad_sap_bridge::ShadowAnomaly {
+                code: "MD-INVALID-UOM".into(),
+                severity: bomcad_sap_bridge::AnomalySeverity::Error,
+                category: bomcad_sap_bridge::AnomalyCategory::DirtyMasterData,
+                entities: vec![CompanyCode::new("US01")],
+                record_id: "MARA:VT-BAD-UOM".into(),
+                description: "S/4 MARA material 'VT-BAD-UOM' has invalid or missing base UoM 'SPOOLS'".into(),
+                remediation: "Normalize UoM".into(),
+                rescue_plan: None,
+            },
+            bomcad_sap_bridge::ShadowAnomaly {
+                code: "CAD-UNACCOUNTED-SOLID".into(),
+                severity: bomcad_sap_bridge::AnomalySeverity::Error,
+                category: bomcad_sap_bridge::AnomalyCategory::CadErpDrift,
+                entities: vec![CompanyCode::new("US01")],
+                record_id: "CAD:VT-MCR-600-ATEX:CAD-GHOST-SHIELD".into(),
+                description: "Unaccounted 3D CAD solid CAD-GHOST-SHIELD".into(),
+                remediation: "Add to BOM or remove solid".into(),
+                rescue_plan: None,
+            },
+            bomcad_sap_bridge::ShadowAnomaly {
+                code: "CAD-QTY-MISMATCH".into(),
+                severity: bomcad_sap_bridge::AnomalySeverity::Warning,
+                category: bomcad_sap_bridge::AnomalyCategory::CadErpDrift,
+                entities: vec![CompanyCode::new("US01")],
+                record_id: "CAD-QTY:VT-MCR-600-ATEX:VT-BOLT-M10".into(),
+                description: "CAD instance count 4 != ERP BOM qty 6".into(),
+                remediation: "Align bolt count".into(),
+                rescue_plan: None,
+            },
+            bomcad_sap_bridge::ShadowAnomaly {
+                code: "CAD-MISSING-FROM-SCENE".into(),
+                severity: bomcad_sap_bridge::AnomalySeverity::Error,
+                category: bomcad_sap_bridge::AnomalyCategory::CadErpDrift,
+                entities: vec![CompanyCode::new("US01")],
+                record_id: "BOM-CAD:VT-MCR-600-ATEX:VT-SLIPRING-8P".into(),
+                description: "ERP BOM calls out VT-SLIPRING-8P missing from 3D scene".into(),
+                remediation: "Add 3D solid to assembly".into(),
+                rescue_plan: None,
+            },
+        ],
+        rescue_plans: Vec::new(),
+        summary: bomcad_sap_bridge::AuditSummary::default(),
+    };
+
+    let state_json = json!({
+        "workspace_name": "ParityTest",
+        "fiscal_year": 2026,
+        "companies": [
+            {
+                "code": "US01",
+                "legal_name": "Parity US Inc.",
+                "country_iso2": "US",
+                "functional_currency": "USD",
+                "tax_id": "84-2190441",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "sap_s4_hana"
+            },
+            {
+                "code": "DE01",
+                "legal_name": "Parity DE GmbH",
+                "country_iso2": "DE",
+                "functional_currency": "EUR",
+                "tax_id": "DE123456789",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "sap_s4_hana"
+            }
+        ],
+        "plants": [
+            {
+                "id": "US-01",
+                "company": "US01",
+                "name": "US Plant",
+                "city": "Austin",
+                "country_iso2": "US",
+                "calendar_id": "US-01-STD"
+            }
+        ],
+        "fx_table": { "rates": fx_rates },
+        "sap_audit": state_sap_audit,
+        "compliance_records": [
+            {
+                "id": "COMP-FR-FEC",
+                "jurisdiction": "FR",
+                "format": "fr-fec-txt",
+                "filename": "compliance/fr-fec-2026.txt",
+                "invoice_id": "732829320FEC20261231.txt",
+                "company": "FR01",
+                "valid": true,
+                "validator": "dgfip-fec-a47-a1-lpf",
+                "errors": [],
+                "warnings": [],
+                "summary": "FR 18-column DGFiP FEC"
+            }
+        ]
+    });
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+
+    let engine = new_engine(&cache);
+
+    // Check erp.overview parity
+    let overview = call(engine, json!({ "op": "erp.overview", "workspace": ws, "include_hsm": false }));
+    assert_eq!(overview["ok"], true, "{overview}");
+    let ov = &overview["result"];
+
+    // (a) Consolidation date & cent-exact translation parity
+    assert_eq!(ov["consolidation"]["from"], "2026-01-01", "{ov}");
+    assert_eq!(ov["consolidation"]["to"], "2026-12-31", "{ov}");
+    assert_eq!(
+        ov["consolidation"]["total_revenue"],
+        format!("{:.2}", expected_cons.income_statement.statement.total_revenue.round_dp(2)),
+        "{ov}"
+    );
+    assert_eq!(
+        ov["consolidation"]["net_income"],
+        format!("{:.2}", expected_cons.income_statement.statement.net_income.round_dp(2)),
+        "{ov}"
+    );
+    assert_eq!(
+        ov["consolidation"]["cta_total"],
+        format!("{:.2}", expected_cons.balance_sheet.cta_total.round_dp(2)),
+        "{ov}"
+    );
+
+    // (b) France FEC parity
+    assert_eq!(ov["compliance"]["total"], 1, "{ov}");
+    assert_eq!(ov["compliance"]["passed"], 1, "{ov}");
+    assert_eq!(ov["compliance"]["by_jurisdiction"]["FR"]["passed"], 1, "{ov}");
+    assert_eq!(ov["compliance"]["by_jurisdiction"]["FR"]["total"], 1, "{ov}");
+
+    // (c) SAP live CSV + merged CAD-drift parity (1 live CSV + 3 CAD drift = 4 total, no dup)
+    assert_eq!(ov["sap"]["source"], "live_csv", "{ov}");
+    assert_eq!(ov["sap"]["total_anomalies"], 4, "{ov}");
+    assert_eq!(ov["sap"]["error_count"], 3, "{ov}");
+    assert_eq!(ov["sap"]["warning_count"], 1, "{ov}");
+    assert_eq!(ov["sap"]["by_category"]["dirty_master_data"], 1, "{ov}");
+    assert_eq!(ov["sap"]["by_category"]["cad_erp_drift"], 3, "{ov}");
+
+    // Check erp.audit parity
+    let audit = call(engine, json!({ "op": "erp.audit", "workspace": ws }));
+    assert_eq!(audit["ok"], true, "{audit}");
+    let ar = &audit["result"];
+    assert_eq!(ar["sap"]["source"], "live_csv", "{ar}");
+    assert_eq!(ar["sap"]["summary"]["total_anomalies"], 4, "{ar}");
+    assert_eq!(ar["sap"]["anomalies"].as_array().unwrap().len(), 4, "{ar}");
+    assert_eq!(ar["compliance"]["passed_count"], 1, "{ar}");
+    assert_eq!(ar["compliance"]["failed_count"], 0, "{ar}");
+    assert_eq!(ar["compliance"]["artifacts"][0]["valid"], true, "{ar}");
+
+    unsafe { bc_engine_free(engine) };
+}
