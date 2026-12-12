@@ -13,28 +13,16 @@ A zero-dependency Cloudflare Worker + Durable Object (`RelayRoom`) that matches 
 
 ## Deploy to Cloudflare
 
-1. Authenticate Wrangler with your Cloudflare account:
+`wrangler.toml` is already configured for `relay.bomcad.com` (`workers_dev = false`, `custom_domain = true`).
 
-   ```sh
-   npx wrangler login
-   ```
-
-2. Once `bomcad.com` DNS is active on Cloudflare, uncomment the `routes` block in `wrangler.toml`:
-
-   ```toml
-   routes = [
-     { pattern = "relay.bomcad.com", custom_domain = true }
-   ]
-   ```
-
-3. Deploy from this directory:
+1. Authenticate Wrangler (either `npx wrangler login` or `CLOUDFLARE_API_TOKEN` via `lockbox run -e cloudflare`) and deploy from this directory:
 
    ```sh
    cd relay/cloudflare
    npx wrangler deploy
    ```
 
-4. Verify:
+2. Verify:
 
    ```sh
    curl https://relay.bomcad.com/v1/health
