@@ -2,6 +2,8 @@
 
 The first-party Bomcad plugin puts `<bomcad-viewer>` directly inside **Antigravity** and **Codex**: click a CAD file to inspect it in a 3D tab, let your agent push updated views into a side panel as it edits geometry, click a face or edge to attach its exact pick to your next prompt, and jump to **Bomcad for Mac** in one click when you need native views.
 
+In **Claude Code** the same plugin connects Bomcad's tools and its `bomcad-3d` skill, with PNG pictures and links in place of the live viewer.
+
 ## What it adds
 
 | Surface | What it does |
@@ -43,11 +45,39 @@ From a local checkout of the repository:
 agy plugin install ./plugin
 ```
 
+### Claude Code
+
+Install straight from GitHub:
+
+```sh
+claude plugin marketplace add derekbreden/bomcad
+claude plugin install bomcad@bomcad-local
+```
+
+Start a new Claude Code session to activate the plugin. `claude mcp list` shows its server as `plugin:bomcad:bomcad`.
+
+Claude Code draws no 3D tab or side panel. Your agent gets every read-only tool (`project`, `parts`, `bom`, `measure`, `compare`, `fit`, `print`, `checks`, `pick`, `picture`, and `link`) with plain-text and PNG replies, and the `bomcad-3d` skill tells it to answer a request to see a model with a `picture` and the link that opens the same view in Bomcad for Mac.
+
+### With Bomcad for Mac
+
 The plugin also works when connected to **Bomcad for Mac** over its local HTTP server (**Settings › Agents**), while installing the plugin adds the custom tab icon, the `bomcad-3d` skill, starter prompts, and standalone `bomcad mcp` access when the Mac app is closed.
 
 ## Other agent apps
 
-In **Claude Desktop**, `bomcad mcp` renders standard MCP App inline and expandable views. In **Claude Code** CLI and **OpenCode**, the exact same server provides all read-only MCP tools (`project`, `parts`, `bom`, `measure`, `compare`, `fit`, `print`, `checks`, `pick`, `picture`, and `link`) with plain-text and PNG replies.
+In **Claude Desktop**'s chat, `bomcad mcp` renders standard MCP App inline and expandable views. Add the server to `~/Library/Application Support/Claude/claude_desktop_config.json` with the full path to the command, then quit and reopen Claude:
+
+```json
+{
+  "mcpServers": {
+    "bomcad": {
+      "command": "/Users/you/.local/bin/bomcad",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+In **OpenCode**, the exact same server provides all read-only MCP tools with plain-text and PNG replies.
 
 ## Rebuilding the viewer bundle
 

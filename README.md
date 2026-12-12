@@ -57,9 +57,9 @@ Without the app, run the command as the agent app's MCP server over stdio:
 claude mcp add bomcad -- bomcad mcp
 ```
 
-### First-party plugin (Antigravity & Codex)
+### First-party plugin (Antigravity, Codex & Claude Code)
 
-Install the [agent plugin](plugin/README.md) to open `.mesh`, `.glb` and `.stl` files directly in 3D tabs, let your agent update a live `Bomcad 3D` side panel, and attach picked faces straight to your prompt:
+Install the [agent plugin](plugin/README.md) to open `.mesh`, `.glb` and `.stl` files directly in 3D tabs, let your agent update a live `Bomcad 3D` side panel, and attach picked faces straight to your prompt. In Claude Code the same plugin connects Bomcad's tools and its `bomcad-3d` skill, and answers with text, PNG pictures and links into Bomcad for Mac:
 
 ```sh
 cargo install --path crates/cli
@@ -70,6 +70,10 @@ codex plugin add bomcad@bomcad-local
 
 # Antigravity (from this checkout)
 agy plugin install ./plugin
+
+# Claude Code (directly from GitHub)
+claude plugin marketplace add derekbreden/bomcad
+claude plugin install bomcad@bomcad-local
 ```
 
 ## On your project's own site

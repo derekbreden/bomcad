@@ -34,7 +34,7 @@ PAGES = [
     ("fit", "crates/fit/FIT.md", "Fit", "How two parts that meet are measured: clearance, interference, the pull, travel and the verdict."),
     ("print", "crates/print/PRINT.md", "Print", "How sliced files are read and timed, slicer by slicer."),
     ("viewer", "web/viewer/README.md", "Web viewer", "The <bomcad-viewer> element: a scene on your own site, with the same pick text the app copies."),
-    ("plugin", "plugin/README.md", "Agent plugin", "First-party 3D file viewer and side panel for Antigravity and Codex."),
+    ("plugin", "plugin/README.md", "Agent plugin", "First-party plugin: a 3D file viewer and side panel in Antigravity and Codex, and Bomcad's tools in Claude Code."),
 ]
 
 # The web viewer as a site serves it: README's "Files to copy", three.js with its licence, and the

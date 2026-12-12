@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent plugin · bomcad reference</title>
-<meta name="description" content="First-party 3D file viewer and side panel for Antigravity and Codex.">
+<meta name="description" content="First-party plugin: a 3D file viewer and side panel in Antigravity and Codex, and Bomcad&#x27;s tools in Claude Code.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
 <link rel="stylesheet" href="../../site.css">
@@ -23,6 +23,7 @@
 <article>
 <h1 id="agent-plugin">Agent plugin</h1>
 <p>The first-party Bomcad plugin puts <code>&lt;bomcad-viewer&gt;</code> directly inside <strong>Antigravity</strong> and <strong>Codex</strong>: click a CAD file to inspect it in a 3D tab, let your agent push updated views into a side panel as it edits geometry, click a face or edge to attach its exact pick to your next prompt, and jump to <strong>Bomcad for Mac</strong> in one click when you need native views.</p>
+<p>In <strong>Claude Code</strong> the same plugin connects Bomcad's tools and its <code>bomcad-3d</code> skill, with PNG pictures and links in place of the live viewer.</p>
 <h2 id="what-it-adds"><a class="anchor" href="#what-it-adds">What it adds</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Surface</th><th scope="col">What it does</th></tr></thead>
@@ -47,9 +48,25 @@ codex plugin add bomcad@bomcad-local</code></pre>
 <h3 id="antigravity"><a class="anchor" href="#antigravity">Antigravity</a></h3>
 <p>From a local checkout of the repository:</p>
 <pre><code class="language-sh">agy plugin install ./plugin</code></pre>
+<h3 id="claude-code"><a class="anchor" href="#claude-code">Claude Code</a></h3>
+<p>Install straight from GitHub:</p>
+<pre><code class="language-sh">claude plugin marketplace add derekbreden/bomcad
+claude plugin install bomcad@bomcad-local</code></pre>
+<p>Start a new Claude Code session to activate the plugin. <code>claude mcp list</code> shows its server as <code>plugin:bomcad:bomcad</code>.</p>
+<p>Claude Code draws no 3D tab or side panel. Your agent gets every read-only tool (<code>project</code>, <code>parts</code>, <code>bom</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>picture</code>, and <code>link</code>) with plain-text and PNG replies, and the <code>bomcad-3d</code> skill tells it to answer a request to see a model with a <code>picture</code> and the link that opens the same view in Bomcad for Mac.</p>
+<h3 id="with-bomcad-for-mac"><a class="anchor" href="#with-bomcad-for-mac">With Bomcad for Mac</a></h3>
 <p>The plugin also works when connected to <strong>Bomcad for Mac</strong> over its local HTTP server (<strong>Settings › Agents</strong>), while installing the plugin adds the custom tab icon, the <code>bomcad-3d</code> skill, starter prompts, and standalone <code>bomcad mcp</code> access when the Mac app is closed.</p>
 <h2 id="other-agent-apps"><a class="anchor" href="#other-agent-apps">Other agent apps</a></h2>
-<p>In <strong>Claude Desktop</strong>, <code>bomcad mcp</code> renders standard MCP App inline and expandable views. In <strong>Claude Code</strong> CLI and <strong>OpenCode</strong>, the exact same server provides all read-only MCP tools (<code>project</code>, <code>parts</code>, <code>bom</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>picture</code>, and <code>link</code>) with plain-text and PNG replies.</p>
+<p>In <strong>Claude Desktop</strong>'s chat, <code>bomcad mcp</code> renders standard MCP App inline and expandable views. Add the server to <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> with the full path to the command, then quit and reopen Claude:</p>
+<pre><code class="language-json">{
+  "mcpServers": {
+    "bomcad": {
+      "command": "/Users/you/.local/bin/bomcad",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+<p>In <strong>OpenCode</strong>, the exact same server provides all read-only MCP tools with plain-text and PNG replies.</p>
 <h2 id="rebuilding-the-viewer-bundle"><a class="anchor" href="#rebuilding-the-viewer-bundle">Rebuilding the viewer bundle</a></h2>
 <p>The single-file viewer HTML lives in <code>web/mcp-app/</code> and is embedded into the <code>bomcad</code> binary at compile time (override live with <code>BOMCAD_VIEWER_HTML=/path/to/viewer.html</code> while iterating):</p>
 <pre><code class="language-sh">(cd web/mcp-app &amp;&amp; npm ci &amp;&amp; npm run build)</code></pre>
