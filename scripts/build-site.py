@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Build the reference pages and sync the web viewer, sample scene and Mac artwork.
+"""Build the reference pages, refresh the model credits and sync the web assets.
 
     python3 scripts/build-site.py
+    python3 scripts/build-site.py --credits-only
 
 Standard library only. The converter reads what the references use: ATX headings, paragraphs,
 fenced code, tables, nested lists, rules, inline code, links, bold and italics.
 """
 
+import argparse
 import html
+import math
 import posixpath
 import re
 import shutil
+import subprocess
+from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -379,7 +384,94 @@ def reference_index():
     return page("Reference · bomcad", "bomcad's formats and tools: links, picks, projects, agent tools, commands, file formats, fit and print.", "../", "reference", main)
 
 
+SOURCE = [
+    "app/*.swift", "app/*.c", "app/*.h", "app/*.modulemap", "app/*.metal",
+    "crates/*.rs", "crates/*.h", "crates/*.wgsl", "step/*.js", "step/*.cjs", "step/*.mjs",
+]
+MODELS = {
+    "claude-fable-5-2": ("Claude Fable 5.2", "var(--fable)"),
+    "gpt-6.3-astra": ("GPT-6.3 Astra", "var(--astra)"),
+    "gemini-4-neon": ("Gemini 4 Neon", "var(--neon)"),
+}
+
+
+def sector(start, end):
+    def point(turn):
+        radians = math.tau * turn
+        return f"{100 * math.sin(radians):.5f},{-100 * math.cos(radians):.5f}"
+
+    if end - start == 1:
+        return '<circle r="100"/>'
+    large = int(end - start > 0.5)
+    return f'<path d="M0,0 L{point(start)} A100,100 0 {large},1 {point(end)} Z"/>'
+
+
+def model_shares(records):
+    counts = Counter()
+    apps = defaultdict(set)
+    latest = {}
+    for row in records:
+        sha, _, trailer = row.partition("|")
+        fields = [field.strip() for field in trailer.split(",")]
+        if "|" in trailer:
+            model = "Multiple credits"
+        elif len(fields) < 2 or not fields[1]:
+            model = "Unspecified"
+        else:
+            model = fields[1]
+            if fields[0]:
+                apps[model].add(fields[0])
+        counts[model] += 1
+        latest.setdefault(model, sha)
+
+    total = sum(counts.values())
+    noun = "commit" if total == 1 else "commits"
+    parts = [f'<figcaption>Share of {total} source {noun} by model</figcaption>', '<ul role="list">']
+    offset = 0
+    for i, (model, count) in enumerate(counts.most_common()):
+        label, color = MODELS.get(model, (model, f"hsl({(i * 137) % 360} 56% 53%)"))
+        name = html.escape(label)
+        harness = html.escape(", ".join(sorted(apps[model])))
+        wedge = sector(offset / total, (offset + count) / total)
+        offset += count
+        percent = f"{100 * count / total:.1f}%"
+        noun = "commit" if count == 1 else "commits"
+        parts.append(
+            f'  <li style="--slice:{color}">'
+            f'<a href="{REPO}/commit/{latest[model]}">'
+            f'<svg viewBox="-104 -104 208 208" aria-hidden="true">{wedge}</svg>'
+            f'<span>{name}<small>{harness}</small></span>'
+            f'<span class="credit-count">{count} {noun}</span><strong>{percent}</strong>'
+            '</a></li>'
+        )
+    return "\n      ".join([*parts, "</ul>"])
+
+
+def update_credits():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    if not (ROOT / ".git").exists() or git("rev-parse", "--is-shallow-repository") == "true":
+        print("Keeping the published credits because the full Git history is unavailable.")
+        return
+    history = git("log", "--no-merges", "--format=%H|%(trailers:key=Model,valueonly,unfold,separator=%x7c)", "--", *SOURCE)
+    if not history:
+        return
+    path = DOCS / "index.html"
+    start, end = "<!-- model shares -->", "<!-- end model shares -->"
+    before, region = path.read_text().split(start)
+    _, after = region.split(end)
+    path.write_text(f"{before}{start}\n      {model_shares(history.splitlines())}\n      {end}{after}")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--credits-only", action="store_true", help="refresh only the homepage pie chart")
+    options = parser.parse_args()
+    update_credits()
+    if options.credits_only:
+        return
+
     out = DOCS / "reference"
     out.mkdir(exist_ok=True)
     (out / "index.html").write_text(reference_index())
