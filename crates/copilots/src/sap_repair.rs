@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     Actor, CompanyCode, Currency, ErpError, ErpResult, EventStore, InMemoryEventStore, Money,
-    PartId, PlantId, Qty, Role, Unit,
+    PartId, Permission, PlantId, Qty, Role, Unit,
 };
 use bomcad_sap_bridge::{
     AcdocaRow, AnomalySeverity, FederationAuditReport, Jdt1Row, Mb51Row, OcrdRow, OignRow, OitwRow,
@@ -31,6 +31,7 @@ use bomcad_sap_bridge::{
 use crate::queue::{
     ApprovalProposal, ApprovalQueue, CopilotKind, CounterpartyOrderLineSpec, IntercompanyAlignSide,
     ProposalAction, ProposalRequest, ProposalSeverity, ProposalStatus, SapTargetSystem,
+    action_payload_accessible_to_actor,
 };
 
 /// Canonical alias matching the architecture contract naming for SAP shadow-migration audit reports.
@@ -70,8 +71,63 @@ pub fn run_sap_repair_copilot(
     run_sap_repair_from_anomalies(&report.anomalies, snapshot, queue, store, actor)
 }
 
+/// Filters a single [`ShadowAnomaly`] strictly to `actor`'s authorized companies/plants,
+/// stripping any unauthorized donor legs from `ATP-BLIND-B1-STOCKOUT` rescue plans (and omitting
+/// the anomaly completely if no authorized rescue legs remain).
+fn scope_anomaly_for_actor(anomaly: &ShadowAnomaly, actor: &Actor) -> Option<ShadowAnomaly> {
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+    if !is_scoped {
+        return Some(anomaly.clone());
+    }
+
+    if anomaly.code == "ATP-BLIND-B1-STOCKOUT" {
+        let plan = anomaly.rescue_plan.as_ref()?;
+        if !actor.can_access_scope(&plan.b1_entity, Some(&plan.b1_plant)) {
+            return None;
+        }
+        let kept_legs: Vec<_> = plan
+            .legs
+            .iter()
+            .filter(|leg| {
+                actor.can_access_scope(&leg.from_company, Some(&leg.from_plant))
+                    && actor.can_access_scope(&leg.to_company, Some(&leg.to_plant))
+            })
+            .cloned()
+            .collect();
+        if kept_legs.is_empty() {
+            return None;
+        }
+        let mut sanitized = anomaly.clone();
+        sanitized
+            .entities
+            .retain(|co| actor.can_access_scope(co, None));
+        if let Some(ref mut rp) = sanitized.rescue_plan {
+            rp.rescued_qty = kept_legs
+                .iter()
+                .fold(Decimal::ZERO, |acc, leg| acc.saturating_add(leg.transfer_qty));
+            rp.legs = kept_legs;
+        }
+        return Some(sanitized);
+    }
+
+    if anomaly.entities.is_empty()
+        || !anomaly
+            .entities
+            .iter()
+            .all(|co| actor.can_access_scope(co, None))
+    {
+        return None;
+    }
+
+    Some(anomaly.clone())
+}
+
 /// Analyzes raw [`ShadowAnomaly`] findings (from either `FederationAuditReport` or `ShadowAuditResult`)
 /// against `snapshot` and enqueues repair proposals into `queue`.
+///
+/// Strictly filters anomalies, rescue transfer legs, and synthesized proposals to `actor`'s
+/// authorized company/plant scope BEFORE mutating `EventStore` so scoped actors neither leak
+/// unauthorized foreign stock nor trigger partial writes followed by 403 aborts.
 pub fn run_sap_repair_from_anomalies(
     anomalies: &[ShadowAnomaly],
     snapshot: &SapLandscapeSnapshot,
@@ -79,10 +135,29 @@ pub fn run_sap_repair_from_anomalies(
     store: &dyn EventStore,
     actor: &Actor,
 ) -> ErpResult<SapRepairCopilotReport> {
-    let mut proposals = Vec::new();
+    if !actor.has_permission(Permission::WriteDraft) {
+        let denied_co = actor
+            .allowed_companies
+            .first()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "ALL".to_string());
+        return Err(ErpError::Unauthorized {
+            actor: actor.id.clone(),
+            permission: Permission::WriteDraft.to_string(),
+            company: denied_co,
+        });
+    }
+
+    let scoped_anomalies: Vec<ShadowAnomaly> = anomalies
+        .iter()
+        .filter_map(|a| scope_anomaly_for_actor(a, actor))
+        .collect();
+
+    // Synthesize and scope-verify ALL candidate proposals BEFORE persisting any event to `store`.
+    let mut ready_requests: Vec<ProposalRequest> = Vec::new();
     let mut seen_keys: BTreeMap<String, ()> = BTreeMap::new();
 
-    for anomaly in anomalies {
+    for anomaly in &scoped_anomalies {
         let maybe_req = match anomaly.code.as_str() {
             "MD-INVALID-UOM" | "MD-INVALID-WEIGHT-UOM" | "MD-UOM-DIM-MISMATCH" => {
                 synthesize_uom_fix(anomaly, snapshot)
@@ -95,17 +170,30 @@ pub fn run_sap_repair_from_anomalies(
         };
 
         if let Some((dedup_key, req)) = maybe_req {
+            if !action_payload_accessible_to_actor(
+                actor,
+                &req.company,
+                req.plant.as_ref(),
+                &req.action_payload,
+            ) {
+                continue;
+            }
             if seen_keys.insert(dedup_key, ()).is_some() {
                 continue;
             }
-            let prop = queue.propose(store, actor, req)?;
-            proposals.push(prop);
+            ready_requests.push(req);
         }
+    }
+
+    let mut proposals = Vec::with_capacity(ready_requests.len());
+    for req in ready_requests {
+        let prop = queue.propose(store, actor, req)?;
+        proposals.push(prop);
     }
 
     Ok(SapRepairCopilotReport {
         snapshot_id: snapshot.snapshot_id.clone(),
-        total_anomalies_scanned: anomalies.len(),
+        total_anomalies_scanned: scoped_anomalies.len(),
         actionable_proposals_enqueued: proposals.len(),
         proposals,
     })
@@ -257,6 +345,25 @@ pub fn apply_approved_repairs(
         anomalies_eliminated,
         eliminated_anomaly_codes,
     })
+}
+
+/// Executes one or more `Approved` SAP repair proposals through [`ApprovalQueue::execute`]
+/// (emitting canonical `sap.*` / `sto.created` domain mutation events into `store`) AND applies
+/// them onto a cloned [`SapLandscapeSnapshot`] via [`apply_approved_repairs`], returning both
+/// the executed proposals and the verified before/after shadow-audit proof.
+pub fn execute_and_apply_sap_repairs(
+    queue: &mut ApprovalQueue,
+    store: &dyn EventStore,
+    actor: &Actor,
+    proposal_ids: &[String],
+    snapshot: &SapLandscapeSnapshot,
+) -> ErpResult<(Vec<ApprovalProposal>, SapRepairVerification)> {
+    let mut executed = Vec::with_capacity(proposal_ids.len());
+    for id in proposal_ids {
+        executed.push(queue.execute(store, id, actor)?);
+    }
+    let verification = apply_approved_repairs(snapshot, &executed)?;
+    Ok((executed, verification))
 }
 
 fn map_severity(sev: AnomalySeverity) -> ProposalSeverity {
@@ -715,14 +822,15 @@ fn synthesize_ic_price_alignment(
             .unwrap_or_else(|| l.item_code.trim());
         if corp == part_id {
             b1_item_code = l.item_code.trim().to_string();
-            b1_qty += l.quantity;
-            b1_ext += l.quantity * l.price;
+            b1_qty = b1_qty.checked_add(l.quantity)?;
+            let line_ext = l.quantity.checked_mul(l.price)?;
+            b1_ext = b1_ext.checked_add(line_ext)?;
         }
     }
     if b1_qty <= Decimal::ZERO {
         return None;
     }
-    let current_b1_unit_price = (b1_ext / b1_qty).round_dp(4);
+    let current_b1_unit_price = b1_ext.checked_div(b1_qty)?.round_dp(4);
 
     // Find S/4 counterparty SO line to read authoritative corporate transfer price.
     let (s4_hdr, s4_lines): (&VbakRow, Vec<&VbapRow>) = snapshot
@@ -738,18 +846,25 @@ fn synthesize_ic_price_alignment(
             Some((hdr, lines))
         })?;
     let s4_ccy = Currency::new(&s4_hdr.waerk).ok()?;
-    let s4_qty: Decimal = s4_lines.iter().map(|l| l.kwmeng).sum();
-    let s4_ext: Decimal = s4_lines.iter().map(|l| l.netwr).sum();
+    let s4_qty = s4_lines
+        .iter()
+        .try_fold(Decimal::ZERO, |acc, l| acc.checked_add(l.kwmeng))?;
+    let s4_ext = s4_lines
+        .iter()
+        .try_fold(Decimal::ZERO, |acc, l| acc.checked_add(l.netwr))?;
     if s4_qty <= Decimal::ZERO {
         return None;
     }
-    let s4_unit_price = (s4_ext / s4_qty).round_dp(4);
+    let s4_unit_price = s4_ext.checked_div(s4_qty)?.round_dp(4);
 
     let target_b1_unit_price = if b1_ccy == s4_ccy {
         s4_unit_price
     } else {
         let rate_b1_to_s4 = snapshot.fx_table.rate(b1_ccy, s4_ccy, po.doc_date).ok()?;
-        (s4_unit_price / rate_b1_to_s4).round_dp(4)
+        if rate_b1_to_s4.is_zero() {
+            return None;
+        }
+        s4_unit_price.checked_div(rate_b1_to_s4)?.round_dp(4)
     };
 
     let key = format!("ic-price:{b1_co}:{b1_doc_num}:{s4_vbeln}:{part_id}");
@@ -863,8 +978,11 @@ fn synthesize_counterparty_order(
                 let unit = lookup_s4_mara_uom(snapshot, &canon)
                     .or_else(|| item.map(|i| i.invntry_uom.clone()))
                     .unwrap_or_else(|| "EA".to_string());
-                let net_val = (l.quantity * l.price).round_dp(currency.minor_units());
-                CounterpartyOrderLineSpec {
+                let net_val = l
+                    .quantity
+                    .checked_mul(l.price)?
+                    .round_dp(currency.minor_units());
+                Some(CounterpartyOrderLineSpec {
                     line_no: ((idx + 1) * 10) as u32,
                     canonical_part_id: PartId::new(canon.clone()),
                     target_item_code: canon,
@@ -873,9 +991,9 @@ fn synthesize_counterparty_order(
                     net_value: net_val,
                     unit,
                     warehouse_or_plant: target_plant.as_str().to_string(),
-                }
+                })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         if lines.is_empty() {
             return None;
         }
@@ -1293,8 +1411,10 @@ fn apply_align_ic_price(
             for s4 in &mut snapshot.s4_extracts {
                 for line in &mut s4.vbap {
                     if line.vbeln.trim() == s4_so_vbeln && line.matnr.trim() == part_id {
-                        line.netwr = (line.kwmeng * target_unit_price).round_dp(2);
-                        changed = true;
+                        if let Some(ext) = line.kwmeng.checked_mul(target_unit_price) {
+                            line.netwr = ext.round_dp(2);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1463,7 +1583,10 @@ fn apply_rescue_b1_stockout(
                 as_of,
                 &fx_table,
             );
-            let val_delta = (take_donor_qty * unit_cost_before).round_dp(donor_func_ccy.minor_units());
+            let val_delta = take_donor_qty
+                .checked_mul(unit_cost_before)
+                .map(|v| v.round_dp(donor_func_ccy.minor_units()))
+                .unwrap_or(Decimal::ZERO);
 
             let mard_row = &mut s4.mard[mard_idx];
             mard_row.labst = (mard_row.labst - take_donor_qty).max(Decimal::ZERO);
@@ -1497,7 +1620,10 @@ fn apply_rescue_b1_stockout(
                     && v.matnr.trim() == leg.canonical_part_id.as_str()
             }) {
                 let mbew_unit = mbew.effective_unit_price();
-                let mbew_delta = (take_donor_qty * mbew_unit).round_dp(donor_func_ccy.minor_units());
+                let mbew_delta = take_donor_qty
+                    .checked_mul(mbew_unit)
+                    .map(|v| v.round_dp(donor_func_ccy.minor_units()))
+                    .unwrap_or(Decimal::ZERO);
                 mbew.lbkum = (mbew.lbkum - take_donor_qty).max(Decimal::ZERO);
                 mbew.salk3 = (mbew.salk3 - mbew_delta).max(Decimal::ZERO);
             }
@@ -1595,8 +1721,11 @@ fn apply_rescue_b1_stockout(
                 });
             }
 
-            let b1_val_delta =
-                (leg.transfer_qty * whs_avg_price).round_dp(b1.functional_currency.minor_units());
+            let b1_val_delta = leg
+                .transfer_qty
+                .checked_mul(whs_avg_price)
+                .map(|v| v.round_dp(b1.functional_currency.minor_units()))
+                .unwrap_or(Decimal::ZERO);
             if !b1.jdt1.is_empty() && b1_val_delta > Decimal::ZERO {
                 let next_trans = b1
                     .ojdt
@@ -1669,14 +1798,21 @@ fn estimate_s4_donor_unit_cost(
                     .map(|x| x.amount)
                     .unwrap_or_else(|_| m.dmbtr.abs())
             };
-            if amt > Decimal::ZERO {
-                val_sum += amt;
-                qty_sum += m.menge.abs();
+            if amt > Decimal::ZERO
+                && let (Some(next_val), Some(next_qty)) = (
+                    val_sum.checked_add(amt),
+                    qty_sum.checked_add(m.menge.abs()),
+                )
+            {
+                val_sum = next_val;
+                qty_sum = next_qty;
             }
         }
     }
-    if qty_sum > Decimal::ZERO {
-        return val_sum / qty_sum;
+    if qty_sum > Decimal::ZERO
+        && let Some(avg) = val_sum.checked_div(qty_sum)
+    {
+        return avg;
     }
     if let Some(ekpo) = s4.ekpo.iter().find(|e| e.matnr.trim() == matnr && e.netpr > Decimal::ZERO) {
         let po_ccy = s4

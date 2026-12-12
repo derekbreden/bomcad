@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use tempfile::TempDir;
 
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, CustomerId, EventFilter, EventStore, FxTable,
+    Actor, CompanyCode, Currency, CustomerId, ErpError, EventFilter, EventStore, FxTable,
     InMemoryEventStore, JsonlSqliteStore, LotId, Money, PartId, PartyTaxInfo, PlantId, Qty,
     Revision, SerialNo, Unit, accounts,
 };
@@ -13,6 +13,7 @@ use bomcad_field::{
     AsBuiltComponent, InstalledAsset, Interchangeability, PartReplacementInput, RegisterAssetInput,
     ServiceAction, SiteLocation, SpareCatalog, SpareCatalogPrice, SpareLineRole, SupersessionMap,
     SupersessionRule, TestCertificate, preview_spare_from_3d_pick, resolve_spare_from_3d_pick,
+    resolve_spare_from_3d_pick_with_fx,
 };
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -511,4 +512,404 @@ fn supersession_non_interchangeable_boundary_cycle_detection_and_fx_kit_pricing(
         Some(&fx),
     )
     .is_err());
+}
+
+#[test]
+fn rt4_p1_07_fx_journal_rounding_nested_adapter_subkits_and_fx_resolve() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-rt4");
+    let mut asset = build_2014_motorized_reel(&store, &admin);
+
+    // (a) Multi-currency FX rounding: 0.01 EUR subtotal + 0.01 EUR tax at 1.4 USD/EUR
+    //     must satisfy `validate_balanced()` without UnbalancedJournal!
+    let mut tiny_cat = SpareCatalog::new();
+    tiny_cat.insert(SpareCatalogPrice::new(
+        "SEAL-IP66-V1",
+        "Tiny Washer",
+        Unit::Ea,
+        Money::new(dec("0.005"), Currency::EUR), // qty 2 on asset -> subtotal = 0.01 EUR
+        1,
+    ));
+    let tiny_res = preview_spare_from_3d_pick(
+        &asset,
+        "slip_ring_seal_01",
+        &SupersessionMap::new(),
+        &tiny_cat,
+        d(2026, 6, 15),
+        None,
+    )
+    .unwrap();
+    assert_eq!(tiny_res.quote.subtotal, Money::new(dec("0.01"), Currency::EUR));
+
+    let je = tiny_res
+        .quote
+        .build_revenue_journal_entry(
+            "JE-FX-ROUND-01",
+            d(2026, 6, 15),
+            dec("0.01"),
+            Currency::USD,
+            dec("1.4"),
+            "field-rt4",
+        )
+        .expect("multi-currency FX rounding journal must stay balanced");
+    je.validate_balanced().unwrap();
+    let fn_dr: Decimal = je.lines.iter().map(|l| l.functional_debit).sum();
+    let fn_cr: Decimal = je.lines.iter().map(|l| l.functional_credit).sum();
+    assert_eq!(fn_dr, fn_cr);
+    assert_eq!(fn_dr, dec("0.02"));
+
+    // (b) Nested adapter sub-kits: P-A -> P-B requiring K-1, where K-1 -> K-2 requires SUBKIT-1!
+    let mut nested_sup = SupersessionMap::new();
+    nested_sup
+        .add_rule(SupersessionRule::new(
+            "P-A",
+            "P-B",
+            d(2020, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("K-1")),
+            "ECO-NEST-1",
+            "Requires K-1",
+        ))
+        .unwrap();
+    nested_sup
+        .add_rule(SupersessionRule::new(
+            "K-1",
+            "K-2",
+            d(2023, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("SUBKIT-1")),
+            "ECO-NEST-2",
+            "K-2 requires SUBKIT-1",
+        ))
+        .unwrap();
+    let resolved = nested_sup
+        .resolve_chain(&PartId::from("P-A"), Some(d(2026, 6, 15)))
+        .expect("nested kit supersession resolves");
+    assert_eq!(resolved.current_part, PartId::from("P-B"));
+    let kit_ids: Vec<&str> = resolved
+        .required_adapter_kits
+        .iter()
+        .map(|k| k.resolved_kit_part.as_str())
+        .collect();
+    assert!(
+        kit_ids.contains(&"K-2") && kit_ids.contains(&"SUBKIT-1"),
+        "must preserve BOTH K-2 and nested SUBKIT-1, got: {kit_ids:?}"
+    );
+
+    // (c) `resolve_spare_from_3d_pick_with_fx` (and `catalog.with_fx_table`) converts cross-currency
+    //     adapter kit and persists `field.spare_resolved` event cleanly!
+    let mut fx_sup = SupersessionMap::new();
+    fx_sup
+        .add_rule(SupersessionRule::new(
+            "SEAL-IP66-V1",
+            "SEAL-IP66-V2",
+            d(2022, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("KIT-SEAL-RING-US")),
+            "ECO-FX-RESOLVE",
+            "Requires US adapter ring",
+        ))
+        .unwrap();
+    let mut fx_cat = SpareCatalog::new();
+    fx_cat.insert(SpareCatalogPrice::new(
+        "SEAL-IP66-V2",
+        "Double-Lip Viton IP66 Seal",
+        Unit::Ea,
+        Money::new(dec("40.00"), Currency::EUR),
+        3,
+    ));
+    fx_cat.insert(SpareCatalogPrice::new(
+        "KIT-SEAL-RING-US",
+        "Machined Sleeve Adapter (US Plant)",
+        Unit::Ea,
+        Money::new(dec("22.00"), Currency::USD),
+        5,
+    ));
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::USD, Currency::EUR, dec("0.90"), d(2026, 6, 1), "ECB")
+        .unwrap();
+
+    let persisted_res = resolve_spare_from_3d_pick_with_fx(
+        &mut asset,
+        "slip_ring_seal_01",
+        &fx_sup,
+        &fx_cat,
+        d(2026, 6, 15),
+        Some(&fx),
+        &admin,
+        &store,
+        "field-test",
+    )
+    .expect("resolve_spare_from_3d_pick_with_fx succeeds with cross-currency kit");
+    assert_eq!(
+        persisted_res.quote.subtotal,
+        Money::new(dec("119.60"), Currency::EUR)
+    );
+    assert!(persisted_res.service_event.is_some());
+
+    // Also works via `resolve_spare_from_3d_pick` when `SpareCatalog::with_fx_table` is attached!
+    let fx_cat_embedded = fx_cat.with_fx_table(fx);
+    let persisted_res2 = resolve_spare_from_3d_pick(
+        &mut asset,
+        "slip_ring_seal_01",
+        &fx_sup,
+        &fx_cat_embedded,
+        d(2026, 6, 15),
+        &admin,
+        &store,
+        "field-test",
+    )
+    .expect("resolve_spare_from_3d_pick uses embedded catalog fx_table");
+    assert_eq!(
+        persisted_res2.quote.subtotal,
+        Money::new(dec("119.60"), Currency::EUR)
+    );
+}
+
+#[test]
+fn regression_rt4_p0_05_preview_spare_boundary_date_and_decimal_overflow_return_validation_error() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-overflow");
+
+    // 1. NaiveDate::MAX overflows valid_until (+30 days) -> ErpError::Validation, no panic.
+    let asset = build_2014_motorized_reel(&store, &admin);
+    let mut catalog = SpareCatalog::new();
+    catalog.insert(SpareCatalogPrice::new(
+        "SEAL-IP66-V1",
+        "IP66 Seal",
+        Unit::Ea,
+        Money::new(dec("40.00"), Currency::EUR),
+        3,
+    ));
+    let date_err = preview_spare_from_3d_pick(
+        &asset,
+        "slip_ring_seal_01",
+        &SupersessionMap::new(),
+        &catalog,
+        NaiveDate::MAX,
+        None,
+    )
+    .expect_err("NaiveDate::MAX must return Validation error instead of panicking");
+    assert!(
+        matches!(date_err, ErpError::Validation(_)),
+        "expected Validation error for NaiveDate::MAX, got {date_err:?}"
+    );
+
+    // 2. AsBuiltComponent qty = Decimal::MAX * unit_price = 100.00 -> ErpError::Validation, no panic.
+    let mut big_qty_asset = asset.clone();
+    big_qty_asset.as_built_bom = vec![AsBuiltComponent::new(
+        "overflow_node",
+        vec!["overflow_solid".into()],
+        "PART-MAX-QTY",
+        "A",
+        "Huge Qty Component",
+        Qty::new(Decimal::MAX, Unit::Ea),
+    )];
+    catalog.insert(SpareCatalogPrice::new(
+        "PART-MAX-QTY",
+        "Huge Qty Part",
+        Unit::Ea,
+        Money::new(dec("100.00"), Currency::USD),
+        2,
+    ));
+    let mul_err = preview_spare_from_3d_pick(
+        &big_qty_asset,
+        "overflow_solid",
+        &SupersessionMap::new(),
+        &catalog,
+        d(2026, 6, 15),
+        None,
+    )
+    .expect_err("Decimal::MAX * 100.00 must return Validation error instead of panicking");
+    assert!(
+        matches!(mul_err, ErpError::Validation(_)),
+        "expected Validation error for replacement price overflow, got {mul_err:?}"
+    );
+
+    // 3. Adapter kit extended price overflow: replacement price = 1 (ok), kit price = 100 (overflow).
+    let mut kit_sup = SupersessionMap::new();
+    kit_sup
+        .add_rule(SupersessionRule::new(
+            "PART-MAX-QTY",
+            "PART-MAX-QTY-V2",
+            d(2024, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("KIT-BIG")),
+            "ECO-BIG-KIT",
+            "Needs kit",
+        ))
+        .unwrap();
+    catalog.insert(SpareCatalogPrice::new(
+        "PART-MAX-QTY-V2",
+        "Huge Qty Part V2",
+        Unit::Ea,
+        Money::new(dec("1.00"), Currency::USD),
+        2,
+    ));
+    catalog.insert(SpareCatalogPrice::new(
+        "KIT-BIG",
+        "Expensive Adapter Kit",
+        Unit::Ea,
+        Money::new(dec("100.00"), Currency::USD),
+        5,
+    ));
+    let kit_mul_err = preview_spare_from_3d_pick(
+        &big_qty_asset,
+        "overflow_solid",
+        &kit_sup,
+        &catalog,
+        d(2026, 6, 15),
+        None,
+    )
+    .expect_err("adapter kit qty*price overflow must return Validation error");
+    assert!(
+        matches!(kit_mul_err, ErpError::Validation(_)),
+        "expected Validation error for kit price overflow, got {kit_mul_err:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p1_07_non_interchangeable_adapter_kit_blocks_supersession_and_cites_blocking_eco() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-kit-block");
+
+    let mut sup = SupersessionMap::new();
+    sup.add_rule(SupersessionRule::new(
+        "PUMP-V1",
+        "PUMP-V2",
+        d(2022, 1, 1),
+        Interchangeability::AdapterKitRequired(PartId::from("KIT-V1")),
+        "ECO-100",
+        "Upgrade pump with adapter kit",
+    ))
+    .unwrap();
+    sup.add_rule(SupersessionRule::new(
+        "KIT-V1",
+        "KIT-V2",
+        d(2024, 1, 1),
+        Interchangeability::NonInterchangeable,
+        "ECO-200",
+        "Kit redesign requires manifold re-machining",
+    ))
+    .unwrap();
+
+    let res = sup
+        .resolve_chain(&PartId::from("PUMP-V1"), Some(d(2026, 6, 15)))
+        .expect("resolve_chain succeeds with engineering review flag");
+    assert_eq!(
+        res.current_part,
+        PartId::from("PUMP-V1"),
+        "must not advance past blocked adapter kit to PUMP-V2"
+    );
+    assert!(res.requires_engineering_review);
+    assert!(
+        res.required_adapter_kits.is_empty(),
+        "blocked kit must not be added to required_adapter_kits"
+    );
+    assert_eq!(
+        res.blocked_by_rule.as_ref().map(|r| r.eco_id.as_str()),
+        Some("ECO-200"),
+        "blocked_by_rule must cite the real blocking kit ECO-200"
+    );
+    assert_eq!(
+        res.overall_interchangeability,
+        Interchangeability::NonInterchangeable
+    );
+
+    // End-to-end 3D pick preview must quote PUMP-V1 (not PUMP-V2 + KIT-V1) and cite ECO-200.
+    let mut asset = build_2014_motorized_reel(&store, &admin);
+    asset.as_built_bom = vec![AsBuiltComponent::new(
+        "pump_node",
+        vec!["pump_body_solid".into()],
+        "PUMP-V1",
+        "A",
+        "Hydraulic Pump V1",
+        Qty::each(1),
+    )];
+    let mut catalog = SpareCatalog::new();
+    catalog.insert(SpareCatalogPrice::new(
+        "PUMP-V1",
+        "Hydraulic Pump V1 (Legacy)",
+        Unit::Ea,
+        Money::new(dec("500.00"), Currency::USD),
+        10,
+    ));
+    catalog.insert(SpareCatalogPrice::new(
+        "PUMP-V2",
+        "Hydraulic Pump V2",
+        Unit::Ea,
+        Money::new(dec("650.00"), Currency::USD),
+        5,
+    ));
+    catalog.insert(SpareCatalogPrice::new(
+        "KIT-V1",
+        "Adapter Kit V1",
+        Unit::Ea,
+        Money::new(dec("120.00"), Currency::USD),
+        4,
+    ));
+
+    let pick = preview_spare_from_3d_pick(
+        &asset,
+        "pump_body_solid",
+        &sup,
+        &catalog,
+        d(2026, 6, 15),
+        None,
+    )
+    .expect("preview succeeds on partial chain PUMP-V1");
+    assert_eq!(pick.resolved_part, PartId::from("PUMP-V1"));
+    assert!(pick.requires_engineering_review);
+    assert!(pick.required_adapter_kits.is_empty());
+    assert_eq!(pick.quote.lines.len(), 1);
+    assert_eq!(pick.quote.lines[0].part_id, PartId::from("PUMP-V1"));
+    assert!(
+        pick.compatibility_summary.contains("ECO-200")
+            && !pick.compatibility_summary.contains("unknown"),
+        "summary must cite ECO-200 and never 'unknown': {}",
+        pick.compatibility_summary
+    );
+}
+
+#[test]
+fn regression_rt3_p4_p1_03_role_agent_cannot_persist_field_spare_resolved() {
+    use bomcad_erp_core::Role;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-seed");
+    let mut asset = build_2014_motorized_reel(&store, &admin);
+    let history_before = asset.service_history.len();
+    let events_before = store.query(&EventFilter::default()).unwrap().len();
+
+    let mut catalog = SpareCatalog::new();
+    catalog.insert(SpareCatalogPrice::new(
+        "SEAL-IP66-V1",
+        "IP66 Seal",
+        Unit::Ea,
+        Money::new(dec("40.00"), Currency::EUR),
+        3,
+    ));
+
+    let agent = Actor {
+        id: "ai-field-agent".into(),
+        display_name: "AI Field Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![asset.company.clone()],
+        allowed_plants: vec![asset.plant.clone()],
+    };
+
+    let err = resolve_spare_from_3d_pick_with_fx(
+        &mut asset,
+        "slip_ring_seal_01",
+        &SupersessionMap::new(),
+        &catalog,
+        d(2026, 6, 15),
+        None,
+        &agent,
+        &store,
+        "field-test",
+    )
+    .expect_err("Role::Agent must be blocked from directly persisting field.spare_resolved");
+    assert!(
+        matches!(err, ErpError::Unauthorized { .. }),
+        "expected ErpError::Unauthorized, got {err:?}"
+    );
+    assert_eq!(asset.service_history.len(), history_before);
+    assert_eq!(store.query(&EventFilter::default()).unwrap().len(), events_before);
 }

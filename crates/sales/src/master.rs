@@ -63,10 +63,10 @@ impl CustomerMaster {
                 self.id
             )));
         }
-        if self.payment_days < 0 {
+        if self.payment_days < 0 || self.payment_days > 36_500 {
             return Err(ErpError::Validation(format!(
-                "customer '{}' payment_days cannot be negative",
-                self.id
+                "customer '{}' payment_days ({}) must be in [0, 36500]",
+                self.id, self.payment_days
             )));
         }
         if self.credit_limit.amount < Decimal::ZERO {

@@ -1038,7 +1038,7 @@ fn erp_copilot_mcp_tools_shortage_invoice_sap_and_approval_queue() {
     use bomcad_mrp::{
         BomEdge, DemandSource, IndependentDemand, LotSizingRule, MakeOrBuy, MrpInput, MrpPart,
     };
-    use bomcad_procure::{GoodsReceipt, GoodsReceiptLine, PoLine, PoStatus, PurchaseOrder};
+    use bomcad_procure::{GoodsReceipt, GoodsReceiptLine, PoLine, PoStatus, PurchaseOrder, Vendor};
     use bomcad_server::ErpStateSnapshot;
     use bomcad_wire::{Edi810, X12EnvelopeConfig};
     use chrono::{NaiveDate, NaiveTime, Utc};
@@ -1223,6 +1223,18 @@ fn erp_copilot_mcp_tools_shortage_invoice_sap_and_approval_queue() {
             country_iso2: "US".into(),
             calendar_id: "US-01-STD".into(),
             default_storage_location: StorageLocation::new("RAW1"),
+        }],
+        vendors: vec![Vendor {
+            id: VendorId::new("V-NORD"),
+            name: "NordDrive Industrial".into(),
+            country: "US".into(),
+            tax_id: Some("42-1111111".into()),
+            default_currency: Currency::USD,
+            payment_terms: "Net 30".into(),
+            preferred_rank: 1,
+            active: true,
+            email: None,
+            notes: None,
         }],
         purchase_orders: vec![po],
         mrp_input: Some(mrp_input),

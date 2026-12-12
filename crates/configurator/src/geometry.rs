@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
@@ -915,10 +916,18 @@ impl ConfiguredQuoteEngine {
 
         let mut fit_results = Vec::with_capacity(build.fit_checks.len());
         let mut violations = Vec::new();
+        let mut covered_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
 
         for spec in &build.fit_checks {
             let side_a_ids = resolve_solids(&prepared, &spec.side_a)?;
             let side_b_ids = resolve_solids(&prepared, &spec.side_b)?;
+            for &a in &side_a_ids {
+                for &b in &side_b_ids {
+                    if a != b {
+                        covered_pairs.insert((a.min(b), a.max(b)));
+                    }
+                }
+            }
             let around: Vec<usize> = all_indices
                 .iter()
                 .copied()
@@ -1008,6 +1017,118 @@ impl ConfiguredQuoteEngine {
                 summary,
                 reasons,
             });
+        }
+
+        // Automatic all-pairs interference sweep across any solid pair not explicitly covered by
+        // `build.fit_checks`, so no builder can mark physically colliding solids as Verified
+        // (even when `fit_checks` is empty or omits a colliding pair).
+        let solid_names = prepared.names();
+        let n_solids = solid_names.len();
+        for i in 0..n_solids {
+            let Some([lo_a, hi_a]) = prepared.bounds(i) else {
+                continue;
+            };
+            for j in (i + 1)..n_solids {
+                if covered_pairs.contains(&(i, j)) {
+                    continue;
+                }
+                let Some([lo_b, hi_b]) = prepared.bounds(j) else {
+                    continue;
+                };
+                const AABB_EPS_MM: f64 = 1e-6;
+                let aabb_strictly_overlaps = (0..3).all(|k| {
+                    lo_a[k] < hi_b[k] - AABB_EPS_MM && lo_b[k] < hi_a[k] - AABB_EPS_MM
+                });
+                if !aabb_strictly_overlaps {
+                    continue;
+                }
+
+                let around: Vec<usize> = all_indices
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != i && id != j)
+                    .collect();
+                let meant = Meant {
+                    kind: Kind::Clear,
+                    gap: Some([0.0, f64::INFINITY]),
+                    pull: None,
+                    travel: None,
+                };
+                let report = bomcad_fit::measure(
+                    &prepared,
+                    &[i],
+                    &[j],
+                    &around,
+                    &meant,
+                    &self.fit_options,
+                )
+                .map_err(|e| {
+                    ConfiguratorError::GeometryError(format!(
+                        "bomcad-fit failed on auto interference check ('{}' vs '{}'): {e:#}",
+                        solid_names[i], solid_names[j]
+                    ))
+                })?;
+
+                let interference_mm3 = report.interference_mm3.unwrap_or(0.0);
+                // Note: for 100% coincident solids, `bomcad_fit::measure` reports
+                // `interference_mm3 > 0` while `least.mm == 0.0` (yielding `State::Fits` for
+                // `[0, inf)`), so check `interference_mm3 > CONTACT_RESIDUE_MM3` independently of
+                // `report.state`.
+                let collides = interference_mm3 > CONTACT_RESIDUE_MM3
+                    || report.state == State::Cuts
+                    || report.volume_error.is_some();
+                if collides {
+                    let name_i = solid_names[i].clone();
+                    let name_j = solid_names[j].clone();
+                    let measured_mm = match &report.least {
+                        Some(least) => {
+                            if report.state == State::Cuts && least.mm >= 0.0 {
+                                -least.mm
+                            } else {
+                                least.mm
+                            }
+                        }
+                        None => f64::NAN,
+                    };
+                    let fit_state = if report.volume_error.is_some() {
+                        "unmeasured".to_string()
+                    } else {
+                        "cuts".to_string()
+                    };
+                    let spec_id = format!("auto_interference_{name_i}_vs_{name_j}");
+                    let check_name = format!("Auto interference sweep: {name_i} vs {name_j}");
+                    let summary = report.summary_of(&name_i, &name_j);
+                    let reasons = report.reasons_of(&name_i, &name_j);
+                    let recommendation = format!(
+                        "Resolve solid interpenetration between '{name_i}' and '{name_j}' ({interference_mm3:.2} mm³ overlap) or add an explicit FitCheckSpec if press-fit is intended."
+                    );
+                    violations.push(GeometryViolation {
+                        spec_id: spec_id.clone(),
+                        name: check_name.clone(),
+                        side_a: vec![name_i.clone()],
+                        side_b: vec![name_j.clone()],
+                        gap_mm: measured_mm,
+                        interference_mm3,
+                        fit_state: fit_state.clone(),
+                        summary: summary.clone(),
+                        recommendation,
+                    });
+                    fit_results.push(FitCheckResult {
+                        spec_id,
+                        name: check_name,
+                        side_a: vec![name_i],
+                        side_b: vec![name_j],
+                        passed: false,
+                        fit_state,
+                        gap_mm: measured_mm,
+                        interference_mm3,
+                        target_min_gap_mm: 0.0,
+                        target_max_gap_mm: None,
+                        summary,
+                        reasons,
+                    });
+                }
+            }
         }
 
         let status = if violations.is_empty() {

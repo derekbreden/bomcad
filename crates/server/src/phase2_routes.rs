@@ -8,8 +8,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bomcad_copilots::ApprovalQueue;
 use bomcad_erp_core::{
-    CompanyCode, CostCenter, Currency, ErpError, EventFilter, LotId, PartId, Permission, PlantId,
-    Qty, SerialNo, StorageLocation, Unit, WbsId,
+    Actor, CompanyCode, CostCenter, Currency, ErpError, EventFilter, LotId, PartId, Permission,
+    PlantId, Qty, SerialNo, StorageLocation, Unit, WbsId,
 };
 use bomcad_ledger::StockBucket;
 use bomcad_maintenance::{
@@ -17,16 +17,14 @@ use bomcad_maintenance::{
     ReportBreakdownInput,
 };
 use bomcad_mes::{
-    ChildLotOrSerial, CompleteOperationInput, ComponentScanMetadata, MesEngine,
-    PauseOperationInput, ResumeOperationInput, StartOperationInput, StationId,
-    StationMeasurementInput,
+    ChildLotOrSerial, CompleteOperationInput, ComponentScanMetadata, ExecutionKey,
+    MAX_MACHINE_RATIO, MesEngine, OperationExecutionStatus, OperationGate, PauseOperationInput,
+    ResumeOperationInput, StartOperationInput, StationId, StationMeasurementInput,
 };
 use bomcad_mrp::run_mrp;
 use bomcad_ops::WorkOrderId;
-use bomcad_quality::{
-    Characteristic, InspectionPlan, InspectionPlanId, InspectionStage, InspectionVerdict,
-    PhysicalMeasurement,
-};
+use bomcad_quality::InspectionVerdict;
+use bomcad_quality::{InspectionPlanId, PhysicalMeasurement};
 use bomcad_wms::{
     AbcClass, PutawayConfirmationInput, PutawayPolicy, PutawayRequest, ScanCommand, ScanSession,
     WarehouseZone, WmsError, WmsProjection,
@@ -38,14 +36,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ops_api::{
-    decimal_from_json, deserialize_decimal_flex, deserialize_opt_decimal_flex,
+    build_scoped_aps_config, decimal_from_json, deserialize_decimal_flex,
+    deserialize_opt_decimal_flex, scope_mrp_input_for_actor,
 };
 use crate::phase2_ops::{
-    RunInvoiceMatchInput, RunShortageCopilotInput, build_docs_catalog, collect_wire_samples,
-    inspect_approval_queue, load_or_generate_pdf, parse_wire_payload,
-    run_invoice_match_copilot_live, run_sap_repair_copilot_live, run_shortage_copilot_live,
+    RunInvoiceMatchInput, RunShortageCopilotInput, build_docs_catalog_for_actor,
+    collect_wire_samples_for_actor, inspect_approval_queue_for_actor,
+    load_or_generate_pdf_for_actor, parse_wire_payload, run_invoice_match_copilot_live,
+    run_sap_repair_copilot_live, run_shortage_copilot_live, summarize_queue_for_actor,
 };
-use crate::rbac::{authorize, extract_actor};
+use crate::rbac::{authorize, authorize_any_company, extract_actor};
 use crate::state::AppState;
 
 type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
@@ -171,10 +171,12 @@ pub fn attach_phase2_routes(router: Router<AppState>) -> Router<AppState> {
 async fn api_docs_catalog(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
-    let docs = build_docs_catalog(&state);
+    let docs = build_docs_catalog_for_actor(&state, &actor);
     ok_json(json!({
         "count": docs.len(),
         "docs": docs,
@@ -191,12 +193,14 @@ async fn api_docs_pdf(
         Err((st, msg)) => return (st, Json(json!({ "ok": false, "error": msg }))).into_response(),
     };
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    if let Err((st, msg)) = authorize(&actor, Permission::ReadAll, &default_co, None) {
+    if let Err((st, msg)) = authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+    {
         return (st, Json(json!({ "ok": false, "error": msg }))).into_response();
     }
 
-    match load_or_generate_pdf(&state, &kind) {
+    match load_or_generate_pdf_for_actor(&state, &actor, &kind) {
         Ok((filename, bytes)) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
             resp.headers_mut().insert(
@@ -246,6 +250,13 @@ fn discover_wms_plants(state: &AppState) -> Vec<PlantId> {
     set.into_iter().collect()
 }
 
+fn plant_allowed_for_actor(state: &AppState, actor: &Actor, plant: &PlantId) -> bool {
+    let store = state.store();
+    let default_co = state.inner.snapshot.default_company(&*store);
+    let co = state.company_for_plant(plant).unwrap_or(default_co);
+    actor.can_access_scope(&co, Some(plant))
+}
+
 async fn api_wms_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -253,6 +264,7 @@ async fn api_wms_overview(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
     let plant_filter = q
         .plant
@@ -260,13 +272,25 @@ async fn api_wms_overview(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PlantId::new);
-    authorize(&actor, Permission::ReadAll, &default_co, plant_filter.as_ref())
-        .map_err(map_rbac_err)?;
 
     let target_plants: Vec<PlantId> = match &plant_filter {
-        Some(p) => vec![p.clone()],
-        None => discover_wms_plants(&state),
+        Some(p) => {
+            let owner_co = state
+                .company_for_plant(p)
+                .unwrap_or_else(|| default_co.clone());
+            authorize(&actor, Permission::ReadAll, &owner_co, Some(p)).map_err(map_rbac_err)?;
+            vec![p.clone()]
+        }
+        None => {
+            authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+                .map_err(map_rbac_err)?;
+            discover_wms_plants(&state)
+                .into_iter()
+                .filter(|p| plant_allowed_for_actor(&state, &actor, p))
+                .collect()
+        }
     };
+    let allowed_plant_set: BTreeSet<PlantId> = target_plants.iter().cloned().collect();
 
     let mut bins = Vec::new();
     let mut slots = Vec::new();
@@ -308,7 +332,7 @@ async fn api_wms_overview(
         bins = snap
             .bins
             .iter()
-            .filter(|b| plant_filter.as_ref().is_none_or(|p| &b.plant == p))
+            .filter(|b| allowed_plant_set.contains(&b.plant))
             .cloned()
             .collect();
         let bin_ids: BTreeSet<_> = bins.iter().map(|b| b.bin_id.clone()).collect();
@@ -327,16 +351,22 @@ async fn api_wms_overview(
         waves = snap
             .waves
             .iter()
-            .filter(|w| plant_filter.as_ref().is_none_or(|p| &w.plant == p))
+            .filter(|w| allowed_plant_set.contains(&w.plant))
             .cloned()
             .collect();
         handling_units = snap
             .handling_units
             .iter()
-            .filter(|h| plant_filter.as_ref().is_none_or(|p| &h.plant == p))
+            .filter(|h| allowed_plant_set.contains(&h.plant))
             .cloned()
             .collect();
-        manifests = snap.manifests.clone();
+        let hu_ids: BTreeSet<_> = handling_units.iter().map(|h| h.sscc18.clone()).collect();
+        manifests = snap
+            .manifests
+            .iter()
+            .filter(|m| m.handling_units.iter().any(|h| hu_ids.contains(&h.sscc18)))
+            .cloned()
+            .collect();
         conservation_verified = snap.conservation_verified;
     }
 
@@ -513,8 +543,6 @@ async fn api_wms_putaway(
         .or_else(|| discover_wms_plants(&state).into_iter().next())
         .unwrap_or_else(|| PlantId::new("US-01"));
     let company = state
-        .inner
-        .snapshot
         .company_for_plant(&plant)
         .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
     authorize(&actor, Permission::ReadAll, &company, Some(&plant)).map_err(map_rbac_err)?;
@@ -568,14 +596,6 @@ async fn api_wms_scan(
         .map(PlantId::new)
         .or_else(|| discover_wms_plants(&state).into_iter().next())
         .unwrap_or_else(|| PlantId::new("US-01"));
-    let company = body
-        .get("company")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(CompanyCode::new)
-        .or_else(|| state.inner.snapshot.company_for_plant(&plant))
-        .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
 
     let raw_cmd = body
         .get("command")
@@ -586,6 +606,50 @@ async fn api_wms_scan(
                 "missing `command` (ParseBarcode, ConfirmPutaway, ConfirmPick, CycleCountScan, PackToHandlingUnit, ShipHandlingUnit)",
             )
         })?;
+    let cmd_norm = raw_cmd.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    let required_perm = if cmd_norm == "parsebarcode" {
+        Permission::ReadAll
+    } else {
+        Permission::PostStock
+    };
+
+    // Derive owning company authoritatively from `plant` so callers cannot spoof `company: "US01"`
+    // while targeting a foreign plant (e.g. `plant: "DE-01"`).
+    let supplied_company = body
+        .get("company")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompanyCode::new);
+    let authoritative_company = state.company_for_plant(&plant);
+    let company = match (supplied_company, authoritative_company) {
+        (Some(supplied), Some(owner)) => {
+            authorize(&actor, required_perm, &owner, Some(&plant)).map_err(map_rbac_err)?;
+            if supplied != owner {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "plant '{}' belongs to company '{}', which disagrees with supplied company '{}'",
+                        plant, owner, supplied
+                    ),
+                ));
+            }
+            owner
+        }
+        (None, Some(owner)) => {
+            authorize(&actor, required_perm, &owner, Some(&plant)).map_err(map_rbac_err)?;
+            owner
+        }
+        (Some(supplied), None) => {
+            authorize(&actor, required_perm, &supplied, Some(&plant)).map_err(map_rbac_err)?;
+            supplied
+        }
+        (None, None) => {
+            let def = state.inner.snapshot.default_company(&*store);
+            authorize(&actor, required_perm, &def, Some(&plant)).map_err(map_rbac_err)?;
+            def
+        }
+    };
 
     let req_str = |k: &str| -> Result<String, (StatusCode, Json<Value>)> {
         body.get(k)
@@ -617,7 +681,6 @@ async fn api_wms_scan(
     .with_writer_id("bomcad-server-wms");
 
     let before_seq = store.latest_seq().unwrap_or(0);
-    let cmd_norm = raw_cmd.trim().to_ascii_lowercase().replace(['-', '_'], "");
 
     let outcome = match cmd_norm.as_str() {
         "parsebarcode" => {
@@ -805,17 +868,29 @@ fn replay_live_mes(state: &AppState) -> Result<MesEngine, (StatusCode, Json<Valu
 async fn api_mes_stations(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let mes = replay_live_mes(&state)?;
     let cached_overlays = &state.inner.phase2_snapshot.mes.clearance_overlays;
 
+    let mut allowed_station_ids: BTreeSet<StationId> = BTreeSet::new();
     let mut stations_view = Vec::new();
     for (stn_id, station) in mes.stations() {
+        if !actor.can_access_scope(&station.company, Some(&station.plant)) {
+            continue;
+        }
+        allowed_station_ids.insert(stn_id.clone());
         let queue_items: Vec<Value> = mes
             .queue_for_station(stn_id)
             .into_iter()
+            .filter(|item| {
+                mes.work_order(&item.work_order_id).is_none_or(|wo| {
+                    actor.can_access_scope(&wo.company, Some(&wo.plant))
+                })
+            })
             .map(|item| {
                 let mesh_url = item
                     .scene_mesh_filename
@@ -870,10 +945,32 @@ async fn api_mes_stations(State(state): State<AppState>, headers: HeaderMap) -> 
         }));
     }
 
-    let all_executions: Vec<_> = mes.executions().values().cloned().collect();
+    let wo_allowed = |wo_id: &WorkOrderId| -> bool {
+        if let Some(wo) = mes.work_order(wo_id) {
+            return actor.can_access_scope(&wo.company, Some(&wo.plant));
+        }
+        if let Some(wo) = state
+            .inner
+            .snapshot
+            .work_orders
+            .iter()
+            .find(|w| &w.id == wo_id)
+        {
+            return actor.can_access_scope(&wo.company, Some(&wo.plant));
+        }
+        false
+    };
+
+    let all_executions: Vec<_> = mes
+        .executions()
+        .values()
+        .filter(|e| allowed_station_ids.contains(&e.station_id) || wo_allowed(&e.work_order_id))
+        .cloned()
+        .collect();
     let all_gates: Vec<Value> = mes
         .gates()
         .iter()
+        .filter(|(k, _)| wo_allowed(&k.work_order_id))
         .map(|(k, g)| {
             json!({
                 "work_order_id": k.work_order_id,
@@ -892,21 +989,44 @@ async fn api_mes_stations(State(state): State<AppState>, headers: HeaderMap) -> 
                     m.values()
                         .filter_map(Value::as_array)
                         .flatten()
+                        .filter(|link| {
+                            link.get("work_order_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|w| wo_allowed(&WorkOrderId::new(w)))
+                        })
                         .cloned()
                         .collect()
                 })
         })
         .unwrap_or_default();
-    let all_frozen: Vec<_> = mes.all_frozen_as_built().values().cloned().collect();
+    let quarantine_intents: Vec<_> = mes
+        .quarantine_intents()
+        .iter()
+        .filter(|q| actor.can_access_scope(&q.company, Some(&q.plant)))
+        .cloned()
+        .collect();
+    let all_frozen: Vec<_> = mes
+        .all_frozen_as_built()
+        .values()
+        .filter(|f| actor.can_access_scope(&f.company, Some(&f.plant)))
+        .cloned()
+        .collect();
+    let visible_overlays: Vec<_> = cached_overlays
+        .iter()
+        .filter(|ov| {
+            allowed_station_ids.contains(&ov.station_id) || wo_allowed(&ov.work_order_id)
+        })
+        .cloned()
+        .collect();
 
     ok_json(json!({
         "stations": stations_view,
         "executions": all_executions,
         "gates": all_gates,
         "genealogy_links": all_genealogy,
-        "quarantine_intents": mes.quarantine_intents(),
+        "quarantine_intents": quarantine_intents,
         "frozen_as_built": all_frozen,
-        "clearance_overlays": cached_overlays,
+        "clearance_overlays": visible_overlays,
     }))
 }
 
@@ -931,6 +1051,76 @@ struct MesOperationHttpRequest {
     timestamp: Option<DateTime<Utc>>,
 }
 
+fn ensure_mes_write_scope(
+    actor: &Actor,
+    company: &CompanyCode,
+    plant: &PlantId,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let has_perm = actor.has_permission(Permission::ReleaseProduction)
+        || actor.has_permission(Permission::PostStock);
+    if !has_perm || !actor.can_access_scope(company, Some(plant)) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: "release_production|post_stock".into(),
+                company: company.to_string(),
+            }
+            .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_mes_gate_not_blocked(
+    mes: &MesEngine,
+    wo_id: &WorkOrderId,
+    parent_serial: Option<&SerialNo>,
+    step_seq: Option<u32>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    for (k, gate) in mes.gates() {
+        if &k.work_order_id != wo_id {
+            continue;
+        }
+        if let Some(sn) = parent_serial
+            && k.parent_serial.as_ref().is_some_and(|ks| ks != sn)
+        {
+            continue;
+        }
+        if let Some(seq) = step_seq
+            && k.routing_step_seq > seq
+        {
+            continue;
+        }
+        match gate {
+            OperationGate::BlockedByNcr(ncr_id) => {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation blocked by open NCR '{ncr_id}' on work order '{wo_id}' step {} (serial {:?}); QA MRB disposition required",
+                        k.routing_step_seq,
+                        k.parent_serial.as_ref().map(|s| s.as_str())
+                    ),
+                ));
+            }
+            OperationGate::RejectedByMrb {
+                ncr_id,
+                disposition,
+            } => {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation permanently blocked by MRB {:?} disposition on NCR '{ncr_id}' for work order '{wo_id}' step {}",
+                        disposition, k.routing_step_seq
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn api_mes_operation(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -939,6 +1129,18 @@ async fn api_mes_operation(
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
     let mut mes = replay_live_mes(&state)?;
+
+    // 1. Validate `action` BEFORE any store reads/writes so invalid actions never leave side effects.
+    let action_norm = req.action.trim().to_ascii_lowercase();
+    if !matches!(action_norm.as_str(), "start" | "pause" | "resume" | "complete") {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown MES operation action '{}'; expected start, pause, resume, or complete",
+                action_norm
+            ),
+        ));
+    }
 
     let station_id = StationId::new(req.station_id);
     let wo_id = WorkOrderId::new(req.work_order_id);
@@ -950,32 +1152,287 @@ async fn api_mes_operation(
         .map(SerialNo::new);
     let ts = req.timestamp.unwrap_or_else(Utc::now);
 
-    let before_seq = store.latest_seq().unwrap_or(0);
+    // 2. Authorize station and work order and require matching company/plant scope BEFORE any mutation.
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
+    let station = match mes.station(&station_id).cloned() {
+        Some(st) => st,
+        None => {
+            if !actor.has_permission(Permission::ReleaseProduction)
+                && !actor.has_permission(Permission::PostStock)
+            {
+                return Err(err_json(
+                    StatusCode::FORBIDDEN,
+                    ErpError::Unauthorized {
+                        actor: actor.id.clone(),
+                        permission: "release_production|post_stock".into(),
+                        company: default_co.to_string(),
+                    }
+                    .to_string(),
+                ));
+            }
+            let _ = known;
+            return Err(err_json(
+                StatusCode::NOT_FOUND,
+                format!("MES station '{station_id}' not found"),
+            ));
+        }
+    };
+    ensure_mes_write_scope(&actor, &station.company, &station.plant)?;
 
-    // Ensure snapshot work order is registered in MES if not yet registered in `mes.*` events.
-    if mes.work_order(&wo_id).is_none() {
-        if let Some(wo) = state
+    let pending_snapshot_wo = if mes.work_order(&wo_id).is_none() {
+        state
             .inner
             .snapshot
             .work_orders
             .iter()
             .find(|w| w.id == wo_id)
             .cloned()
-        {
-            let rtg = state
-                .inner
-                .snapshot
-                .routings
-                .iter()
-                .find(|r| r.id == wo.routing_id)
-                .cloned();
-            mes.register_work_order(&*store, &actor, wo, rtg)
-                .map_err(map_erp_err)?;
+    } else {
+        None
+    };
+
+    let resolved_wo = mes
+        .work_order(&wo_id)
+        .cloned()
+        .or_else(|| pending_snapshot_wo.clone());
+    if let Some(ref wo) = resolved_wo {
+        ensure_mes_write_scope(&actor, &wo.company, &wo.plant)?;
+        if wo.company != station.company || wo.plant != station.plant {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "work order '{}' ({}/{}) does not match MES station '{}' ({}/{})",
+                    wo.id, wo.company, wo.plant, station.station_id, station.company, station.plant
+                ),
+            ));
         }
     }
 
-    // Ensure station has an active operator login when starting/resuming on a touch kiosk.
-    let action_norm = req.action.trim().to_ascii_lowercase();
+    // 3. Validate action preconditions BEFORE persisting any `mes.work_order_registered` or
+    // `mes.station_logged_in` side-effect events.
+    let key = ExecutionKey::new(wo_id.clone(), parent_serial.clone(), req.operation_seq);
+    match action_norm.as_str() {
+        "start" => {
+            if mes.executions().values().any(|ex| {
+                ex.station_id == station_id && ex.status == OperationExecutionStatus::Running
+            }) {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "station '{station_id}' already has a Running operation; pause or complete it first"
+                    ),
+                ));
+            }
+            check_mes_gate_not_blocked(&mes, &wo_id, parent_serial.as_ref(), Some(req.operation_seq))?;
+            if let Some(existing) = mes.execution(&key) {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation {} step {} (serial {:?}) already exists in status {:?}; use resume if paused",
+                        existing.work_order_id,
+                        existing.routing_step_seq,
+                        existing.parent_serial.as_ref().map(|s| s.as_str()),
+                        existing.status
+                    ),
+                ));
+            }
+            if let Some(ratio) = req.machine_ratio
+                && (ratio < Decimal::ZERO || ratio > MAX_MACHINE_RATIO)
+            {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "machine_ratio must be between 0 and {MAX_MACHINE_RATIO}, got {ratio}"
+                    ),
+                ));
+            }
+            let in_dispatch_queue = mes
+                .queue_for_station(&station_id)
+                .iter()
+                .any(|q| q.work_order_id == wo_id && q.routing_step_seq == req.operation_seq);
+            if !in_dispatch_queue {
+                let Some(ref wo) = resolved_wo else {
+                    return Err(err_json(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "work order '{wo_id}' is neither dispatched to '{station_id}' nor registered in MES"
+                        ),
+                    ));
+                };
+                let rtg_opt = mes.routing(&wo.routing_id).cloned().or_else(|| {
+                    state
+                        .inner
+                        .snapshot
+                        .routings
+                        .iter()
+                        .find(|r| r.id == wo.routing_id)
+                        .cloned()
+                });
+                let Some(rtg) = rtg_opt else {
+                    return Err(err_json(
+                        StatusCode::NOT_FOUND,
+                        format!("routing '{}' for work order '{}' not found", wo.routing_id, wo.id),
+                    ));
+                };
+                let Some(op) = rtg.operation(req.operation_seq) else {
+                    return Err(err_json(
+                        StatusCode::NOT_FOUND,
+                        format!("routing '{}' has no operation seq {}", rtg.id, req.operation_seq),
+                    ));
+                };
+                if op.work_center_id != station.work_center_id {
+                    return Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "operation seq {} belongs to work center '{}', not station '{}' ('{}')",
+                            op.seq, op.work_center_id, station.station_id, station.work_center_id
+                        ),
+                    ));
+                }
+            }
+        }
+        "pause" => {
+            let current = mes.execution(&key).ok_or_else(|| {
+                err_json(
+                    StatusCode::NOT_FOUND,
+                    format!("operation execution {wo_id} step {} not found", req.operation_seq),
+                )
+            })?;
+            ensure_mes_write_scope(&actor, &current.company, &current.plant)?;
+            if current.status != OperationExecutionStatus::Running {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation {} step {} must be Running to pause, got {:?}",
+                        current.work_order_id, current.routing_step_seq, current.status
+                    ),
+                ));
+            }
+            if let Some(active) = current.intervals.last()
+                && ts < active.started_at
+            {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "paused_at ({ts}) cannot precede interval started_at ({})",
+                        active.started_at
+                    ),
+                ));
+            }
+        }
+        "resume" => {
+            let current = mes.execution(&key).ok_or_else(|| {
+                err_json(
+                    StatusCode::NOT_FOUND,
+                    format!("operation execution {wo_id} step {} not found", req.operation_seq),
+                )
+            })?;
+            ensure_mes_write_scope(&actor, &current.company, &current.plant)?;
+            check_mes_gate_not_blocked(&mes, &wo_id, parent_serial.as_ref(), Some(req.operation_seq))?;
+            if current.station_id != station_id {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation {} step {} belongs to station '{}', not '{}'",
+                        current.work_order_id, current.routing_step_seq, current.station_id, station_id
+                    ),
+                ));
+            }
+            if current.status != OperationExecutionStatus::Paused {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation {} step {} must be Paused to resume, got {:?}",
+                        current.work_order_id, current.routing_step_seq, current.status
+                    ),
+                ));
+            }
+            if mes.executions().values().any(|ex| {
+                ex.station_id == current.station_id && ex.status == OperationExecutionStatus::Running
+            }) {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "station '{}' already has a Running operation; pause or complete it first",
+                        current.station_id
+                    ),
+                ));
+            }
+            if let Some(last_pause) = current.pauses.last()
+                && ts < last_pause.paused_at
+            {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "resumed_at ({ts}) cannot precede paused_at ({})",
+                        last_pause.paused_at
+                    ),
+                ));
+            }
+        }
+        "complete" => {
+            let current = mes.execution(&key).ok_or_else(|| {
+                err_json(
+                    StatusCode::NOT_FOUND,
+                    format!("operation execution {wo_id} step {} not found", req.operation_seq),
+                )
+            })?;
+            ensure_mes_write_scope(&actor, &current.company, &current.plant)?;
+            check_mes_gate_not_blocked(&mes, &wo_id, parent_serial.as_ref(), Some(req.operation_seq))?;
+            if !matches!(
+                current.status,
+                OperationExecutionStatus::Running | OperationExecutionStatus::Paused
+            ) {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "operation {} step {} cannot be completed from status {:?}",
+                        current.work_order_id, current.routing_step_seq, current.status
+                    ),
+                ));
+            }
+            let good_qty = req.good_qty.unwrap_or(Decimal::ONE);
+            let scrap_qty = req.scrap_qty.unwrap_or(Decimal::ZERO);
+            if good_qty < Decimal::ZERO || scrap_qty < Decimal::ZERO {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    "good_qty and scrap_qty cannot be negative",
+                ));
+            }
+            let total_qty = good_qty.checked_add(scrap_qty).ok_or_else(|| {
+                err_json(
+                    StatusCode::BAD_REQUEST,
+                    "good_qty + scrap_qty decimal overflow",
+                )
+            })?;
+            if total_qty.is_zero() {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    "good_qty + scrap_qty must be positive",
+                ));
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let before_seq = store.latest_seq().unwrap_or(0);
+
+    // 4. All preconditions succeeded; now lazily register snapshot WO / login touch kiosk if needed.
+    if action_norm == "start"
+        && let Some(wo) = pending_snapshot_wo
+    {
+        let rtg = state
+            .inner
+            .snapshot
+            .routings
+            .iter()
+            .find(|r| r.id == wo.routing_id)
+            .cloned();
+        mes.register_work_order(&*store, &actor, wo, rtg)
+            .map_err(map_erp_err)?;
+    }
+
     if matches!(action_norm.as_str(), "start" | "resume") {
         if let Some(st) = mes.station(&station_id)
             && !st.is_logged_in()
@@ -1044,12 +1501,7 @@ async fn api_mes_operation(
                 },
             )
             .map_err(map_erp_err)?,
-        other => {
-            return Err(err_json(
-                StatusCode::BAD_REQUEST,
-                format!("unknown MES operation action '{other}'; expected start, pause, resume, or complete"),
-            ));
-        }
+        _ => unreachable!(),
     };
 
     let emitted = state.broadcast_events_since(before_seq);
@@ -1116,36 +1568,130 @@ async fn api_mes_genealogy(
     let store = state.store();
     let mut mes = replay_live_mes(&state)?;
     let wo_id = WorkOrderId::new(req.work_order_id);
-    let before_seq = store.latest_seq().unwrap_or(0);
 
-    if mes.work_order(&wo_id).is_none() {
-        if let Some(wo) = state
+    // 1. Validate request inputs and parse child_lot_or_serial BEFORE any store mutation!
+    let child = parse_child_lot_or_serial(&req.child_lot_or_serial)?;
+    let parent_serial_str = req.parent_serial.trim();
+    if parent_serial_str.is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "parent_serial must not be empty",
+        ));
+    }
+    let component_part_str = req.component_part.trim();
+    if component_part_str.is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "component_part must not be empty",
+        ));
+    }
+    let solid_name_str = req.solid_name.trim();
+    if solid_name_str.is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "solid_name must not be empty",
+        ));
+    }
+    let qty_val = req.qty.unwrap_or(Decimal::ONE);
+    if qty_val <= Decimal::ZERO {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!("genealogy qty must be positive, got {qty_val}"),
+        ));
+    }
+    let qty = Qty::new(qty_val, parse_unit_flex(req.unit.as_deref()));
+    let parent_serial = SerialNo::new(parent_serial_str);
+
+    // 2. Resolve work order and enforce RBAC & preconditions BEFORE lazily registering snapshot WO!
+    let pending_snapshot_wo = if mes.work_order(&wo_id).is_none() {
+        state
             .inner
             .snapshot
             .work_orders
             .iter()
             .find(|w| w.id == wo_id)
             .cloned()
+    } else {
+        None
+    };
+
+    let (wo_company, wo_plant) = if let Some(existing) = mes.work_order(&wo_id) {
+        (existing.company.clone(), existing.plant.clone())
+    } else if let Some(ref snap_wo) = pending_snapshot_wo {
+        (snap_wo.company.clone(), snap_wo.plant.clone())
+    } else {
+        let known = state.inner.snapshot.known_companies(&*store);
+        let default_co = state.inner.snapshot.default_company(&*store);
+        if !actor.has_permission(Permission::ReleaseProduction)
+            && !actor.has_permission(Permission::PostStock)
         {
-            let rtg = state
-                .inner
-                .snapshot
-                .routings
-                .iter()
-                .find(|r| r.id == wo.routing_id)
-                .cloned();
-            mes.register_work_order(&*store, &actor, wo, rtg)
-                .map_err(map_erp_err)?;
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: actor '{}' lacks release_production or post_stock permission",
+                    actor.id
+                ),
+            ));
         }
+        authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+            .map_err(map_rbac_err)?;
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            format!("work order '{wo_id}' not found in MES"),
+        ));
+    };
+
+    ensure_mes_write_scope(&actor, &wo_company, &wo_plant)?;
+
+    // 3. Validate optional station_id exists, is authorized for actor, and matches WO company/plant!
+    let validated_station_id = match req
+        .station_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(stn_raw) => {
+            let stn_id = StationId::new(stn_raw);
+            let stn = mes.station(&stn_id).cloned().ok_or_else(|| {
+                err_json(
+                    StatusCode::NOT_FOUND,
+                    format!("MES station '{stn_id}' not found"),
+                )
+            })?;
+            ensure_mes_write_scope(&actor, &stn.company, &stn.plant)?;
+            if stn.company != wo_company || stn.plant != wo_plant {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "MES station '{}' ({}/{}) does not match work order '{}' ({}/{})",
+                        stn.station_id, stn.company, stn.plant, wo_id, wo_company, wo_plant
+                    ),
+                ));
+            }
+            Some(stn_id)
+        }
+        None => None,
+    };
+
+    check_mes_gate_not_blocked(&mes, &wo_id, Some(&parent_serial), req.routing_step_seq)?;
+
+    let before_seq = store.latest_seq().unwrap_or(0);
+
+    // 4. All preconditions succeeded; now lazily register snapshot WO if needed.
+    if let Some(wo) = pending_snapshot_wo {
+        let rtg = state
+            .inner
+            .snapshot
+            .routings
+            .iter()
+            .find(|r| r.id == wo.routing_id)
+            .cloned();
+        mes.register_work_order(&*store, &actor, wo, rtg)
+            .map_err(map_erp_err)?;
     }
 
-    let child = parse_child_lot_or_serial(&req.child_lot_or_serial)?;
-    let qty = Qty::new(
-        req.qty.unwrap_or(Decimal::ONE),
-        parse_unit_flex(req.unit.as_deref()),
-    );
     let meta = ComponentScanMetadata {
-        station_id: req.station_id.map(StationId::new),
+        station_id: validated_station_id,
         routing_step_seq: req.routing_step_seq,
         description: req.description,
         ..Default::default()
@@ -1156,11 +1702,11 @@ async fn api_mes_genealogy(
             &*store,
             &actor,
             &wo_id,
-            &SerialNo::new(req.parent_serial),
-            &PartId::new(req.component_part),
+            &parent_serial,
+            &PartId::new(component_part_str),
             child,
             qty,
-            req.solid_name,
+            solid_name_str,
             meta,
         )
         .map_err(map_erp_err)?;
@@ -1202,6 +1748,16 @@ struct MesQaHttpRequest {
     affected_qty: Option<Decimal>,
 }
 
+fn canonical_kiosk_characteristic_alias(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "housing_bore_diameter_mm" => "CH-BORE-DIA",
+        "mounting_bolt_torque_nm" => "CH-FLANGE-TORQUE",
+        "hipot_dielectric_withstand_v" => "CH-HIPOT-V",
+        "shaft_runout_mm" => "CH-SHAFT-RUNOUT",
+        _ => raw.trim(),
+    }
+}
+
 async fn api_mes_qa(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1219,34 +1775,48 @@ async fn api_mes_qa(
         .map(SerialNo::new);
     let before_seq = store.latest_seq().unwrap_or(0);
 
-    // Ensure WO is registered in MES if present in workspace snapshot.
-    if mes.work_order(&wo_id).is_none() {
-        if let Some(wo) = state
+    // Resolve target work order scope FIRST and enforce RBAC BEFORE any mutation to MES or QualityEngine!
+    let pending_snapshot_wo = if mes.work_order(&wo_id).is_none() {
+        state
             .inner
             .snapshot
             .work_orders
             .iter()
             .find(|w| w.id == wo_id)
             .cloned()
-        {
-            let rtg = state
-                .inner
-                .snapshot
-                .routings
-                .iter()
-                .find(|r| r.id == wo.routing_id)
-                .cloned();
-            mes.register_work_order(&*store, &actor, wo, rtg)
-                .map_err(map_erp_err)?;
-        }
-    }
+    } else {
+        None
+    };
 
-    let order = mes
-        .work_order(&wo_id)
-        .cloned()
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("work order '{wo_id}' not found in MES")))?;
+    let (wo_company, wo_plant, wo_part_id) = if let Some(existing) = mes.work_order(&wo_id) {
+        (
+            existing.company.clone(),
+            existing.plant.clone(),
+            existing.part_id.clone(),
+        )
+    } else if let Some(ref snap_wo) = pending_snapshot_wo {
+        (
+            snap_wo.company.clone(),
+            snap_wo.plant.clone(),
+            snap_wo.part_id.clone(),
+        )
+    } else {
+        // Still enforce base PostStock permission before leaking whether WO exists.
+        let known = state.inner.snapshot.known_companies(&*store);
+        let default_co = state.inner.snapshot.default_company(&*store);
+        authorize_any_company(&actor, Permission::PostStock, &known, &default_co)
+            .map_err(map_rbac_err)?;
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            format!("work order '{wo_id}' not found in MES"),
+        ));
+    };
 
-    // Resolve station_id and routing_step_seq automatically if omitted.
+    // Strict RBAC check on work order BEFORE mutating MES or QualityEngine!
+    authorize(&actor, Permission::PostStock, &wo_company, Some(&wo_plant))
+        .map_err(map_rbac_err)?;
+
+    // Resolve station_id and routing_step_seq BEFORE registering snapshot WO or mutating anything!
     let active_exec = mes
         .executions()
         .values()
@@ -1268,20 +1838,29 @@ async fn api_mes_qa(
                 mes.stations()
                     .values()
                     .find(|s| {
-                        mes.queue_for_station(&s.station_id)
-                            .iter()
-                            .any(|q| q.work_order_id == wo_id)
+                        s.company == wo_company
+                            && s.plant == wo_plant
+                            && mes
+                                .queue_for_station(&s.station_id)
+                                .iter()
+                                .any(|q| q.work_order_id == wo_id)
                     })
                     .map(|s| s.station_id.clone())
             })
             .or_else(|| {
                 mes.stations()
                     .values()
-                    .find(|s| s.plant == order.plant)
+                    .find(|s| s.company == wo_company && s.plant == wo_plant)
                     .map(|s| s.station_id.clone())
             })
-            .or_else(|| mes.stations().keys().next().cloned())
-            .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "no MES station registered for QA measurement"))?;
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "no MES station registered in {wo_company}/{wo_plant} for QA measurement"
+                    ),
+                )
+            })?;
 
         let seq = req
             .operation_seq
@@ -1296,71 +1875,115 @@ async fn api_mes_qa(
         (stn, seq)
     };
 
+    // Authorize station AND require station company/plant == work order company/plant!
+    let station = mes.station(&station_id).cloned().ok_or_else(|| {
+        err_json(
+            StatusCode::NOT_FOUND,
+            format!("MES station '{station_id}' not found"),
+        )
+    })?;
+    authorize(
+        &actor,
+        Permission::PostStock,
+        &station.company,
+        Some(&station.plant),
+    )
+    .map_err(map_rbac_err)?;
+    if station.company != wo_company || station.plant != wo_plant {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "MES station '{}' ({}/{}) does not match work order '{}' ({}/{})",
+                station.station_id, station.company, station.plant, wo_id, wo_company, wo_plant
+            ),
+        ));
+    }
+
+    // Enforce QA/MRB gate integrity BEFORE mutating MES or registering snapshot WO!
+    check_mes_gate_not_blocked(&mes, &wo_id, parent_serial.as_ref(), Some(routing_step_seq))?;
+
     let mut qe = state
         .inner
         .quality_engine
         .write()
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Resolve matching InspectionPlan and characteristic ID + unit.
-    let char_needle = req.characteristic.trim();
+    // Resolve strictly against registered InspectionPlans matching `wo_part_id` BEFORE mutating
+    // MES — NEVER accept another part's InspectionPlan or auto-register ad-hoc tolerances!
+    let _ = (req.unit, req.nominal, req.tol_minus, req.tol_plus);
+    let char_raw = req.characteristic.trim();
+    let char_needle = canonical_kiosk_characteristic_alias(char_raw);
     let (plan_id, char_id, char_unit) = {
-        let explicit_plan = req
+        let explicit_plan_id = req
             .plan_id
             .as_deref()
-            .map(InspectionPlanId::new)
-            .and_then(|pid| qe.plan(&pid).cloned());
-        let default_plan = qe
-            .plan(&InspectionPlanId::new(format!("QP-MES-{}", order.part_id)))
-            .cloned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(InspectionPlanId::new);
 
-        let matched = explicit_plan
-            .or(default_plan)
-            .and_then(|plan| {
-                plan.characteristics
-                    .iter()
-                    .find(|c| {
-                        c.id.eq_ignore_ascii_case(char_needle)
-                            || c.name.eq_ignore_ascii_case(char_needle)
-                    })
-                    .map(|c| (plan.id.clone(), c.id.clone(), c.unit))
-            });
-
-        if let Some(found) = matched {
-            found
+        let target_plan = if let Some(pid) = explicit_plan_id {
+            let plan = qe.plan(&pid).cloned().ok_or_else(|| {
+                err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!("inspection plan '{pid}' not found"),
+                )
+            })?;
+            if plan.part_id != wo_part_id {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "inspection plan '{}' is for part '{}', which does not match work order '{}' part '{}'",
+                        plan.id, plan.part_id, wo_id, wo_part_id
+                    ),
+                ));
+            }
+            Some(plan)
         } else {
-            // Auto-register a dedicated in-process QA plan for this custom characteristic with exact limits.
-            let unit = parse_unit_flex(req.unit.as_deref());
-            let nominal = req.nominal.unwrap_or_else(|| Decimal::from(10));
-            let tol_minus = req.tol_minus.unwrap_or_else(|| Decimal::from(-1));
-            let tol_plus = req.tol_plus.unwrap_or_else(|| Decimal::from(1));
-            let custom_plan_id = InspectionPlanId::new(format!(
-                "QP-MES-{}-{}",
-                order.part_id,
-                char_needle.replace([' ', '/', ':'], "_")
-            ));
-            let mut ch = Characteristic::bilateral(
-                char_needle,
-                format!("Shop-Floor Characteristic {char_needle}"),
-                nominal,
-                tol_minus,
-                tol_plus,
-                unit,
-            );
-            ch.critical = true;
-            let _ = qe.register_plan(InspectionPlan {
-                id: custom_plan_id.clone(),
-                part_id: order.part_id.clone(),
-                revision: order.revision.clone(),
-                stage: InspectionStage::InProcess,
-                title: format!("In-Process QA Plan ({char_needle})"),
-                characteristics: vec![ch],
-                required_digital_checks: Vec::new(),
-                atex_certificate_ref: None,
-            });
-            (custom_plan_id, char_needle.to_string(), unit)
-        }
+            qe.plan(&InspectionPlanId::new(format!("QP-MES-{wo_part_id}")))
+                .cloned()
+                .filter(|plan| plan.part_id == wo_part_id)
+        };
+
+        let matched = target_plan.and_then(|plan| {
+            plan.characteristics
+                .iter()
+                .find(|c| {
+                    c.id.eq_ignore_ascii_case(char_needle)
+                        || c.name.eq_ignore_ascii_case(char_needle)
+                        || c.id.eq_ignore_ascii_case(char_raw)
+                        || c.name.eq_ignore_ascii_case(char_raw)
+                })
+                .map(|c| (plan.id.clone(), c.id.clone(), c.unit))
+        });
+
+        matched.ok_or_else(|| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unregistered QA characteristic '{}' for part '{}'; measurements must reference a pre-registered InspectionPlan characteristic",
+                    char_raw, wo_part_id
+                ),
+            )
+        })?
     };
+
+    // Ensure WO is registered in MES now that all RBAC, scope, and plan checks passed.
+    if let Some(wo) = pending_snapshot_wo {
+        let rtg = state
+            .inner
+            .snapshot
+            .routings
+            .iter()
+            .find(|r| r.id == wo.routing_id)
+            .cloned();
+        mes.register_work_order(&*store, &actor, wo, rtg)
+            .map_err(map_erp_err)?;
+    }
+
+    let order = mes
+        .work_order(&wo_id)
+        .cloned()
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("work order '{wo_id}' not found in MES")))?;
 
     let measured_at = Utc::now();
     let inspection_id = format!(
@@ -1459,6 +2082,7 @@ async fn api_maintenance_overview(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
     let plant_filter = q
         .plant
@@ -1466,8 +2090,25 @@ async fn api_maintenance_overview(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PlantId::new);
-    authorize(&actor, Permission::ReadAll, &default_co, plant_filter.as_ref())
-        .map_err(map_rbac_err)?;
+
+    let target_plants: Vec<PlantId> = match &plant_filter {
+        Some(p) => {
+            let owner_co = state
+                .company_for_plant(p)
+                .unwrap_or_else(|| default_co.clone());
+            authorize(&actor, Permission::ReadAll, &owner_co, Some(p)).map_err(map_rbac_err)?;
+            vec![p.clone()]
+        }
+        None => {
+            authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+                .map_err(map_rbac_err)?;
+            discover_pm_plants(&state)
+                .into_iter()
+                .filter(|p| plant_allowed_for_actor(&state, &actor, p))
+                .collect()
+        }
+    };
+    let allowed_plant_set: BTreeSet<PlantId> = target_plants.iter().cloned().collect();
 
     let as_of = match q.as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
@@ -1478,11 +2119,22 @@ async fn api_maintenance_overview(
         })?,
         None => Utc::now().date_naive(),
     };
-
-    let target_plants: Vec<PlantId> = match &plant_filter {
-        Some(p) => vec![p.clone()],
-        None => discover_pm_plants(&state),
-    };
+    let outage_window_from = as_of
+        .checked_sub_signed(Duration::days(30))
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!("as_of date '{as_of}' out of supported calendar range"),
+            )
+        })?;
+    let outage_window_to = as_of
+        .checked_add_signed(Duration::days(90))
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!("as_of date '{as_of}' out of supported calendar range"),
+            )
+        })?;
 
     let mut equipment = Vec::new();
     let mut meter_readings = Vec::new();
@@ -1505,17 +2157,44 @@ async fn api_maintenance_overview(
             continue;
         }
         let reg = MaintenanceRegistry::replay(&*store, plant).map_err(map_erp_err)?;
+        let mut allowed_eq_ids: BTreeSet<EquipmentId> = BTreeSet::new();
         for (eq_id, eq) in reg.all_equipment() {
+            if !actor.can_access_scope(&eq.company, Some(&eq.plant)) {
+                continue;
+            }
+            allowed_eq_ids.insert(eq_id.clone());
             equipment.push(eq.clone());
             meter_readings.extend_from_slice(reg.meter_readings(eq_id));
         }
-        pm_plans.extend(reg.pm_plans().values().cloned());
-        orders.extend(reg.orders().values().cloned());
-        due_evaluations.extend(reg.preview_due_pm_plans(as_of));
+        pm_plans.extend(
+            reg.pm_plans()
+                .values()
+                .filter(|pl| allowed_eq_ids.contains(&pl.equipment_id))
+                .cloned(),
+        );
+        orders.extend(
+            reg.orders()
+                .values()
+                .filter(|o| actor.can_access_scope(&o.company, Some(&o.plant)))
+                .cloned(),
+        );
+        due_evaluations.extend(
+            reg.preview_due_pm_plans(as_of)
+                .into_iter()
+                .filter(|d| allowed_eq_ids.contains(&d.equipment_id)),
+        );
+        let plant_wcs: Vec<_> = state
+            .inner
+            .snapshot
+            .work_centers
+            .iter()
+            .filter(|wc| &wc.plant == plant)
+            .cloned()
+            .collect();
         active_outages.extend(reg.export_aps_outages_for_work_centers(
-            &state.inner.snapshot.work_centers,
-            as_of - Duration::days(30),
-            as_of + Duration::days(90),
+            &plant_wcs,
+            outage_window_from,
+            outage_window_to,
         ));
     }
 
@@ -1525,13 +2204,40 @@ async fn api_maintenance_overview(
         equipment = snap
             .equipment
             .iter()
-            .filter(|e| plant_filter.as_ref().is_none_or(|p| &e.plant == p))
+            .filter(|e| {
+                allowed_plant_set.contains(&e.plant)
+                    && actor.can_access_scope(&e.company, Some(&e.plant))
+            })
             .cloned()
             .collect();
-        meter_readings = snap.meter_readings.clone();
-        pm_plans = snap.pm_plans.clone();
-        orders = snap.orders.clone();
-        due_evaluations = snap.due_evaluations.clone();
+        let allowed_eq_ids: BTreeSet<_> = equipment.iter().map(|e| e.equipment_id.clone()).collect();
+        meter_readings = snap
+            .meter_readings
+            .iter()
+            .filter(|m| allowed_eq_ids.contains(&m.equipment_id))
+            .cloned()
+            .collect();
+        pm_plans = snap
+            .pm_plans
+            .iter()
+            .filter(|p| allowed_eq_ids.contains(&p.equipment_id))
+            .cloned()
+            .collect();
+        orders = snap
+            .orders
+            .iter()
+            .filter(|o| {
+                allowed_plant_set.contains(&o.plant)
+                    && actor.can_access_scope(&o.company, Some(&o.plant))
+            })
+            .cloned()
+            .collect();
+        due_evaluations = snap
+            .due_evaluations
+            .iter()
+            .filter(|d| allowed_eq_ids.contains(&d.equipment_id))
+            .cloned()
+            .collect();
     }
 
     let active_breakdowns: Vec<_> = orders
@@ -1562,17 +2268,27 @@ async fn api_maintenance_overview(
 
 fn find_registry_for_equipment(
     state: &AppState,
+    actor: &Actor,
     equipment_id: &EquipmentId,
     plant_hint: Option<&str>,
 ) -> Result<MaintenanceRegistry, (StatusCode, Json<Value>)> {
     let store = state.store();
+    let default_co = state.inner.snapshot.default_company(&*store);
     let candidates: Vec<PlantId> = match plant_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => vec![PlantId::new(p)],
         None => discover_pm_plants(state),
     };
     for plant in candidates {
+        let plant_co = state
+            .company_for_plant(&plant)
+            .unwrap_or_else(|| default_co.clone());
+        if !actor.can_access_scope(&plant_co, Some(&plant)) {
+            continue;
+        }
         let reg = MaintenanceRegistry::replay(&*store, &plant).map_err(map_erp_err)?;
-        if reg.equipment(equipment_id).is_some() {
+        if let Some(eq) = reg.equipment(equipment_id)
+            && actor.can_access_scope(&eq.company, Some(&eq.plant))
+        {
             return Ok(reg);
         }
     }
@@ -1602,8 +2318,24 @@ async fn api_maintenance_meter(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
+
+    // Enforce base ReleaseProduction permission (and explicit plant scope, if supplied) BEFORE
+    // looking up equipment IDs so unprivileged actors cannot probe foreign equipment existence.
+    authorize_any_company(&actor, Permission::ReleaseProduction, &known, &default_co)
+        .map_err(map_rbac_err)?;
+    if let Some(p_str) = req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pl = PlantId::new(p_str);
+        let owner_co = state
+            .company_for_plant(&pl)
+            .unwrap_or_else(|| default_co.clone());
+        authorize(&actor, Permission::ReleaseProduction, &owner_co, Some(&pl))
+            .map_err(map_rbac_err)?;
+    }
+
     let eq_id = EquipmentId::new(req.equipment_id);
-    let mut reg = find_registry_for_equipment(&state, &eq_id, req.plant.as_deref())?;
+    let mut reg = find_registry_for_equipment(&state, &actor, &eq_id, req.plant.as_deref())?;
 
     // Default reading_date to max(last_meter_date, today) so monotonic date validation always succeeds.
     let reading_date = req.reading_date.unwrap_or_else(|| {
@@ -1691,25 +2423,59 @@ async fn api_maintenance_breakdown(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
-    let eq_id = EquipmentId::new(req.equipment_id);
-    let mut reg = find_registry_for_equipment(&state, &eq_id, req.plant.as_deref())?;
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
 
+    // Enforce base ReleaseProduction permission (and explicit plant scope, if supplied) BEFORE
+    // looking up equipment IDs or validating payload parameters (eliminating 400-vs-404 oracles).
+    authorize_any_company(&actor, Permission::ReleaseProduction, &known, &default_co)
+        .map_err(map_rbac_err)?;
+    if let Some(p_str) = req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pl = PlantId::new(p_str);
+        let owner_co = state
+            .company_for_plant(&pl)
+            .unwrap_or_else(|| default_co.clone());
+        authorize(&actor, Permission::ReleaseProduction, &owner_co, Some(&pl))
+            .map_err(map_rbac_err)?;
+    }
+
+    let eq_id = EquipmentId::new(req.equipment_id);
+    let mut reg = find_registry_for_equipment(&state, &actor, &eq_id, req.plant.as_deref())?;
+
+    let eq = reg
+        .equipment(&eq_id)
+        .cloned()
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("equipment '{eq_id}' not found")))?;
+    authorize(&actor, Permission::ReleaseProduction, &eq.company, Some(&eq.plant))
+        .map_err(map_rbac_err)?;
+
+    const MAX_BREAKDOWN_DURATION_HOURS: u32 = 24 * 365;
     if req.duration_hours <= Decimal::ZERO {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
             "duration_hours must be positive",
         ));
     }
+    if req.duration_hours > Decimal::from(MAX_BREAKDOWN_DURATION_HOURS) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "duration_hours ({}) exceeds maximum supported breakdown duration ({MAX_BREAKDOWN_DURATION_HOURS} hours)",
+                req.duration_hours
+            ),
+        ));
+    }
 
-    let eq = reg
-        .equipment(&eq_id)
-        .cloned()
-        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, format!("equipment '{eq_id}' not found")))?;
-
-    let downtime_minutes = (req.duration_hours * Decimal::from(60))
-        .ceil()
-        .to_u32()
-        .unwrap_or(480)
+    let downtime_minutes = req
+        .duration_hours
+        .checked_mul(Decimal::from(60))
+        .and_then(|m| m.ceil().to_u32())
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!("duration_hours ({}) overflows downtime minutes", req.duration_hours),
+            )
+        })?
         .max(1);
     let span_days = downtime_minutes.div_ceil(480).max(1);
 
@@ -1720,7 +2486,31 @@ async fn api_maintenance_breakdown(
         .map(|m| m.planning_date)
         .unwrap_or_else(|| Utc::now().date_naive());
     let reported_date = req.reported_date.unwrap_or(planning_date);
-    let estimated_repair_end = reported_date + Duration::days(i64::from(span_days) - 1);
+    let estimated_repair_end = reported_date
+        .checked_add_signed(Duration::days(i64::from(span_days) - 1))
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "reported_date '{reported_date}' plus {span_days} shift days overflows calendar range"
+                ),
+            )
+        })?;
+    let horizon_to = estimated_repair_end
+        .max(planning_date)
+        .checked_add_signed(Duration::days(120))
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!("reported_date '{reported_date}' exceeds supported planning horizon"),
+            )
+        })?;
+    if estimated_repair_end.checked_add_signed(Duration::days(1)).is_none() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!("estimated_repair_end '{estimated_repair_end}' exceeds supported calendar range"),
+        ));
+    }
 
     let currency = match req.currency.as_deref() {
         Some(c) => Currency::new(c).map_err(map_erp_err)?,
@@ -1760,19 +2550,20 @@ async fn api_maintenance_breakdown(
         .map_err(map_erp_err)?;
     let emitted = state.broadcast_events_since(before_seq);
 
-    // Run REAL `bomcad-mrp` finite-capacity APS CTP impact simulation!
-    let ctp_impact = if let Some(aps_cfg) = snap
-        .build_aps_config(Some(&eq.plant))
-        .or_else(|| snap.build_aps_config(None))
+    // Run REAL `bomcad-mrp` finite-capacity APS CTP impact simulation scoped strictly to `actor`!
+    let default_co = snap.default_company(&*store);
+    let ctp_impact = if let Some(aps_cfg) =
+        build_scoped_aps_config(snap, &default_co, &actor, Some(&eq.plant))
+            .or_else(|| build_scoped_aps_config(snap, &default_co, &actor, None))
     {
         let (planned_orders, pegging_links) = snap
             .mrp_input
             .as_ref()
-            .and_then(|m| run_mrp(m).ok())
+            .map(|m| scope_mrp_input_for_actor(snap, &default_co, &actor, m, None))
+            .and_then(|scoped| run_mrp(&scoped).ok())
             .map(|o| (o.planned_orders, o.pegging_links))
             .unwrap_or_default();
         let horizon_from = planning_date.min(reported_date);
-        let horizon_to = estimated_repair_end.max(planning_date) + Duration::days(120);
         let impact = reg
             .simulate_breakdown_ctp_impact(
                 planning_date,
@@ -1803,10 +2594,12 @@ async fn api_maintenance_breakdown(
 async fn api_wire_samples(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
-    ok_json(collect_wire_samples(&state))
+    ok_json(collect_wire_samples_for_actor(&state, &actor))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1827,8 +2620,10 @@ async fn api_wire_parse(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let parsed = parse_wire_payload(&req.protocol, &req.payload).map_err(map_erp_err)?;
     ok_json(parsed)
@@ -1852,11 +2647,19 @@ async fn api_copilots_queue(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    if let Some(co_str) = q.company.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        authorize(&actor, Permission::ReadAll, &CompanyCode::new(co_str), None)
+            .map_err(map_rbac_err)?;
+    } else {
+        authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+            .map_err(map_rbac_err)?;
+    }
 
-    let view = inspect_approval_queue(
+    let view = inspect_approval_queue_for_actor(
         &*store,
+        &actor,
         q.status.as_deref(),
         q.copilot.as_deref(),
         q.company.as_deref(),
@@ -1873,12 +2676,48 @@ async fn api_copilots_run_shortage(
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
     let input = body.map(|b| b.0).unwrap_or_default();
-    let scope_co = input
+    let scope_plant = input
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new);
+    let explicit_co = input
         .company
         .as_deref()
-        .map(CompanyCode::new)
-        .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
-    let scope_plant = input.plant.as_deref().map(PlantId::new);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompanyCode::new);
+    if let (Some(co), Some(pl)) = (&explicit_co, &scope_plant)
+        && let Some(owner_co) = state.company_for_plant(pl)
+    {
+        authorize(&actor, Permission::WriteDraft, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+        if &owner_co != co {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!("plant '{}' belongs to company '{}', not '{}'", pl, owner_co, co),
+            ));
+        }
+    }
+    let default_co = state.inner.snapshot.default_company(&*store);
+    let scope_co = explicit_co
+        .or_else(|| scope_plant.as_ref().and_then(|p| state.company_for_plant(p)))
+        .or_else(|| actor.can_access_scope(&default_co, None).then(|| default_co.clone()))
+        .or_else(|| {
+            state
+                .inner
+                .snapshot
+                .known_companies(&*store)
+                .into_iter()
+                .find(|c| actor.can_access_scope(c, None))
+        })
+        .or_else(|| actor.allowed_companies.first().cloned())
+        .unwrap_or(default_co);
+    if let Some(ref pl) = scope_plant
+        && let Some(owner_co) = state.company_for_plant(pl)
+    {
+        authorize(&actor, Permission::WriteDraft, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+    }
     // Allows Role::Agent (`Permission::WriteDraft`) as well as human planners/admins!
     authorize(&actor, Permission::WriteDraft, &scope_co, scope_plant.as_ref())
         .map_err(map_rbac_err)?;
@@ -1887,9 +2726,8 @@ async fn api_copilots_run_shortage(
     let report =
         run_shortage_copilot_live(&state, &*store, &actor, &input).map_err(map_erp_err)?;
     let emitted = state.broadcast_events_since(before_seq);
-    let queue_summary = ApprovalQueue::replay(&*store)
-        .map_err(map_erp_err)?
-        .summary();
+    let queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
+    let queue_summary = summarize_queue_for_actor(&queue, &actor);
 
     ok_json(json!({
         "report": report,
@@ -1906,12 +2744,49 @@ async fn api_copilots_run_invoice_match(
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
     let input = body.map(|b| b.0).unwrap_or_default();
-    let scope_co = input
+    let scope_plant = input
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new);
+    let explicit_co = input
         .company
         .as_deref()
-        .map(CompanyCode::new)
-        .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
-    let scope_plant = input.plant.as_deref().map(PlantId::new);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompanyCode::new);
+    if let (Some(co), Some(pl)) = (&explicit_co, &scope_plant)
+        && let Some(owner_co) = state.company_for_plant(pl)
+    {
+        authorize(&actor, Permission::WriteDraft, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+        authorize(&actor, Permission::WriteDraft, co, None).map_err(map_rbac_err)?;
+        if &owner_co != co {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!("plant '{}' belongs to company '{}', not '{}'", pl, owner_co, co),
+            ));
+        }
+    }
+    let default_co = state.inner.snapshot.default_company(&*store);
+    let scope_co = explicit_co
+        .or_else(|| scope_plant.as_ref().and_then(|p| state.company_for_plant(p)))
+        .or_else(|| actor.can_access_scope(&default_co, None).then(|| default_co.clone()))
+        .or_else(|| {
+            state
+                .inner
+                .snapshot
+                .known_companies(&*store)
+                .into_iter()
+                .find(|c| actor.can_access_scope(c, None))
+        })
+        .or_else(|| actor.allowed_companies.first().cloned())
+        .unwrap_or(default_co);
+    if let Some(ref pl) = scope_plant
+        && let Some(owner_co) = state.company_for_plant(pl)
+    {
+        authorize(&actor, Permission::WriteDraft, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+    }
     authorize(&actor, Permission::WriteDraft, &scope_co, scope_plant.as_ref())
         .map_err(map_rbac_err)?;
 
@@ -1919,9 +2794,8 @@ async fn api_copilots_run_invoice_match(
     let report =
         run_invoice_match_copilot_live(&state, &*store, &actor, &input).map_err(map_erp_err)?;
     let emitted = state.broadcast_events_since(before_seq);
-    let queue_summary = ApprovalQueue::replay(&*store)
-        .map_err(map_erp_err)?
-        .summary();
+    let queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
+    let queue_summary = summarize_queue_for_actor(&queue, &actor);
 
     ok_json(json!({
         "report": report,
@@ -1936,15 +2810,16 @@ async fn api_copilots_run_sap_repair(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::WriteDraft, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::WriteDraft, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let before_seq = store.latest_seq().unwrap_or(0);
     let report = run_sap_repair_copilot_live(&state, &*store, &actor).map_err(map_erp_err)?;
     let emitted = state.broadcast_events_since(before_seq);
-    let queue_summary = ApprovalQueue::replay(&*store)
-        .map_err(map_erp_err)?
-        .summary();
+    let queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
+    let queue_summary = summarize_queue_for_actor(&queue, &actor);
 
     ok_json(json!({
         "report": report,
@@ -1979,7 +2854,7 @@ async fn api_copilots_proposal_approve(
 
     ok_json(json!({
         "proposal": proposal,
-        "queue_summary": queue.summary(),
+        "queue_summary": summarize_queue_for_actor(&queue, &actor),
         "events_emitted": emitted.len(),
     }))
 }
@@ -2012,7 +2887,7 @@ async fn api_copilots_proposal_reject(
 
     ok_json(json!({
         "proposal": proposal,
-        "queue_summary": queue.summary(),
+        "queue_summary": summarize_queue_for_actor(&queue, &actor),
         "events_emitted": emitted.len(),
     }))
 }
@@ -2027,13 +2902,13 @@ async fn api_copilots_proposal_execute(
 
     let before_seq = store.latest_seq().unwrap_or(0);
     let mut queue = ApprovalQueue::replay(&*store).map_err(map_erp_err)?;
-    // Strictly enforces human RBAC (Role::Agent -> 403) AND idempotency (double-execute -> 409)!
+    // Strictly enforces human RBAC (Role::Agent -> 403) AND atomic optimistic-lock idempotency (double-execute -> 409)!
     let proposal = queue.execute(&*store, &id, &actor).map_err(map_erp_err)?;
     let emitted = state.broadcast_events_since(before_seq);
 
     ok_json(json!({
         "proposal": proposal,
-        "queue_summary": queue.summary(),
+        "queue_summary": summarize_queue_for_actor(&queue, &actor),
         "events_emitted": emitted.len(),
     }))
 }

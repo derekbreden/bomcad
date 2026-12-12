@@ -1,5 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use bomcad_compliance::xml_util::{schemas_dir, validate_xsd};
@@ -16,21 +19,27 @@ use bomcad_configurator::{
     soda_dispenser_family, soda_dispenser_model, volttrack_family, volttrack_model,
 };
 use bomcad_erp_core::{
-    CompanyCode, ComplianceArtifact, CompliancePack, Currency, ErpError, ErpResult, EventFilter,
-    EventStore, Money, PartId, PlantId, ValidationReport,
+    Actor, CompanyCode, ComplianceArtifact, CompliancePack, Currency, ErpError, ErpResult,
+    EventFilter, EventStore, Money, PartId, PlantId, ValidationReport,
 };
+use quick_xml::Reader;
+use quick_xml::events::Event as XmlEvent;
+use uuid::Uuid;
 use bomcad_eto::earned_value;
 use bomcad_finance::FinanceEngine;
 use bomcad_ledger::StockLedger;
 use bomcad_mrp::{
-    ApsSchedule, DemandSource, IndependentDemand, MrpDiff, MrpOutput, WhatIfScenario, run_mrp,
+    ApsConfig, ApsSchedule, DemandSource, IndependentDemand, MrpDiff, MrpInput, MrpOutput,
+    WhatIfScenario, run_mrp,
 };
 use bomcad_ops::Routing;
 use bomcad_procure::{HsmReconciliationReport, reconcile_homesodamachine};
 use bomcad_sales::{AtpQuery, PromiseResult, evaluate_atp_ctp};
+use bomcad_sap_bridge::{AuditSummary, ShadowAuditResult};
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
 
 use crate::state::AppState;
 use crate::workspace::{ErpStateSnapshot, FiscalYearSummary, detect_hsm_root};
@@ -185,13 +194,27 @@ pub struct OverviewPayload {
 
 /// Computes live executive KPIs directly from `EventStore` + workspace operational snapshot.
 pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
+    compute_overview_for_actor(state, &Actor::system_admin("bomcad-system"))
+}
+
+/// Computes live executive KPIs strictly scoped to `actor`'s authorized companies and plants.
+pub fn compute_overview_for_actor(state: &AppState, actor: &Actor) -> ErpResult<OverviewPayload> {
     let store = state.store();
     let snap = &state.inner.snapshot;
+    let default_co = snap.default_company(&*store);
     let all_events = store.query(&EventFilter::default())?;
-    let total_events = all_events.len();
-    let companies = snap.known_companies(&*store);
+    let total_events = all_events
+        .iter()
+        .filter(|ev| actor.can_access_scope(&ev.company, ev.plant.as_ref()))
+        .count();
+    let all_known_companies = snap.known_companies(&*store);
+    let companies: Vec<CompanyCode> = all_known_companies
+        .iter()
+        .filter(|co| actor.can_access_scope(co, None))
+        .cloned()
+        .collect();
 
-    // Live StockLedger replay per company
+    // Live StockLedger replay per authorized company
     let mut stock_valuation = Vec::new();
     let mut all_stock_reconciled = true;
     for co in &companies {
@@ -200,6 +223,10 @@ pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
         if !recon.is_reconciled {
             all_stock_reconciled = false;
         }
+        let active_positions = ledger
+            .non_zero_positions()
+            .filter(|pos| actor.can_access_scope(co, Some(&pos.key.plant)))
+            .count();
         stock_valuation.push(EntityStockOverview {
             company: co.clone(),
             total_stock_value: recon.subledger_stock_value,
@@ -208,11 +235,11 @@ pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
             gl_inventory_total: recon.gl_inventory_total,
             variance: recon.difference,
             is_reconciled: recon.is_reconciled,
-            active_positions: ledger.non_zero_positions().count(),
+            active_positions,
         });
     }
 
-    // Live multi-entity consolidation if journal events exist
+    // Live multi-entity consolidation across authorized companies
     let (from, to) = snap.fiscal_year_range();
     let reporting_ccy = snap.reporting_currency();
     let fx_table = snap.fx_table();
@@ -244,9 +271,10 @@ pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
         None
     };
 
-    // Live MRP summary
+    // Live MRP summary scoped strictly to authorized plants before running MRP
     let mrp = snap.mrp_input.as_ref().and_then(|input| {
-        run_mrp(input).ok().map(|out| {
+        let scoped = scope_mrp_input_for_actor(snap, &default_co, actor, input, None);
+        run_mrp(&scoped).ok().map(|out| {
             let shortage_count = out
                 .exceptions
                 .iter()
@@ -258,47 +286,109 @@ pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
                     )
                 })
                 .count();
+            let scoped_spend: Decimal = out
+                .planned_orders
+                .iter()
+                .map(|po| po.estimated_cost)
+                .sum();
             MrpOverview {
                 planning_date: out.planning_date,
                 planned_orders_count: out.planned_orders.len(),
                 open_exceptions_count: out.exceptions.len(),
                 shortage_count,
-                total_planned_spend: out.total_planned_spend,
+                total_planned_spend: scoped_spend,
             }
         })
     });
 
-    // Live ETO Earned Value
+    // Live ETO Earned Value scoped to authorized companies
+    let mut eto_projects_count = 0usize;
     let mut eto_total_contract_value = Decimal::ZERO;
     let mut eto_total_earned_value = Decimal::ZERO;
     for proj in &snap.eto_projects {
+        if !actor.can_access_scope(&proj.company, None) {
+            continue;
+        }
+        eto_projects_count += 1;
         let ev = earned_value(proj, to);
         eto_total_contract_value += ev.contract_value;
         eto_total_earned_value += ev.earned_value;
     }
 
-    // Live compliance counts
+    // Live compliance counts scoped to authorized companies
     let comp_recs = state
         .inner
         .compliance_records
         .read()
         .map_err(|e| ErpError::Storage(e.to_string()))?;
-    let comp_total = comp_recs.len();
-    let comp_passed = comp_recs.iter().filter(|r| r.valid).count();
+    let visible_comp: Vec<_> = comp_recs
+        .iter()
+        .filter(|r| {
+            let co = if r.company.trim().is_empty() {
+                default_co.clone()
+            } else {
+                CompanyCode::new(r.company.trim())
+            };
+            actor.can_access_scope(&co, None)
+        })
+        .collect();
+    let comp_total = visible_comp.len();
+    let comp_passed = visible_comp.iter().filter(|r| r.valid).count();
     let pass_rate_pct = if comp_total == 0 {
         100.0
     } else {
         ((comp_passed as f64) / (comp_total as f64)) * 100.0
     };
 
-    let (sap_anomalies_count, sap_rescue_plans_count) = snap.sap_audit_counts();
+    let (sap_anomalies_count, sap_rescue_plans_count) = match &snap.sap_audit {
+        Some(raw) => {
+            let (_, a_cnt, r_cnt) = filter_sap_audit_value_for_actor(raw, actor);
+            (a_cnt, r_cnt)
+        }
+        None => (0, 0),
+    };
+    let ecos_count = snap
+        .ecos
+        .iter()
+        .filter(|eco| actor.can_access_scope(&eco.company, Some(&eco.plant)))
+        .count();
 
     let field_assets_count = state
         .inner
         .field_assets
         .read()
         .map_err(|e| ErpError::Storage(e.to_string()))?
-        .len();
+        .iter()
+        .filter(|a| actor.can_access_scope(&a.company, Some(&a.plant)))
+        .count();
+
+    let visible_companies: Vec<_> = snap
+        .companies
+        .iter()
+        .filter(|c| actor.can_access_scope(&c.code, None))
+        .cloned()
+        .collect();
+    let visible_plants: Vec<_> = snap
+        .plants
+        .iter()
+        .filter(|p| actor.can_access_scope(&p.company, Some(&p.id)))
+        .cloned()
+        .collect();
+    let work_orders_count = snap
+        .work_orders
+        .iter()
+        .filter(|wo| actor.can_access_scope(&wo.company, Some(&wo.plant)))
+        .count();
+    let purchase_orders_count = snap
+        .purchase_orders
+        .iter()
+        .filter(|po| actor.can_access_scope(&po.company, Some(&po.plant)))
+        .count();
+    let sales_orders_count = snap
+        .sales_orders
+        .iter()
+        .filter(|so| actor.can_access_scope(&so.company, Some(&so.plant)))
+        .count();
 
     // HSM availability & cached summary (never triggers heavy 2.5MB re-parse unless already cached
     // or explicitly requested via /api/procure/homesodamachine; if hsm_reconciliation_opt was saved
@@ -356,19 +446,19 @@ pub fn compute_overview(state: &AppState) -> ErpResult<OverviewPayload> {
         mode: state.mode().as_str().to_string(),
         fiscal_year: snap.fiscal_year,
         total_events,
-        companies: snap.companies.clone(),
-        plants: snap.plants.clone(),
+        companies: visible_companies,
+        plants: visible_plants,
         stock_valuation,
         all_stock_reconciled,
         consolidation,
         mrp,
-        eto_projects_count: snap.eto_projects.len(),
+        eto_projects_count,
         eto_total_contract_value,
         eto_total_earned_value,
-        ecos_count: snap.ecos.len(),
-        work_orders_count: snap.work_orders.len(),
-        purchase_orders_count: snap.purchase_orders.len(),
-        sales_orders_count: snap.sales_orders.len(),
+        ecos_count,
+        work_orders_count,
+        purchase_orders_count,
+        sales_orders_count,
         field_assets_count,
         sap_anomalies_count,
         sap_rescue_plans_count,
@@ -765,14 +855,207 @@ pub fn run_what_if(
     store: &dyn EventStore,
     req: &WhatIfRequest,
 ) -> ErpResult<WhatIfResponse> {
-    let baseline_mrp = snapshot.mrp_input.clone().ok_or_else(|| {
+    let admin = Actor::system_admin("bomcad-server");
+    run_what_if_for_actor(snapshot, store, &admin, req)
+}
+
+/// Builds an `actor`-scoped `MrpInput` containing ONLY plants, parts, stock, receipts, demands,
+/// and BOM edges authorized for `actor` (optionally narrowed further to `plant_filter`).
+pub fn scope_mrp_input_for_actor(
+    snapshot: &ErpStateSnapshot,
+    default_co: &CompanyCode,
+    actor: &Actor,
+    mrp_input: &MrpInput,
+    plant_filter: Option<&PlantId>,
+) -> MrpInput {
+    let plant_allowed = |p: &PlantId| -> bool {
+        if plant_filter.is_some_and(|pf| pf != p) {
+            return false;
+        }
+        let co = snapshot
+            .company_for_plant(p)
+            .unwrap_or_else(|| default_co.clone());
+        actor.can_access_scope(&co, Some(p))
+    };
+
+    let parts: Vec<_> = mrp_input
+        .parts
+        .iter()
+        .filter(|p| plant_allowed(&p.plant))
+        .cloned()
+        .collect();
+    let kept_parts: BTreeSet<PartId> = parts.iter().map(|p| p.part_id.clone()).collect();
+    let bom_edges: Vec<_> = mrp_input
+        .bom_edges
+        .iter()
+        .filter(|e| kept_parts.contains(&e.parent) && kept_parts.contains(&e.child))
+        .cloned()
+        .collect();
+    let initial_stock: BTreeMap<PartId, Decimal> = mrp_input
+        .initial_stock
+        .iter()
+        .filter(|(pid, _)| kept_parts.contains(*pid))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let scheduled_receipts: Vec<_> = mrp_input
+        .scheduled_receipts
+        .iter()
+        .filter(|r| plant_allowed(&r.plant) && kept_parts.contains(&r.part_id))
+        .cloned()
+        .collect();
+    let independent_demands: Vec<_> = mrp_input
+        .independent_demands
+        .iter()
+        .filter(|d| plant_allowed(&d.plant) && kept_parts.contains(&d.part_id))
+        .cloned()
+        .collect();
+
+    MrpInput {
+        planning_date: mrp_input.planning_date,
+        calendar: mrp_input.calendar.clone(),
+        parts,
+        bom_edges,
+        initial_stock,
+        scheduled_receipts,
+        independent_demands,
+    }
+}
+
+/// Builds an `actor`-scoped finite-capacity [`ApsConfig`] containing ONLY work centers, routings,
+/// and open work orders belonging to authorized plants (optionally narrowed to `plant_filter`).
+pub fn build_scoped_aps_config(
+    snapshot: &ErpStateSnapshot,
+    default_co: &CompanyCode,
+    actor: &Actor,
+    plant_filter: Option<&PlantId>,
+) -> Option<ApsConfig> {
+    let plant_allowed = |p: &PlantId| -> bool {
+        if plant_filter.is_some_and(|pf| pf != p) {
+            return false;
+        }
+        let co = snapshot
+            .company_for_plant(p)
+            .unwrap_or_else(|| default_co.clone());
+        actor.can_access_scope(&co, Some(p))
+    };
+
+    let work_centers: Vec<_> = snapshot
+        .work_centers
+        .iter()
+        .filter(|wc| plant_allowed(&wc.plant))
+        .cloned()
+        .collect();
+    if work_centers.is_empty() {
+        return None;
+    }
+    let mut routings = BTreeMap::new();
+    for r in &snapshot.routings {
+        if plant_allowed(&r.plant) {
+            routings.insert(r.part_id.clone(), r.clone());
+        }
+    }
+    let open_work_orders: Vec<_> = snapshot
+        .work_orders
+        .iter()
+        .filter(|wo| {
+            wo.status.is_open_for_scheduling()
+                && plant_allowed(&wo.plant)
+                && actor.can_access_scope(&wo.company, Some(&wo.plant))
+        })
+        .cloned()
+        .collect();
+
+    Some(ApsConfig::new(work_centers, routings, open_work_orders))
+}
+
+/// Executes an `actor`-scoped branchable [`WhatIfScenario`] using `run_with_store_fork` so the
+/// production [`EventStore`] is never mutated and out-of-scope companies/plants are never exposed.
+pub fn run_what_if_for_actor(
+    snapshot: &ErpStateSnapshot,
+    store: &dyn EventStore,
+    actor: &Actor,
+    req: &WhatIfRequest,
+) -> ErpResult<WhatIfResponse> {
+    const MAX_WHATIF_OUTAGE_DAYS: i64 = 3660;
+
+    let full_mrp = snapshot.mrp_input.clone().ok_or_else(|| {
         ErpError::NotFound(
             "workspace has no mrp_input snapshot configured for What-If simulation".into(),
         )
     })?;
+    let default_co = snapshot.default_company(store);
+
+    let check_plant_scope = |plant: &PlantId| -> ErpResult<()> {
+        let co = snapshot
+            .company_for_plant(plant)
+            .unwrap_or_else(|| default_co.clone());
+        if !actor.can_access_scope(&co, Some(plant)) {
+            return Err(ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: "run_simulation".into(),
+                company: co.to_string(),
+            });
+        }
+        Ok(())
+    };
+
+    // Enforce actor scope on explicit request targets BEFORE running MRP/APS.
+    if let Some(ref rp_str) = req.rush_plant
+        && !rp_str.trim().is_empty()
+    {
+        check_plant_scope(&PlantId::new(rp_str.trim()))?;
+    }
+    if let Some(ref wc_str) = req.outage_work_center
+        && !wc_str.trim().is_empty()
+        && let Some(wc) = snapshot
+            .work_centers
+            .iter()
+            .find(|w| w.id.as_str() == wc_str.trim())
+    {
+        check_plant_scope(&wc.plant)?;
+    }
+
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+    let baseline_mrp = if is_scoped {
+        scope_mrp_input_for_actor(snapshot, &default_co, actor, &full_mrp, None)
+    } else {
+        full_mrp.clone()
+    };
+
+    // Reject targeting a part that exists exclusively in an unauthorized plant.
+    for target_part in [req.rush_part_id.as_deref(), req.lead_time_part_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let exists_anywhere = full_mrp.parts.iter().any(|p| p.part_id.as_str() == target_part);
+        let exists_in_scope = baseline_mrp
+            .parts
+            .iter()
+            .any(|p| p.part_id.as_str() == target_part);
+        if exists_anywhere && !exists_in_scope {
+            let foreign_co = full_mrp
+                .parts
+                .iter()
+                .find(|p| p.part_id.as_str() == target_part)
+                .and_then(|p| snapshot.company_for_plant(&p.plant))
+                .unwrap_or_else(|| default_co.clone());
+            return Err(ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: "run_simulation".into(),
+                company: foreign_co.to_string(),
+            });
+        }
+    }
 
     let mut scenario = WhatIfScenario::new(&req.scenario_name, baseline_mrp.clone());
-    if let Some(aps) = snapshot.build_aps_config(None) {
+    let aps_opt = if is_scoped {
+        build_scoped_aps_config(snapshot, &default_co, actor, None)
+    } else {
+        snapshot.build_aps_config(None)
+    };
+    if let Some(aps) = aps_opt {
         scenario = scenario.with_aps(aps);
     }
 
@@ -781,6 +1064,8 @@ pub fn run_what_if(
             let plant = req
                 .rush_plant
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PlantId::new)
                 .or_else(|| {
                     baseline_mrp
@@ -789,11 +1074,24 @@ pub fn run_what_if(
                         .find(|p| p.part_id.as_str() == part_id)
                         .map(|p| p.plant.clone())
                 })
-                .or_else(|| snapshot.plants.first().map(|p| p.id.clone()))
+                .or_else(|| {
+                    snapshot
+                        .plants
+                        .iter()
+                        .find(|p| actor.can_access_scope(&p.company, Some(&p.id)))
+                        .map(|p| p.id.clone())
+                })
                 .unwrap_or_else(|| PlantId::new("US-01"));
-            let due_date = req
-                .rush_due_date
-                .unwrap_or_else(|| baseline_mrp.planning_date + Duration::days(10));
+            check_plant_scope(&plant)?;
+            let due_date = match req.rush_due_date {
+                Some(d) => d,
+                None => baseline_mrp
+                    .planning_date
+                    .checked_add_signed(Duration::days(10))
+                    .ok_or_else(|| {
+                        ErpError::Validation("planning_date overflows rush_due_date calendar range".into())
+                    })?,
+            };
             scenario = scenario.add_rush_order(IndependentDemand {
                 id: format!("WHATIF-RUSH-{}", part_id),
                 part_id: PartId::new(part_id.clone()),
@@ -810,7 +1108,7 @@ pub fn run_what_if(
             if let Some(lt_part) = &req.lead_time_part_id {
                 scenario = scenario.spike_lead_time(lt_part.clone(), delta_days);
             } else {
-                // Apply to all Buy parts (or rush_part_id if no Buy parts exist)
+                // Apply to all Buy parts in scope (or rush_part_id if no Buy parts exist)
                 let buy_parts: Vec<PartId> = baseline_mrp
                     .parts
                     .iter()
@@ -831,12 +1129,41 @@ pub fn run_what_if(
     }
 
     if let Some(wc_id) = &req.outage_work_center {
-        let start = req
-            .outage_start_date
-            .unwrap_or_else(|| baseline_mrp.planning_date + Duration::days(1));
-        let end = req
-            .outage_end_date
-            .unwrap_or_else(|| start + Duration::days(4));
+        let start = match req.outage_start_date {
+            Some(d) => d,
+            None => baseline_mrp
+                .planning_date
+                .checked_add_signed(Duration::days(1))
+                .ok_or_else(|| {
+                    ErpError::Validation("planning_date overflows outage_start_date calendar range".into())
+                })?,
+        };
+        let end = match req.outage_end_date {
+            Some(d) => d,
+            None => start
+                .checked_add_signed(Duration::days(4))
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "outage_start_date '{start}' overflows calendar range"
+                    ))
+                })?,
+        };
+        if end < start {
+            return Err(ErpError::Validation(format!(
+                "outage_end_date '{end}' cannot precede outage_start_date '{start}'"
+            )));
+        }
+        let span_days = (end - start).num_days();
+        if span_days > MAX_WHATIF_OUTAGE_DAYS {
+            return Err(ErpError::Validation(format!(
+                "outage window ({span_days} days) exceeds maximum supported span ({MAX_WHATIF_OUTAGE_DAYS} days)"
+            )));
+        }
+        if end.checked_add_signed(Duration::days(1)).is_none() {
+            return Err(ErpError::Validation(format!(
+                "outage_end_date '{end}' exceeds maximum supported calendar date"
+            )));
+        }
         let cap = req.outage_capacity_minutes.unwrap_or(0);
         scenario = scenario.add_work_center_outage(wc_id.clone(), start, end, cap);
     }
@@ -846,7 +1173,11 @@ pub fn run_what_if(
         .forked_store
         .as_ref()
         .and_then(|s| s.query(&EventFilter::default()).ok())
-        .map(|v| v.len())
+        .map(|v| {
+            v.into_iter()
+                .filter(|ev| actor.can_access_scope(&ev.company, ev.plant.as_ref()))
+                .count()
+        })
         .unwrap_or(0);
 
     Ok(WhatIfResponse {
@@ -886,14 +1217,153 @@ fn default_true() -> bool {
     true
 }
 
+/// Filters a serialized SAP shadow-audit JSON report strictly to `actor`'s authorized
+/// companies and plants, returning `(filtered_json, anomalies_count, rescue_plans_count)`.
+pub fn filter_sap_audit_value_for_actor(
+    raw: &Value,
+    actor: &Actor,
+) -> (Value, usize, usize) {
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+    if !is_scoped {
+        let anomalies = raw
+            .get("anomalies")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let plans = raw
+            .get("rescue_plans")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        return (raw.clone(), anomalies, plans);
+    }
+
+    if let Ok(mut parsed) = serde_json::from_value::<ShadowAuditResult>(raw.clone()) {
+        parsed.anomalies.retain(|a| {
+            !a.entities.is_empty()
+                && a.entities
+                    .iter()
+                    .all(|co| actor.can_access_scope(co, None))
+        });
+        for a in &mut parsed.anomalies {
+            if let Some(ref mut rp) = a.rescue_plan {
+                let had_legs = !rp.legs.is_empty();
+                if !actor.can_access_scope(&rp.b1_entity, Some(&rp.b1_plant)) {
+                    a.rescue_plan = None;
+                } else {
+                    rp.legs.retain(|leg| {
+                        actor.can_access_scope(&leg.from_company, Some(&leg.from_plant))
+                            && actor.can_access_scope(&leg.to_company, Some(&leg.to_plant))
+                    });
+                    if had_legs && rp.legs.is_empty() {
+                        a.rescue_plan = None;
+                    }
+                }
+            }
+        }
+        parsed.rescue_plans.retain_mut(|rp| {
+            if !actor.can_access_scope(&rp.b1_entity, Some(&rp.b1_plant)) {
+                return false;
+            }
+            let had_legs = !rp.legs.is_empty();
+            rp.legs.retain(|leg| {
+                actor.can_access_scope(&leg.from_company, Some(&leg.from_plant))
+                    && actor.can_access_scope(&leg.to_company, Some(&leg.to_plant))
+            });
+            !(had_legs && rp.legs.is_empty())
+        });
+        parsed.summary = AuditSummary::from_findings(&parsed.anomalies, &parsed.rescue_plans);
+        let a_cnt = parsed.anomalies.len();
+        let r_cnt = parsed.rescue_plans.len();
+        let val = serde_json::to_value(parsed).unwrap_or_else(|_| json!({}));
+        return (val, a_cnt, r_cnt);
+    }
+
+    let mut filtered = raw.clone();
+    let mut a_cnt = 0usize;
+    let mut r_cnt = 0usize;
+    if let Some(obj) = filtered.as_object_mut() {
+        if let Some(Value::Array(anomalies)) = obj.get_mut("anomalies") {
+            anomalies.retain(|item| {
+                let Some(ents) = item.get("entities").and_then(Value::as_array) else {
+                    return false;
+                };
+                !ents.is_empty()
+                    && ents.iter().all(|e| {
+                        e.as_str()
+                            .is_some_and(|s| actor.can_access_scope(&CompanyCode::new(s), None))
+                    })
+            });
+            a_cnt = anomalies.len();
+        }
+        if let Some(Value::Array(plans)) = obj.get_mut("rescue_plans") {
+            plans.retain_mut(|item| {
+                let co_opt = item
+                    .get("b1_entity")
+                    .or_else(|| item.get("company"))
+                    .and_then(Value::as_str)
+                    .map(CompanyCode::new);
+                let pl_opt = item
+                    .get("b1_plant")
+                    .or_else(|| item.get("plant"))
+                    .and_then(Value::as_str)
+                    .map(PlantId::new);
+                if !co_opt.is_some_and(|co| actor.can_access_scope(&co, pl_opt.as_ref())) {
+                    return false;
+                }
+                if let Some(Value::Array(legs)) = item.get_mut("legs") {
+                    let had_legs = !legs.is_empty();
+                    legs.retain(|leg| {
+                        let fc = leg
+                            .get("from_company")
+                            .and_then(Value::as_str)
+                            .map(CompanyCode::new);
+                        let fp = leg
+                            .get("from_plant")
+                            .and_then(Value::as_str)
+                            .map(PlantId::new);
+                        let tc = leg
+                            .get("to_company")
+                            .and_then(Value::as_str)
+                            .map(CompanyCode::new);
+                        let tp = leg
+                            .get("to_plant")
+                            .and_then(Value::as_str)
+                            .map(PlantId::new);
+                        fc.is_some_and(|c| actor.can_access_scope(&c, fp.as_ref()))
+                            && tc.is_some_and(|c| actor.can_access_scope(&c, tp.as_ref()))
+                    });
+                    if had_legs && legs.is_empty() {
+                        return false;
+                    }
+                }
+                true
+            });
+            r_cnt = plans.len();
+        }
+    }
+    (filtered, a_cnt, r_cnt)
+}
+
 /// Evaluates LIVE multi-plant ATP/CTP across every company/plant ledger and transfer lane.
 pub fn run_multi_plant_atp(
     snapshot: &ErpStateSnapshot,
     store: &dyn EventStore,
     req: &AtpRequest,
 ) -> ErpResult<PromiseResult> {
+    run_multi_plant_atp_for_actor(snapshot, store, &Actor::system_admin("bomcad-system"), req)
+}
+
+/// Evaluates LIVE multi-plant ATP/CTP scoped strictly to companies, plants, stock ledgers,
+/// and transfer lanes authorized for `actor`.
+pub fn run_multi_plant_atp_for_actor(
+    snapshot: &ErpStateSnapshot,
+    store: &dyn EventStore,
+    actor: &Actor,
+    req: &AtpRequest,
+) -> ErpResult<PromiseResult> {
     let network = snapshot
-        .build_global_atp_network(store)
+        .build_global_atp_network_for_actor(store, actor)
         .map_err(|e| ErpError::Storage(e.to_string()))?;
 
     let plant_id = PlantId::new(req.requesting_plant.clone());
@@ -940,259 +1410,396 @@ pub fn validate_compliance_bytes(
     validate_compliance_bytes_with_hint(jurisdiction, format, filename, None, bytes)
 }
 
-/// Variant of [`validate_compliance_bytes`] accepting an optional canonical `invoice_id_or_fec_name`
-/// (e.g. DGFiP `<SIREN>FEC<YYYYMMDD>.txt` stored in `ComplianceRecord.invoice_id`).
-pub fn validate_compliance_bytes_with_hint(
-    jurisdiction: &str,
-    format: &str,
+/// Inspects only the XML root element name and `xmlns` attributes via `quick_xml` (never matching
+/// arbitrary substrings inside invoice line descriptions or comments).
+struct XmlRootInfo {
+    raw_name: String,
+    local_name: String,
+    namespaces: Vec<String>,
+}
+
+fn detect_xml_root_element(bytes: &[u8]) -> Option<XmlRootInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.trim_start().starts_with('<') {
+        return None;
+    }
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(e)) | Ok(XmlEvent::Empty(e)) => {
+                let raw_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let local_name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let mut namespaces = Vec::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref());
+                    if k == "xmlns" || k.starts_with("xmlns:") {
+                        if let Ok(v) = attr.unescape_value() {
+                            namespaces.push(v.into_owned());
+                        }
+                    }
+                }
+                return Some(XmlRootInfo {
+                    raw_name,
+                    local_name,
+                    namespaces,
+                });
+            }
+            Ok(XmlEvent::Eof) | Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+fn validate_br_bytes(cleaned_format: &str, filename: &str, bytes: &[u8]) -> ErpResult<ValidationReport> {
+    let pack = BrNfePack::new();
+    let artifact = ComplianceArtifact {
+        format: if cleaned_format.is_empty() {
+            "br-nfe-4.00-xml".to_string()
+        } else {
+            cleaned_format.to_string()
+        },
+        filename: filename.to_string(),
+        mime_type: "application/xml".to_string(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+    pack.validate_artifact(&artifact)
+}
+
+fn validate_in_bytes(cleaned_format: &str, filename: &str, bytes: &[u8]) -> ErpResult<ValidationReport> {
+    let pack = InGstPack::new();
+    let artifact = ComplianceArtifact {
+        format: if cleaned_format.is_empty() {
+            "in-gst-einvoice-v1.1-json".to_string()
+        } else {
+            cleaned_format.to_string()
+        },
+        filename: filename.to_string(),
+        mime_type: "application/json".to_string(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+    pack.validate_artifact(&artifact)
+}
+
+fn is_explicit_fec_format(fmt: &str) -> bool {
+    fmt == "fec"
+        || fmt == "fr-fec"
+        || fmt == "fr-fec-txt"
+        || fmt == "fec-txt"
+        || fmt.contains("dgfip")
+        || fmt.split(['-', '_', ' ', '/']).any(|tok| tok == "fec")
+}
+
+fn validate_fr_bytes(
+    cleaned_format: &str,
+    fmt: &str,
     filename: &str,
+    fname_lower: &str,
     invoice_id_hint: Option<&str>,
     bytes: &[u8],
 ) -> ErpResult<ValidationReport> {
-    let jur = jurisdiction.trim().to_ascii_uppercase();
-    let cleaned_format = format.trim().trim_matches('"');
-    let fmt = cleaned_format.to_ascii_lowercase();
-    let fname_lower = filename.to_ascii_lowercase();
-    let text_preview = std::str::from_utf8(bytes).unwrap_or("");
-
-    // 1. Brazil SEFAZ NF-e 4.00 (`<nfeProc>` / `<NFe>`): xmllint SEFAZ XSD + Chave mod-11 + OpenSSL XMLDSig
-    if jur == "BR"
-        || jur.starts_with("BR-")
-        || fmt.contains("nfe")
-        || fname_lower.starts_with("br-")
-        || fname_lower.contains("nfe")
-        || text_preview.contains("<nfeProc")
-        || text_preview.contains("<NFe")
-    {
-        let pack = BrNfePack::new();
-        let artifact = ComplianceArtifact {
-            format: if cleaned_format.is_empty() {
-                "br-nfe-4.00-xml".to_string()
-            } else {
-                cleaned_format.to_string()
-            },
-            filename: filename.to_string(),
-            mime_type: "application/xml".to_string(),
-            content: bytes.to_vec(),
-            fiscal_uuid: None,
-            digital_signature: None,
-            validation: None,
+    // Hybrid PDF/A-3b: extract embedded `factur-x.xml` and validate against D16B + Factur-X XSD!
+    if bytes.starts_with(b"%PDF-") || fname_lower.ends_with(".pdf") {
+        let (xml_name, xml_bytes) = match extract_embedded_xml(bytes) {
+            Ok(extracted) => extracted,
+            Err(e) => {
+                return Ok(ValidationReport {
+                    valid: false,
+                    validator: "pdfa3b-extract".to_string(),
+                    errors: vec![format!(
+                        "failed extracting embedded Factur-X XML from PDF/A-3b '{filename}': {e}"
+                    )],
+                    warnings: Vec::new(),
+                });
+            }
         };
-        return pack.validate_artifact(&artifact);
-    }
-
-    // 2. India NIC GST e-Invoice v1.1 JSON (JSON Schema + GSTIN mod-36 + SHA-256 IRN + OpenSSL RS256 JWT)
-    if jur == "IN"
-        || jur.starts_with("IN-")
-        || fmt.contains("gst")
-        || fmt.contains("nic")
-        || fname_lower.starts_with("in-")
-        || fname_lower.contains("gst-einvoice")
-    {
-        let pack = InGstPack::new();
-        let artifact = ComplianceArtifact {
-            format: if cleaned_format.is_empty() {
-                "in-gst-einvoice-v1.1-json".to_string()
-            } else {
-                cleaned_format.to_string()
-            },
-            filename: filename.to_string(),
-            mime_type: "application/json".to_string(),
-            content: bytes.to_vec(),
-            fiscal_uuid: None,
-            digital_signature: None,
-            validation: None,
-        };
-        return pack.validate_artifact(&artifact);
-    }
-
-    // 3. France: Hybrid PDF/A-3b Factur-X, Factur-X EN 16931 CII XML, and 18-column DGFiP FEC TXT
-    if jur == "FR"
-        || jur.starts_with("FR-")
-        || fmt.contains("factur")
-        || fmt.contains("cii")
-        || fmt.contains("fec")
-        || fname_lower.starts_with("fr-")
-        || fname_lower.contains("facturx")
-        || fname_lower.contains("factur-x")
-        || text_preview.contains("CrossIndustryInvoice")
-    {
-        // Hybrid PDF/A-3b: extract embedded `factur-x.xml` and validate against D16B + Factur-X XSD!
-        if bytes.starts_with(b"%PDF-") || fname_lower.ends_with(".pdf") {
-            let (xml_name, xml_bytes) = extract_embedded_xml(bytes).map_err(|e| {
-                ErpError::Validation(format!(
-                    "failed extracting embedded Factur-X XML from PDF/A-3b '{filename}': {e}"
-                ))
-            })?;
-            let pack = FrFacturXPack::default();
-            let artifact = ComplianceArtifact {
-                format: "factur-x-en16931-cii-xml".to_string(),
-                filename: xml_name,
-                mime_type: "application/xml".to_string(),
-                content: xml_bytes,
-                fiscal_uuid: None,
-                digital_signature: None,
-                validation: None,
-            };
-            let mut rep = pack.validate_artifact(&artifact)?;
-            rep.validator = format!("pdfa3b-extract+{}", rep.validator);
-            return Ok(rep);
-        }
-
-        // DGFiP 18-column FEC text export
-        if fmt.contains("fec") || fname_lower.contains("fec") || fname_lower.ends_with(".txt") {
-            let content = std::str::from_utf8(bytes)
-                .map_err(|e| ErpError::Validation(format!("FR FEC file is not valid UTF-8: {e}")))?;
-            let base = Path::new(filename)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(filename);
-            let fec_name = if base.contains("FEC") && base.len() >= 24 {
-                base
-            } else if let Some(hint) = invoice_id_hint {
-                if hint.contains("FEC") { hint } else { base }
-            } else {
-                base
-            };
-            return Ok(validate_fec_export(fec_name, content));
-        }
-
         let pack = FrFacturXPack::default();
         let artifact = ComplianceArtifact {
-            format: if cleaned_format.is_empty() {
-                "factur-x-en16931-cii-xml".to_string()
-            } else {
-                cleaned_format.to_string()
-            },
-            filename: filename.to_string(),
+            format: "factur-x-en16931-cii-xml".to_string(),
+            filename: xml_name,
             mime_type: "application/xml".to_string(),
-            content: bytes.to_vec(),
+            content: xml_bytes,
             fiscal_uuid: None,
             digital_signature: None,
             validation: None,
         };
-        return pack.validate_artifact(&artifact);
+        let mut rep = pack.validate_artifact(&artifact)?;
+        rep.validator = format!("pdfa3b-extract+{}", rep.validator);
+        return Ok(rep);
     }
 
-    // 4. Italy Agenzia delle Entrate / SDI FatturaPA v1.2.2 XML
-    if jur == "IT"
-        || jur.starts_with("IT-")
-        || fmt.contains("fatturapa")
-        || fmt.contains("fpr12")
-        || fmt.contains("fpa12")
-        || fname_lower.starts_with("it-")
-        || fname_lower.contains("fatturapa")
-        || text_preview.contains("FatturaElettronica")
-    {
-        let pack = ItFatturaPaPack::default();
-        let artifact = ComplianceArtifact {
-            format: if cleaned_format.is_empty() {
-                "it-fatturapa-v1.2.2-fpr12".to_string()
-            } else {
-                cleaned_format.to_string()
-            },
-            filename: filename.to_string(),
-            mime_type: "application/xml".to_string(),
-            content: bytes.to_vec(),
-            fiscal_uuid: None,
-            digital_signature: None,
-            validation: None,
+    // DGFiP 18-column FEC text export when format is an explicit FEC token or file ends with `.txt`.
+    // Never match accidental substrings like `"defect"` on `.xml` files (e.g. `DEFECT-001-facturx.xml`),
+    // while still honoring explicit `format="fec"` even if a fallback `.xml` filename was supplied.
+    let is_fec = is_explicit_fec_format(fmt)
+        || (fmt.contains("fec") && !fname_lower.ends_with(".xml"))
+        || fname_lower.ends_with(".txt");
+    if is_fec {
+        let content = match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(ValidationReport {
+                    valid: false,
+                    validator: "fr-fec".to_string(),
+                    errors: vec![format!("FR FEC file '{filename}' is not valid UTF-8: {e}")],
+                    warnings: Vec::new(),
+                });
+            }
         };
-        return pack.validate_artifact(&artifact);
-    }
-
-    // 5. Mexico SAT CFDI 4.0 + Complemento de Pago 2.0 + CancelaCFD + PAC AcuseCancelacion
-    if jur == "MX"
-        || jur.starts_with("MX-")
-        || fmt.contains("cfdi")
-        || fmt.contains("pagos")
-        || fmt.contains("cancel")
-        || fname_lower.contains("cfdi")
-        || fname_lower.contains("pagos")
-        || fname_lower.starts_with("mx-")
-        || text_preview.contains("cfdi:Comprobante")
-        || text_preview.contains("<Cancelacion")
-        || text_preview.contains("<Acuse")
-    {
-        // SAT PAC <Acuse> cancellation acknowledgment (W3C XMLDSig XSD + OpenSSL RSA-SHA256 signature)
-        if (fmt.contains("acuse") || text_preview.contains("<Acuse"))
-            && !text_preview.contains("<Cancelacion")
-            && !text_preview.contains("cfdi:Comprobante")
-        {
-            return validate_mx_acuse_cancelacion_xml(text_preview);
-        }
-
-        let pack = MxCfdiPack::new();
-        let artifact = ComplianceArtifact {
-            format: if cleaned_format.is_empty() {
-                "cfdi-4.0".to_string()
-            } else {
-                cleaned_format.to_string()
-            },
-            filename: filename.to_string(),
-            mime_type: "application/xml".to_string(),
-            content: bytes.to_vec(),
-            fiscal_uuid: None,
-            digital_signature: None,
-            validation: None,
+        let base = Path::new(filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(filename);
+        let fec_name = if base.contains("FEC") && base.len() >= 24 {
+            base
+        } else if let Some(hint) = invoice_id_hint {
+            if hint.contains("FEC") { hint } else { base }
+        } else {
+            base
         };
-        return pack.validate_artifact(&artifact);
+        return Ok(validate_fec_export(fec_name, content));
     }
 
-    // 6. Germany / EU GoBD/GDPdU + XRechnung 3.0 + Peppol BIS 3.0 UBL 2.1
-    if fmt.contains("gobd") || fmt.contains("gdpdu") || fname_lower.ends_with("index.xml") {
+    let pack = FrFacturXPack::default();
+    let artifact = ComplianceArtifact {
+        format: if cleaned_format.is_empty() {
+            "factur-x-en16931-cii-xml".to_string()
+        } else {
+            cleaned_format.to_string()
+        },
+        filename: filename.to_string(),
+        mime_type: "application/xml".to_string(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+    pack.validate_artifact(&artifact)
+}
+
+fn validate_it_bytes(cleaned_format: &str, filename: &str, bytes: &[u8]) -> ErpResult<ValidationReport> {
+    let pack = ItFatturaPaPack::default();
+    let artifact = ComplianceArtifact {
+        format: if cleaned_format.is_empty() {
+            "it-fatturapa-v1.2.2-fpr12".to_string()
+        } else {
+            cleaned_format.to_string()
+        },
+        filename: filename.to_string(),
+        mime_type: "application/xml".to_string(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+    pack.validate_artifact(&artifact)
+}
+
+fn validate_mx_bytes(
+    cleaned_format: &str,
+    fmt: &str,
+    filename: &str,
+    bytes: &[u8],
+    root: Option<&XmlRootInfo>,
+) -> ErpResult<ValidationReport> {
+    let text_preview = std::str::from_utf8(bytes).unwrap_or("");
+    let is_acuse_root = root.is_some_and(|r| r.local_name == "Acuse");
+    let is_cancel_or_cfdi_root =
+        root.is_some_and(|r| r.local_name == "Cancelacion" || r.local_name == "Comprobante");
+
+    // SAT PAC <Acuse> cancellation acknowledgment
+    if (fmt.contains("acuse") || is_acuse_root) && !is_cancel_or_cfdi_root {
+        return validate_mx_acuse_cancelacion_xml(text_preview);
+    }
+
+    let pack = MxCfdiPack::new();
+    let artifact = ComplianceArtifact {
+        format: if cleaned_format.is_empty() {
+            "cfdi-4.0".to_string()
+        } else {
+            cleaned_format.to_string()
+        },
+        filename: filename.to_string(),
+        mime_type: "application/xml".to_string(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+    pack.validate_artifact(&artifact)
+}
+
+fn validate_de_eu_bytes(
+    cleaned_format: &str,
+    fmt: &str,
+    filename: &str,
+    fname_lower: &str,
+    bytes: &[u8],
+    root: Option<&XmlRootInfo>,
+) -> ErpResult<ValidationReport> {
+    let is_gobd = fmt.contains("gobd")
+        || fmt.contains("gdpdu")
+        || fname_lower.ends_with("index.xml")
+        || root.is_some_and(|r| r.local_name == "DataSet");
+    if is_gobd {
         let pack = DeEuCompliancePack::default();
         return pack.validate_gobd_index_xml(bytes);
     }
 
-    if jur == "DE"
-        || jur.starts_with("DE-")
-        || jur == "EU"
-        || fmt.contains("xrechnung")
-        || fmt.contains("peppol")
-        || fmt.contains("ubl")
-        || fname_lower.ends_with(".xml")
-    {
-        let pack = DeEuCompliancePack::default();
-        let artifact = ComplianceArtifact {
-            format: if cleaned_format.is_empty() {
-                if fname_lower.contains("peppol") {
-                    "peppol-bis-3.0-ubl-2.1".to_string()
-                } else {
-                    "xrechnung-3.0-ubl-2.1".to_string()
-                }
+    let pack = DeEuCompliancePack::default();
+    let artifact = ComplianceArtifact {
+        format: if cleaned_format.is_empty() {
+            if fname_lower.contains("peppol") {
+                "peppol-bis-3.0-ubl-2.1".to_string()
             } else {
-                cleaned_format.to_string()
-            },
-            filename: filename.to_string(),
-            mime_type: "application/xml".to_string(),
-            content: bytes.to_vec(),
-            fiscal_uuid: None,
-            digital_signature: None,
-            validation: None,
-        };
-        return pack.validate_artifact(&artifact);
+                "xrechnung-3.0-ubl-2.1".to_string()
+            }
+        } else {
+            cleaned_format.to_string()
+        },
+        filename: filename.to_string(),
+        mime_type: "application/xml".to_string(),
+        content: bytes.to_vec(),
+        fiscal_uuid: None,
+        digital_signature: None,
+        validation: None,
+    };
+    pack.validate_artifact(&artifact)
+}
+
+pub fn validate_us_sales_tax_return(ret: &UsSalesTaxReturn) -> ValidationReport {
+    let mut errors = Vec::new();
+    if ret.currency != Currency::USD {
+        errors.push(format!("expected USD currency, got {}", ret.currency));
+    }
+    if ret.total_gross_sales < Decimal::ZERO {
+        errors.push(format!(
+            "total_gross_sales cannot be negative: {}",
+            ret.total_gross_sales
+        ));
+    }
+    if ret.total_exempt_sales < Decimal::ZERO {
+        errors.push(format!(
+            "total_exempt_sales cannot be negative: {}",
+            ret.total_exempt_sales
+        ));
+    }
+    if ret.total_out_of_nexus_sales < Decimal::ZERO {
+        errors.push(format!(
+            "total_out_of_nexus_sales cannot be negative: {}",
+            ret.total_out_of_nexus_sales
+        ));
+    }
+    if ret.total_taxable_sales < Decimal::ZERO {
+        errors.push(format!(
+            "total_taxable_sales cannot be negative: {}",
+            ret.total_taxable_sales
+        ));
+    }
+    if ret.total_tax_due < Decimal::ZERO {
+        errors.push(format!(
+            "total_tax_due cannot be negative: {}",
+            ret.total_tax_due
+        ));
     }
 
-    // 7. United States Sales Tax JSON (period return or single invoice artifact)
-    if let Ok(ret) = serde_json::from_slice::<UsSalesTaxReturn>(bytes) {
-        let mut errors = Vec::new();
-        if ret.currency != Currency::USD {
-            errors.push(format!("expected USD currency, got {}", ret.currency));
+    // Header sales partition identity: gross == exempt + out_of_nexus + taxable
+    let header_sum = ret.total_exempt_sales + ret.total_out_of_nexus_sales + ret.total_taxable_sales;
+    if header_sum != ret.total_gross_sales {
+        errors.push(format!(
+            "total_exempt_sales ({}) + total_out_of_nexus_sales ({}) + total_taxable_sales ({}) = {} != total_gross_sales ({})",
+            ret.total_exempt_sales,
+            ret.total_out_of_nexus_sales,
+            ret.total_taxable_sales,
+            header_sum,
+            ret.total_gross_sales
+        ));
+    }
+
+    let mut line_gross_sum = Decimal::ZERO;
+    let mut line_exempt_sum = Decimal::ZERO;
+    let mut line_taxable_sum = Decimal::ZERO;
+    let mut line_tax_sum = Decimal::ZERO;
+
+    for (idx, line) in ret.lines.iter().enumerate() {
+        let label = format!("line[{idx}] ({}/{})", line.state, line.city);
+        if line.gross_sales < Decimal::ZERO
+            || line.exempt_sales < Decimal::ZERO
+            || line.taxable_sales < Decimal::ZERO
+            || line.state_tax < Decimal::ZERO
+            || line.county_tax < Decimal::ZERO
+            || line.city_tax < Decimal::ZERO
+            || line.special_tax < Decimal::ZERO
+            || line.total_tax_due < Decimal::ZERO
+        {
+            errors.push(format!("{label} contains negative sales or tax amount"));
         }
-        let line_tax_sum: Decimal = ret.lines.iter().map(|l| l.total_tax_due).sum();
-        if line_tax_sum != ret.total_tax_due {
+        let line_sales_sum = line.exempt_sales + line.taxable_sales;
+        if line_sales_sum != line.gross_sales {
             errors.push(format!(
-                "jurisdiction tax sum {line_tax_sum} != total_tax_due {}",
-                ret.total_tax_due
+                "{label}: exempt_sales ({}) + taxable_sales ({}) = {} != gross_sales ({})",
+                line.exempt_sales, line.taxable_sales, line_sales_sum, line.gross_sales
             ));
         }
-        return Ok(ValidationReport {
-            valid: errors.is_empty(),
-            validator: "us-sales-tax-return-v1".to_string(),
-            errors,
-            warnings: Vec::new(),
-        });
+        let breakdown_tax = line.state_tax + line.county_tax + line.city_tax + line.special_tax;
+        if breakdown_tax != line.total_tax_due {
+            errors.push(format!(
+                "{label}: state_tax + county_tax + city_tax + special_tax ({breakdown_tax}) != total_tax_due ({})",
+                line.total_tax_due
+            ));
+        }
+        line_gross_sum += line.gross_sales;
+        line_exempt_sum += line.exempt_sales;
+        line_taxable_sum += line.taxable_sales;
+        line_tax_sum += line.total_tax_due;
+    }
+
+    if line_taxable_sum != ret.total_taxable_sales {
+        errors.push(format!(
+            "jurisdiction taxable_sales sum ({line_taxable_sum}) != total_taxable_sales ({})",
+            ret.total_taxable_sales
+        ));
+    }
+    if line_tax_sum != ret.total_tax_due {
+        errors.push(format!(
+            "jurisdiction tax sum ({line_tax_sum}) != total_tax_due ({})",
+            ret.total_tax_due
+        ));
+    }
+    if line_exempt_sum > ret.total_exempt_sales {
+        errors.push(format!(
+            "jurisdiction exempt_sales sum ({line_exempt_sum}) exceeds total_exempt_sales ({})",
+            ret.total_exempt_sales
+        ));
+    }
+    let export_exempt = (ret.total_exempt_sales - line_exempt_sum).max(Decimal::ZERO);
+    let reconciled_gross = line_gross_sum + ret.total_out_of_nexus_sales + export_exempt;
+    if reconciled_gross != ret.total_gross_sales {
+        errors.push(format!(
+            "sum(lines.gross_sales) ({line_gross_sum}) + total_out_of_nexus_sales ({}) + export_exempt ({export_exempt}) = {reconciled_gross} != total_gross_sales ({})",
+            ret.total_out_of_nexus_sales, ret.total_gross_sales
+        ));
+    }
+
+    ValidationReport {
+        valid: errors.is_empty(),
+        validator: "us-sales-tax-return-v1".to_string(),
+        errors,
+        warnings: Vec::new(),
+    }
+}
+
+fn validate_us_bytes(cleaned_format: &str, fmt: &str, filename: &str, bytes: &[u8]) -> ErpResult<ValidationReport> {
+    if let Ok(ret) = serde_json::from_slice::<UsSalesTaxReturn>(bytes) {
+        return Ok(validate_us_sales_tax_return(&ret));
     }
 
     let pack = UsSalesTaxPack::with_default_rates(NexusConfig::new());
@@ -1213,20 +1820,618 @@ pub fn validate_compliance_bytes_with_hint(
     pack.validate_artifact(&artifact)
 }
 
-fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
-    let mut errors = Vec::new();
-    if !xml.contains("<Acuse") || !xml.contains("</Acuse>") {
-        errors.push("[SAT-Acuse] missing <Acuse> root element".into());
-    }
-    if !xml.contains("<Folios>") || !xml.contains("<EstatusUUID>") {
-        errors.push("[SAT-Acuse] missing <Folios>/<EstatusUUID> cancellation status".into());
+/// Variant of [`validate_compliance_bytes`] accepting an optional canonical `invoice_id_or_fec_name`
+/// (e.g. DGFiP `<SIREN>FEC<YYYYMMDD>.txt` stored in `ComplianceRecord.invoice_id`).
+pub fn validate_compliance_bytes_with_hint(
+    jurisdiction: &str,
+    format: &str,
+    filename: &str,
+    invoice_id_hint: Option<&str>,
+    bytes: &[u8],
+) -> ErpResult<ValidationReport> {
+    let jur = jurisdiction.trim().to_ascii_uppercase();
+    let base_jur = jur.split('-').next().unwrap_or("");
+    let cleaned_format = format.trim().trim_matches('"');
+    let fmt = cleaned_format.to_ascii_lowercase();
+    let fname_lower = filename.to_ascii_lowercase();
+    let root = detect_xml_root_element(bytes);
+
+    // Phase 1: Explicit non-empty `jurisdiction` ALWAYS takes precedence over filename/content heuristics.
+    if !base_jur.is_empty() {
+        return match base_jur {
+            "BR" => validate_br_bytes(cleaned_format, filename, bytes),
+            "IN" => validate_in_bytes(cleaned_format, filename, bytes),
+            "FR" => validate_fr_bytes(
+                cleaned_format,
+                &fmt,
+                filename,
+                &fname_lower,
+                invoice_id_hint,
+                bytes,
+            ),
+            "IT" => validate_it_bytes(cleaned_format, filename, bytes),
+            "MX" => validate_mx_bytes(cleaned_format, &fmt, filename, bytes, root.as_ref()),
+            "DE" | "EU" => validate_de_eu_bytes(
+                cleaned_format,
+                &fmt,
+                filename,
+                &fname_lower,
+                bytes,
+                root.as_ref(),
+            ),
+            "US" => validate_us_bytes(cleaned_format, &fmt, filename, bytes),
+            other => Err(ErpError::Validation(format!(
+                "unsupported compliance jurisdiction '{other}'"
+            ))),
+        };
     }
 
-    // Validate embedded <ds:Signature> block against official vendored W3C xmldsig-core-schema.xsd
-    if let Some(start) = xml.find("<ds:Signature") {
-        let close = "</ds:Signature>";
-        if let Some(rel_end) = xml[start..].find(close) {
-            let sig_slice = &xml[start..start + rel_end + close.len()];
+    // Phase 2 (empty jurisdiction): explicit format tokens first, then exact XML root-element/namespace
+    // detection, then strict filename extension/prefix heuristics (never broad substring hijacks).
+    if fmt.starts_with("br-") || fmt.contains("br-nfe") {
+        return validate_br_bytes(cleaned_format, filename, bytes);
+    }
+    if fmt.starts_with("in-") || fmt.contains("gst-einvoice") || fmt.contains("nic") {
+        return validate_in_bytes(cleaned_format, filename, bytes);
+    }
+    if fmt.contains("factur") || fmt.contains("cii") || is_explicit_fec_format(&fmt) {
+        return validate_fr_bytes(
+            cleaned_format,
+            &fmt,
+            filename,
+            &fname_lower,
+            invoice_id_hint,
+            bytes,
+        );
+    }
+    if fmt.contains("fatturapa") || fmt.contains("fpr12") || fmt.contains("fpa12") {
+        return validate_it_bytes(cleaned_format, filename, bytes);
+    }
+    if fmt.contains("cfdi") || fmt.contains("pagos") || fmt.contains("acuse") || fmt.contains("cancel") {
+        return validate_mx_bytes(cleaned_format, &fmt, filename, bytes, root.as_ref());
+    }
+    if fmt.contains("gobd")
+        || fmt.contains("gdpdu")
+        || fmt.contains("xrechnung")
+        || fmt.contains("peppol")
+        || fmt.contains("ubl")
+    {
+        return validate_de_eu_bytes(
+            cleaned_format,
+            &fmt,
+            filename,
+            &fname_lower,
+            bytes,
+            root.as_ref(),
+        );
+    }
+    if fmt.starts_with("us-") || fmt.contains("ussalestax") {
+        return validate_us_bytes(cleaned_format, &fmt, filename, bytes);
+    }
+
+    // Binary PDF/A-3b Factur-X check
+    if bytes.starts_with(b"%PDF-") || fname_lower.ends_with(".pdf") {
+        return validate_fr_bytes(
+            cleaned_format,
+            &fmt,
+            filename,
+            &fname_lower,
+            invoice_id_hint,
+            bytes,
+        );
+    }
+
+    // Exact XML root-element / namespace detection (never scans invoice line descriptions).
+    if let Some(ref r) = root {
+        let has_ns = |needle: &str| r.namespaces.iter().any(|n| n.contains(needle));
+        if r.local_name == "nfeProc" || r.local_name == "NFe" || has_ns("portalfiscal.inf.br/nfe") {
+            return validate_br_bytes(cleaned_format, filename, bytes);
+        }
+        if r.local_name == "CrossIndustryInvoice"
+            || r.raw_name == "rsm:CrossIndustryInvoice"
+            || has_ns("CrossIndustryInvoice")
+        {
+            return validate_fr_bytes(
+                cleaned_format,
+                &fmt,
+                filename,
+                &fname_lower,
+                invoice_id_hint,
+                bytes,
+            );
+        }
+        if r.local_name == "FatturaElettronica"
+            || r.raw_name == "p:FatturaElettronica"
+            || has_ns("fatturapa")
+        {
+            return validate_it_bytes(cleaned_format, filename, bytes);
+        }
+        if r.local_name == "Comprobante"
+            || r.raw_name == "cfdi:Comprobante"
+            || r.local_name == "Cancelacion"
+            || r.local_name == "Acuse"
+            || has_ns("sat.gob.mx")
+        {
+            return validate_mx_bytes(cleaned_format, &fmt, filename, bytes, root.as_ref());
+        }
+        if r.local_name == "DataSet"
+            || r.local_name == "Invoice"
+            || r.local_name == "CreditNote"
+            || has_ns("oasis:names:specification:ubl")
+        {
+            return validate_de_eu_bytes(
+                cleaned_format,
+                &fmt,
+                filename,
+                &fname_lower,
+                bytes,
+                root.as_ref(),
+            );
+        }
+    }
+
+    // Non-XML fallback: `.txt` -> FR DGFiP FEC; `.json` -> IN GST vs US Sales Tax; `.xml` -> DE/EU UBL.
+    if fname_lower.ends_with(".txt") {
+        return validate_fr_bytes(
+            cleaned_format,
+            &fmt,
+            filename,
+            &fname_lower,
+            invoice_id_hint,
+            bytes,
+        );
+    }
+    if fname_lower.ends_with(".json") {
+        if fname_lower.starts_with("in-")
+            || fname_lower.contains("gst-einvoice")
+            || serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .is_some_and(|v| v.get("Irn").is_some() || v.get("TranDtls").is_some() || v.get("SellerDtls").is_some())
+        {
+            return validate_in_bytes(cleaned_format, filename, bytes);
+        }
+        return validate_us_bytes(cleaned_format, &fmt, filename, bytes);
+    }
+    if fname_lower.ends_with(".xml") {
+        return validate_de_eu_bytes(
+            cleaned_format,
+            &fmt,
+            filename,
+            &fname_lower,
+            bytes,
+            root.as_ref(),
+        );
+    }
+
+    validate_us_bytes(cleaned_format, &fmt, filename, bytes)
+}
+
+fn check_xml_well_formed_xmllint(xml: &[u8]) -> ErpResult<Vec<String>> {
+    let mut child = Command::new("xmllint")
+        .args(["--nonet", "--noout", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ErpError::Storage(format!("failed to spawn xmllint: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(xml).map_err(ErpError::Io)?;
+    }
+    let output = child.wait_with_output().map_err(ErpError::Io)?;
+    if output.status.success() {
+        return Ok(Vec::new());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut errs: Vec<String> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("[SAT-Acuse-XML] {l}"))
+        .collect();
+    if errs.is_empty() {
+        errs.push("[SAT-Acuse-XML] document is not well-formed XML".into());
+    }
+    Ok(errs)
+}
+
+fn is_valid_mx_rfc(rfc: &str) -> bool {
+    let chars: Vec<char> = rfc.trim().chars().collect();
+    if chars.len() != 12 && chars.len() != 13 {
+        return false;
+    }
+    let prefix_len = chars.len() - 9; // 3 for moral, 4 for fisica
+    let prefix_ok = chars[..prefix_len]
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || *c == '&' || *c == 'Ñ');
+    let date_slice = &chars[prefix_len..prefix_len + 6];
+    let digits_ok = date_slice.iter().all(char::is_ascii_digit);
+    if !prefix_ok || !digits_ok {
+        return false;
+    }
+    let month: u32 = date_slice[2..4]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    let day: u32 = date_slice[4..6]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    chars[prefix_len + 6..]
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+fn is_valid_sat_fecha(fecha: &str) -> bool {
+    let s = fecha.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+        return true;
+    }
+    match s.split_once('.') {
+        Some((dt_part, frac_part)) => {
+            !frac_part.is_empty()
+                && frac_part.len() <= 9
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+                && chrono::NaiveDateTime::parse_from_str(dt_part, "%Y-%m-%dT%H:%M:%S").is_ok()
+        }
+        None => chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok(),
+    }
+}
+
+fn extract_element_xmlns(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let qname = e.name();
+    let qbytes = qname.as_ref();
+    let prefix = qbytes.iter().position(|&b| b == b':').map(|i| &qbytes[..i]);
+    let expected_attr: Vec<u8> = match prefix {
+        Some(p) => [b"xmlns:".as_slice(), p].concat(),
+        None => b"xmlns".to_vec(),
+    };
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == expected_attr.as_slice()
+            && let Ok(val) = attr.unescape_value()
+        {
+            return Some(val.into_owned());
+        }
+    }
+    None
+}
+
+/// Structurally locates the unique direct child `<target_local>` element under single root
+/// `<expected_root_local>` via `quick_xml` (skipping comments, CDATA, and PIs, and supporting
+/// both prefixed `<ds:Signature>` / `<sig:Signature>` and default-namespace `<Signature>`).
+fn find_single_direct_child_span(
+    xml: &str,
+    expected_root_local: &str,
+    target_local: &str,
+) -> Result<(usize, usize), String> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth: usize = 0;
+    let mut root_count: usize = 0;
+    let mut open_start: Option<usize> = None;
+    let mut direct_spans: Vec<(usize, usize)> = Vec::new();
+    let mut total_count: usize = 0;
+
+    loop {
+        let start_pos = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 || local != expected_root_local {
+                        return Err(format!(
+                            "expected single root <{expected_root_local}>, found <{local}>"
+                        ));
+                    }
+                } else if local == target_local {
+                    total_count += 1;
+                    if depth == 1 {
+                        open_start = Some(start_pos);
+                    }
+                }
+                depth += 1;
+            }
+            Ok(XmlEvent::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 || local != expected_root_local {
+                        return Err(format!(
+                            "expected single root <{expected_root_local}>, found <{local}/>"
+                        ));
+                    }
+                } else if local == target_local {
+                    total_count += 1;
+                    if depth == 1 {
+                        let end_pos = reader.buffer_position() as usize;
+                        direct_spans.push((start_pos, end_pos));
+                    }
+                }
+            }
+            Ok(XmlEvent::End(e)) => {
+                if depth == 0 {
+                    return Err("unbalanced XML closing tag".into());
+                }
+                depth -= 1;
+                if depth == 1
+                    && let Some(s) = open_start.take()
+                {
+                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    if local != target_local {
+                        return Err(format!(
+                            "mismatched closing tag </{local}> for <{target_local}>"
+                        ));
+                    }
+                    let end_pos = reader.buffer_position() as usize;
+                    direct_spans.push((s, end_pos));
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Ok(XmlEvent::Comment(_))
+            | Ok(XmlEvent::CData(_))
+            | Ok(XmlEvent::PI(_))
+            | Ok(XmlEvent::Decl(_))
+            | Ok(XmlEvent::DocType(_))
+            | Ok(XmlEvent::Text(_)) => {}
+            Err(e) => {
+                return Err(format!(
+                    "malformed XML at byte {}: {e}",
+                    reader.error_position()
+                ));
+            }
+        }
+    }
+
+    if depth != 0 || open_start.is_some() || root_count != 1 {
+        return Err(format!("malformed <{expected_root_local}> XML document"));
+    }
+    if direct_spans.len() != 1 || total_count != 1 {
+        return Err(format!(
+            "<{expected_root_local}> must contain exactly one direct child <{target_local}> (found {} direct, {} total)",
+            direct_spans.len(),
+            total_count
+        ));
+    }
+    Ok(direct_spans[0])
+}
+
+fn ensure_inherited_prefix_ns(sig_slice: &str, root_ns_decls: &[(String, String)]) -> String {
+    let Some(gt) = sig_slice.find('>') else {
+        return sig_slice.to_string();
+    };
+    let open_tag = &sig_slice[..gt];
+    let Some(after_lt) = open_tag.strip_prefix('<') else {
+        return sig_slice.to_string();
+    };
+    let qname_end = after_lt
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(after_lt.len());
+    let qname = &after_lt[..qname_end];
+    if let Some((prefix, _)) = qname.split_once(':') {
+        let xmlns_attr = format!("xmlns:{prefix}");
+        let already_declared = open_tag.contains(&format!("{xmlns_attr}="));
+        if !already_declared
+            && let Some((_, uri)) = root_ns_decls.iter().find(|(k, _)| k == &xmlns_attr)
+        {
+            let insert_at = 1 + qname_end;
+            let mut out = String::with_capacity(sig_slice.len() + xmlns_attr.len() + uri.len() + 4);
+            out.push_str(&sig_slice[..insert_at]);
+            out.push_str(&format!(" {xmlns_attr}=\"{uri}\""));
+            out.push_str(&sig_slice[insert_at..]);
+            return out;
+        }
+    }
+    sig_slice.to_string()
+}
+
+fn is_valid_sat_estatus_uuid(code: &str) -> bool {
+    matches!(
+        code.trim(),
+        "201" | "202" | "203" | "204" | "205" | "206" | "207" | "208" | "209" | "210" | "211"
+            | "212" | "300" | "301" | "302" | "303" | "304" | "305" | "306" | "307" | "308"
+    )
+}
+
+fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    // 1. Enforce strict whole-document XML well-formedness via libxml2 (`xmllint --nonet --noout -`).
+    let wf_errors = check_xml_well_formed_xmllint(xml.as_bytes())?;
+    errors.extend(wf_errors);
+
+    // 2. Full structural parse via `quick_xml` validating <Acuse>, root xmlns, RfcEmisor, Fecha,
+    //    <Folios>/<UUID>, <EstatusUUID>, and direct child XMLDSig <Signature>.
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut root_seen = false;
+    let mut root_local = String::new();
+    let mut root_xmlns: Option<String> = None;
+    let mut root_ns_decls: Vec<(String, String)> = Vec::new();
+    let mut rfc_emisor = String::new();
+    let mut fecha = String::new();
+    let mut current_folio_uuid: Option<String> = None;
+    let mut current_folio_status: Option<String> = None;
+    let mut folios: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut sig_count = 0usize;
+    let mut embedded_cert_b64 = String::new();
+    let mut has_signed_info = false;
+    let mut has_sig_value = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.is_empty() {
+                    if root_seen {
+                        errors.push("[SAT-Acuse] multiple root elements detected".into());
+                    }
+                    root_seen = true;
+                    root_local = local.clone();
+                    if local != "Acuse" {
+                        errors.push(format!(
+                            "[SAT-Acuse] expected root element <Acuse>, found <{local}>"
+                        ));
+                    } else {
+                        root_xmlns = extract_element_xmlns(&e);
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                            let v = attr.unescape_value().map(|c| c.into_owned()).unwrap_or_default();
+                            if k.starts_with("xmlns:") {
+                                root_ns_decls.push((k.clone(), v.clone()));
+                            }
+                            match k.as_str() {
+                                "RfcEmisor" => rfc_emisor = v,
+                                "Fecha" => fecha = v,
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if stack.len() == 1 && stack[0] == "Acuse" {
+                    if local == "Folios" {
+                        current_folio_uuid = None;
+                        current_folio_status = None;
+                    } else if local == "Signature" {
+                        sig_count += 1;
+                    }
+                } else if stack.len() >= 2 && stack[0] == "Acuse" && stack[1] == "Signature" {
+                    if local == "SignedInfo" {
+                        has_signed_info = true;
+                    } else if local == "SignatureValue" {
+                        has_sig_value = true;
+                    }
+                }
+                stack.push(local);
+            }
+            Ok(XmlEvent::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.is_empty() {
+                    root_seen = true;
+                    root_local = local.clone();
+                    if local == "Acuse" {
+                        root_xmlns = extract_element_xmlns(&e);
+                    }
+                    errors.push(format!(
+                        "[SAT-Acuse] empty root element <{local}/> missing required children"
+                    ));
+                }
+            }
+            Ok(XmlEvent::Text(t)) => {
+                let txt = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    let depth = stack.len();
+                    if depth == 3 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                        if stack[2] == "UUID" {
+                            current_folio_uuid = Some(trimmed.to_string());
+                        } else if stack[2] == "EstatusUUID" {
+                            current_folio_status = Some(trimmed.to_string());
+                        }
+                    } else if depth >= 4
+                        && stack[0] == "Acuse"
+                        && stack[1] == "Signature"
+                        && stack.last().map(String::as_str) == Some("X509Certificate")
+                    {
+                        embedded_cert_b64.push_str(trimmed);
+                    }
+                }
+            }
+            Ok(XmlEvent::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.len() == 2 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                    folios.push((current_folio_uuid.take(), current_folio_status.take()));
+                }
+                if stack.last().map(String::as_str) == Some(local.as_str()) {
+                    stack.pop();
+                } else {
+                    errors.push(format!("[SAT-Acuse-XML] mismatched closing tag </{local}>"));
+                    break;
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => {
+                errors.push(format!("[SAT-Acuse-XML] quick_xml parse error: {e}"));
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !root_seen {
+        errors.push("[SAT-Acuse] missing <Acuse> root element".into());
+    } else if root_local == "Acuse" {
+        match root_xmlns.as_deref() {
+            Some("http://cancelacfd.sat.gob.mx") => {}
+            Some(other) => errors.push(format!(
+                "[SAT-Acuse] unexpected root xmlns '{other}', expected 'http://cancelacfd.sat.gob.mx'"
+            )),
+            None => errors.push(
+                "[SAT-Acuse] missing required root xmlns=\"http://cancelacfd.sat.gob.mx\"".into(),
+            ),
+        }
+    }
+    if !stack.is_empty() {
+        errors.push(format!(
+            "[SAT-Acuse-XML] unclosed XML elements: {}",
+            stack.join(" > ")
+        ));
+    }
+    if !is_valid_mx_rfc(&rfc_emisor) {
+        errors.push(format!(
+            "[SAT-Acuse] invalid or missing RfcEmisor attribute '{rfc_emisor}'"
+        ));
+    }
+    if !is_valid_sat_fecha(&fecha) {
+        errors.push(format!(
+            "[SAT-Acuse] invalid or missing Fecha attribute '{fecha}'"
+        ));
+    }
+    if folios.is_empty() {
+        errors.push("[SAT-Acuse] missing <Folios> cancellation acknowledgment entry".into());
+    }
+    for (idx, (uuid_opt, status_opt)) in folios.iter().enumerate() {
+        match uuid_opt {
+            Some(u) if Uuid::parse_str(u).is_ok() => {}
+            Some(u) => errors.push(format!(
+                "[SAT-Acuse] Folios[{idx}] has invalid SAT <UUID> '{u}'"
+            )),
+            None => errors.push(format!("[SAT-Acuse] Folios[{idx}] missing <UUID> element")),
+        }
+        match status_opt {
+            Some(st) if is_valid_sat_estatus_uuid(st) => {}
+            Some(st) => errors.push(format!(
+                "[SAT-Acuse] Folios[{idx}] has invalid SAT <EstatusUUID> '{st}'"
+            )),
+            None => errors.push(format!(
+                "[SAT-Acuse] Folios[{idx}] missing <EstatusUUID> element"
+            )),
+        }
+    }
+
+    if sig_count != 1 || !has_signed_info || !has_sig_value || embedded_cert_b64.is_empty() {
+        errors.push(
+            "[XMLDSig] <Acuse> must contain exactly one structurally complete <Signature> block"
+                .into(),
+        );
+    }
+
+    // 3. Structurally extract the direct child XMLDSig <Signature> element via `quick_xml`
+    //    (supporting any prefix or default namespace and immune to XML comment injection)
+    //    and validate it against official vendored W3C xmldsig-core-schema.xsd.
+    match find_single_direct_child_span(xml, "Acuse", "Signature") {
+        Ok((start, end)) => {
+            let sig_slice = ensure_inherited_prefix_ns(&xml[start..end], &root_ns_decls);
             let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
             let it_dir = schemas_dir().join("it");
             let xsd_outcome = validate_xsd(
@@ -1239,24 +2444,38 @@ fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
                     errors.push(format!("[XMLDSig-XSD] {e}"));
                 }
             }
-        } else {
-            errors.push("[XMLDSig] unterminated </ds:Signature> element".into());
         }
-    } else {
-        errors.push("[XMLDSig] missing <ds:Signature> element in <Acuse>".into());
+        Err(msg) => {
+            errors.push(format!("[XMLDSig] {msg}"));
+        }
     }
 
-    // Cryptographically verify enveloped SHA-256 digest & OpenSSL RSA-SHA256 PAC signature
+    // 4. Cryptographically verify enveloped SHA-256 digest & OpenSSL RSA-SHA256 PAC signature,
+    //    and explicitly distinguish self-signed integrity from trusted PAC authority.
     let pac = MockPacTransport::new();
     let probe = AcuseCancelacion {
-        rfc_emisor: String::new(),
-        fecha: String::new(),
+        rfc_emisor,
+        fecha,
         folios: Vec::new(),
         xml: xml.to_string(),
         digital_signature: String::new(),
     };
     match pac.verify_acuse_signature(&probe) {
-        Ok(true) => {}
+        Ok(true) => {
+            if let Ok(trusted_b64) = pac.pac_cert_der_b64() {
+                let norm_embedded: String =
+                    embedded_cert_b64.chars().filter(|c| !c.is_whitespace()).collect();
+                let norm_trusted: String =
+                    trusted_b64.chars().filter(|c| !c.is_whitespace()).collect();
+                if norm_embedded != norm_trusted {
+                    warnings.push(
+                        "[XMLDSig-Trust] self-contained RSA-SHA256 XMLDSig integrity verified, \
+                         but embedded X.509 certificate is not pinned to the active trusted PAC certificate"
+                            .into(),
+                    );
+                }
+            }
+        }
         Ok(false) => errors.push(
             "[XMLDSig] OpenSSL RSA-SHA256 signature verification failed on SAT <Acuse>".into(),
         ),
@@ -1265,10 +2484,10 @@ fn validate_mx_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
 
     Ok(ValidationReport {
         valid: errors.is_empty(),
-        validator: "xmllint-xsd:xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256"
+        validator: "xmllint-wellformed+quick-xml+xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256"
             .into(),
         errors,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -1284,17 +2503,44 @@ pub fn run_hsm_reconciliation(hsm_path: &Path) -> ErpResult<HsmReconciliationRep
     reconcile_homesodamachine(hsm_path, &store_dir)
 }
 
-/// Safely resolves a single-segment or relative path inside `base_dir` rejecting path traversal.
+/// Safely resolves a single-segment or relative path inside `base_dir`, rejecting path traversal
+/// (`..`, leading slashes, NUL bytes) AND canonicalizing existing components so symlinks cannot
+/// escape `base_dir`.
 pub fn safe_join_under(base_dir: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.starts_with('/') || rel.starts_with('\\') {
         return None;
     }
     let rel_path = Path::new(rel);
+    let mut comps = Vec::new();
     for comp in rel_path.components() {
         match comp {
-            std::path::Component::Normal(_) => {}
+            std::path::Component::Normal(seg) => comps.push(seg),
             _ => return None,
         }
     }
-    Some(base_dir.join(rel_path))
+    if comps.is_empty() {
+        return None;
+    }
+
+    let canon_base = fs::canonicalize(base_dir).ok()?;
+    let mut current = canon_base.clone();
+    for (idx, seg) in comps.iter().enumerate() {
+        let next = current.join(seg);
+        if fs::symlink_metadata(&next).is_ok() {
+            // Canonicalize resolves symlinks and rejects dangling symlinks (`Err` -> `None`).
+            let canon_next = fs::canonicalize(&next).ok()?;
+            if !canon_next.starts_with(&canon_base) {
+                return None;
+            }
+            current = canon_next;
+        } else {
+            // Path does not exist yet: append remaining strictly-normal components.
+            current = next;
+            for rem in &comps[idx + 1..] {
+                current.push(rem);
+            }
+            return Some(current);
+        }
+    }
+    Some(current)
 }

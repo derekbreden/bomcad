@@ -44,7 +44,7 @@ pub use packing_slip::{
 };
 pub use pdf_writer::{
     encode_code128b, extract_embedded_xml, Align, BadgeStyle, Color, DocumentMeta, Font, PageSize,
-    PdfA3Attachment, PdfDocument, TableColumn, TableRow, TEAL_ACCENT,
+    PdfA3Attachment, PdfDocument, TableColumn, TableRow, MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
 };
 pub use po_doc::{render_purchase_order_pdf, PurchaseOrderDocContext};
 pub use traveler::{render_shop_floor_traveler_pdf, PartDimensionsMm, TravelerContext};
@@ -136,10 +136,30 @@ impl PartyAddress {
     }
 }
 
+/// Rounds a `Decimal` using half-away-from-zero (standard EN 16931 / tax rounding) to `dp` decimal places.
+pub(crate) fn round_tax(value: Decimal, dp: u32) -> Decimal {
+    let mut rounded = value.round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero);
+    rounded.rescale(dp);
+    rounded
+}
+
 /// Formats a fixed-point `Decimal` monetary value with thousands separators and exact ISO-4217 minor units.
 pub(crate) fn format_amount(amount: Decimal, currency: Currency) -> String {
     let dp = currency.minor_units();
     let rounded = amount.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+    format_decimal_grouped(rounded, dp as usize)
+}
+
+/// Formats a unit price with adaptive precision: at least `currency.minor_units()` and up to 6
+/// significant fractional digits when `amount` has sub-minor-unit precision, so sub-cent industrial
+/// fastener/wire unit prices never print as `0.00` and `qty * displayed_unit_price` reconciles.
+pub(crate) fn format_unit_price(amount: Decimal, currency: Currency) -> String {
+    let min_dp = currency.minor_units();
+    let max_dp = min_dp.max(6);
+    let rounded = amount
+        .round_dp_with_strategy(max_dp, RoundingStrategy::MidpointNearestEven)
+        .normalize();
+    let dp = rounded.scale().clamp(min_dp, max_dp);
     format_decimal_grouped(rounded, dp as usize)
 }
 

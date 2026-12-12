@@ -40,7 +40,8 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::xml_util::{
-    escape_xml, format_tax_fixed, openssl_bin, round_tax, schemas_dir, validate_xsd,
+    canonicalize_xml_c14n, escape_xml, format_tax_fixed, openssl_bin, round_tax, schemas_dir,
+    validate_well_formed_xml, validate_xsd,
 };
 
 pub const CFDI_NAMESPACE: &str = "http://www.sat.gob.mx/cfd/4";
@@ -237,7 +238,7 @@ pub mod sat_catalogs {
 
     /// Validates a Mexican RFC against the official SAT `tdCFDI:t_RFC` pattern.
     pub fn validate_rfc(rfc: &str) -> ErpResult<()> {
-        let norm = rfc.trim().to_ascii_uppercase();
+        let norm = rfc.trim().to_uppercase();
         let re = Regex::new(
             r"^[A-Z&Ñ]{3,4}[0-9]{2}(0[1-9]|1[012])(0[1-9]|[12][0-9]|3[01])[A-Z0-9]{2}[0-9A]$",
         )
@@ -552,6 +553,9 @@ pub struct MxCfdiPack {
     /// Override SAT withholding tax type when lines specify `withholding_rate > 0`.
     /// When `None`, automatically classifies 10% / 1.25% as ISR (`001`) and 10.6667% / 4% as IVA (`002`).
     pub withholding_tax: Option<MxWithholdingTax>,
+    /// Optional trusted PAC certificate (Base64 DER) used by [`validate_artifact`](CompliancePack::validate_artifact)
+    /// to cryptographically verify `tfd:TimbreFiscalDigital/@SelloSAT`.
+    pub trusted_pac_cert_der_b64: Option<String>,
 }
 
 impl Default for MxCfdiPack {
@@ -559,6 +563,7 @@ impl Default for MxCfdiPack {
         Self {
             custom_csd: None,
             withholding_tax: None,
+            trusted_pac_cert_der_b64: None,
         }
     }
 }
@@ -575,6 +580,11 @@ impl MxCfdiPack {
 
     pub fn with_withholding_tax(mut self, tax: MxWithholdingTax) -> Self {
         self.withholding_tax = Some(tax);
+        self
+    }
+
+    pub fn with_trusted_pac_cert(mut self, cert_der_b64: impl Into<String>) -> Self {
+        self.trusted_pac_cert_der_b64 = Some(cert_der_b64.into());
         self
     }
 
@@ -714,8 +724,26 @@ impl CompliancePack for MxCfdiPack {
         let mut traslados_map: BTreeMap<(String, Decimal), (Decimal, Decimal)> = BTreeMap::new();
         let mut retenciones_map: BTreeMap<(String, Decimal), (Decimal, Decimal)> = BTreeMap::new();
 
+        if invoice.currency != Currency::MXN {
+            let fx_6 = round_tax(invoice.fx_rate_to_functional, 6);
+            if invoice.fx_rate_to_functional <= Decimal::ZERO || fx_6 < Decimal::new(1, 6) {
+                return Err(ErpError::Validation(format!(
+                    "CFDI 4.0 TipoCambio (fx_rate_to_functional) must be at least 0.000001 for non-MXN currency {}, got {}",
+                    invoice.currency, invoice.fx_rate_to_functional
+                )));
+            }
+        }
+
         for line in &mut invoice.lines {
-            line.line_total = round_tax(line.quantity * line.unit_price, 2);
+            if line.unit_price.is_sign_negative() {
+                return Err(ErpError::Validation(format!(
+                    "CFDI 4.0 Concepto ValorUnitario ({}) cannot be negative",
+                    line.unit_price
+                )));
+            }
+            let qty_6 = round_tax(line.quantity, 6);
+            let up_6 = round_tax(line.unit_price, 6);
+            line.line_total = round_tax(qty_6 * up_6, 2);
             subtotal += line.line_total;
 
             let obj = normalize_objeto_imp(&line.tax_category);
@@ -729,6 +757,14 @@ impl CompliancePack for MxCfdiPack {
                 line.withholding_rate = Decimal::ZERO;
                 line.withholding_amount = Decimal::ZERO;
                 continue;
+            }
+
+            if obj == "02" && (line.unit_price <= Decimal::ZERO || line.line_total <= Decimal::ZERO)
+            {
+                return Err(ErpError::Validation(format!(
+                    "CFDI 4.0 Concepto with ObjetoImp='02' requires positive ValorUnitario and tax Base (line {} has unit_price={}, line_total={}); use ObjetoImp='01' for zero-value items",
+                    line.line_no, line.unit_price, line.line_total
+                )));
             }
 
             let iva_rate = if is_export {
@@ -854,15 +890,19 @@ impl CompliancePack for MxCfdiPack {
         let xml_str = std::str::from_utf8(&artifact.content)
             .map_err(|e| ErpError::Validation(format!("CFDI 4.0 XML is not valid UTF-8: {e}")))?;
 
-        if artifact.format == "mx-cfdi-cancelacion-xml" || xml_str.contains("<Cancelacion") {
+        let doc_struct = inspect_cfdi_structure(xml_str);
+        let is_cancelacion_root = doc_struct
+            .as_ref()
+            .is_ok_and(|s| s.root_local_name.as_deref() == Some("Cancelacion"));
+        if artifact.format == "mx-cfdi-cancelacion-xml" || is_cancelacion_root {
             return verify_cancellation_xml(xml_str);
         }
 
         let mx_dir = schemas_dir().join("mx");
         let catalog = mx_dir.join("catalog.xml");
 
-        let has_tfd = xml_str.contains("TimbreFiscalDigital");
-        let has_pagos = xml_str.contains("pago20:Pagos") || xml_str.contains(PAGOS20_NAMESPACE);
+        let has_tfd = doc_struct.as_ref().is_ok_and(|s| s.has_tfd);
+        let has_pagos = doc_struct.as_ref().is_ok_and(|s| s.has_pagos20);
         let xsd_path = match (has_pagos, has_tfd) {
             (true, true) => mx_dir.join("cfdv40-pagos20-tfd11.xsd"),
             (true, false) => mx_dir.join("cfdv40-pagos20.xsd"),
@@ -871,7 +911,7 @@ impl CompliancePack for MxCfdiPack {
         };
 
         let mut errors = Vec::new();
-        let warnings = Vec::new();
+        let mut warnings = Vec::new();
 
         // 1. Official SAT CFDI 4.0 (+ Pagos 2.0 + TFD 1.1 if present) XSD validation via xmllint --nonet
         let xsd_outcome = validate_xsd(&artifact.content, &xsd_path, &catalog)?;
@@ -906,49 +946,17 @@ impl CompliancePack for MxCfdiPack {
                         errors.push(format!("[SAT-TFD-XSD] {e}"));
                     }
                 }
+            } else {
+                errors.push("[SAT-TFD] failed to extract <tfd:TimbreFiscalDigital> element".into());
             }
         }
 
-        // 4. Parse CFDI attributes, verify arithmetic, SAT catalogs, Pagos 2.0 math, and RSA-SHA256 CSD signature!
+        // 4. Parse CFDI attributes, verify arithmetic, Concepto/Impuestos reconciliation,
+        //    SAT catalogs, Pagos 2.0 math, and RSA-SHA256 CSD signature!
         match parse_cfdi_xml(xml_str) {
             Err(e) => errors.push(format!("[CFDI-Parse] {e}")),
             Ok(parsed) => {
-                // Verify SubTotal == sum(Concepto.Importe)
-                let sum_conceptos: Decimal = parsed
-                    .conceptos
-                    .iter()
-                    .filter_map(|c| c.importe.parse::<Decimal>().ok())
-                    .sum();
-                if let Ok(sub) = parsed.subtotal.parse::<Decimal>() {
-                    if round_tax(sub, 2) != round_tax(sum_conceptos, 2) {
-                        errors.push(format!(
-                            "[CFDI-Math] SubTotal ({sub}) != sum(Concepto.Importe) ({sum_conceptos})"
-                        ));
-                    }
-                    let tras = parsed
-                        .total_impuestos_trasladados
-                        .as_deref()
-                        .and_then(|s| s.parse::<Decimal>().ok())
-                        .unwrap_or(Decimal::ZERO);
-                    let ret = parsed
-                        .total_impuestos_retenidos
-                        .as_deref()
-                        .and_then(|s| s.parse::<Decimal>().ok())
-                        .unwrap_or(Decimal::ZERO);
-                    let desc = parsed
-                        .descuento
-                        .as_deref()
-                        .and_then(|s| s.parse::<Decimal>().ok())
-                        .unwrap_or(Decimal::ZERO);
-                    if let Ok(tot) = parsed.total.parse::<Decimal>() {
-                        let expected_total = round_tax(sub - desc + tras - ret, 2);
-                        if round_tax(tot, 2) != expected_total {
-                            errors.push(format!(
-                                "[CFDI-Math] Total ({tot}) != SubTotal ({sub}) - Descuento ({desc}) + Trasladados ({tras}) - Retenidos ({ret}) = {expected_total}"
-                            ));
-                        }
-                    }
-                }
+                validate_cfdi_math_and_taxes(&parsed, &mut errors);
 
                 // Pagos 2.0 semantic and exact-Decimal arithmetic verification
                 if has_pagos || parsed.tipo_de_comprobante == "P" {
@@ -964,6 +972,126 @@ impl CompliancePack for MxCfdiPack {
                             .into(),
                     ),
                     Err(e) => errors.push(format!("[CFDI-Signature] verification error: {e}")),
+                }
+
+                // Verify TimbreFiscalDigital 1.1 binding to Comprobante/@Sello and TFD fields/signature.
+                if has_tfd {
+                    match parse_tfd_attrs(xml_str) {
+                        Err(e) => errors.push(format!(
+                            "[CFDI-TFD] failed to parse TimbreFiscalDigital: {e}"
+                        )),
+                        Ok(tfd) => {
+                            if tfd.version.trim() != "1.1" {
+                                errors.push(format!(
+                                    "[CFDI-TFD] TimbreFiscalDigital/@Version must be '1.1', got '{}'",
+                                    tfd.version
+                                ));
+                            }
+                            if let Err(e) = validate_sat_uuid(&tfd.uuid) {
+                                errors.push(format!(
+                                    "[CFDI-TFD] invalid TimbreFiscalDigital/@UUID: {e}"
+                                ));
+                            }
+                            if chrono::NaiveDateTime::parse_from_str(
+                                tfd.fecha_timbrado.trim(),
+                                "%Y-%m-%dT%H:%M:%S",
+                            )
+                            .is_err()
+                            {
+                                errors.push(format!(
+                                    "[CFDI-TFD] invalid TimbreFiscalDigital/@FechaTimbrado '{}'",
+                                    tfd.fecha_timbrado
+                                ));
+                            }
+                            if let Err(e) = sat_catalogs::validate_rfc(&tfd.rfc_prov_certif) {
+                                errors.push(format!(
+                                    "[CFDI-TFD] invalid TimbreFiscalDigital/@RfcProvCertif: {e}"
+                                ));
+                            }
+                            if tfd.no_certificado_sat.len() != 20
+                                || !tfd.no_certificado_sat.bytes().all(|b| b.is_ascii_digit())
+                            {
+                                errors.push(format!(
+                                    "[CFDI-TFD] invalid TimbreFiscalDigital/@NoCertificadoSAT '{}'",
+                                    tfd.no_certificado_sat
+                                ));
+                            }
+                            if tfd.sello_cfd.trim().is_empty() {
+                                errors.push(
+                                    "[CFDI-TFD] TimbreFiscalDigital/@SelloCFD is empty".into(),
+                                );
+                            } else if tfd.sello_cfd.trim() != parsed.sello.trim() {
+                                errors.push(
+                                    "[CFDI-TFD] TimbreFiscalDigital/@SelloCFD does not match Comprobante/@Sello"
+                                        .into(),
+                                );
+                            }
+                            let sello_sat_trimmed = tfd.sello_sat.trim();
+                            match BASE64.decode(sello_sat_trimmed) {
+                                Err(_) if sello_sat_trimmed.is_empty() => {
+                                    errors.push(
+                                        "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT is missing or invalid base64"
+                                            .into(),
+                                    );
+                                }
+                                Err(_) => {
+                                    errors.push(
+                                        "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT is missing or invalid base64"
+                                            .into(),
+                                    );
+                                }
+                                Ok(sig_bytes) if sig_bytes.is_empty() => {
+                                    errors.push(
+                                        "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT is missing or invalid base64"
+                                            .into(),
+                                    );
+                                }
+                                Ok(sig_bytes) if sig_bytes.len() < 128 => {
+                                    errors.push(format!(
+                                        "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT decoded length ({} bytes) is shorter than minimum 1024-bit RSA signature (128 bytes)",
+                                        sig_bytes.len()
+                                    ));
+                                }
+                                Ok(_) => {
+                                    let tfd_cadena = build_tfd_cadena_original(&tfd);
+                                    if let Some(pac_cert_b64) = &self.trusted_pac_cert_der_b64 {
+                                        match verify_csd_signature(
+                                            &tfd_cadena,
+                                            &tfd.sello_sat,
+                                            pac_cert_b64,
+                                        ) {
+                                            Ok(true) => {}
+                                            Ok(false) => errors.push(
+                                                "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT failed cryptographic verification against trusted PAC certificate"
+                                                    .into(),
+                                            ),
+                                            Err(e) => errors.push(format!(
+                                                "[CFDI-TFD] TimbreFiscalDigital/@SelloSAT verification error: {e}"
+                                            )),
+                                        }
+                                    } else {
+                                        let verified_by_active_pac = default_pac_csd()
+                                            .ok()
+                                            .and_then(|pac_csd| {
+                                                verify_csd_signature(
+                                                    &tfd_cadena,
+                                                    &tfd.sello_sat,
+                                                    &pac_csd.cert_der_b64,
+                                                )
+                                                .ok()
+                                            })
+                                            .unwrap_or(false);
+                                        if !verified_by_active_pac {
+                                            warnings.push(
+                                                "[CFDI-TFD-Trust] TimbreFiscalDigital/@SelloSAT meets minimum RSA signature length (>= 128 bytes) but was not cryptographically verified against a pinned PAC certificate"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1040,6 +1168,12 @@ impl MockPacTransport {
         }
     }
 
+    /// Returns the active PAC certificate in Base64 DER format (suitable for
+    /// [`MxCfdiPack::with_trusted_pac_cert`]).
+    pub fn pac_cert_der_b64(&self) -> ErpResult<String> {
+        Ok(self.active_pac_csd()?.cert_der_b64)
+    }
+
     /// Verifies the PAC's `SelloSAT` inside a stamped CFDI 4.0 XML against the TFD 1.1 cadena
     /// original and this PAC's certificate.
     pub fn verify_timbre_signature(&self, stamped_xml: &str) -> ErpResult<bool> {
@@ -1108,7 +1242,7 @@ impl MockPacTransport {
 
     /// Cryptographically verifies the PAC's XMLDSig signature on an [`AcuseCancelacion`].
     pub fn verify_acuse_signature(&self, acuse: &AcuseCancelacion) -> ErpResult<bool> {
-        verify_enveloped_xmldsig(&acuse.xml, "</Acuse>")
+        verify_enveloped_xmldsig(&acuse.xml, "Acuse")
     }
 }
 
@@ -1121,13 +1255,14 @@ impl EInvoiceTransport for MockPacTransport {
         let xml_str = std::str::from_utf8(&artifact.content)
             .map_err(|e| ErpError::Validation(format!("CFDI XML is not valid UTF-8: {e}")))?;
 
-        if xml_str.contains("TimbreFiscalDigital") {
+        let doc_struct = inspect_cfdi_structure(xml_str)?;
+        if doc_struct.has_tfd {
             return Err(ErpError::Validation(
                 "CFDI 4.0 artifact already contains a TimbreFiscalDigital complemento".into(),
             ));
         }
 
-        let has_pagos = xml_str.contains("pago20:Pagos") || xml_str.contains(PAGOS20_NAMESPACE);
+        let has_pagos = doc_struct.has_pagos20;
 
         // 1. Parse and verify CSD RSA-SHA256 signature.
         let parsed = parse_cfdi_xml(xml_str)?;
@@ -1155,15 +1290,16 @@ impl EInvoiceTransport for MockPacTransport {
             )));
         }
 
-        if has_pagos {
-            let mut sem_errors = Vec::new();
+        let mut sem_errors = Vec::new();
+        validate_cfdi_math_and_taxes(&parsed, &mut sem_errors);
+        if has_pagos || parsed.tipo_de_comprobante == "P" {
             validate_pagos20_semantics(&parsed, &mut sem_errors);
-            if !sem_errors.is_empty() {
-                return Err(ErpError::Validation(format!(
-                    "PAC rejected CFDI 4.0 Pagos 2.0 semantic failure: {}",
-                    sem_errors.join("; ")
-                )));
-            }
+        }
+        if !sem_errors.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "PAC rejected CFDI 4.0 semantic/math failure: {}",
+                sem_errors.join("; ")
+            )));
         }
 
         // 3. Mint TimbreFiscalDigital 1.1 with real RSA-SHA256 SelloSAT.
@@ -1196,24 +1332,28 @@ impl EInvoiceTransport for MockPacTransport {
 
         // cfdv40.xsd allows at most ONE <cfdi:Complemento> element (with unbounded xs:any children),
         // so if <cfdi:Complemento> already exists (e.g. for <pago20:Pagos>), insert TFD inside it!
-        let mut stamped_xml = if let Some(comp_end) = xml_str.rfind("</cfdi:Complemento>") {
-            let mut out = String::with_capacity(xml_str.len() + tfd_elem.len() + 128);
-            out.push_str(&xml_str[..comp_end]);
-            out.push_str(&tfd_elem);
-            out.push_str(&xml_str[comp_end..]);
-            out
-        } else {
-            let tfd_block = format!("  <cfdi:Complemento>\n{tfd_elem}  </cfdi:Complemento>\n");
-            let closing_tag = "</cfdi:Comprobante>";
-            let insert_pos = xml_str.rfind(closing_tag).ok_or_else(|| {
-                ErpError::Validation("malformed CFDI 4.0 XML: missing </cfdi:Comprobante>".into())
-            })?;
-            let mut out = String::with_capacity(xml_str.len() + tfd_block.len() + 128);
-            out.push_str(&xml_str[..insert_pos]);
-            out.push_str(&tfd_block);
-            out.push_str(&xml_str[insert_pos..]);
-            out
-        };
+        let mut stamped_xml =
+            if let Some(comp_end) = find_element_close_start(xml_str, &["Comprobante", "Complemento"])
+            {
+                let mut out = String::with_capacity(xml_str.len() + tfd_elem.len() + 128);
+                out.push_str(&xml_str[..comp_end]);
+                out.push_str(&tfd_elem);
+                out.push_str(&xml_str[comp_end..]);
+                out
+            } else {
+                let tfd_block = format!("  <cfdi:Complemento>\n{tfd_elem}  </cfdi:Complemento>\n");
+                let insert_pos =
+                    find_element_close_start(xml_str, &["Comprobante"]).ok_or_else(|| {
+                        ErpError::Validation(
+                            "malformed CFDI 4.0 XML: missing </cfdi:Comprobante>".into(),
+                        )
+                    })?;
+                let mut out = String::with_capacity(xml_str.len() + tfd_block.len() + 128);
+                out.push_str(&xml_str[..insert_pos]);
+                out.push_str(&tfd_block);
+                out.push_str(&xml_str[insert_pos..]);
+                out
+            };
 
         // Also enrich root xsi:schemaLocation with TFD 1.1 schema location.
         stamped_xml = stamped_xml.replacen(
@@ -1222,64 +1362,19 @@ impl EInvoiceTransport for MockPacTransport {
             1,
         );
 
-        // 4. Validate stamped CFDI 4.0 (+ Pagos 2.0) + TFD 1.1 against official SAT XSDs via xmllint.
-        let stamped_bytes = stamped_xml.into_bytes();
-        let post_xsd = if has_pagos {
-            mx_dir.join("cfdv40-pagos20-tfd11.xsd")
-        } else {
-            mx_dir.join("cfdv40-tfd11.xsd")
-        };
-        let combined_check = validate_xsd(&stamped_bytes, &post_xsd, &catalog)?;
-        if !combined_check.valid {
-            return Err(ErpError::Validation(format!(
-                "stamped CFDI 4.0 failed SAT XSD validation: {}",
-                combined_check.errors.join("; ")
-            )));
-        }
-
-        let stamped_str = std::str::from_utf8(&stamped_bytes).expect("valid UTF-8");
-        let tfd_only = extract_tfd_element_xml(stamped_str).ok_or_else(|| {
-            ErpError::Storage("internal error: stamped XML missing TimbreFiscalDigital".into())
-        })?;
-        let tfd_check = validate_xsd(
-            tfd_only.as_bytes(),
-            &mx_dir.join("TimbreFiscalDigitalv11.xsd"),
-            &catalog,
-        )?;
-        if !tfd_check.valid {
-            return Err(ErpError::Validation(format!(
-                "stamped TimbreFiscalDigital failed TimbreFiscalDigitalv11.xsd validation: {}",
-                tfd_check.errors.join("; ")
-            )));
-        }
-
-        if has_pagos {
-            let pagos_only = extract_pagos20_element_xml(stamped_str).ok_or_else(|| {
-                ErpError::Storage("internal error: stamped XML missing pago20:Pagos".into())
-            })?;
-            let pagos_check =
-                validate_xsd(pagos_only.as_bytes(), &mx_dir.join("Pagos20.xsd"), &catalog)?;
-            if !pagos_check.valid {
-                return Err(ErpError::Validation(format!(
-                    "stamped Pagos 2.0 failed Pagos20.xsd validation: {}",
-                    pagos_check.errors.join("; ")
-                )));
-            }
-        }
-
-        artifact.content = stamped_bytes;
+        // 4. Validate stamped CFDI 4.0 (+ Pagos 2.0) + TFD 1.1 via full MxCfdiPack validator
+        //    (official SAT XSDs, exact math/tax reconciliation, CSD signature, and PAC TFD signature).
+        artifact.content = stamped_xml.into_bytes();
         artifact.fiscal_uuid = Some(fiscal_uuid);
-        artifact.validation = Some(ValidationReport {
-            valid: true,
-            validator: if has_pagos {
-                "xmllint-xsd:cfdv40.xsd+Pagos20.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
-            } else {
-                "xmllint-xsd:cfdv40.xsd+TimbreFiscalDigitalv11.xsd+openssl-rsa-sha256"
-            }
-            .into(),
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        });
+        let validator = MxCfdiPack::new().with_trusted_pac_cert(pac_csd.cert_der_b64);
+        let report = validator.validate_artifact(&artifact)?;
+        if !report.valid {
+            return Err(ErpError::Validation(format!(
+                "stamped CFDI 4.0 failed validation: {}",
+                report.errors.join("; ")
+            )));
+        }
+        artifact.validation = Some(report);
         Ok(artifact)
     }
 }
@@ -1462,6 +1557,36 @@ fn validate_mx_postal_code(cp: &str) -> ErpResult<()> {
     }
 }
 
+/// Sanitizes free-text CFDI 4.0 XML attributes to obey SAT `[^|]{1,max_chars}` and
+/// `xs:whiteSpace="collapse"` restrictions, and strips XML 1.0 illegal noncharacters
+/// (`U+FFFE`/`U+FFFF`) matching [`escape_xml`] so `cadena original` matches rendered XML.
+fn sanitize_cfdi_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !matches!(c as u32, 0xFFFE | 0xFFFF))
+        .map(|c| match c {
+            '|' => '-',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Formats `ValorUnitario` per SAT `tdCFDI:t_Importe` (`fractionDigits=6`), preserving up to 6
+/// decimals with at least 2 decimals so `Cantidad * ValorUnitario` reconciles with `Importe`.
+fn format_cfdi_unit_price(val: Decimal) -> String {
+    let rounded = round_tax(val, 6).normalize();
+    let dp = rounded.scale().clamp(2, 6);
+    format_tax_fixed(rounded, dp)
+}
+
 fn build_cfdi_struct(
     invoice: &TaxInvoice,
     csd: &CsdCredentials,
@@ -1508,13 +1633,13 @@ fn build_cfdi_struct(
         receptor_uso_cfdi,
     ) = if is_export {
         let sat_pais = sat_catalogs::iso2_to_sat_pais(&invoice.buyer.country_iso2)?;
-        let buyer_id_trimmed = invoice.buyer.tax_id.trim();
-        let num_reg = if buyer_id_trimmed.is_empty()
-            || buyer_id_trimmed.eq_ignore_ascii_case(FOREIGN_GENERIC_RFC)
+        let buyer_id_sanitized = sanitize_cfdi_text(&invoice.buyer.tax_id, 40);
+        let num_reg = if buyer_id_sanitized.is_empty()
+            || buyer_id_sanitized.eq_ignore_ascii_case(FOREIGN_GENERIC_RFC)
         {
             None
         } else {
-            Some(buyer_id_trimmed.to_string())
+            Some(buyer_id_sanitized)
         };
         let uso = invoice
             .buyer_reference
@@ -1544,7 +1669,7 @@ fn build_cfdi_struct(
         let uso = invoice.buyer_reference.as_deref().unwrap_or("G03");
         sat_catalogs::validate_uso_cfdi(uso)?;
         (
-            invoice.buyer.tax_id.trim().to_ascii_uppercase(),
+            invoice.buyer.tax_id.trim().to_uppercase(),
             invoice.buyer.postal_code.trim().to_string(),
             None,
             None,
@@ -1572,10 +1697,23 @@ fn build_cfdi_struct(
         let mut line_traslados = Vec::new();
         let mut line_retenciones = Vec::new();
 
+        if line.unit_price.is_sign_negative() {
+            return Err(ErpError::Validation(format!(
+                "CFDI 4.0 Concepto ValorUnitario ({}) cannot be negative",
+                line.unit_price
+            )));
+        }
+
         if objeto_imp == "02" {
             let tasa_str = format_tax_fixed(line.tax_rate, 6);
             let imp_amt = round_tax(line.tax_amount, 2);
             let base = round_tax(line.line_total, 2);
+            if line.unit_price <= Decimal::ZERO || base <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "CFDI 4.0 Concepto with ObjetoImp='02' requires positive ValorUnitario and Traslado/@Base >= 0.000001 (got unit_price={}, base={}); use ObjetoImp='01' for zero-value items",
+                    line.unit_price, base
+                )));
+            }
 
             line_traslados.push(CfdiConceptoTax {
                 base: format_tax_fixed(base, 2),
@@ -1610,14 +1748,34 @@ fn build_cfdi_struct(
             }
         }
 
+        let qty_6 = round_tax(line.quantity, 6).normalize();
+        if qty_6 < Decimal::new(1, 6) {
+            return Err(ErpError::Validation(format!(
+                "CFDI 4.0 Concepto Cantidad ({}) must be at least 0.000001",
+                line.quantity
+            )));
+        }
+        let no_id = sanitize_cfdi_text(line.part_id.as_str(), 100);
+        let unidad = sanitize_cfdi_text(line.unit.code(), 20);
+        let descripcion = sanitize_cfdi_text(&line.description, 1000);
+        let descripcion = if descripcion.is_empty() {
+            if no_id.is_empty() {
+                "Producto o servicio".to_string()
+            } else {
+                no_id.clone()
+            }
+        } else {
+            descripcion
+        };
+
         conceptos.push(CfdiConceptoData {
             clave_prod_serv: clave_prod_serv.to_string(),
-            no_identificacion: Some(line.part_id.as_str().to_string()),
-            cantidad: line.quantity.normalize().to_string(),
+            no_identificacion: (!no_id.is_empty()).then_some(no_id),
+            cantidad: qty_6.to_string(),
             clave_unidad: clave_unidad.to_string(),
-            unidad: Some(line.unit.code().to_string()),
-            descripcion: line.description.clone(),
-            valor_unitario: format_tax_fixed(line.unit_price, 2),
+            unidad: (!unidad.is_empty()).then_some(unidad),
+            descripcion,
+            valor_unitario: format_cfdi_unit_price(line.unit_price),
             importe: format_tax_fixed(line.line_total, 2),
             descuento: None,
             objeto_imp,
@@ -1666,31 +1824,43 @@ fn build_cfdi_struct(
     let tipo_cambio = if invoice.currency == Currency::MXN {
         Some("1".into())
     } else {
-        Some(format_tax_fixed(invoice.fx_rate_to_functional, 4))
+        let fx_6 = round_tax(invoice.fx_rate_to_functional, 6);
+        if invoice.fx_rate_to_functional <= Decimal::ZERO || fx_6 < Decimal::new(1, 6) {
+            return Err(ErpError::Validation(format!(
+                "CFDI 4.0 TipoCambio must be at least 0.000001 for non-MXN currency {}, got {}",
+                invoice.currency, invoice.fx_rate_to_functional
+            )));
+        }
+        let dp = fx_6.normalize().scale().clamp(4, 6);
+        Some(format_tax_fixed(fx_6, dp))
     };
+
+    let emisor_nombre = sanitize_cfdi_text(&invoice.seller.legal_name, 300);
+    if emisor_nombre.is_empty() {
+        return Err(ErpError::Validation(
+            "CFDI 4.0 Emisor/@Nombre cannot be empty".into(),
+        ));
+    }
+    let receptor_nombre = sanitize_cfdi_text(&invoice.buyer.legal_name, 300);
+    if receptor_nombre.is_empty() {
+        return Err(ErpError::Validation(
+            "CFDI 4.0 Receptor/@Nombre cannot be empty".into(),
+        ));
+    }
+    let serie_clean = sanitize_cfdi_text(&invoice.series, 25);
+    let folio_clean = sanitize_cfdi_text(&invoice.folio, 40);
+    let cond_clean = sanitize_cfdi_text(&invoice.payment_terms, 1000);
 
     Ok(CfdiParsedData {
         version: "4.0".into(),
-        serie: if invoice.series.trim().is_empty() {
-            None
-        } else {
-            Some(invoice.series.trim().to_string())
-        },
-        folio: if invoice.folio.trim().is_empty() {
-            None
-        } else {
-            Some(invoice.folio.trim().to_string())
-        },
+        serie: (!serie_clean.is_empty()).then_some(serie_clean),
+        folio: (!folio_clean.is_empty()).then_some(folio_clean),
         fecha: invoice.issue_datetime.format("%Y-%m-%dT%H:%M:%S").to_string(),
         sello: String::new(),
         forma_pago: Some(forma_pago.to_string()),
         no_certificado: csd.no_certificado.clone(),
         certificado: csd.cert_der_b64.clone(),
-        condiciones_de_pago: if invoice.payment_terms.trim().is_empty() {
-            None
-        } else {
-            Some(invoice.payment_terms.trim().to_string())
-        },
+        condiciones_de_pago: (!cond_clean.is_empty()).then_some(cond_clean),
         subtotal: format_tax_fixed(invoice.subtotal, 2),
         descuento: None,
         moneda: invoice.currency.as_str().to_string(),
@@ -1702,13 +1872,13 @@ fn build_cfdi_struct(
         lugar_expedicion: invoice.seller.postal_code.trim().to_string(),
         confirmacion: None,
 
-        emisor_rfc: invoice.seller.tax_id.trim().to_ascii_uppercase(),
-        emisor_nombre: invoice.seller.legal_name.trim().to_string(),
+        emisor_rfc: invoice.seller.tax_id.trim().to_uppercase(),
+        emisor_nombre,
         emisor_regimen: emisor_regimen.to_string(),
         emisor_fac_atr: None,
 
         receptor_rfc,
-        receptor_nombre: invoice.buyer.legal_name.trim().to_string(),
+        receptor_nombre,
         receptor_domicilio_fiscal,
         receptor_residencia_fiscal,
         receptor_num_reg_id_trib,
@@ -2664,11 +2834,19 @@ fn apply_cfdi_element(
 
 fn parse_tfd_attrs(xml: &str) -> ErpResult<TfdAttrs> {
     let mut reader = Reader::from_str(xml);
+    let mut path: Vec<String> = Vec::new();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() == b"TimbreFiscalDigital" {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                path.push(local);
+                let is_tfd = path.len() == 1 && path[0] == "TimbreFiscalDigital"
+                    || path.len() == 3
+                        && path[0] == "Comprobante"
+                        && path[1] == "Complemento"
+                        && path[2] == "TimbreFiscalDigital";
+                if is_tfd {
                     let attrs = collect_attrs(&e);
                     return Ok(TfdAttrs {
                         version: attrs.get("Version").cloned().unwrap_or_default(),
@@ -2683,6 +2861,32 @@ fn parse_tfd_attrs(xml: &str) -> ErpResult<TfdAttrs> {
                         sello_sat: attrs.get("SelloSAT").cloned().unwrap_or_default(),
                     });
                 }
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let is_tfd = (path.is_empty() && local == "TimbreFiscalDigital")
+                    || (path.len() == 2
+                        && path[0] == "Comprobante"
+                        && path[1] == "Complemento"
+                        && local == "TimbreFiscalDigital");
+                if is_tfd {
+                    let attrs = collect_attrs(&e);
+                    return Ok(TfdAttrs {
+                        version: attrs.get("Version").cloned().unwrap_or_default(),
+                        uuid: attrs.get("UUID").cloned().unwrap_or_default(),
+                        fecha_timbrado: attrs.get("FechaTimbrado").cloned().unwrap_or_default(),
+                        rfc_prov_certif: attrs.get("RfcProvCertif").cloned().unwrap_or_default(),
+                        sello_cfd: attrs.get("SelloCFD").cloned().unwrap_or_default(),
+                        no_certificado_sat: attrs
+                            .get("NoCertificadoSAT")
+                            .cloned()
+                            .unwrap_or_default(),
+                        sello_sat: attrs.get("SelloSAT").cloned().unwrap_or_default(),
+                    });
+                }
+            }
+            Ok(Event::End(_)) => {
+                path.pop();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -2713,20 +2917,24 @@ fn extract_tfd_element_xml(xml: &str) -> Option<String> {
     ))
 }
 
-
 fn extract_pagos20_element_xml(xml: &str) -> Option<String> {
-    let start = xml.find("<pago20:Pagos")?;
-    let end_tag = "</pago20:Pagos>";
-    let end = xml[start..].find(end_tag)? + start + end_tag.len();
+    let (start, end) = find_complemento_child_span(xml, "Pagos")?;
     let raw = &xml[start..end];
-    let with_ns = if raw.contains("xmlns:pago20=") {
+    let open_end = raw.find('>')?;
+    let opening = &raw[..open_end];
+    let with_ns = if opening.contains("xmlns:pago20=") || opening.contains("xmlns=") {
         raw.to_string()
-    } else {
-        raw.replacen(
+    } else if opening.starts_with("<pago20:Pagos") {
+        let mut out = String::with_capacity(raw.len() + PAGOS20_NAMESPACE.len() + 20);
+        out.push_str(&opening.replacen(
             "<pago20:Pagos",
             &format!("<pago20:Pagos xmlns:pago20=\"{PAGOS20_NAMESPACE}\""),
             1,
-        )
+        ));
+        out.push_str(&raw[open_end..]);
+        out
+    } else {
+        raw.to_string()
     };
     Some(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{with_ns}\n"))
 }
@@ -2865,11 +3073,13 @@ fn build_pagos20_cfdi_struct(
         receptor_regimen,
     ) = if is_foreign_buyer {
         let sat_pais = sat_catalogs::iso2_to_sat_pais(&req.buyer.country_iso2)?;
-        let buyer_id = req.buyer.tax_id.trim();
-        let num_reg = if buyer_id.is_empty() || buyer_id.eq_ignore_ascii_case(FOREIGN_GENERIC_RFC) {
+        let buyer_id_sanitized = sanitize_cfdi_text(&req.buyer.tax_id, 40);
+        let num_reg = if buyer_id_sanitized.is_empty()
+            || buyer_id_sanitized.eq_ignore_ascii_case(FOREIGN_GENERIC_RFC)
+        {
             None
         } else {
-            Some(buyer_id.to_string())
+            Some(buyer_id_sanitized)
         };
         let reg = req
             .buyer
@@ -2890,7 +3100,7 @@ fn build_pagos20_cfdi_struct(
         let reg = req.buyer.tax_regime.as_deref().unwrap_or("601");
         sat_catalogs::validate_regimen_fiscal(reg)?;
         (
-            req.buyer.tax_id.trim().to_ascii_uppercase(),
+            req.buyer.tax_id.trim().to_uppercase(),
             req.buyer.postal_code.trim().to_string(),
             None,
             None,
@@ -2948,12 +3158,14 @@ fn build_pagos20_cfdi_struct(
                     payment.moneda_p
                 ))
             })?;
-            if tc <= Decimal::ZERO {
+            let tc_6 = round_tax(tc, 6);
+            if tc <= Decimal::ZERO || tc_6 < Decimal::new(1, 6) {
                 return Err(ErpError::Validation(
-                    "Pagos 2.0 TipoCambioP must be positive".into(),
+                    "Pagos 2.0 TipoCambioP must be at least 0.000001".into(),
                 ));
             }
-            (tc, Some(format_tax_fixed(tc, 4)))
+            let dp = tc_6.normalize().scale().clamp(4, 6);
+            (tc_6, Some(format_tax_fixed(tc_6, dp)))
         };
 
         let monto_rounded = round_tax(payment.monto, 2);
@@ -3001,7 +3213,17 @@ fn build_pagos20_cfdi_struct(
                         "Pagos 2.0 EquivalenciaDR must be positive".into(),
                     ));
                 }
-                (eq, Some(format_tax_fixed(eq, 6)))
+                // Pagos20.xsd allows up to 10 fractional digits (minInclusive=0.0000000001).
+                // Use the exact serialized/rounded EquivalenciaDR value for all builder math so
+                // generated XML always reconciles identically in validate_pagos20_semantics.
+                let eq_10 = round_tax(eq, 10);
+                if eq_10 < Decimal::new(1, 10) {
+                    return Err(ErpError::Validation(
+                        "Pagos 2.0 EquivalenciaDR must be at least 0.0000000001".into(),
+                    ));
+                }
+                let dp = eq_10.normalize().scale().clamp(6, 10);
+                (eq_10, Some(format_tax_fixed(eq_10, dp)))
             };
 
             sum_paid_in_moneda_p += round_tax(pagado / equiv_dr, 2);
@@ -3112,8 +3334,16 @@ fn build_pagos20_cfdi_struct(
 
             parsed_drs.push(CfdiPagos20DoctoRelacionado {
                 id_documento: id_doc,
-                serie: dr.serie.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string),
-                folio: dr.folio.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string),
+                serie: dr
+                    .serie
+                    .as_deref()
+                    .map(|s| sanitize_cfdi_text(s, 25))
+                    .filter(|s| !s.is_empty()),
+                folio: dr
+                    .folio
+                    .as_deref()
+                    .map(|s| sanitize_cfdi_text(s, 40))
+                    .filter(|s| !s.is_empty()),
                 moneda_dr: dr.moneda_dr.as_str().to_string(),
                 equivalencia_dr: equiv_dr_str,
                 num_parcialidad: dr.num_parcialidad.to_string(),
@@ -3203,9 +3433,17 @@ fn build_pagos20_cfdi_struct(
             moneda_p: payment.moneda_p.as_str().to_string(),
             tipo_cambio_p: tc_p_str,
             monto: format_tax_fixed(monto_rounded, 2),
-            num_operacion: payment.num_operacion.clone(),
+            num_operacion: payment
+                .num_operacion
+                .as_deref()
+                .map(|s| sanitize_cfdi_text(s, 100))
+                .filter(|s| !s.is_empty()),
             rfc_emisor_cta_ord: payment.rfc_emisor_cta_ord.clone(),
-            nom_banco_ord_ext: payment.nom_banco_ord_ext.clone(),
+            nom_banco_ord_ext: payment
+                .nom_banco_ord_ext
+                .as_deref()
+                .map(|s| sanitize_cfdi_text(s, 300))
+                .filter(|s| !s.is_empty()),
             cta_ordenante: payment.cta_ordenante.clone(),
             rfc_emisor_cta_ben: payment.rfc_emisor_cta_ben.clone(),
             cta_beneficiario: payment.cta_beneficiario.clone(),
@@ -3249,18 +3487,25 @@ fn build_pagos20_cfdi_struct(
         retenciones: Vec::new(),
     };
 
+    let emisor_nombre = sanitize_cfdi_text(&req.seller.legal_name, 300);
+    if emisor_nombre.is_empty() {
+        return Err(ErpError::Validation(
+            "CFDI 4.0 Pagos 2.0 Emisor/@Nombre cannot be empty".into(),
+        ));
+    }
+    let receptor_nombre = sanitize_cfdi_text(&req.buyer.legal_name, 300);
+    if receptor_nombre.is_empty() {
+        return Err(ErpError::Validation(
+            "CFDI 4.0 Pagos 2.0 Receptor/@Nombre cannot be empty".into(),
+        ));
+    }
+    let serie_clean = sanitize_cfdi_text(&req.series, 25);
+    let folio_clean = sanitize_cfdi_text(&req.folio, 40);
+
     Ok(CfdiParsedData {
         version: "4.0".into(),
-        serie: if req.series.trim().is_empty() {
-            None
-        } else {
-            Some(req.series.trim().to_string())
-        },
-        folio: if req.folio.trim().is_empty() {
-            None
-        } else {
-            Some(req.folio.trim().to_string())
-        },
+        serie: (!serie_clean.is_empty()).then_some(serie_clean),
+        folio: (!folio_clean.is_empty()).then_some(folio_clean),
         fecha: req.issue_datetime.format("%Y-%m-%dT%H:%M:%S").to_string(),
         sello: String::new(),
         forma_pago: None,
@@ -3278,13 +3523,13 @@ fn build_pagos20_cfdi_struct(
         lugar_expedicion: req.seller.postal_code.trim().to_string(),
         confirmacion: None,
 
-        emisor_rfc: req.seller.tax_id.trim().to_ascii_uppercase(),
-        emisor_nombre: req.seller.legal_name.trim().to_string(),
+        emisor_rfc: req.seller.tax_id.trim().to_uppercase(),
+        emisor_nombre,
         emisor_regimen: emisor_regimen.to_string(),
         emisor_fac_atr: None,
 
         receptor_rfc,
-        receptor_nombre: req.buyer.legal_name.trim().to_string(),
+        receptor_nombre,
         receptor_domicilio_fiscal,
         receptor_residencia_fiscal,
         receptor_num_reg_id_trib,
@@ -3302,6 +3547,433 @@ fn build_pagos20_cfdi_struct(
             pagos: parsed_pagos,
         }),
     })
+}
+
+fn validate_cfdi_math_and_taxes(parsed: &CfdiParsedData, errors: &mut Vec<String>) {
+    let mut sum_conceptos = Decimal::ZERO;
+    let mut sum_concepto_descuento = Decimal::ZERO;
+    let mut agg_con_traslados: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
+        BTreeMap::new();
+    let mut agg_con_retenciones: BTreeMap<String, Decimal> = BTreeMap::new();
+
+    for (idx, c) in parsed.conceptos.iter().enumerate() {
+        let qty = c.cantidad.parse::<Decimal>();
+        let vu = c.valor_unitario.parse::<Decimal>();
+        let imp = c.importe.parse::<Decimal>();
+        match (qty, vu, imp) {
+            (Ok(q), Ok(v), Ok(i)) => {
+                let expected_imp = round_tax(q * v, 2);
+                if round_tax(i, 2) != expected_imp {
+                    errors.push(format!(
+                        "[CFDI-Math] Concepto[{idx}] Importe ({i}) != round(Cantidad ({q}) * ValorUnitario ({v}), 2) = {expected_imp}"
+                    ));
+                }
+                sum_conceptos += i;
+            }
+            _ => {
+                errors.push(format!(
+                    "[CFDI-Math] Concepto[{idx}] non-numeric Cantidad ('{}'), ValorUnitario ('{}'), or Importe ('{}')",
+                    c.cantidad, c.valor_unitario, c.importe
+                ));
+            }
+        }
+
+        if let Some(desc_str) = &c.descuento {
+            match desc_str.parse::<Decimal>() {
+                Ok(d) => sum_concepto_descuento += d,
+                Err(_) => errors.push(format!(
+                    "[CFDI-Math] Concepto[{idx}] invalid Descuento '{desc_str}'"
+                )),
+            }
+        }
+
+        if c.objeto_imp == "02" && c.traslados.is_empty() && c.retenciones.is_empty() {
+            errors.push(format!(
+                "[CFDI-Math] Concepto[{idx}] with ObjetoImp='02' requires at least one Traslado or Retencion"
+            ));
+        }
+
+        for (t_idx, t) in c.traslados.iter().enumerate() {
+            let Ok(base) = t.base.parse::<Decimal>() else {
+                errors.push(format!(
+                    "[CFDI-Math] Concepto[{idx}].Traslado[{t_idx}] invalid Base '{}'",
+                    t.base
+                ));
+                continue;
+            };
+            if t.tipo_factor == "Exento" {
+                let entry = agg_con_traslados
+                    .entry((t.impuesto.clone(), "Exento".into(), None))
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                entry.0 += base;
+            } else {
+                let tasa_opt = t
+                    .tasa_o_cuota
+                    .as_deref()
+                    .and_then(|s| s.parse::<Decimal>().ok());
+                let amt_opt = t.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
+                match (tasa_opt, amt_opt) {
+                    (Some(tasa), Some(amt)) => {
+                        if t.tipo_factor == "Tasa" || t.tipo_factor == "Cuota" {
+                            let expected = round_tax(base * tasa, 2);
+                            if round_tax(amt, 2) != expected {
+                                errors.push(format!(
+                                    "[CFDI-Math] Concepto[{idx}].Traslado[{t_idx}] Importe ({amt}) != round(Base ({base}) * TasaOCuota ({tasa}), 2) = {expected}"
+                                ));
+                            }
+                        }
+                        let entry = agg_con_traslados
+                            .entry((
+                                t.impuesto.clone(),
+                                t.tipo_factor.clone(),
+                                Some(tasa.normalize()),
+                            ))
+                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                        entry.0 += base;
+                        entry.1 += amt;
+                    }
+                    _ => {
+                        errors.push(format!(
+                            "[CFDI-Math] Concepto[{idx}].Traslado[{t_idx}] with TipoFactor='{}' missing valid TasaOCuota or Importe",
+                            t.tipo_factor
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (r_idx, r) in c.retenciones.iter().enumerate() {
+            let Ok(base) = r.base.parse::<Decimal>() else {
+                errors.push(format!(
+                    "[CFDI-Math] Concepto[{idx}].Retencion[{r_idx}] invalid Base '{}'",
+                    r.base
+                ));
+                continue;
+            };
+            let tasa_opt = r
+                .tasa_o_cuota
+                .as_deref()
+                .and_then(|s| s.parse::<Decimal>().ok());
+            let amt_opt = r.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
+            match (tasa_opt, amt_opt) {
+                (Some(tasa), Some(amt)) => {
+                    if r.tipo_factor == "Tasa" || r.tipo_factor == "Cuota" {
+                        let expected = round_tax(base * tasa, 2);
+                        if round_tax(amt, 2) != expected {
+                            errors.push(format!(
+                                "[CFDI-Math] Concepto[{idx}].Retencion[{r_idx}] Importe ({amt}) != round(Base ({base}) * TasaOCuota ({tasa}), 2) = {expected}"
+                            ));
+                        }
+                    }
+                    *agg_con_retenciones
+                        .entry(r.impuesto.clone())
+                        .or_insert(Decimal::ZERO) += amt;
+                }
+                _ => {
+                    errors.push(format!(
+                        "[CFDI-Math] Concepto[{idx}].Retencion[{r_idx}] missing valid TasaOCuota or Importe"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Reconcile Concepto Traslados against top-level Impuestos/Traslados & TotalImpuestosTrasladados.
+    let mut agg_top_traslados: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
+        BTreeMap::new();
+    let mut sum_top_tras_non_exento = Decimal::ZERO;
+    let mut has_non_exento_top_tras = false;
+    for (idx, t) in parsed.top_traslados.iter().enumerate() {
+        let Ok(base) = t.base.parse::<Decimal>() else {
+            errors.push(format!(
+                "[CFDI-Math] Impuestos/Traslado[{idx}] invalid Base '{}'",
+                t.base
+            ));
+            continue;
+        };
+        if t.tipo_factor == "Exento" {
+            let entry = agg_top_traslados
+                .entry((t.impuesto.clone(), "Exento".into(), None))
+                .or_insert((Decimal::ZERO, Decimal::ZERO));
+            entry.0 += base;
+        } else {
+            let tasa_opt = t
+                .tasa_o_cuota
+                .as_deref()
+                .and_then(|s| s.parse::<Decimal>().ok());
+            let amt_opt = t.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
+            match (tasa_opt, amt_opt) {
+                (Some(tasa), Some(amt)) => {
+                    has_non_exento_top_tras = true;
+                    sum_top_tras_non_exento += amt;
+                    let entry = agg_top_traslados
+                        .entry((
+                            t.impuesto.clone(),
+                            t.tipo_factor.clone(),
+                            Some(tasa.normalize()),
+                        ))
+                        .or_insert((Decimal::ZERO, Decimal::ZERO));
+                    entry.0 += base;
+                    entry.1 += amt;
+                }
+                _ => {
+                    errors.push(format!(
+                        "[CFDI-Math] Impuestos/Traslado[{idx}] with TipoFactor='{}' missing valid TasaOCuota or Importe",
+                        t.tipo_factor
+                    ));
+                }
+            }
+        }
+    }
+
+    let all_tras_keys: BTreeSet<(String, String, Option<Decimal>)> = agg_con_traslados
+        .keys()
+        .chain(agg_top_traslados.keys())
+        .cloned()
+        .collect();
+    for key in all_tras_keys {
+        match (agg_con_traslados.get(&key), agg_top_traslados.get(&key)) {
+            (Some(&(c_base, c_amt)), Some(&(t_base, t_amt))) => {
+                if round_tax(t_base, 2) != round_tax(c_base, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] Impuestos/Traslado ({}, {}, {:?}) Base ({t_base}) != sum(Concepto Traslado Base) ({c_base})",
+                        key.0, key.1, key.2
+                    ));
+                }
+                if key.1 != "Exento" && round_tax(t_amt, 2) != round_tax(c_amt, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] Impuestos/Traslado ({}, {}, {:?}) Importe ({t_amt}) != sum(Concepto Traslado Importe) ({c_amt})",
+                        key.0, key.1, key.2
+                    ));
+                }
+            }
+            (Some(&(c_base, c_amt)), None) => {
+                errors.push(format!(
+                    "[CFDI-Math] missing top-level Impuestos/Traslado for ({}, {}, {:?}) (Concepto Base={c_base}, Importe={c_amt})",
+                    key.0, key.1, key.2
+                ));
+            }
+            (None, Some(&(t_base, t_amt))) => {
+                errors.push(format!(
+                    "[CFDI-Math] unexpected top-level Impuestos/Traslado for ({}, {}, {:?}) (Base={t_base}, Importe={t_amt}) with no matching Concepto Traslados",
+                    key.0, key.1, key.2
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+
+    let has_non_exento_con_tras = agg_con_traslados.keys().any(|k| k.1 != "Exento");
+    let sum_con_tras_non_exento: Decimal = agg_con_traslados
+        .iter()
+        .filter(|(k, _)| k.1 != "Exento")
+        .map(|(_, &(_, amt))| amt)
+        .sum();
+    if has_non_exento_con_tras
+        || has_non_exento_top_tras
+        || parsed.total_impuestos_trasladados.is_some()
+    {
+        match parsed
+            .total_impuestos_trasladados
+            .as_deref()
+            .map(str::parse::<Decimal>)
+        {
+            Some(Ok(tot_tras)) => {
+                if round_tax(tot_tras, 2) != round_tax(sum_top_tras_non_exento, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] TotalImpuestosTrasladados ({tot_tras}) != sum(Impuestos/Traslados) ({sum_top_tras_non_exento})"
+                    ));
+                }
+                if round_tax(tot_tras, 2) != round_tax(sum_con_tras_non_exento, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] TotalImpuestosTrasladados ({tot_tras}) != sum(Concepto Traslados) ({sum_con_tras_non_exento})"
+                    ));
+                }
+            }
+            Some(Err(_)) => errors.push(format!(
+                "[CFDI-Math] invalid TotalImpuestosTrasladados '{}'",
+                parsed.total_impuestos_trasladados.as_deref().unwrap_or("")
+            )),
+            None => errors.push(format!(
+                "[CFDI-Math] missing TotalImpuestosTrasladados (expected {})",
+                round_tax(sum_con_tras_non_exento, 2)
+            )),
+        }
+    }
+
+    // Reconcile Concepto Retenciones against top-level Impuestos/Retenciones & TotalImpuestosRetenidos.
+    let mut agg_top_retenciones: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut sum_top_ret = Decimal::ZERO;
+    for (idx, r) in parsed.top_retenciones.iter().enumerate() {
+        let Ok(amt) = r.importe.parse::<Decimal>() else {
+            errors.push(format!(
+                "[CFDI-Math] Impuestos/Retencion[{idx}] invalid Importe '{}'",
+                r.importe
+            ));
+            continue;
+        };
+        sum_top_ret += amt;
+        *agg_top_retenciones
+            .entry(r.impuesto.clone())
+            .or_insert(Decimal::ZERO) += amt;
+    }
+
+    let all_ret_keys: BTreeSet<String> = agg_con_retenciones
+        .keys()
+        .chain(agg_top_retenciones.keys())
+        .cloned()
+        .collect();
+    for key in all_ret_keys {
+        match (agg_con_retenciones.get(&key), agg_top_retenciones.get(&key)) {
+            (Some(&c_amt), Some(&t_amt)) => {
+                if round_tax(t_amt, 2) != round_tax(c_amt, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] Impuestos/Retencion ({key}) Importe ({t_amt}) != sum(Concepto Retencion Importe) ({c_amt})"
+                    ));
+                }
+            }
+            (Some(&c_amt), None) => {
+                errors.push(format!(
+                    "[CFDI-Math] missing top-level Impuestos/Retencion for '{key}' (Concepto Importe={c_amt})"
+                ));
+            }
+            (None, Some(&t_amt)) => {
+                errors.push(format!(
+                    "[CFDI-Math] unexpected top-level Impuestos/Retencion for '{key}' (Importe={t_amt}) with no matching Concepto Retenciones"
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+
+    let sum_con_ret: Decimal = agg_con_retenciones.values().copied().sum();
+    if !agg_con_retenciones.is_empty()
+        || !agg_top_retenciones.is_empty()
+        || parsed.total_impuestos_retenidos.is_some()
+    {
+        match parsed
+            .total_impuestos_retenidos
+            .as_deref()
+            .map(str::parse::<Decimal>)
+        {
+            Some(Ok(tot_ret)) => {
+                if round_tax(tot_ret, 2) != round_tax(sum_top_ret, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] TotalImpuestosRetenidos ({tot_ret}) != sum(Impuestos/Retenciones) ({sum_top_ret})"
+                    ));
+                }
+                if round_tax(tot_ret, 2) != round_tax(sum_con_ret, 2) {
+                    errors.push(format!(
+                        "[CFDI-Math] TotalImpuestosRetenidos ({tot_ret}) != sum(Concepto Retenciones) ({sum_con_ret})"
+                    ));
+                }
+            }
+            Some(Err(_)) => errors.push(format!(
+                "[CFDI-Math] invalid TotalImpuestosRetenidos '{}'",
+                parsed.total_impuestos_retenidos.as_deref().unwrap_or("")
+            )),
+            None => errors.push(format!(
+                "[CFDI-Math] missing TotalImpuestosRetenidos (expected {})",
+                round_tax(sum_con_ret, 2)
+            )),
+        }
+    }
+
+    // Reconcile Comprobante SubTotal, Descuento, and Total.
+    match parsed.subtotal.parse::<Decimal>() {
+        Err(_) => errors.push(format!("[CFDI-Math] invalid SubTotal '{}'", parsed.subtotal)),
+        Ok(sub) => {
+            if round_tax(sub, 2) != round_tax(sum_conceptos, 2) {
+                errors.push(format!(
+                    "[CFDI-Math] SubTotal ({sub}) != sum(Concepto.Importe) ({sum_conceptos})"
+                ));
+            }
+            let desc = match parsed.descuento.as_deref() {
+                Some(s) => match s.parse::<Decimal>() {
+                    Ok(d) => {
+                        if round_tax(d, 2) != round_tax(sum_concepto_descuento, 2) {
+                            errors.push(format!(
+                                "[CFDI-Math] Comprobante/@Descuento ({d}) != sum(Concepto/@Descuento) ({sum_concepto_descuento})"
+                            ));
+                        }
+                        d
+                    }
+                    Err(_) => {
+                        errors.push(format!("[CFDI-Math] invalid Comprobante/@Descuento '{s}'"));
+                        Decimal::ZERO
+                    }
+                },
+                None => {
+                    if !round_tax(sum_concepto_descuento, 2).is_zero() {
+                        errors.push(format!(
+                            "[CFDI-Math] missing Comprobante/@Descuento (sum(Concepto/@Descuento)={sum_concepto_descuento})"
+                        ));
+                    }
+                    Decimal::ZERO
+                }
+            };
+            let tras = parsed
+                .total_impuestos_trasladados
+                .as_deref()
+                .and_then(|s| s.parse::<Decimal>().ok())
+                .unwrap_or(Decimal::ZERO);
+            let ret = parsed
+                .total_impuestos_retenidos
+                .as_deref()
+                .and_then(|s| s.parse::<Decimal>().ok())
+                .unwrap_or(Decimal::ZERO);
+            match parsed.total.parse::<Decimal>() {
+                Ok(tot) => {
+                    let expected_total = round_tax(sub - desc + tras - ret, 2);
+                    if round_tax(tot, 2) != expected_total {
+                        errors.push(format!(
+                            "[CFDI-Math] Total ({tot}) != SubTotal ({sub}) - Descuento ({desc}) + Trasladados ({tras}) - Retenidos ({ret}) = {expected_total}"
+                        ));
+                    }
+                }
+                Err(_) => errors.push(format!("[CFDI-Math] invalid Total '{}'", parsed.total)),
+            }
+        }
+    }
+}
+
+fn check_pagos20_totales_field(
+    field_name: &str,
+    actual_opt: Option<&str>,
+    expected_present: bool,
+    expected_val: Decimal,
+    errors: &mut Vec<String>,
+) {
+    let expected_r = round_tax(expected_val, 2);
+    if expected_present {
+        match actual_opt {
+            None => errors.push(format!(
+                "[Pagos20-Math] missing Totales/@{field_name} (expected {expected_r})"
+            )),
+            Some(raw) => match raw.parse::<Decimal>() {
+                Ok(act) => {
+                    if round_tax(act, 2) != expected_r {
+                        errors.push(format!(
+                            "[Pagos20-Math] Totales/@{field_name} ({act}) != sum(ImpuestosP * TipoCambioP) ({expected_r})"
+                        ));
+                    }
+                }
+                Err(_) => errors.push(format!(
+                    "[Pagos20-Math] invalid Totales/@{field_name} '{raw}'"
+                )),
+            },
+        }
+    } else if let Some(raw) = actual_opt {
+        match raw.parse::<Decimal>() {
+            Ok(act) if !round_tax(act, 2).is_zero() => errors.push(format!(
+                "[Pagos20-Math] unexpected non-zero Totales/@{field_name} ({act}) with no matching ImpuestosP"
+            )),
+            Err(_) => errors.push(format!(
+                "[Pagos20-Math] invalid Totales/@{field_name} '{raw}'"
+            )),
+            Ok(_) => {}
+        }
+    }
 }
 
 fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>) {
@@ -3363,7 +4035,25 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
         return;
     }
 
+    let rate_16 = Decimal::new(16, 2);
+    let rate_08 = Decimal::new(8, 2);
+
     let mut sum_monto_mxn = Decimal::ZERO;
+    let mut exp_tot_ret_iva = Decimal::ZERO;
+    let mut exp_tot_ret_isr = Decimal::ZERO;
+    let mut exp_tot_ret_ieps = Decimal::ZERO;
+    let mut exp_tot_base_iva16 = Decimal::ZERO;
+    let mut exp_tot_imp_iva16 = Decimal::ZERO;
+    let mut exp_tot_base_iva8 = Decimal::ZERO;
+    let mut exp_tot_imp_iva8 = Decimal::ZERO;
+    let mut exp_tot_base_iva0 = Decimal::ZERO;
+    let mut exp_tot_imp_iva0 = Decimal::ZERO;
+    let mut exp_tot_base_iva_exento = Decimal::ZERO;
+    let mut has_iva16 = false;
+    let mut has_iva8 = false;
+    let mut has_iva0 = false;
+    let mut has_iva_exento = false;
+
     for (idx, p) in pagos.pagos.iter().enumerate() {
         if p.forma_de_pago_p == "99" {
             errors.push(format!("[Pagos20] Pago[{idx}] FormaDePagoP cannot be '99'"));
@@ -3372,23 +4062,91 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
             errors.push(format!("[Pagos20] Pago[{idx}] invalid Monto '{}'", p.monto));
             continue;
         };
-        let tc = p
-            .tipo_cambio_p
-            .as_deref()
-            .and_then(|s| s.parse::<Decimal>().ok())
-            .unwrap_or(Decimal::ONE);
+
+        // TipoCambioP: required (> 0) for non-MXN; must be "1" or omitted for MXN.
+        let tc = if p.moneda_p == "MXN" {
+            if let Some(raw_tc) = p.tipo_cambio_p.as_deref() {
+                match raw_tc.parse::<Decimal>() {
+                    Ok(v) if v == Decimal::ONE => Decimal::ONE,
+                    _ => {
+                        errors.push(format!(
+                            "[Pagos20] Pago[{idx}] TipoCambioP must be '1' or omitted when MonedaP='MXN', got '{raw_tc}'"
+                        ));
+                        Decimal::ONE
+                    }
+                }
+            } else {
+                Decimal::ONE
+            }
+        } else {
+            match p.tipo_cambio_p.as_deref() {
+                None => {
+                    errors.push(format!(
+                        "[Pagos20] Pago[{idx}] requires TipoCambioP when MonedaP is '{}'",
+                        p.moneda_p
+                    ));
+                    Decimal::ONE
+                }
+                Some(raw_tc) => match raw_tc.parse::<Decimal>() {
+                    Ok(v) if v > Decimal::ZERO => v,
+                    _ => {
+                        errors.push(format!(
+                            "[Pagos20] Pago[{idx}] invalid or non-positive TipoCambioP '{raw_tc}' for MonedaP '{}'",
+                            p.moneda_p
+                        ));
+                        Decimal::ONE
+                    }
+                },
+            }
+        };
         sum_monto_mxn += round_tax(monto * tc, 2);
 
         let mut dr_sum_in_moneda_p = Decimal::ZERO;
+        let mut expected_ret_p: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut expected_tras_p: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
+            BTreeMap::new();
+
         for (d_idx, dr) in p.doctos_relacionados.iter().enumerate() {
+            // EquivalenciaDR: required (> 0) when MonedaDR != MonedaP; "1" or omitted when equal.
+            let eq = if dr.moneda_dr == p.moneda_p {
+                if let Some(raw_eq) = dr.equivalencia_dr.as_deref() {
+                    match raw_eq.parse::<Decimal>() {
+                        Ok(v) if v == Decimal::ONE => Decimal::ONE,
+                        _ => {
+                            errors.push(format!(
+                                "[Pagos20] Pago[{idx}].DR[{d_idx}] EquivalenciaDR must be '1' or omitted when MonedaDR == MonedaP ('{}'), got '{raw_eq}'",
+                                p.moneda_p
+                            ));
+                            Decimal::ONE
+                        }
+                    }
+                } else {
+                    Decimal::ONE
+                }
+            } else {
+                match dr.equivalencia_dr.as_deref() {
+                    None => {
+                        errors.push(format!(
+                            "[Pagos20] Pago[{idx}].DR[{d_idx}] requires EquivalenciaDR when MonedaDR ('{}') != MonedaP ('{}')",
+                            dr.moneda_dr, p.moneda_p
+                        ));
+                        Decimal::ONE
+                    }
+                    Some(raw_eq) => match raw_eq.parse::<Decimal>() {
+                        Ok(v) if v > Decimal::ZERO => v,
+                        _ => {
+                            errors.push(format!(
+                                "[Pagos20] Pago[{idx}].DR[{d_idx}] invalid or non-positive EquivalenciaDR '{raw_eq}'"
+                            ));
+                            Decimal::ONE
+                        }
+                    },
+                }
+            };
+
             let ant = dr.imp_saldo_ant.parse::<Decimal>();
             let pag = dr.imp_pagado.parse::<Decimal>();
             let ins = dr.imp_saldo_insoluto.parse::<Decimal>();
-            let eq = dr
-                .equivalencia_dr
-                .as_deref()
-                .and_then(|s| s.parse::<Decimal>().ok())
-                .unwrap_or(Decimal::ONE);
             match (ant, pag, ins) {
                 (Ok(a), Ok(pg), Ok(i)) => {
                     let expected_ins = round_tax(a - pg, 2);
@@ -3407,13 +4165,351 @@ fn validate_pagos20_semantics(parsed: &CfdiParsedData, errors: &mut Vec<String>)
                     ));
                 }
             }
+
+            if dr.objeto_imp_dr == "02"
+                && dr.traslados_dr.is_empty()
+                && dr.retenciones_dr.is_empty()
+            {
+                errors.push(format!(
+                    "[Pagos20-Math] Pago[{idx}].DR[{d_idx}] with ObjetoImpDR='02' requires ImpuestosDR"
+                ));
+            }
+
+            // Reconcile ImpuestosDR math and project into expected ImpuestosP (in MonedaP).
+            for (r_idx, r) in dr.retenciones_dr.iter().enumerate() {
+                let Ok(base_dr) = r.base.parse::<Decimal>() else {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].RetencionDR[{r_idx}] invalid BaseDR '{}'",
+                        r.base
+                    ));
+                    continue;
+                };
+                let tasa_opt = r
+                    .tasa_o_cuota
+                    .as_deref()
+                    .and_then(|s| s.parse::<Decimal>().ok());
+                let imp_opt = r.importe.as_deref().and_then(|s| s.parse::<Decimal>().ok());
+                match (tasa_opt, imp_opt) {
+                    (Some(tasa_dr), Some(imp_dr)) => {
+                        if r.tipo_factor == "Tasa" || r.tipo_factor == "Cuota" {
+                            let exp_imp = round_tax(base_dr * tasa_dr, 2);
+                            if round_tax(imp_dr, 2) != exp_imp {
+                                errors.push(format!(
+                                    "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].RetencionDR[{r_idx}] ImporteDR ({imp_dr}) != round(BaseDR ({base_dr}) * TasaOCuotaDR ({tasa_dr}), 2) = {exp_imp}"
+                                ));
+                            }
+                        }
+                        if eq > Decimal::ZERO {
+                            *expected_ret_p
+                                .entry(r.impuesto.clone())
+                                .or_insert(Decimal::ZERO) += round_tax(imp_dr / eq, 2);
+                        }
+                    }
+                    _ => {
+                        errors.push(format!(
+                            "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].RetencionDR[{r_idx}] missing valid TasaOCuotaDR or ImporteDR"
+                        ));
+                    }
+                }
+            }
+
+            for (t_idx, tr) in dr.traslados_dr.iter().enumerate() {
+                let Ok(base_dr) = tr.base.parse::<Decimal>() else {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] invalid BaseDR '{}'",
+                        tr.base
+                    ));
+                    continue;
+                };
+                let base_p = if eq > Decimal::ZERO {
+                    round_tax(base_dr / eq, 2)
+                } else {
+                    Decimal::ZERO
+                };
+                if tr.tipo_factor == "Exento" {
+                    let entry = expected_tras_p
+                        .entry((tr.impuesto.clone(), "Exento".into(), None))
+                        .or_insert((Decimal::ZERO, Decimal::ZERO));
+                    entry.0 += base_p;
+                } else {
+                    let tasa_opt = tr
+                        .tasa_o_cuota
+                        .as_deref()
+                        .and_then(|s| s.parse::<Decimal>().ok());
+                    let imp_opt = tr
+                        .importe
+                        .as_deref()
+                        .and_then(|s| s.parse::<Decimal>().ok());
+                    match (tasa_opt, imp_opt) {
+                        (Some(tasa_dr), Some(imp_dr)) => {
+                            if tr.tipo_factor == "Tasa" || tr.tipo_factor == "Cuota" {
+                                let exp_imp = round_tax(base_dr * tasa_dr, 2);
+                                if round_tax(imp_dr, 2) != exp_imp {
+                                    errors.push(format!(
+                                        "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] ImporteDR ({imp_dr}) != round(BaseDR ({base_dr}) * TasaOCuotaDR ({tasa_dr}), 2) = {exp_imp}"
+                                    ));
+                                }
+                            }
+                            let imp_p = if eq > Decimal::ZERO {
+                                round_tax(imp_dr / eq, 2)
+                            } else {
+                                Decimal::ZERO
+                            };
+                            let entry = expected_tras_p
+                                .entry((
+                                    tr.impuesto.clone(),
+                                    tr.tipo_factor.clone(),
+                                    Some(tasa_dr.normalize()),
+                                ))
+                                .or_insert((Decimal::ZERO, Decimal::ZERO));
+                            entry.0 += base_p;
+                            entry.1 += imp_p;
+                        }
+                        _ => {
+                            errors.push(format!(
+                                "[Pagos20-Math] Pago[{idx}].DR[{d_idx}].TrasladoDR[{t_idx}] with TipoFactorDR='{}' missing valid TasaOCuotaDR or ImporteDR",
+                                tr.tipo_factor
+                            ));
+                        }
+                    }
+                }
+            }
         }
+
         if (round_tax(monto, 2) - round_tax(dr_sum_in_moneda_p, 2)).abs() > Decimal::new(1, 2) {
             errors.push(format!(
                 "[Pagos20-Math] Pago[{idx}] Monto ({monto}) != sum(DoctoRelacionado.ImpPagado) ({dr_sum_in_moneda_p})"
             ));
         }
+
+        // Reconcile ImpuestosP/RetencionesP against converted RetencionesDR, and accumulate Totales.
+        let mut actual_ret_p: BTreeMap<String, Decimal> = BTreeMap::new();
+        for (r_idx, r) in p.retenciones_p.iter().enumerate() {
+            match r.importe.parse::<Decimal>() {
+                Ok(amt) => {
+                    *actual_ret_p.entry(r.impuesto.clone()).or_insert(Decimal::ZERO) += amt;
+                }
+                Err(_) => errors.push(format!(
+                    "[Pagos20-Math] Pago[{idx}].RetencionP[{r_idx}] invalid ImporteP '{}'",
+                    r.importe
+                )),
+            }
+        }
+        let all_ret_p_keys: BTreeSet<String> = expected_ret_p
+            .keys()
+            .chain(actual_ret_p.keys())
+            .cloned()
+            .collect();
+        for key in all_ret_p_keys {
+            match (expected_ret_p.get(&key), actual_ret_p.get(&key)) {
+                (Some(&exp), Some(&act)) => {
+                    if round_tax(act, 2) != round_tax(exp, 2) {
+                        errors.push(format!(
+                            "[Pagos20-Math] Pago[{idx}].RetencionP ({key}) ImporteP ({act}) != sum(converted RetencionDR) ({exp})"
+                        ));
+                    }
+                }
+                (Some(&exp), None) => {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}] missing ImpuestosP/RetencionP for '{key}' (expected ImporteP {exp})"
+                    ));
+                }
+                (None, Some(&act)) => {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}] unexpected ImpuestosP/RetencionP for '{key}' (ImporteP {act}) with no matching RetencionesDR"
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+        for (imp, amt_p) in &actual_ret_p {
+            let amt_mxn = round_tax(round_tax(*amt_p, 2) * tc, 2);
+            match imp.as_str() {
+                "001" => exp_tot_ret_isr += amt_mxn,
+                "002" => exp_tot_ret_iva += amt_mxn,
+                "003" => exp_tot_ret_ieps += amt_mxn,
+                _ => {}
+            }
+        }
+
+        // Reconcile ImpuestosP/TrasladosP against converted TrasladosDR, and accumulate Totales.
+        let mut actual_tras_p: BTreeMap<(String, String, Option<Decimal>), (Decimal, Decimal)> =
+            BTreeMap::new();
+        for (t_idx, tr) in p.traslados_p.iter().enumerate() {
+            let Ok(base_p) = tr.base.parse::<Decimal>() else {
+                errors.push(format!(
+                    "[Pagos20-Math] Pago[{idx}].TrasladoP[{t_idx}] invalid BaseP '{}'",
+                    tr.base
+                ));
+                continue;
+            };
+            if tr.tipo_factor == "Exento" {
+                let entry = actual_tras_p
+                    .entry((tr.impuesto.clone(), "Exento".into(), None))
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                entry.0 += base_p;
+            } else {
+                let tasa_opt = tr
+                    .tasa_o_cuota
+                    .as_deref()
+                    .and_then(|s| s.parse::<Decimal>().ok());
+                let imp_opt = tr
+                    .importe
+                    .as_deref()
+                    .and_then(|s| s.parse::<Decimal>().ok());
+                match (tasa_opt, imp_opt) {
+                    (Some(tasa_p), Some(imp_p)) => {
+                        let entry = actual_tras_p
+                            .entry((
+                                tr.impuesto.clone(),
+                                tr.tipo_factor.clone(),
+                                Some(tasa_p.normalize()),
+                            ))
+                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                        entry.0 += base_p;
+                        entry.1 += imp_p;
+                    }
+                    _ => {
+                        errors.push(format!(
+                            "[Pagos20-Math] Pago[{idx}].TrasladoP[{t_idx}] with TipoFactorP='{}' missing valid TasaOCuotaP or ImporteP",
+                            tr.tipo_factor
+                        ));
+                    }
+                }
+            }
+        }
+        let all_tras_p_keys: BTreeSet<(String, String, Option<Decimal>)> = expected_tras_p
+            .keys()
+            .chain(actual_tras_p.keys())
+            .cloned()
+            .collect();
+        for key in all_tras_p_keys {
+            match (expected_tras_p.get(&key), actual_tras_p.get(&key)) {
+                (Some(&(exp_b, exp_i)), Some(&(act_b, act_i))) => {
+                    if round_tax(act_b, 2) != round_tax(exp_b, 2) {
+                        errors.push(format!(
+                            "[Pagos20-Math] Pago[{idx}].TrasladoP ({}, {}, {:?}) BaseP ({act_b}) != sum(converted TrasladoDR BaseDR) ({exp_b})",
+                            key.0, key.1, key.2
+                        ));
+                    }
+                    if key.1 != "Exento" && round_tax(act_i, 2) != round_tax(exp_i, 2) {
+                        errors.push(format!(
+                            "[Pagos20-Math] Pago[{idx}].TrasladoP ({}, {}, {:?}) ImporteP ({act_i}) != sum(converted TrasladoDR ImporteDR) ({exp_i})",
+                            key.0, key.1, key.2
+                        ));
+                    }
+                }
+                (Some(&(exp_b, exp_i)), None) => {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}] missing ImpuestosP/TrasladoP for ({}, {}, {:?}) (expected BaseP={exp_b}, ImporteP={exp_i})",
+                        key.0, key.1, key.2
+                    ));
+                }
+                (None, Some(&(act_b, act_i))) => {
+                    errors.push(format!(
+                        "[Pagos20-Math] Pago[{idx}] unexpected ImpuestosP/TrasladoP for ({}, {}, {:?}) (BaseP={act_b}, ImporteP={act_i}) with no matching TrasladosDR",
+                        key.0, key.1, key.2
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+        for ((imp, factor, tasa_opt), (base_p, imp_p)) in &actual_tras_p {
+            if imp == "002" {
+                let base_mxn = round_tax(round_tax(*base_p, 2) * tc, 2);
+                let imp_mxn = round_tax(round_tax(*imp_p, 2) * tc, 2);
+                if factor == "Exento" {
+                    has_iva_exento = true;
+                    exp_tot_base_iva_exento += base_mxn;
+                } else if *tasa_opt == Some(rate_16) {
+                    has_iva16 = true;
+                    exp_tot_base_iva16 += base_mxn;
+                    exp_tot_imp_iva16 += imp_mxn;
+                } else if *tasa_opt == Some(rate_08) {
+                    has_iva8 = true;
+                    exp_tot_base_iva8 += base_mxn;
+                    exp_tot_imp_iva8 += imp_mxn;
+                } else if tasa_opt.is_some_and(|r| r.is_zero()) {
+                    has_iva0 = true;
+                    exp_tot_base_iva0 += base_mxn;
+                    exp_tot_imp_iva0 += imp_mxn;
+                }
+            }
+        }
     }
+
+    // Reconcile Totales tax attributes against sum(ImpuestosP * TipoCambioP).
+    let t = &pagos.totales;
+    check_pagos20_totales_field(
+        "TotalRetencionesIVA",
+        t.total_retenciones_iva.as_deref(),
+        exp_tot_ret_iva > Decimal::ZERO,
+        exp_tot_ret_iva,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalRetencionesISR",
+        t.total_retenciones_isr.as_deref(),
+        exp_tot_ret_isr > Decimal::ZERO,
+        exp_tot_ret_isr,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalRetencionesIEPS",
+        t.total_retenciones_ieps.as_deref(),
+        exp_tot_ret_ieps > Decimal::ZERO,
+        exp_tot_ret_ieps,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosBaseIVA16",
+        t.total_traslados_base_iva16.as_deref(),
+        has_iva16,
+        exp_tot_base_iva16,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosImpuestoIVA16",
+        t.total_traslados_impuesto_iva16.as_deref(),
+        has_iva16,
+        exp_tot_imp_iva16,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosBaseIVA8",
+        t.total_traslados_base_iva8.as_deref(),
+        has_iva8,
+        exp_tot_base_iva8,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosImpuestoIVA8",
+        t.total_traslados_impuesto_iva8.as_deref(),
+        has_iva8,
+        exp_tot_imp_iva8,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosBaseIVA0",
+        t.total_traslados_base_iva0.as_deref(),
+        has_iva0,
+        exp_tot_base_iva0,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosImpuestoIVA0",
+        t.total_traslados_impuesto_iva0.as_deref(),
+        has_iva0,
+        exp_tot_imp_iva0,
+        errors,
+    );
+    check_pagos20_totales_field(
+        "TotalTrasladosBaseIVAExento",
+        t.total_traslados_base_iva_exento.as_deref(),
+        has_iva_exento,
+        exp_tot_base_iva_exento,
+        errors,
+    );
 
     if let Ok(tot_pagos) = pagos.totales.monto_total_pagos.parse::<Decimal>() {
         if round_tax(tot_pagos, 2) != round_tax(sum_monto_mxn, 2) {
@@ -3529,9 +4625,13 @@ struct ParsedCancelFolio {
 
 #[derive(Debug, Clone)]
 struct ParsedCancelacion {
+    root_seen: bool,
+    root_local: String,
+    root_xmlns: Option<String>,
     rfc_emisor: String,
     fecha: String,
     folios: Vec<ParsedCancelFolio>,
+    structural_errors: Vec<String>,
 }
 
 fn validate_cancellation_request(req: &CfdiCancellationRequest) -> ErpResult<()> {
@@ -3579,6 +4679,356 @@ fn validate_cancellation_request(req: &CfdiCancellationRequest) -> ErpResult<()>
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct CfdiDocStructure {
+    root_local_name: Option<String>,
+    has_tfd: bool,
+    has_pagos20: bool,
+}
+
+/// Structurally inspects a CFDI / Cancelacion XML document via `quick_xml`, ignoring XML comments,
+/// CDATA sections, processing instructions, attribute values, and text content.
+fn inspect_cfdi_structure(xml: &str) -> ErpResult<CfdiDocStructure> {
+    let mut reader = Reader::from_str(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut out = CfdiDocStructure::default();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.is_empty() && out.root_local_name.is_none() {
+                    out.root_local_name = Some(local.clone());
+                }
+                path.push(local);
+                if path.len() == 3 && path[0] == "Comprobante" && path[1] == "Complemento" {
+                    if path[2] == "TimbreFiscalDigital" {
+                        out.has_tfd = true;
+                    } else if path[2] == "Pagos" {
+                        out.has_pagos20 = true;
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.is_empty() && out.root_local_name.is_none() {
+                    out.root_local_name = Some(local.clone());
+                }
+                if path.len() == 2 && path[0] == "Comprobante" && path[1] == "Complemento" {
+                    if local == "TimbreFiscalDigital" {
+                        out.has_tfd = true;
+                    } else if local == "Pagos" {
+                        out.has_pagos20 = true;
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                path.pop();
+            }
+            Ok(Event::Eof) => break,
+            Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
+            Err(e) => {
+                return Err(ErpError::Validation(format!(
+                    "malformed CFDI XML at byte {}: {e}",
+                    reader.error_position()
+                )));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Finds the exact byte span `(start, end)` of the first child `<target_local>` under
+/// `<Comprobante>/<Complemento>`, ignoring XML comments/CDATA/PI/attributes/text.
+fn find_complemento_child_span(xml: &str, target_local: &str) -> Option<(usize, usize)> {
+    let mut reader = Reader::from_str(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut open_start: Option<usize> = None;
+
+    loop {
+        let pos_before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.len() == 2
+                    && path[0] == "Comprobante"
+                    && path[1] == "Complemento"
+                    && local == target_local
+                {
+                    open_start = Some(pos_before);
+                }
+                path.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if path.len() == 2
+                    && path[0] == "Comprobante"
+                    && path[1] == "Complemento"
+                    && local == target_local
+                {
+                    let end_pos = reader.buffer_position() as usize;
+                    return Some((pos_before, end_pos));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                path.pop();
+                if path.len() == 2
+                    && path[0] == "Comprobante"
+                    && path[1] == "Complemento"
+                    && local == target_local
+                    && let Some(s) = open_start.take()
+                {
+                    let end_pos = reader.buffer_position() as usize;
+                    return Some((s, end_pos));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
+        }
+    }
+    None
+}
+
+/// Finds the exact byte offset of the closing tag `</...>` for an element at `target_path`
+/// (e.g. `&["Comprobante", "Complemento"]`), skipping comments/CDATA/PI/attributes/text.
+fn find_element_close_start(xml: &str, target_path: &[&str]) -> Option<usize> {
+    let mut reader = Reader::from_str(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut last_match: Option<usize> = None;
+
+    loop {
+        let pos_before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                path.push(String::from_utf8_lossy(e.local_name().as_ref()).into_owned());
+            }
+            Ok(Event::End(_)) => {
+                if path.len() == target_path.len()
+                    && path.iter().zip(target_path.iter()).all(|(a, b)| a == b)
+                {
+                    last_match = Some(pos_before);
+                }
+                path.pop();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Empty(_))
+            | Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
+        }
+    }
+    last_match
+}
+
+/// Parses `xml` via `quick_xml` (skipping comments, CDATA, PIs) and returns the exact byte span
+/// `(start, end)` of the unique direct child `<target_local>` under the single root element
+/// `<expected_root_local>`, rejecting missing, nested-only, or duplicate occurrences.
+fn find_single_direct_child_span(
+    xml: &str,
+    expected_root_local: &str,
+    target_local: &str,
+) -> ErpResult<(usize, usize)> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth: usize = 0;
+    let mut root_count: usize = 0;
+    let mut open_start: Option<usize> = None;
+    let mut direct_spans: Vec<(usize, usize)> = Vec::new();
+    let mut total_count: usize = 0;
+
+    loop {
+        let start_pos = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 || local != expected_root_local {
+                        return Err(ErpError::Validation(format!(
+                            "expected single root <{expected_root_local}>, found <{local}>"
+                        )));
+                    }
+                } else if local == target_local {
+                    total_count += 1;
+                    if depth == 1 {
+                        open_start = Some(start_pos);
+                    }
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 || local != expected_root_local {
+                        return Err(ErpError::Validation(format!(
+                            "expected single root <{expected_root_local}>, found <{local}/>"
+                        )));
+                    }
+                } else if local == target_local {
+                    total_count += 1;
+                    if depth == 1 {
+                        let end_pos = reader.buffer_position() as usize;
+                        direct_spans.push((start_pos, end_pos));
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if depth == 0 {
+                    return Err(ErpError::Validation("unbalanced XML closing tag".into()));
+                }
+                depth -= 1;
+                if depth == 1
+                    && let Some(s) = open_start.take()
+                {
+                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    if local != target_local {
+                        return Err(ErpError::Validation(format!(
+                            "mismatched closing tag </{local}> for <{target_local}>"
+                        )));
+                    }
+                    let end_pos = reader.buffer_position() as usize;
+                    direct_spans.push((s, end_pos));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
+            Err(e) => {
+                return Err(ErpError::Validation(format!(
+                    "malformed XML at byte {}: {e}",
+                    reader.error_position()
+                )));
+            }
+        }
+    }
+
+    if depth != 0 || open_start.is_some() || root_count != 1 {
+        return Err(ErpError::Validation(format!(
+            "malformed <{expected_root_local}> XML document"
+        )));
+    }
+    if direct_spans.len() != 1 || total_count != 1 {
+        return Err(ErpError::Validation(format!(
+            "<{expected_root_local}> must contain exactly one direct child <{target_local}> (found {} direct, {} total)",
+            direct_spans.len(),
+            total_count
+        )));
+    }
+    Ok(direct_spans[0])
+}
+
+fn extract_root_attr_xml(fragment: &str, attr_name: &str) -> Option<String> {
+    let mut reader = Reader::from_str(fragment);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let attrs = collect_attrs(&e);
+                return attrs.get(attr_name).cloned();
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_))
+            | Ok(Event::End(_)) => {}
+        }
+    }
+}
+
+fn extract_root_text_xml(fragment: &str) -> Option<String> {
+    let mut reader = Reader::from_str(fragment);
+    let mut depth = 0usize;
+    let mut saw_root = false;
+    let mut collected = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(_)) => {
+                saw_root = true;
+                depth += 1;
+            }
+            Ok(Event::Empty(_)) if depth == 0 => return None,
+            Ok(Event::Text(t)) if depth == 1 => {
+                collected.push_str(&t.unescape().unwrap_or_default());
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 && saw_root {
+                    let trimmed = collected.trim().to_string();
+                    return (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(Event::Empty(_))
+            | Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
+        }
+    }
+}
+
+fn ensure_xmldsig_ns_on_signed_info(signed_info_slice: &str) -> String {
+    let Some(open_end) = signed_info_slice.find('>') else {
+        return signed_info_slice.to_string();
+    };
+    let opening = &signed_info_slice[..open_end];
+    if opening.starts_with("<ds:SignedInfo") {
+        if opening.contains("xmlns:ds=") {
+            signed_info_slice.to_string()
+        } else {
+            let mut out = String::with_capacity(signed_info_slice.len() + XMLDSIG_NAMESPACE.len() + 16);
+            out.push_str(&opening.replacen(
+                "<ds:SignedInfo",
+                &format!("<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\""),
+                1,
+            ));
+            out.push_str(&signed_info_slice[open_end..]);
+            out
+        }
+    } else if opening.starts_with("<SignedInfo") {
+        if opening.contains("xmlns=") {
+            signed_info_slice.to_string()
+        } else {
+            let mut out = String::with_capacity(signed_info_slice.len() + XMLDSIG_NAMESPACE.len() + 16);
+            out.push_str(&opening.replacen(
+                "<SignedInfo",
+                &format!("<SignedInfo xmlns=\"{XMLDSIG_NAMESPACE}\""),
+                1,
+            ));
+            out.push_str(&signed_info_slice[open_end..]);
+            out
+        }
+    } else {
+        signed_info_slice.to_string()
+    }
+}
+
 fn sign_enveloped_xmldsig(
     unsigned_xml: &str,
     closing_tag: &str,
@@ -3588,15 +5038,19 @@ fn sign_enveloped_xmldsig(
         ErpError::Validation(format!("missing closing tag '{closing_tag}' for XMLDSig"))
     })?;
 
-    // Compute real SHA-256 digest over the canonical unsigned envelope
-    let digest_bytes = Sha256::digest(unsigned_xml.as_bytes());
+    // Compute real SHA-256 digest over W3C C14N 1.0 of the unsigned envelope.
+    let c14n_unsigned = canonicalize_xml_c14n(unsigned_xml)?;
+    let digest_bytes = Sha256::digest(&c14n_unsigned);
     let digest_b64 = BASE64.encode(digest_bytes);
 
     let signed_info = format!(
-        "<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
+        "<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
     );
 
-    let sig_value = csd.sign_sha256_base64(&signed_info)?;
+    let c14n_signed_info = canonicalize_xml_c14n(&signed_info)?;
+    let c14n_signed_info_str = std::str::from_utf8(&c14n_signed_info)
+        .map_err(|e| ErpError::Storage(format!("non-UTF8 C14N SignedInfo: {e}")))?;
+    let sig_value = csd.sign_sha256_base64(c14n_signed_info_str)?;
 
     // Strip redundant xmlns:ds inside <ds:SignedInfo> when serialized inside <ds:Signature xmlns:ds="...">
     let signed_info_inner = signed_info.replacen(
@@ -3605,8 +5059,10 @@ fn sign_enveloped_xmldsig(
         1,
     );
 
+    // Insert exact `<ds:Signature>...</ds:Signature>` without adding surrounding whitespace
+    // so enveloped-signature removal strips strictly the `<ds:Signature>` element span.
     let sig_block = format!(
-        "  <ds:Signature xmlns:ds=\"{XMLDSIG_NAMESPACE}\">{signed_info_inner}<ds:SignatureValue>{}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>\n",
+        "<ds:Signature xmlns:ds=\"{XMLDSIG_NAMESPACE}\">{signed_info_inner}<ds:SignatureValue>{}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>",
         escape_xml(&sig_value),
         escape_xml(&csd.cert_der_b64),
     );
@@ -3623,7 +5079,7 @@ fn build_signed_cancellation_xml(
     csd: &CsdCredentials,
 ) -> ErpResult<(String, String)> {
     let fecha = req.fecha.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let rfc = req.rfc_emisor.trim().to_ascii_uppercase();
+    let rfc = req.rfc_emisor.trim().to_uppercase();
 
     let mut unsigned = String::with_capacity(1024);
     unsigned.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -3685,99 +5141,244 @@ fn build_signed_acuse_xml(
     sign_enveloped_xmldsig(&unsigned, "</Acuse>", pac_csd)
 }
 
-fn extract_tag_slice<'a>(xml: &'a str, open_prefix: &str, close_tag: &str) -> Option<&'a str> {
-    let start = xml.find(open_prefix)?;
-    let end = xml[start..].find(close_tag)? + start + close_tag.len();
-    Some(&xml[start..end])
-}
-
-fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
-}
-
-fn verify_enveloped_xmldsig(xml: &str, _closing_tag: &str) -> ErpResult<bool> {
-    let Some(sig_slice) = extract_tag_slice(xml, "<ds:Signature", "</ds:Signature>") else {
+fn verify_enveloped_xmldsig(xml: &str, expected_root_local: &str) -> ErpResult<bool> {
+    if !validate_well_formed_xml(xml.as_bytes())?.valid {
         return Ok(false);
-    };
-    let Some(signed_info_slice) = extract_tag_slice(sig_slice, "<ds:SignedInfo", "</ds:SignedInfo>")
+    }
+
+    let Ok((sig_start, sig_end)) =
+        find_single_direct_child_span(xml, expected_root_local, "Signature")
     else {
         return Ok(false);
     };
-    let Some(expected_digest) = extract_tag_text(signed_info_slice, "ds:DigestValue") else {
+    let sig_slice = &xml[sig_start..sig_end];
+
+    let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+    let it_dir = schemas_dir().join("it");
+    if !validate_xsd(
+        sig_doc.as_bytes(),
+        &it_dir.join("xmldsig-core-schema.xsd"),
+        &it_dir.join("catalog.xml"),
+    )?
+    .valid
+    {
+        return Ok(false);
+    }
+
+    let Ok((si_start, si_end)) =
+        find_single_direct_child_span(sig_slice, "Signature", "SignedInfo")
+    else {
         return Ok(false);
     };
-    let Some(sig_value) = extract_tag_text(sig_slice, "ds:SignatureValue") else {
+    let signed_info_slice = &sig_slice[si_start..si_end];
+
+    let Ok((ref_start, ref_end)) =
+        find_single_direct_child_span(signed_info_slice, "SignedInfo", "Reference")
+    else {
         return Ok(false);
     };
-    let Some(cert_b64) = extract_tag_text(sig_slice, "ds:X509Certificate") else {
+    let ref_slice = &signed_info_slice[ref_start..ref_end];
+    if extract_root_attr_xml(ref_slice, "URI").as_deref() != Some("") {
+        return Ok(false);
+    }
+
+    let Ok((dv_start, dv_end)) =
+        find_single_direct_child_span(ref_slice, "Reference", "DigestValue")
+    else {
+        return Ok(false);
+    };
+    let Some(expected_digest) = extract_root_text_xml(&ref_slice[dv_start..dv_end]) else {
         return Ok(false);
     };
 
-    // Strip the exact enveloped <ds:Signature> block (including surrounding line indentation + newline)
-    let sig_start = xml.find("<ds:Signature").unwrap();
-    let line_start = xml[..sig_start]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let sig_end = sig_start + sig_slice.len();
-    let after_end = if xml[sig_end..].starts_with('\n') {
-        sig_end + 1
-    } else {
-        sig_end
+    let Ok((sv_start, sv_end)) =
+        find_single_direct_child_span(sig_slice, "Signature", "SignatureValue")
+    else {
+        return Ok(false);
+    };
+    let Some(sig_value) = extract_root_text_xml(&sig_slice[sv_start..sv_end]) else {
+        return Ok(false);
     };
 
-    let mut stripped = String::with_capacity(xml.len() - (after_end - line_start));
-    stripped.push_str(&xml[..line_start]);
-    stripped.push_str(&xml[after_end..]);
+    let Ok((ki_start, ki_end)) =
+        find_single_direct_child_span(sig_slice, "Signature", "KeyInfo")
+    else {
+        return Ok(false);
+    };
+    let ki_slice = &sig_slice[ki_start..ki_end];
+    let Ok((x509_start, x509_end)) =
+        find_single_direct_child_span(ki_slice, "KeyInfo", "X509Data")
+    else {
+        return Ok(false);
+    };
+    let x509_slice = &ki_slice[x509_start..x509_end];
+    let Ok((cert_start, cert_end)) =
+        find_single_direct_child_span(x509_slice, "X509Data", "X509Certificate")
+    else {
+        return Ok(false);
+    };
+    let Some(cert_b64) = extract_root_text_xml(&x509_slice[cert_start..cert_end]) else {
+        return Ok(false);
+    };
 
-    let actual_digest = BASE64.encode(Sha256::digest(stripped.as_bytes()));
+    // Strip ONLY the exact `<ds:Signature>...</ds:Signature>` byte span (never preceding bytes
+    // on the same line!) and canonicalize via W3C C14N 1.0 before SHA-256 hashing.
+    let mut stripped = String::with_capacity(xml.len() - (sig_end - sig_start));
+    stripped.push_str(&xml[..sig_start]);
+    stripped.push_str(&xml[sig_end..]);
+
+    let Ok(c14n_stripped) = canonicalize_xml_c14n(&stripped) else {
+        return Ok(false);
+    };
+    let actual_digest = BASE64.encode(Sha256::digest(&c14n_stripped));
     if actual_digest != expected_digest {
         return Ok(false);
     }
 
-    let canonical_signed_info = if signed_info_slice.contains("xmlns:ds=") {
-        signed_info_slice.to_string()
-    } else {
-        signed_info_slice.replacen(
-            "<ds:SignedInfo>",
-            &format!("<ds:SignedInfo xmlns:ds=\"{XMLDSIG_NAMESPACE}\">"),
-            1,
-        )
+    let signed_info_with_ns = ensure_xmldsig_ns_on_signed_info(signed_info_slice);
+    let Ok(c14n_si) = canonicalize_xml_c14n(&signed_info_with_ns) else {
+        return Ok(false);
+    };
+    let Ok(c14n_si_str) = std::str::from_utf8(&c14n_si) else {
+        return Ok(false);
     };
 
-    verify_csd_signature(&canonical_signed_info, &sig_value, &cert_b64)
+    verify_csd_signature(c14n_si_str, &sig_value, &cert_b64)
+}
+
+fn is_valid_sat_fecha(fecha: &str) -> bool {
+    let s = fecha.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+        return true;
+    }
+    match s.split_once('.') {
+        Some((dt_part, frac_part)) => {
+            !frac_part.is_empty()
+                && frac_part.len() <= 9
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+                && chrono::NaiveDateTime::parse_from_str(dt_part, "%Y-%m-%dT%H:%M:%S").is_ok()
+        }
+        None => chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok(),
+    }
+}
+
+fn extract_element_xmlns(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let qname = e.name();
+    let qbytes = qname.as_ref();
+    let prefix = qbytes.iter().position(|&b| b == b':').map(|i| &qbytes[..i]);
+    let expected_attr: Vec<u8> = match prefix {
+        Some(p) => [b"xmlns:".as_slice(), p].concat(),
+        None => b"xmlns".to_vec(),
+    };
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == expected_attr.as_slice() {
+            if let Ok(val) = attr.unescape_value() {
+                return Some(val.into_owned());
+            }
+        }
+    }
+    None
 }
 
 fn parse_cancellation_xml(xml: &str) -> ErpResult<ParsedCancelacion> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut root_seen = false;
+    let mut root_local = String::new();
+    let mut root_xmlns: Option<String> = None;
     let mut rfc_emisor = String::new();
     let mut fecha = String::new();
     let mut folios = Vec::new();
+    let mut structural_errors = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 let attrs = collect_attrs(&e);
-                match local.as_str() {
-                    "Cancelacion" => {
+                if stack.is_empty() {
+                    if root_seen {
+                        structural_errors.push("[Cancelacion] multiple root elements detected".into());
+                    }
+                    root_seen = true;
+                    root_local = local.clone();
+                    if local == "Cancelacion" {
+                        root_xmlns = extract_element_xmlns(&e);
                         rfc_emisor = attrs.get("RfcEmisor").cloned().unwrap_or_default();
                         fecha = attrs.get("Fecha").cloned().unwrap_or_default();
                     }
-                    "Folio" => {
+                } else if local == "Folio" {
+                    if stack.len() == 2 && stack[0] == "Cancelacion" && stack[1] == "Folios" {
                         folios.push(ParsedCancelFolio {
                             uuid: attrs.get("UUID").cloned().unwrap_or_default(),
                             motivo: attrs.get("Motivo").cloned().unwrap_or_default(),
                             folio_sustitucion: attrs.get("FolioSustitucion").cloned(),
                         });
+                    } else {
+                        structural_errors.push(format!(
+                            "[Cancelacion] <Folio> must be nested inside <Cancelacion>/<Folios>, found under {}",
+                            stack.join("/")
+                        ));
                     }
-                    _ => {}
+                } else if local == "Folios"
+                    && !(stack.len() == 1 && stack[0] == "Cancelacion")
+                {
+                    structural_errors.push(format!(
+                        "[Cancelacion] <Folios> must be a direct child of <Cancelacion>, found under {}",
+                        stack.join("/")
+                    ));
+                }
+                stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let attrs = collect_attrs(&e);
+                if stack.is_empty() {
+                    if root_seen {
+                        structural_errors.push("[Cancelacion] multiple root elements detected".into());
+                    }
+                    root_seen = true;
+                    root_local = local.clone();
+                    if local == "Cancelacion" {
+                        root_xmlns = extract_element_xmlns(&e);
+                        rfc_emisor = attrs.get("RfcEmisor").cloned().unwrap_or_default();
+                        fecha = attrs.get("Fecha").cloned().unwrap_or_default();
+                    }
+                } else if local == "Folio" {
+                    if stack.len() == 2 && stack[0] == "Cancelacion" && stack[1] == "Folios" {
+                        folios.push(ParsedCancelFolio {
+                            uuid: attrs.get("UUID").cloned().unwrap_or_default(),
+                            motivo: attrs.get("Motivo").cloned().unwrap_or_default(),
+                            folio_sustitucion: attrs.get("FolioSustitucion").cloned(),
+                        });
+                    } else {
+                        structural_errors.push(format!(
+                            "[Cancelacion] <Folio> must be nested inside <Cancelacion>/<Folios>, found under {}",
+                            stack.join("/")
+                        ));
+                    }
+                } else if local == "Folios"
+                    && !(stack.len() == 1 && stack[0] == "Cancelacion")
+                {
+                    structural_errors.push(format!(
+                        "[Cancelacion] <Folios> must be a direct child of <Cancelacion>, found under {}",
+                        stack.join("/")
+                    ));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.last().map(String::as_str) == Some(local.as_str()) {
+                    stack.pop();
+                } else {
+                    structural_errors.push(format!(
+                        "[Cancelacion-XML] mismatched closing tag </{local}>"
+                    ));
                 }
             }
             Ok(Event::Eof) => break,
@@ -3792,10 +5393,21 @@ fn parse_cancellation_xml(xml: &str) -> ErpResult<ParsedCancelacion> {
         buf.clear();
     }
 
+    if !stack.is_empty() {
+        structural_errors.push(format!(
+            "[Cancelacion-XML] unclosed elements: {}",
+            stack.join(" > ")
+        ));
+    }
+
     Ok(ParsedCancelacion {
+        root_seen,
+        root_local,
+        root_xmlns,
         rfc_emisor,
         fecha,
         folios,
+        structural_errors,
     })
 }
 
@@ -3805,17 +5417,48 @@ fn parse_cancellation_xml(xml: &str) -> ErpResult<ParsedCancelacion> {
 pub fn verify_cancellation_xml(xml: &str) -> ErpResult<ValidationReport> {
     let mut errors = Vec::new();
 
+    // 1. Validate full `<Cancelacion>` XML well-formedness via `xmllint --nonet --noout -`.
+    let wf_outcome = validate_well_formed_xml(xml.as_bytes())?;
+    if !wf_outcome.valid {
+        for e in wf_outcome.errors {
+            errors.push(format!("[Cancelacion-XML] {e}"));
+        }
+    }
+
     match parse_cancellation_xml(xml) {
         Err(e) => errors.push(format!("[Cancelacion-Parse] {e}")),
         Ok(parsed) => {
+            errors.extend(parsed.structural_errors);
+            if !parsed.root_seen || parsed.root_local != "Cancelacion" {
+                errors.push(format!(
+                    "[Cancelacion] expected root element <Cancelacion>, found '{}'",
+                    parsed.root_local
+                ));
+            } else {
+                match parsed.root_xmlns.as_deref() {
+                    Some(ns) if ns == CANCELACION_NAMESPACE => {}
+                    Some(other) => errors.push(format!(
+                        "[Cancelacion] unexpected root xmlns '{other}', expected '{CANCELACION_NAMESPACE}'"
+                    )),
+                    None => errors.push(format!(
+                        "[Cancelacion] missing required root xmlns=\"{CANCELACION_NAMESPACE}\""
+                    )),
+                }
+            }
             if let Err(e) = sat_catalogs::validate_rfc(&parsed.rfc_emisor) {
                 errors.push(format!("[Cancelacion] {e}"));
             }
-            if parsed.fecha.trim().is_empty() {
-                errors.push("[Cancelacion] missing @Fecha attribute".into());
+            if !is_valid_sat_fecha(&parsed.fecha) {
+                errors.push(format!(
+                    "[Cancelacion] invalid or missing ISO-8601 @Fecha attribute '{}'",
+                    parsed.fecha
+                ));
             }
             if parsed.folios.is_empty() {
-                errors.push("[Cancelacion] must contain at least one <Folio>".into());
+                errors.push(
+                    "[Cancelacion] must contain at least one <Folio> inside <Cancelacion>/<Folios>"
+                        .into(),
+                );
             }
             for f in &parsed.folios {
                 let uuid_ok = validate_sat_uuid(&f.uuid);
@@ -3859,26 +5502,30 @@ pub fn verify_cancellation_xml(xml: &str) -> ErpResult<ValidationReport> {
         }
     }
 
-    // Validate <ds:Signature> against official vendored W3C xmldsig-core-schema.xsd via xmllint --nonet
-    if let Some(sig_slice) = extract_tag_slice(xml, "<ds:Signature", "</ds:Signature>") {
-        let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
-        let it_dir = schemas_dir().join("it");
-        let xsd_outcome = validate_xsd(
-            sig_doc.as_bytes(),
-            &it_dir.join("xmldsig-core-schema.xsd"),
-            &it_dir.join("catalog.xml"),
-        )?;
-        if !xsd_outcome.valid {
-            for e in xsd_outcome.errors {
-                errors.push(format!("[XMLDSig-XSD] {e}"));
+    // Validate exact direct-child <ds:Signature> against official vendored W3C xmldsig-core-schema.xsd via xmllint --nonet
+    match find_single_direct_child_span(xml, "Cancelacion", "Signature") {
+        Ok((sig_start, sig_end)) => {
+            let sig_slice = &xml[sig_start..sig_end];
+            let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+            let it_dir = schemas_dir().join("it");
+            let xsd_outcome = validate_xsd(
+                sig_doc.as_bytes(),
+                &it_dir.join("xmldsig-core-schema.xsd"),
+                &it_dir.join("catalog.xml"),
+            )?;
+            if !xsd_outcome.valid {
+                for e in xsd_outcome.errors {
+                    errors.push(format!("[XMLDSig-XSD] {e}"));
+                }
             }
         }
-    } else {
-        errors.push("[XMLDSig] missing <ds:Signature> element".into());
+        Err(e) => {
+            errors.push(format!("[XMLDSig] {e}"));
+        }
     }
 
-    // Cryptographic SHA-256 Digest + OpenSSL RSA-SHA256 verification
-    match verify_enveloped_xmldsig(xml, "</Cancelacion>") {
+    // Cryptographic W3C C14N 1.0 + SHA-256 Digest + OpenSSL RSA-SHA256 verification
+    match verify_enveloped_xmldsig(xml, "Cancelacion") {
         Ok(true) => {}
         Ok(false) => errors.push(
             "[XMLDSig] enveloped SHA-256 digest or RSA-SHA256 signature verification failed".into(),

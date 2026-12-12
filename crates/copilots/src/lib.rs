@@ -25,14 +25,20 @@ pub use invoice_match::{
     parse_x12_810, run_invoice_match_copilot,
 };
 pub use queue::{
-    AGGREGATE_TYPE, ApprovalProposal, ApprovalQueue, CopilotKind, CounterpartyOrderLineSpec,
-    DraftPoSpec, EVENT_APPROVED, EVENT_EXECUTED, EVENT_PROPOSED, EVENT_REJECTED,
-    IntercompanyAlignSide, InvoiceLineDiscrepancy, ProposalAction, ProposalRequest,
-    ProposalSeverity, ProposalStatus, QueueSummary, SapTargetSystem, is_agent_only_actor,
+    AGGREGATE_TYPE, ApprovalProposal, ApprovalQueue, BlockedApInvoiceRecord,
+    BomSubstituteSwapRecord, CopilotKind, CopilotOperationsProjection, CounterpartyOrderLineSpec,
+    DraftPoSpec, EVENT_AP_INVOICE_BLOCKED, EVENT_APPROVED, EVENT_BOM_SUBSTITUTE_SWAPPED,
+    EVENT_EXECUTED, EVENT_EXECUTION_CLAIMED, EVENT_EXECUTION_FAILED, EVENT_PROPOSED,
+    EVENT_REJECTED, EVENT_SAP_B1_STOCKOUT_RESCUED, EVENT_SAP_BOM_CYCLE_BROKEN,
+    EVENT_SAP_COUNTERPARTY_CREATED, EVENT_SAP_IC_PRICE_ALIGNED, EVENT_SAP_UOM_STANDARDIZED,
+    EVENT_STO_CREATED, IntercompanyAlignSide, InvoiceLineDiscrepancy, ProposalAction,
+    ProposalRequest, ProposalSeverity, ProposalStatus, QueueSummary, SapRepairMutationRecord,
+    SapTargetSystem, StockTransferOrderRecord, action_payload_accessible_to_actor,
+    is_agent_only_actor,
 };
 pub use sap_repair::{
     SapRepairCopilotReport, SapRepairVerification, ShadowMigrationReport, apply_approved_repairs,
-    run_sap_repair_copilot, run_sap_repair_from_anomalies,
+    execute_and_apply_sap_repairs, run_sap_repair_copilot, run_sap_repair_from_anomalies,
 };
 pub use shortage::{
     CrossPlantStockOption, ExpediteOption, ShortageCopilotReport, ShortageCopilotRequest,

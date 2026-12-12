@@ -162,6 +162,8 @@ pub(crate) struct MilestoneBilledPayload {
     pub recognized_revenue_delta: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub deferred_revenue_delta: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub deferred_revenue_functional_delta: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +174,8 @@ pub(crate) struct DeferredReleasedPayload {
     pub release_date: NaiveDate,
     #[serde(with = "rust_decimal::serde::str")]
     pub amount: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub functional_amount: Decimal,
 }
 
 /// Earned Value breakdown for a single WBS element.
@@ -503,12 +507,13 @@ pub fn bill_milestone(
 
     let deferred_release_amt = match ms.recognition_mode {
         RevenueRecognitionMode::BillAndReleaseDeferred => {
-            let amt = input.deferred_release_amount.unwrap_or(Decimal::ZERO);
-            if amt < Decimal::ZERO {
+            let raw_amt = input.deferred_release_amount.unwrap_or(Decimal::ZERO);
+            if raw_amt < Decimal::ZERO {
                 return Err(ErpError::Validation(
                     "deferred_release_amount cannot be negative".into(),
                 ));
             }
+            let amt = round_money(raw_amt, project.currency);
             if amt > Decimal::ZERO {
                 Authorizer::check(actor, Permission::PostJournal, &project.company, None)?;
                 let avail_deferred: Decimal = project
@@ -585,7 +590,10 @@ pub fn bill_milestone(
         }
     };
 
-    let ar_posting = finance.post_ar_invoice(
+    // Stage and validate ALL three payloads (AR invoice + journal, optional deferred-release
+    // journal, and wbs.milestone_billed) in memory BEFORE persisting anything, then commit them
+    // in a single atomic `store.append(&batch)` call.
+    let (ar_posting, mut batch) = finance.prepare_ar_invoice(
         store,
         actor,
         &invoice,
@@ -593,9 +601,75 @@ pub fn bill_milestone(
         Some(credit_account),
     )?;
 
+    // Exact functional-currency deferred revenue booked on this milestone (for DeferredBilling).
+    let booked_deferred_fn: Decimal = if ms.recognition_mode == RevenueRecognitionMode::DeferredBilling
+    {
+        ar_posting
+            .journal
+            .entry
+            .lines
+            .iter()
+            .filter(|l| l.account.as_str() == accounts::DEFERRED_REVENUE)
+            .map(|l| l.functional_credit - l.functional_debit)
+            .sum()
+    } else {
+        Decimal::ZERO
+    };
+
+    // Compute exact historical functional-currency deferred release across project WBS elements
+    // (IAS 21 / ASC 830: deferred revenue is non-monetary and releases at historical FX rate).
+    let (deferred_release_fn, drain_plan): (Decimal, Vec<(WbsId, Decimal, Decimal)>) =
+        if deferred_release_amt > Decimal::ZERO {
+            let mut to_drain = deferred_release_amt;
+            let mut total_fn = Decimal::ZERO;
+            let mut plan = Vec::new();
+            let mut order: Vec<WbsId> = Vec::with_capacity(project.elements.len());
+            if project.elements.contains_key(&ms.wbs_id) {
+                order.push(ms.wbs_id.clone());
+            }
+            for id in project.elements.keys() {
+                if id != &ms.wbs_id {
+                    order.push(id.clone());
+                }
+            }
+            for id in order {
+                if to_drain <= Decimal::ZERO {
+                    break;
+                }
+                let el = &project.elements[&id];
+                if el.deferred_revenue_balance <= Decimal::ZERO {
+                    continue;
+                }
+                let take = el.deferred_revenue_balance.min(to_drain);
+                let take_fn = if el.deferred_revenue_functional_balance > Decimal::ZERO {
+                    if take == el.deferred_revenue_balance {
+                        el.deferred_revenue_functional_balance
+                    } else {
+                        round_money(
+                            el.deferred_revenue_functional_balance * take
+                                / el.deferred_revenue_balance,
+                            project.functional_currency,
+                        )
+                        .min(el.deferred_revenue_functional_balance)
+                    }
+                } else {
+                    round_money(
+                        take * project.fx_rate_to_functional,
+                        project.functional_currency,
+                    )
+                };
+                total_fn += take_fn;
+                plan.push((id, take, take_fn));
+                to_drain -= take;
+            }
+            (total_fn, plan)
+        } else {
+            (Decimal::ZERO, Vec::new())
+        };
+
     let deferred_release_posting = if deferred_release_amt > Decimal::ZERO {
         let rel_je_id = format!("ETO-DEF-REL-{}", input.invoice_id);
-        let dr = JournalLine::debit(
+        let mut dr = JournalLine::debit(
             accounts::DEFERRED_REVENUE,
             deferred_release_amt,
             project.currency,
@@ -604,9 +678,12 @@ pub fn bill_milestone(
                 project.id, ms.milestone_id
             ),
         )
-        .with_functional(project.functional_currency, fx_rate)
         .with_wbs(Some(ms.wbs_id.clone()));
-        let cr = JournalLine::credit(
+        dr.functional_currency = project.functional_currency;
+        dr.functional_debit = deferred_release_fn;
+        dr.functional_credit = Decimal::ZERO;
+
+        let mut cr = JournalLine::credit(
             accounts::ETO_PROJECT_REVENUE,
             deferred_release_amt,
             project.currency,
@@ -615,8 +692,10 @@ pub fn bill_milestone(
                 project.id, ms.milestone_id
             ),
         )
-        .with_functional(project.functional_currency, fx_rate)
         .with_wbs(Some(ms.wbs_id.clone()));
+        cr.functional_currency = project.functional_currency;
+        cr.functional_debit = Decimal::ZERO;
+        cr.functional_credit = deferred_release_fn;
 
         let rel_je = JournalEntry {
             id: rel_je_id,
@@ -631,18 +710,29 @@ pub fn bill_milestone(
             posted_by: actor.id.clone(),
         };
         rel_je.validate_balanced()?;
-        Some(finance.post_journal(store, actor, rel_je)?)
+        let (rel_posted, rel_ev) = finance.prepare_journal(store, actor, rel_je)?;
+        if rel_posted.entry.id == ar_posting.journal.entry.id {
+            return Err(ErpError::Validation(format!(
+                "duplicate journal entry id '{}' in milestone billing batch",
+                rel_posted.entry.id
+            )));
+        }
+        batch.push(rel_ev);
+        Some(rel_posted)
     } else {
         None
     };
 
-    let (recognized_revenue_delta, deferred_revenue_delta) = match ms.recognition_mode {
-        RevenueRecognitionMode::DirectRevenue => (subtotal, Decimal::ZERO),
-        RevenueRecognitionMode::DeferredBilling => (Decimal::ZERO, subtotal),
-        RevenueRecognitionMode::BillAndReleaseDeferred => {
-            (subtotal + deferred_release_amt, -deferred_release_amt)
-        }
-    };
+    let (recognized_revenue_delta, deferred_revenue_delta, deferred_revenue_functional_delta) =
+        match ms.recognition_mode {
+            RevenueRecognitionMode::DirectRevenue => (subtotal, Decimal::ZERO, Decimal::ZERO),
+            RevenueRecognitionMode::DeferredBilling => (Decimal::ZERO, subtotal, booked_deferred_fn),
+            RevenueRecognitionMode::BillAndReleaseDeferred => (
+                subtotal + deferred_release_amt,
+                -deferred_release_amt,
+                -deferred_release_fn,
+            ),
+        };
 
     let wbs_payload = MilestoneBilledPayload {
         project_id: project.id.clone(),
@@ -655,6 +745,7 @@ pub fn bill_milestone(
         billed_amount: subtotal,
         recognized_revenue_delta,
         deferred_revenue_delta,
+        deferred_revenue_functional_delta,
     };
 
     let mut wbs_env = EventEnvelope::new(
@@ -668,10 +759,13 @@ pub fn bill_milestone(
         serde_json::to_value(&wbs_payload)?,
     );
     wbs_env.causation_id = Some(ar_posting.journal.event_id);
-    let appended = store.append(&[wbs_env])?;
+    let wbs_env_id = wbs_env.id;
+    batch.push(wbs_env);
+
+    let appended = store.append(&batch)?;
     let wbs_event = appended
         .into_iter()
-        .next()
+        .find(|ev| ev.id == wbs_env_id)
         .ok_or_else(|| ErpError::Storage("wbs.milestone_billed not appended".into()))?;
 
     // Apply in-memory updates after store persistence.
@@ -685,22 +779,14 @@ pub fn bill_milestone(
         el.billed_revenue += recognized_revenue_delta;
         if deferred_revenue_delta > Decimal::ZERO {
             el.deferred_revenue_balance += deferred_revenue_delta;
+            el.deferred_revenue_functional_balance += deferred_revenue_functional_delta;
         }
     }
-    if deferred_revenue_delta < Decimal::ZERO {
-        let mut to_drain = -deferred_revenue_delta;
-        if let Some(el) = project.elements.get_mut(&ms.wbs_id) {
-            let take = el.deferred_revenue_balance.min(to_drain);
+    for (id, take, take_fn) in drain_plan {
+        if let Some(el) = project.elements.get_mut(&id) {
             el.deferred_revenue_balance -= take;
-            to_drain -= take;
-        }
-        for el in project.elements.values_mut() {
-            if to_drain <= Decimal::ZERO {
-                break;
-            }
-            let take = el.deferred_revenue_balance.min(to_drain);
-            el.deferred_revenue_balance -= take;
-            to_drain -= take;
+            el.deferred_revenue_functional_balance =
+                (el.deferred_revenue_functional_balance - take_fn).max(Decimal::ZERO);
         }
     }
 
@@ -750,24 +836,46 @@ pub fn release_deferred_revenue(
         )));
     }
 
+    let functional_amount = if el.deferred_revenue_functional_balance > Decimal::ZERO {
+        if amount == el.deferred_revenue_balance {
+            el.deferred_revenue_functional_balance
+        } else {
+            round_money(
+                el.deferred_revenue_functional_balance * amount / el.deferred_revenue_balance,
+                project.functional_currency,
+            )
+            .min(el.deferred_revenue_functional_balance)
+        }
+    } else {
+        round_money(
+            amount * project.fx_rate_to_functional,
+            project.functional_currency,
+        )
+    };
+
     let reference = reference.into();
     let je_id = format!("ETO-DEF-REL-{}-{}", wbs_id, reference);
-    let dr = JournalLine::debit(
+    let mut dr = JournalLine::debit(
         accounts::DEFERRED_REVENUE,
         amount,
         project.currency,
         format!("Deferred revenue release on WBS {wbs_id} ({reference})"),
     )
-    .with_functional(project.functional_currency, project.fx_rate_to_functional)
     .with_wbs(Some(wbs_id.clone()));
-    let cr = JournalLine::credit(
+    dr.functional_currency = project.functional_currency;
+    dr.functional_debit = functional_amount;
+    dr.functional_credit = Decimal::ZERO;
+
+    let mut cr = JournalLine::credit(
         accounts::ETO_PROJECT_REVENUE,
         amount,
         project.currency,
         format!("ETO revenue recognized on WBS {wbs_id} ({reference})"),
     )
-    .with_functional(project.functional_currency, project.fx_rate_to_functional)
     .with_wbs(Some(wbs_id.clone()));
+    cr.functional_currency = project.functional_currency;
+    cr.functional_debit = Decimal::ZERO;
+    cr.functional_credit = functional_amount;
 
     let je = JournalEntry {
         id: je_id.clone(),
@@ -783,13 +891,14 @@ pub fn release_deferred_revenue(
     };
     je.validate_balanced()?;
 
-    let posted = finance.post_journal(store, actor, je)?;
+    let (posted, je_env) = finance.prepare_journal(store, actor, je)?;
     let payload = DeferredReleasedPayload {
         project_id: project.id.clone(),
         wbs_id: wbs_id.clone(),
         journal_entry_id: je_id,
         release_date,
         amount,
+        functional_amount,
     };
     let mut env = EventEnvelope::new(
         project.company.clone(),
@@ -802,14 +911,17 @@ pub fn release_deferred_revenue(
         serde_json::to_value(&payload)?,
     );
     env.causation_id = Some(posted.event_id);
-    let appended = store.append(&[env])?;
+    let wbs_env_id = env.id;
+    let appended = store.append(&[je_env, env])?;
     let wbs_event = appended
         .into_iter()
-        .next()
+        .find(|ev| ev.id == wbs_env_id)
         .ok_or_else(|| ErpError::Storage("wbs.deferred_revenue_released not appended".into()))?;
 
     if let Some(el) = project.elements.get_mut(wbs_id) {
         el.deferred_revenue_balance -= amount;
+        el.deferred_revenue_functional_balance =
+            (el.deferred_revenue_functional_balance - functional_amount).max(Decimal::ZERO);
         el.billed_revenue += amount;
     }
 

@@ -6,10 +6,11 @@
 //! and deterministic replay from any [`EventStore`] (including [`bomcad_erp_core::JsonlSqliteStore`]).
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use bomcad_erp_core::{
-    Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, LotId,
-    PartId, PlantId, Qty, Revision, SerialNo,
+    Actor, Checkpoint, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventId,
+    EventStore, LotId, PartId, PlantId, Qty, Revision, SerialNo,
 };
 use bomcad_field::AsBuiltComponent;
 use bomcad_ops::{Routing, RoutingId, WorkOrder, WorkOrderId};
@@ -20,10 +21,10 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use crate::execution::{
-    CompleteOperationInput, ExecutionKey, OperationExecution, OperationExecutionOutcome,
-    OperationExecutionStatus, PauseOperationInput, PauseSegment, ResumeOperationInput,
-    StartOperationInput, StepClearanceOverlay, TimerInterval, compute_efficiency_pct,
-    compute_step_3d_clearance_overlay, require_mes_permission,
+    CompleteOperationInput, ExecutionKey, MAX_MACHINE_RATIO, OperationExecution,
+    OperationExecutionOutcome, OperationExecutionStatus, PauseOperationInput, PauseSegment,
+    ResumeOperationInput, StartOperationInput, StepClearanceOverlay, TimerInterval,
+    compute_efficiency_pct, compute_step_3d_clearance_overlay, require_mes_permission,
 };
 use crate::genealogy::{
     ChildLotOrSerial, ComponentScanMetadata, GenealogyBindOutcome, GenealogyBoundPayload,
@@ -176,6 +177,95 @@ struct QaFailedNcrLockedPayload {
     measured_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_execution: Option<OperationExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_lock_status: Option<OperationExecutionStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StationOccupancyPayload {
+    station_id: StationId,
+    work_order_id: WorkOrderId,
+    routing_step_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_serial: Option<SerialNo>,
+}
+
+fn plant_stream_id(company: &CompanyCode, plant: &PlantId) -> String {
+    format!("mes_plant:{company}:{plant}")
+}
+
+/// Non-mutating staging wrapper around an [`EventStore`] used by
+/// [`MesEngine::record_station_measurement`] so `qm.inspection_recorded` and `ncr.opened`
+/// are captured without mutating the backing store and committed atomically in the same
+/// `append_expected` batch as the `mes.*` QA gate/occupancy events.
+struct StagingEventStore<'a> {
+    backing: &'a dyn EventStore,
+    staged: Mutex<Vec<EventEnvelope>>,
+}
+
+impl<'a> StagingEventStore<'a> {
+    fn new(backing: &'a dyn EventStore) -> Self {
+        Self {
+            backing,
+            staged: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn into_staged(self) -> ErpResult<Vec<EventEnvelope>> {
+        self.staged
+            .into_inner()
+            .map_err(|e| ErpError::Storage(e.to_string()))
+    }
+}
+
+impl EventStore for StagingEventStore<'_> {
+    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        let mut g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        g.extend(events.iter().cloned());
+        Ok(events.to_vec())
+    }
+
+    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+        let mut out = self.backing.query(filter)?;
+        let g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        for ev in g.iter() {
+            if filter.matches(ev) {
+                out.push(ev.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        if let Some(ev) = self.backing.get(id)? {
+            return Ok(Some(ev));
+        }
+        let g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        Ok(g.iter().find(|e| e.id == id).cloned())
+    }
+
+    fn latest_seq(&self) -> ErpResult<u64> {
+        self.backing.latest_seq()
+    }
+
+    fn save_checkpoint(&self, _cp: &Checkpoint) -> ErpResult<()> {
+        Err(ErpError::Storage(
+            "StagingEventStore does not support save_checkpoint".into(),
+        ))
+    }
+
+    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+        self.backing.latest_checkpoint(company)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,11 +292,13 @@ pub struct MesEngine {
     dispatch_queue: DispatchQueue,
     executions: BTreeMap<ExecutionKey, OperationExecution>,
     gates: BTreeMap<ExecutionKey, OperationGate>,
+    pre_lock_statuses: BTreeMap<ExecutionKey, OperationExecutionStatus>,
     quarantine_intents: Vec<QuarantineMovementIntent>,
     genealogy: GenealogyRegistry,
     frozen_as_built: BTreeMap<SerialNo, CompletedUnitHandoff>,
     ncr_seq: u64,
     last_event_ts: Option<DateTime<Utc>>,
+    stream_versions: BTreeMap<String, u64>,
 }
 
 impl MesEngine {
@@ -256,6 +348,25 @@ impl MesEngine {
             ev = ev.with_git_commit(sha);
         }
         ev
+    }
+
+    fn append_mes_expected(
+        &mut self,
+        store: &dyn EventStore,
+        aggregate_id: &str,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        let expected = self.stream_versions.get(aggregate_id).copied().unwrap_or(0);
+        let appended = store.append_expected("mes", aggregate_id, expected, events)?;
+        for ev in &appended {
+            if ev.aggregate_type == "mes" {
+                *self
+                    .stream_versions
+                    .entry(ev.aggregate_id.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        Ok(appended)
     }
 
     // ========================================================================
@@ -342,18 +453,19 @@ impl MesEngine {
             )));
         }
 
+        let plant_stream = plant_stream_id(&station.company, &station.plant);
         let ev = self.make_envelope(
             station.company.clone(),
             station.plant.clone(),
             &actor.id,
-            station.station_id.as_str(),
+            &plant_stream,
             "mes.station_registered",
             serde_json::to_value(StationRegisteredPayload {
                 station: station.clone(),
             })?,
             None,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         self.stations.insert(station.station_id.clone(), station);
         appended
             .into_iter()
@@ -381,11 +493,12 @@ impl MesEngine {
             }
         }
 
+        let plant_stream = plant_stream_id(&order.company, &order.plant);
         let ev = self.make_envelope(
             order.company.clone(),
             order.plant.clone(),
             &actor.id,
-            order.id.as_str(),
+            &plant_stream,
             "mes.work_order_registered",
             serde_json::to_value(WorkOrderRegisteredPayload {
                 order: order.clone(),
@@ -393,7 +506,7 @@ impl MesEngine {
             })?,
             order.git_commit.clone(),
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         if let Some(rtg) = routing {
             self.routings.insert(rtg.id.clone(), rtg);
         }
@@ -419,11 +532,12 @@ impl MesEngine {
         let company = station.company.clone();
         let plant = station.plant.clone();
 
+        let plant_stream = plant_stream_id(&company, &plant);
         let ev = self.make_envelope(
             company,
             plant,
             &actor.id,
-            station_id.as_str(),
+            &plant_stream,
             "mes.station_logged_in",
             serde_json::to_value(StationLoginPayload {
                 station_id: station_id.clone(),
@@ -432,7 +546,7 @@ impl MesEngine {
             })?,
             None,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         if let Some(st) = self.stations.get_mut(station_id) {
             st.active_operator = Some(actor.id.clone());
         }
@@ -465,11 +579,12 @@ impl MesEngine {
         let company = station.company.clone();
         let plant = station.plant.clone();
 
+        let plant_stream = plant_stream_id(&company, &plant);
         let ev = self.make_envelope(
             company,
             plant,
             &actor.id,
-            station_id.as_str(),
+            &plant_stream,
             "mes.station_logged_out",
             serde_json::to_value(StationLogoutPayload {
                 station_id: station_id.clone(),
@@ -478,7 +593,7 @@ impl MesEngine {
             })?,
             None,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         if let Some(st) = self.stations.get_mut(station_id) {
             st.active_operator = None;
             st.active_work_order = None;
@@ -521,11 +636,12 @@ impl MesEngine {
             .get(&item.work_order_id)
             .and_then(|wo| wo.git_commit.clone());
 
+        let plant_stream = plant_stream_id(&company, &plant);
         let ev = self.make_envelope(
             company,
             plant,
             &actor.id,
-            item.work_order_id.as_str(),
+            &plant_stream,
             "mes.work_dispatched",
             serde_json::to_value(WorkDispatchedPayload {
                 station_id: station_id.clone(),
@@ -533,7 +649,7 @@ impl MesEngine {
             })?,
             git_commit,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         self.dispatch_queue.enqueue(station_id, item)?;
         appended
             .into_iter()
@@ -604,6 +720,20 @@ impl MesEngine {
             ErpError::NotFound(format!("MES station '{}' not found", input.station_id))
         })?;
         require_mes_permission(actor, &station.company, &station.plant)?;
+        if let Some(order) = self.work_orders.get(&input.work_order_id) {
+            require_mes_permission(actor, &order.company, &order.plant)?;
+            if order.company != station.company || order.plant != station.plant {
+                return Err(ErpError::Validation(format!(
+                    "work order '{}' ({}/{}) cannot start on MES station '{}' ({}/{})",
+                    order.id,
+                    order.company,
+                    order.plant,
+                    station.station_id,
+                    station.company,
+                    station.plant
+                )));
+            }
+        }
         if !station.is_logged_in() {
             return Err(ErpError::Validation(format!(
                 "station '{}' requires an active operator login before starting operations",
@@ -642,10 +772,10 @@ impl MesEngine {
         }
 
         let machine_ratio = input.machine_ratio.unwrap_or(Decimal::ONE);
-        if machine_ratio < Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "machine_ratio cannot be negative".into(),
-            ));
+        if machine_ratio < Decimal::ZERO || machine_ratio > MAX_MACHINE_RATIO {
+            return Err(ErpError::Validation(format!(
+                "machine_ratio must be between 0 and {MAX_MACHINE_RATIO}, got {machine_ratio}"
+            )));
         }
 
         // Resolve qty & routing target minutes from dispatched queue item (or registered WO + routing).
@@ -685,10 +815,16 @@ impl MesEngine {
                     op.seq, op.work_center_id, station.station_id, station.work_center_id
                 )));
             }
+            let run_target = op
+                .run_minutes_per_unit
+                .checked_mul(order.planned_qty.value)
+                .ok_or_else(|| {
+                    ErpError::Validation("run_target_minutes decimal overflow".into())
+                })?;
             (
                 order.planned_qty,
                 op.setup_minutes,
-                op.run_minutes_per_unit * order.planned_qty.value,
+                run_target,
                 op.work_center_id.clone(),
             )
         };
@@ -735,18 +871,33 @@ impl MesEngine {
             gate: existing_gate,
         };
 
+        let plant_stream = plant_stream_id(&company, &plant);
         let ev = self.make_envelope(
-            company,
-            plant,
+            company.clone(),
+            plant.clone(),
             &actor.id,
-            execution.work_order_id.as_str(),
+            &plant_stream,
             "mes.operation_started",
             serde_json::to_value(OperationStartedPayload {
                 execution: execution.clone(),
             })?,
+            git_commit.clone(),
+        );
+        let station_ev = self.make_envelope(
+            company,
+            plant,
+            &actor.id,
+            &plant_stream,
+            "mes.station_occupancy_claimed",
+            serde_json::to_value(StationOccupancyPayload {
+                station_id: input.station_id.clone(),
+                work_order_id: input.work_order_id.clone(),
+                routing_step_seq: input.routing_step_seq,
+                parent_serial: input.parent_serial.clone(),
+            })?,
             git_commit,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev, station_ev])?;
 
         if let Some(st) = self.stations.get_mut(&input.station_id) {
             st.active_work_order = Some(input.work_order_id.clone());
@@ -814,7 +965,12 @@ impl MesEngine {
         });
         updated.status = OperationExecutionStatus::Paused;
         updated.actual_labor_minutes = updated.elapsed_active_minutes(None)?;
-        updated.actual_machine_minutes = (updated.actual_labor_minutes * updated.machine_ratio)
+        updated.actual_machine_minutes = updated
+            .actual_labor_minutes
+            .checked_mul(updated.machine_ratio)
+            .ok_or_else(|| {
+                ErpError::Validation("actual_machine_minutes decimal overflow".into())
+            })?
             .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
             .normalize();
 
@@ -823,11 +979,12 @@ impl MesEngine {
             .get(&updated.work_order_id)
             .and_then(|wo| wo.git_commit.clone());
 
+        let plant_stream = plant_stream_id(&updated.company, &updated.plant);
         let ev = self.make_envelope(
             updated.company.clone(),
             updated.plant.clone(),
             &actor.id,
-            updated.work_order_id.as_str(),
+            &plant_stream,
             "mes.operation_paused",
             serde_json::to_value(OperationPausedPayload {
                 key: key.clone(),
@@ -837,9 +994,23 @@ impl MesEngine {
                 actual_labor_minutes: updated.actual_labor_minutes,
                 actual_machine_minutes: updated.actual_machine_minutes,
             })?,
+            git_commit.clone(),
+        );
+        let station_ev = self.make_envelope(
+            updated.company.clone(),
+            updated.plant.clone(),
+            &actor.id,
+            &plant_stream,
+            "mes.station_occupancy_released",
+            serde_json::to_value(StationOccupancyPayload {
+                station_id: updated.station_id.clone(),
+                work_order_id: updated.work_order_id.clone(),
+                routing_step_seq: updated.routing_step_seq,
+                parent_serial: updated.parent_serial.clone(),
+            })?,
             git_commit,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev, station_ev])?;
 
         if let Some(st) = self.stations.get_mut(&updated.station_id)
             && st.active_work_order.as_ref() == Some(&updated.work_order_id)
@@ -886,6 +1057,12 @@ impl MesEngine {
             input.parent_serial.as_ref(),
             Some(input.routing_step_seq),
         )?;
+        if current.completed_at.is_some() {
+            return Err(ErpError::Validation(format!(
+                "operation {} step {} was already completed at {:?} and cannot be resumed",
+                current.work_order_id, current.routing_step_seq, current.completed_at
+            )));
+        }
         if current.status != OperationExecutionStatus::Paused {
             return Err(ErpError::Validation(format!(
                 "operation {} step {} must be Paused to resume, got {:?}",
@@ -936,11 +1113,12 @@ impl MesEngine {
             .get(&updated.work_order_id)
             .and_then(|wo| wo.git_commit.clone());
 
+        let plant_stream = plant_stream_id(&updated.company, &updated.plant);
         let ev = self.make_envelope(
             updated.company.clone(),
             updated.plant.clone(),
             &actor.id,
-            updated.work_order_id.as_str(),
+            &plant_stream,
             "mes.operation_resumed",
             serde_json::to_value(OperationResumedPayload {
                 key: key.clone(),
@@ -948,9 +1126,23 @@ impl MesEngine {
                 operator_id: actor.id.clone(),
                 resumed_at: input.resumed_at,
             })?,
+            git_commit.clone(),
+        );
+        let station_ev = self.make_envelope(
+            updated.company.clone(),
+            updated.plant.clone(),
+            &actor.id,
+            &plant_stream,
+            "mes.station_occupancy_claimed",
+            serde_json::to_value(StationOccupancyPayload {
+                station_id: updated.station_id.clone(),
+                work_order_id: updated.work_order_id.clone(),
+                routing_step_seq: updated.routing_step_seq,
+                parent_serial: updated.parent_serial.clone(),
+            })?,
             git_commit,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev, station_ev])?;
 
         if let Some(st) = self.stations.get_mut(&updated.station_id) {
             st.active_work_order = Some(updated.work_order_id.clone());
@@ -995,6 +1187,12 @@ impl MesEngine {
             input.parent_serial.as_ref(),
             Some(input.routing_step_seq),
         )?;
+        if current.completed_at.is_some() {
+            return Err(ErpError::Validation(format!(
+                "operation {} step {} was already completed at {:?}",
+                current.work_order_id, current.routing_step_seq, current.completed_at
+            )));
+        }
         if !matches!(
             current.status,
             OperationExecutionStatus::Running | OperationExecutionStatus::Paused
@@ -1009,6 +1207,9 @@ impl MesEngine {
                 "good_qty and scrap_qty must be non-negative".into(),
             ));
         }
+        input.good_qty.checked_add(input.scrap_qty).ok_or_else(|| {
+            ErpError::Validation("good_qty + scrap_qty decimal overflow".into())
+        })?;
 
         let mut updated = current.clone();
         match updated.status {
@@ -1062,7 +1263,11 @@ impl MesEngine {
                 }
                 m
             }
-            None => (actual_labor * updated.machine_ratio)
+            None => actual_labor
+                .checked_mul(updated.machine_ratio)
+                .ok_or_else(|| {
+                    ErpError::Validation("actual_machine_minutes decimal overflow".into())
+                })?
                 .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
                 .normalize(),
         };
@@ -1084,18 +1289,33 @@ impl MesEngine {
             .get(&updated.work_order_id)
             .and_then(|wo| wo.git_commit.clone());
 
+        let plant_stream = plant_stream_id(&updated.company, &updated.plant);
         let ev = self.make_envelope(
             updated.company.clone(),
             updated.plant.clone(),
             &actor.id,
-            updated.work_order_id.as_str(),
+            &plant_stream,
             "mes.operation_completed",
             serde_json::to_value(OperationCompletedPayload {
                 execution: updated.clone(),
             })?,
+            git_commit.clone(),
+        );
+        let station_ev = self.make_envelope(
+            updated.company.clone(),
+            updated.plant.clone(),
+            &actor.id,
+            &plant_stream,
+            "mes.station_occupancy_released",
+            serde_json::to_value(StationOccupancyPayload {
+                station_id: updated.station_id.clone(),
+                work_order_id: updated.work_order_id.clone(),
+                routing_step_seq: updated.routing_step_seq,
+                parent_serial: updated.parent_serial.clone(),
+            })?,
             git_commit,
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev, station_ev])?;
 
         if let Some(st) = self.stations.get_mut(&updated.station_id)
             && st.active_work_order.as_ref() == Some(&updated.work_order_id)
@@ -1191,7 +1411,13 @@ impl MesEngine {
             .cloned()
             .ok_or_else(|| ErpError::NotFound(format!("work order '{wo_id}' not registered in MES")))?;
         let ts = self.next_event_ts();
-        self.genealogy.bind_component_scan(
+        let plant_stream = plant_stream_id(&order.company, &order.plant);
+        let expected_plant_version = self
+            .stream_versions
+            .get(&plant_stream)
+            .copied()
+            .unwrap_or(0);
+        let outcome = self.genealogy.bind_component_scan_with_expected(
             store,
             actor,
             &order,
@@ -1203,7 +1429,17 @@ impl MesEngine {
             meta,
             &self.writer_id,
             Some(ts),
-        )
+            Some((&plant_stream, expected_plant_version)),
+        )?;
+        for ev in &outcome.events {
+            if ev.aggregate_type == "mes" {
+                *self
+                    .stream_versions
+                    .entry(ev.aggregate_id.clone())
+                    .or_insert(0) += 1;
+            }
+        }
+        Ok(outcome)
     }
 
     // ========================================================================
@@ -1222,12 +1458,12 @@ impl MesEngine {
         actor: &Actor,
         input: StationMeasurementInput,
     ) -> ErpResult<StationQaOutcome> {
-        if !self.stations.contains_key(&input.station_id) {
-            return Err(ErpError::NotFound(format!(
+        let station = self.stations.get(&input.station_id).cloned().ok_or_else(|| {
+            ErpError::NotFound(format!(
                 "MES station '{}' not found",
                 input.station_id
-            )));
-        }
+            ))
+        })?;
         let order = self
             .work_orders
             .get(&input.work_order_id)
@@ -1238,6 +1474,34 @@ impl MesEngine {
                     input.work_order_id
                 ))
             })?;
+        require_mes_permission(actor, &order.company, &order.plant)?;
+        require_mes_permission(actor, &station.company, &station.plant)?;
+        if order.company != station.company || order.plant != station.plant {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' ({}/{}) does not match MES station '{}' ({}/{})",
+                order.id,
+                order.company,
+                order.plant,
+                station.station_id,
+                station.company,
+                station.plant
+            )));
+        }
+
+        let key = ExecutionKey::new(
+            input.work_order_id.clone(),
+            input.parent_serial.clone(),
+            input.routing_step_seq,
+        );
+
+        // Enforce QA/MRB gate integrity BEFORE evaluating or persisting any new measurement:
+        // an open WO-level or prior-step BlockedByNcr / RejectedByMrb gate cannot be bypassed
+        // via a downstream step or serialized key.
+        self.ensure_not_blocked_by_ncr(
+            &input.work_order_id,
+            input.parent_serial.as_ref(),
+            Some(input.routing_step_seq),
+        )?;
 
         let resolved_next_step = input.next_step_seq.or_else(|| {
             self.routings.get(&order.routing_id).and_then(|rtg| {
@@ -1254,37 +1518,56 @@ impl MesEngine {
             order.id, input.routing_step_seq, next_seq
         ));
 
+        // Guard duplicates against live in-memory `quality` and stage `qm.inspection_recorded` /
+        // `ncr.opened` against a non-mutating `StagingEventStore` + isolated `QualityEngine` so
+        // NOTHING is persisted to `store` or mutated in `quality` unless the single atomic
+        // plant-stream `append_expected` succeeds.
+        if quality.inspection(&input.inspection_id).is_some() {
+            return Err(ErpError::Validation(format!(
+                "inspection record '{}' already exists",
+                input.inspection_id
+            )));
+        }
+        let effective_ncr_id = input
+            .ncr_id_override
+            .clone()
+            .unwrap_or_else(|| auto_ncr_id.clone());
+        if quality.ncr(&effective_ncr_id).is_some() {
+            return Err(ErpError::Validation(format!(
+                "NCR '{}' already exists",
+                effective_ncr_id
+            )));
+        }
+        let plan = quality.plan(&input.plan_id).cloned().ok_or_else(|| {
+            ErpError::NotFound(format!("inspection plan '{}' not found", input.plan_id))
+        })?;
+        let mut staging_quality = QualityEngine::new(quality.writer_id.clone());
+        staging_quality.register_plan(plan)?;
+        staging_quality.replay_from_store(store, None)?;
+        let staging_store = StagingEventStore::new(store);
+
         let mut outcome = evaluate_station_measurement(
-            store,
-            quality,
+            &staging_store,
+            &mut staging_quality,
             actor,
             &order,
             &input,
             resolved_next_step,
             auto_ncr_id,
         )?;
+        let staged_qm_events = staging_store.into_staged()?;
 
-        let key = ExecutionKey::new(
-            input.work_order_id.clone(),
-            input.parent_serial.clone(),
-            input.routing_step_seq,
-        );
-
+        let plant_stream = plant_stream_id(&order.company, &order.plant);
         match outcome.verdict {
             InspectionVerdict::Pass => {
-                self.gates.insert(key.clone(), outcome.gate.clone());
-                if let Some(ex) = self.executions.get_mut(&key) {
-                    ex.gate = outcome.gate.clone();
-                }
-
                 let ev = self.make_envelope(
                     order.company.clone(),
                     order.plant.clone(),
                     &actor.id,
-                    order.id.as_str(),
+                    &plant_stream,
                     "mes.qa_passed",
                     serde_json::to_value(QaPassedPayload {
-                        key,
+                        key: key.clone(),
                         station_id: input.station_id,
                         inspection_record_id: outcome.inspection.id.clone(),
                         gate: outcome.gate.clone(),
@@ -1292,11 +1575,17 @@ impl MesEngine {
                     })?,
                     input.git_commit.or(order.git_commit),
                 );
-                let appended = store.append(&[ev])?;
-                outcome.events.extend(appended);
+                let mut batch = staged_qm_events;
+                batch.push(ev);
+                let appended = self.append_mes_expected(store, &plant_stream, &batch)?;
+                quality.replay_from_store(store, None)?;
+                self.gates.insert(key.clone(), outcome.gate.clone());
+                if let Some(ex) = self.executions.get_mut(&key) {
+                    ex.gate = outcome.gate.clone();
+                }
+                outcome.events = appended;
             }
             InspectionVerdict::Fail => {
-                self.ncr_seq = next_seq;
                 let ncr_id = outcome
                     .ncr
                     .as_ref()
@@ -1306,8 +1595,8 @@ impl MesEngine {
                     ErpError::Storage("failed QA outcome missing quarantine intent".into())
                 })?;
 
-                self.gates.insert(key.clone(), outcome.gate.clone());
-                let updated_exec = if let Some(ex) = self.executions.get_mut(&key) {
+                let pre_lock_status = self.executions.get(&key).map(|ex| ex.status);
+                let updated_exec = if let Some(mut ex) = self.executions.get(&key).cloned() {
                     if ex.status == OperationExecutionStatus::Running {
                         if let Some(active) = ex.intervals.last_mut() {
                             let pause_at = if input.measured_at >= active.started_at {
@@ -1324,17 +1613,72 @@ impl MesEngine {
                             });
                         }
                         ex.actual_labor_minutes = ex.elapsed_active_minutes(None)?;
-                        ex.actual_machine_minutes = (ex.actual_labor_minutes * ex.machine_ratio)
+                        ex.actual_machine_minutes = ex
+                            .actual_labor_minutes
+                            .checked_mul(ex.machine_ratio)
+                            .ok_or_else(|| {
+                                ErpError::Validation(
+                                    "actual_machine_minutes decimal overflow".into(),
+                                )
+                            })?
                             .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
                             .normalize();
                     }
                     ex.status = OperationExecutionStatus::BlockedByNcr;
                     ex.gate = outcome.gate.clone();
-                    Some(ex.clone())
+                    Some(ex)
                 } else {
                     None
                 };
 
+                let git_commit = input.git_commit.or(order.git_commit);
+                let ev = self.make_envelope(
+                    order.company.clone(),
+                    order.plant.clone(),
+                    &actor.id,
+                    &plant_stream,
+                    "mes.qa_failed_ncr_locked",
+                    serde_json::to_value(QaFailedNcrLockedPayload {
+                        key: key.clone(),
+                        station_id: input.station_id.clone(),
+                        inspection_record_id: outcome.inspection.id.clone(),
+                        ncr_id,
+                        gate: outcome.gate.clone(),
+                        quarantine_intent: intent.clone(),
+                        measured_at: input.measured_at,
+                        updated_execution: updated_exec.clone(),
+                        pre_lock_status,
+                    })?,
+                    git_commit.clone(),
+                );
+                let station_ev = self.make_envelope(
+                    order.company.clone(),
+                    order.plant.clone(),
+                    &actor.id,
+                    &plant_stream,
+                    "mes.station_occupancy_released",
+                    serde_json::to_value(StationOccupancyPayload {
+                        station_id: input.station_id.clone(),
+                        work_order_id: input.work_order_id.clone(),
+                        routing_step_seq: input.routing_step_seq,
+                        parent_serial: input.parent_serial.clone(),
+                    })?,
+                    git_commit,
+                );
+                let mut batch = staged_qm_events;
+                batch.push(ev);
+                batch.push(station_ev);
+                let appended = self.append_mes_expected(store, &plant_stream, &batch)?;
+                quality.replay_from_store(store, None)?;
+
+                self.ncr_seq = next_seq;
+                self.gates.insert(key.clone(), outcome.gate.clone());
+                if let Some(prev) = pre_lock_status {
+                    self.pre_lock_statuses.insert(key.clone(), prev);
+                }
+                if let Some(exec) = updated_exec {
+                    self.executions.insert(key, exec);
+                }
                 if let Some(st) = self.stations.get_mut(&input.station_id)
                     && st.active_work_order.as_ref() == Some(&input.work_order_id)
                     && st.active_operation_seq == Some(input.routing_step_seq)
@@ -1348,28 +1692,8 @@ impl MesEngine {
                     input.routing_step_seq,
                     QueueItemStatus::BlockedByQa,
                 );
-                self.quarantine_intents.push(intent.clone());
-
-                let ev = self.make_envelope(
-                    order.company.clone(),
-                    order.plant.clone(),
-                    &actor.id,
-                    order.id.as_str(),
-                    "mes.qa_failed_ncr_locked",
-                    serde_json::to_value(QaFailedNcrLockedPayload {
-                        key,
-                        station_id: input.station_id,
-                        inspection_record_id: outcome.inspection.id.clone(),
-                        ncr_id,
-                        gate: outcome.gate.clone(),
-                        quarantine_intent: intent,
-                        measured_at: input.measured_at,
-                        updated_execution: updated_exec,
-                    })?,
-                    input.git_commit.or(order.git_commit),
-                );
-                let appended = store.append(&[ev])?;
-                outcome.events.extend(appended);
+                self.quarantine_intents.push(intent);
+                outcome.events = appended;
             }
         }
 
@@ -1422,11 +1746,12 @@ impl MesEngine {
             _ => "mes.mrb_gate_rejected",
         };
 
+        let plant_stream = plant_stream_id(&order.company, &order.plant);
         let ev = self.make_envelope(
             order.company.clone(),
             order.plant.clone(),
             &actor.id,
-            work_order_id.as_str(),
+            &plant_stream,
             event_type,
             serde_json::to_value(MrbGateDecisionPayload {
                 key: key.clone(),
@@ -1437,7 +1762,7 @@ impl MesEngine {
             })?,
             order.git_commit.clone(),
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         self.apply_mrb_gate_decision(key, new_gate.clone());
 
         Ok(MrbUnlockOutcome {
@@ -1450,18 +1775,31 @@ impl MesEngine {
 
     fn apply_mrb_gate_decision(&mut self, key: ExecutionKey, new_gate: OperationGate) {
         self.gates.insert(key.clone(), new_gate.clone());
+        let pre_lock_status = self.pre_lock_statuses.remove(&key);
         if let Some(ex) = self.executions.get_mut(&key) {
             ex.gate = new_gate.clone();
             if matches!(new_gate, OperationGate::UnlockedByMrb { .. })
                 && ex.status == OperationExecutionStatus::BlockedByNcr
             {
-                ex.status = OperationExecutionStatus::Paused;
-                self.dispatch_queue.set_status(
-                    &ex.station_id,
-                    &ex.work_order_id,
-                    ex.routing_step_seq,
-                    QueueItemStatus::Paused,
-                );
+                let was_completed = pre_lock_status == Some(OperationExecutionStatus::Completed)
+                    || ex.completed_at.is_some();
+                if was_completed {
+                    ex.status = OperationExecutionStatus::Completed;
+                    self.dispatch_queue.set_status(
+                        &ex.station_id,
+                        &ex.work_order_id,
+                        ex.routing_step_seq,
+                        QueueItemStatus::Completed,
+                    );
+                } else {
+                    ex.status = OperationExecutionStatus::Paused;
+                    self.dispatch_queue.set_status(
+                        &ex.station_id,
+                        &ex.work_order_id,
+                        ex.routing_step_seq,
+                        QueueItemStatus::Paused,
+                    );
+                }
             }
         }
     }
@@ -1583,18 +1921,19 @@ impl MesEngine {
             completed_by: actor.id.clone(),
         };
 
+        let plant_stream = plant_stream_id(&order.company, &order.plant);
         let ev = self.make_envelope(
             order.company.clone(),
             order.plant.clone(),
             &actor.id,
-            order.id.as_str(),
+            &plant_stream,
             "mes.as_built_frozen",
             serde_json::to_value(AsBuiltFrozenPayload {
                 handoff: handoff.clone(),
             })?,
             order.git_commit.clone(),
         );
-        let appended = store.append(&[ev])?;
+        let appended = self.append_mes_expected(store, &plant_stream, &[ev])?;
         self.frozen_as_built
             .insert(input.parent_serial, handoff.clone());
 
@@ -1627,13 +1966,19 @@ impl MesEngine {
         self.dispatch_queue.clear();
         self.executions.clear();
         self.gates.clear();
+        self.pre_lock_statuses.clear();
         self.quarantine_intents.clear();
         self.genealogy.clear();
         self.frozen_as_built.clear();
         self.ncr_seq = 0;
         self.last_event_ts = None;
+        self.stream_versions.clear();
 
         for ev in &events {
+            *self
+                .stream_versions
+                .entry(ev.aggregate_id.clone())
+                .or_insert(0) += 1;
             self.last_event_ts = Some(match self.last_event_ts {
                 Some(prev) if prev > ev.occurred_at => prev,
                 _ => ev.occurred_at,
@@ -1672,91 +2017,153 @@ impl MesEngine {
                 "mes.operation_started" => {
                     let p: OperationStartedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
-                    if let Some(st) = self.stations.get_mut(&p.execution.station_id) {
-                        st.active_work_order = Some(p.execution.work_order_id.clone());
-                        st.active_operation_seq = Some(p.execution.routing_step_seq);
+                    let blocked = self
+                        .ensure_not_blocked_by_ncr(
+                            &key.work_order_id,
+                            key.parent_serial.as_ref(),
+                            Some(key.routing_step_seq),
+                        )
+                        .is_err();
+                    let station_busy = self.executions.values().any(|ex| {
+                        ex.station_id == p.execution.station_id
+                            && ex.status == OperationExecutionStatus::Running
+                    });
+                    if !blocked && !station_busy && !self.executions.contains_key(&key) {
+                        if let Some(st) = self.stations.get_mut(&p.execution.station_id) {
+                            st.active_work_order = Some(p.execution.work_order_id.clone());
+                            st.active_operation_seq = Some(p.execution.routing_step_seq);
+                        }
+                        self.dispatch_queue.set_status(
+                            &p.execution.station_id,
+                            &p.execution.work_order_id,
+                            p.execution.routing_step_seq,
+                            QueueItemStatus::InProgress,
+                        );
+                        self.executions.insert(key, p.execution);
                     }
-                    self.dispatch_queue.set_status(
-                        &p.execution.station_id,
-                        &p.execution.work_order_id,
-                        p.execution.routing_step_seq,
-                        QueueItemStatus::InProgress,
-                    );
-                    self.executions.insert(key, p.execution);
                 }
                 "mes.operation_paused" => {
                     let p: OperationPausedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(ex) = self.executions.get_mut(&p.key) {
-                        if let Some(active) = ex.intervals.last_mut() {
-                            active.ended_at = Some(p.paused_at);
-                            active.pause_reason = Some(p.reason.clone());
+                    let is_ncr_blocked = self
+                        .executions
+                        .get(&p.key)
+                        .is_some_and(|ex| ex.status == OperationExecutionStatus::BlockedByNcr);
+                    if !is_ncr_blocked {
+                        if let Some(ex) = self.executions.get_mut(&p.key) {
+                            if let Some(active) = ex.intervals.last_mut() {
+                                active.ended_at = Some(p.paused_at);
+                                active.pause_reason = Some(p.reason.clone());
+                            }
+                            ex.pauses.push(PauseSegment {
+                                paused_at: p.paused_at,
+                                resumed_at: None,
+                                reason: p.reason,
+                            });
+                            ex.status = OperationExecutionStatus::Paused;
+                            ex.actual_labor_minutes = p.actual_labor_minutes;
+                            ex.actual_machine_minutes = p.actual_machine_minutes;
                         }
-                        ex.pauses.push(PauseSegment {
-                            paused_at: p.paused_at,
-                            resumed_at: None,
-                            reason: p.reason,
-                        });
-                        ex.status = OperationExecutionStatus::Paused;
-                        ex.actual_labor_minutes = p.actual_labor_minutes;
-                        ex.actual_machine_minutes = p.actual_machine_minutes;
+                        if let Some(st) = self.stations.get_mut(&p.station_id)
+                            && st.active_work_order.as_ref() == Some(&p.key.work_order_id)
+                            && st.active_operation_seq == Some(p.key.routing_step_seq)
+                        {
+                            st.active_work_order = None;
+                            st.active_operation_seq = None;
+                        }
+                        self.dispatch_queue.set_status(
+                            &p.station_id,
+                            &p.key.work_order_id,
+                            p.key.routing_step_seq,
+                            QueueItemStatus::Paused,
+                        );
                     }
-                    if let Some(st) = self.stations.get_mut(&p.station_id)
-                        && st.active_work_order.as_ref() == Some(&p.key.work_order_id)
-                        && st.active_operation_seq == Some(p.key.routing_step_seq)
-                    {
-                        st.active_work_order = None;
-                        st.active_operation_seq = None;
-                    }
-                    self.dispatch_queue.set_status(
-                        &p.station_id,
-                        &p.key.work_order_id,
-                        p.key.routing_step_seq,
-                        QueueItemStatus::Paused,
-                    );
                 }
                 "mes.operation_resumed" => {
                     let p: OperationResumedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(ex) = self.executions.get_mut(&p.key) {
-                        if let Some(last_pause) = ex.pauses.last_mut() {
-                            last_pause.resumed_at = Some(p.resumed_at);
+                    // Never allow a replayed `mes.operation_resumed` to bypass an active NCR lock,
+                    // permanent MRB rejection, already-completed execution, or busy station.
+                    let blocked = self.executions.get(&p.key).is_some_and(|ex| {
+                        ex.completed_at.is_some()
+                            || matches!(
+                                ex.status,
+                                OperationExecutionStatus::BlockedByNcr
+                                    | OperationExecutionStatus::Completed
+                            )
+                    }) || self.executions.values().any(|ex| {
+                        ex.station_id == p.station_id
+                            && ex.status == OperationExecutionStatus::Running
+                    }) || self
+                        .ensure_not_blocked_by_ncr(
+                            &p.key.work_order_id,
+                            p.key.parent_serial.as_ref(),
+                            Some(p.key.routing_step_seq),
+                        )
+                        .is_err();
+                    if !blocked {
+                        if let Some(ex) = self.executions.get_mut(&p.key) {
+                            if let Some(last_pause) = ex.pauses.last_mut() {
+                                last_pause.resumed_at = Some(p.resumed_at);
+                            }
+                            ex.intervals.push(TimerInterval {
+                                started_at: p.resumed_at,
+                                ended_at: None,
+                                operator_id: p.operator_id.clone(),
+                                pause_reason: None,
+                            });
+                            ex.status = OperationExecutionStatus::Running;
+                            ex.operator_id = p.operator_id;
                         }
-                        ex.intervals.push(TimerInterval {
-                            started_at: p.resumed_at,
-                            ended_at: None,
-                            operator_id: p.operator_id.clone(),
-                            pause_reason: None,
-                        });
-                        ex.status = OperationExecutionStatus::Running;
-                        ex.operator_id = p.operator_id;
+                        if let Some(st) = self.stations.get_mut(&p.station_id) {
+                            st.active_work_order = Some(p.key.work_order_id.clone());
+                            st.active_operation_seq = Some(p.key.routing_step_seq);
+                        }
+                        self.dispatch_queue.set_status(
+                            &p.station_id,
+                            &p.key.work_order_id,
+                            p.key.routing_step_seq,
+                            QueueItemStatus::InProgress,
+                        );
                     }
-                    if let Some(st) = self.stations.get_mut(&p.station_id) {
-                        st.active_work_order = Some(p.key.work_order_id.clone());
-                        st.active_operation_seq = Some(p.key.routing_step_seq);
-                    }
-                    self.dispatch_queue.set_status(
-                        &p.station_id,
-                        &p.key.work_order_id,
-                        p.key.routing_step_seq,
-                        QueueItemStatus::InProgress,
-                    );
                 }
                 "mes.operation_completed" => {
                     let p: OperationCompletedPayload = serde_json::from_value(ev.payload.clone())?;
                     let key = p.execution.key();
-                    if let Some(st) = self.stations.get_mut(&p.execution.station_id)
-                        && st.active_work_order.as_ref() == Some(&p.execution.work_order_id)
-                        && st.active_operation_seq == Some(p.execution.routing_step_seq)
-                    {
-                        st.active_work_order = None;
-                        st.active_operation_seq = None;
+                    // Never allow a replayed `mes.operation_completed` to overwrite an execution
+                    // currently in `BlockedByNcr`, already completed, or blocked by an active NCR / MRB rejection.
+                    let blocked = self.executions.get(&key).is_some_and(|ex| {
+                        ex.completed_at.is_some()
+                            || matches!(
+                                ex.status,
+                                OperationExecutionStatus::BlockedByNcr
+                                    | OperationExecutionStatus::Completed
+                            )
+                    }) || self
+                        .ensure_not_blocked_by_ncr(
+                            &key.work_order_id,
+                            key.parent_serial.as_ref(),
+                            Some(key.routing_step_seq),
+                        )
+                        .is_err();
+                    if !blocked {
+                        if let Some(st) = self.stations.get_mut(&p.execution.station_id)
+                            && st.active_work_order.as_ref() == Some(&p.execution.work_order_id)
+                            && st.active_operation_seq == Some(p.execution.routing_step_seq)
+                        {
+                            st.active_work_order = None;
+                            st.active_operation_seq = None;
+                        }
+                        self.dispatch_queue.set_status(
+                            &p.execution.station_id,
+                            &p.execution.work_order_id,
+                            p.execution.routing_step_seq,
+                            QueueItemStatus::Completed,
+                        );
+                        let mut exec = p.execution;
+                        if let Some(current_gate) = self.gates.get(&key) {
+                            exec.gate = current_gate.clone();
+                        }
+                        self.executions.insert(key, exec);
                     }
-                    self.dispatch_queue.set_status(
-                        &p.execution.station_id,
-                        &p.execution.work_order_id,
-                        p.execution.routing_step_seq,
-                        QueueItemStatus::Completed,
-                    );
-                    self.executions.insert(key, p.execution);
                 }
                 "mes.genealogy_bound" => {
                     let p: GenealogyBoundPayload = serde_json::from_value(ev.payload.clone())?;
@@ -1764,15 +2171,32 @@ impl MesEngine {
                 }
                 "mes.qa_passed" => {
                     let p: QaPassedPayload = serde_json::from_value(ev.payload.clone())?;
-                    self.gates.insert(p.key.clone(), p.gate.clone());
-                    if let Some(ex) = self.executions.get_mut(&p.key) {
-                        ex.gate = p.gate;
+                    // Never allow a replayed `mes.qa_passed` event to overwrite an active NCR lock
+                    // or a permanent MRB rejection (Scrap / ReturnToVendor).
+                    let locked_or_rejected = matches!(
+                        self.gates.get(&p.key),
+                        Some(
+                            OperationGate::BlockedByNcr(_)
+                                | OperationGate::RejectedByMrb { .. }
+                        )
+                    );
+                    if !locked_or_rejected {
+                        self.gates.insert(p.key.clone(), p.gate.clone());
+                        if let Some(ex) = self.executions.get_mut(&p.key) {
+                            ex.gate = p.gate;
+                        }
                     }
                 }
                 "mes.qa_failed_ncr_locked" => {
                     let p: QaFailedNcrLockedPayload = serde_json::from_value(ev.payload.clone())?;
                     self.ncr_seq += 1;
                     self.gates.insert(p.key.clone(), p.gate.clone());
+                    let prev_status = p
+                        .pre_lock_status
+                        .or_else(|| self.executions.get(&p.key).map(|ex| ex.status));
+                    if let Some(prev) = prev_status {
+                        self.pre_lock_statuses.insert(p.key.clone(), prev);
+                    }
                     if let Some(exec) = p.updated_execution {
                         self.executions.insert(p.key.clone(), exec);
                     } else if let Some(ex) = self.executions.get_mut(&p.key) {

@@ -52,6 +52,7 @@ pub mod accounts {
     pub const INVENTORY_Q_STOCK: &str = "1330";
     pub const INVENTORY_QUARANTINE: &str = "1340";
     pub const INTERCOMPANY_IN_TRANSIT: &str = "1390";
+    pub const INTERCOMPANY_INVENTORY_PROFIT_ELIM: &str = "1395";
     pub const INPUT_VAT_RECEIVABLE: &str = "1410";
 
     pub const ACCOUNTS_PAYABLE: &str = "2100";
@@ -72,6 +73,7 @@ pub mod accounts {
 
     pub const COGS: &str = "5000";
     pub const INTERCOMPANY_COGS: &str = "5050";
+    pub const INTERCOMPANY_SELLER_COGS: &str = "5055";
     pub const PURCHASE_PRICE_VARIANCE: &str = "5100";
     pub const MFG_USAGE_VARIANCE: &str = "5110";
     pub const SCRAP_CYCLE_VARIANCE: &str = "5120";
@@ -224,11 +226,31 @@ impl JournalEntry {
             std::collections::BTreeMap::new();
         for l in &self.lines {
             let e = by_tx_ccy.entry(l.currency).or_default();
-            e.0 += l.debit;
-            e.1 += l.credit;
+            e.0 = e.0.checked_add(l.debit).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "journal entry '{}' debit total numeric overflow in {}",
+                    self.id, l.currency
+                ))
+            })?;
+            e.1 = e.1.checked_add(l.credit).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "journal entry '{}' credit total numeric overflow in {}",
+                    self.id, l.currency
+                ))
+            })?;
             let f = by_fn_ccy.entry(l.functional_currency).or_default();
-            f.0 += l.functional_debit;
-            f.1 += l.functional_credit;
+            f.0 = f.0.checked_add(l.functional_debit).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "journal entry '{}' functional debit total numeric overflow in {}",
+                    self.id, l.functional_currency
+                ))
+            })?;
+            f.1 = f.1.checked_add(l.functional_credit).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "journal entry '{}' functional credit total numeric overflow in {}",
+                    self.id, l.functional_currency
+                ))
+            })?;
         }
         for (ccy, (d, c)) in by_tx_ccy {
             if d != c {

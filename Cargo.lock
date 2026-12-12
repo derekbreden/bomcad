@@ -568,6 +568,7 @@ dependencies = [
  "bomcad-stage-print",
  "bomcad-tools",
  "chrono",
+ "flate2",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -761,9 +762,14 @@ dependencies = [
 name = "bomcad-procure"
 version = "0.1.0"
 dependencies = [
+ "bomcad-docs-pdf",
  "bomcad-erp-core",
+ "bomcad-mrp",
+ "bomcad-ops",
+ "bomcad-quality",
  "chrono",
  "csv",
+ "flate2",
  "proptest",
  "regex",
  "rust_decimal",
@@ -930,7 +936,9 @@ dependencies = [
  "bomcad-wms",
  "chrono",
  "clap",
+ "flate2",
  "futures-util",
+ "quick-xml",
  "rust_decimal",
  "serde",
  "serde_json",

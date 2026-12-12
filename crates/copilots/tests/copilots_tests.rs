@@ -344,9 +344,10 @@ fn test_approval_queue_rbac_idempotency_and_jsonl_sqlite_replay() {
 fn test_shortage_copilot_rejects_clashing_3d_substitute_and_recommends_verified_fit() {
     let store = InMemoryEventStore::new();
     let mut queue = ApprovalQueue::new();
-    let agent = agent_actor("US01");
+    let agent = global_agent_actor();
     let engineer = human_actor("elena-eng", vec![Role::Engineer], vec!["US01"]);
-    let planner = human_actor("paul-planner", vec![Role::Planner], vec!["US01"]);
+    let planner = human_actor("paul-planner", vec![Role::Planner], vec!["US01", "DE01"]);
+    let planner_us_only = human_actor("us-only-planner", vec![Role::Planner], vec!["US01"]);
 
     // Baseline MRP: VT-MCR-600 end assembly (2d make) needs 1x VT-MOTOR-STD (20d buy lead!).
     // Planning date = 2026-04-01; SO-9001 due 2026-04-15 (10 working days away) -> VT-MOTOR-STD
@@ -602,12 +603,26 @@ fn test_shortage_copilot_rejects_clashing_3d_substitute_and_recommends_verified_
         .unwrap()
         .id
         .clone();
+    assert!(
+        matches!(
+            queue.approve(&store, &sto_prop_id, &planner_us_only, Some("No DE01 scope".into())),
+            Err(ErpError::Unauthorized { .. })
+        ),
+        "US01-only planner must be denied approval of DE01 -> US01 IntercompanySto"
+    );
     queue
         .approve(&store, &sto_prop_id, &planner, Some("Approve STO rescue".into()))
-        .expect("planner approves STO");
+        .expect("planner with US01+DE01 scope approves STO");
+    assert!(
+        matches!(
+            queue.execute(&store, &sto_prop_id, &planner_us_only),
+            Err(ErpError::Unauthorized { .. })
+        ),
+        "US01-only planner must be denied execution of DE01 -> US01 IntercompanySto"
+    );
     let exec_sto = queue
         .execute(&store, &sto_prop_id, &planner)
-        .expect("planner executes STO");
+        .expect("planner with US01+DE01 scope executes STO");
     assert_eq!(exec_sto.status, ProposalStatus::Executed);
 }
 
@@ -940,7 +955,10 @@ fn test_invoice_match_copilot_xrechnung_edi810_idoc_cfdi_and_exceptions() {
             purchase_orders: vec![po_us.clone()],
             po_id_hint: None,
             vendor_id_override: Some(VendorId::new("V-BEARINGS-US")),
-            vendor_tax_id_map: BTreeMap::new(),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-BEARINGS-US"),
+            )]),
             fx_rate_override: None,
         },
         &mut queue,
@@ -995,7 +1013,10 @@ fn test_invoice_match_copilot_xrechnung_edi810_idoc_cfdi_and_exceptions() {
             purchase_orders: vec![po_us.clone()],
             po_id_hint: None,
             vendor_id_override: Some(VendorId::new("V-BEARINGS-US")),
-            vendor_tax_id_map: BTreeMap::new(),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-BEARINGS-US"),
+            )]),
             fx_rate_override: None,
         },
         &mut queue,
@@ -1052,7 +1073,10 @@ fn test_invoice_match_copilot_xrechnung_edi810_idoc_cfdi_and_exceptions() {
             purchase_orders: vec![po_us],
             po_id_hint: None,
             vendor_id_override: Some(VendorId::new("V-BEARINGS-US")),
-            vendor_tax_id_map: BTreeMap::new(),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-BEARINGS-US"),
+            )]),
             fx_rate_override: None,
         },
         &mut queue,
@@ -1172,7 +1196,10 @@ fn test_invoice_match_copilot_xrechnung_edi810_idoc_cfdi_and_exceptions() {
             purchase_orders: vec![po_mx.clone()],
             po_id_hint: Some("PO-MX-8001".into()),
             vendor_id_override: Some(VendorId::new("V-ACERO-MX")),
-            vendor_tax_id_map: BTreeMap::new(),
+            vendor_tax_id_map: BTreeMap::from([(
+                "ACM200101AB1".into(),
+                VendorId::new("V-ACERO-MX"),
+            )]),
             fx_rate_override: None,
         },
         &mut queue,
@@ -1199,7 +1226,10 @@ fn test_invoice_match_copilot_xrechnung_edi810_idoc_cfdi_and_exceptions() {
             purchase_orders: vec![po_mx],
             po_id_hint: Some("PO-MX-8001".into()),
             vendor_id_override: Some(VendorId::new("V-ACERO-MX")),
-            vendor_tax_id_map: BTreeMap::new(),
+            vendor_tax_id_map: BTreeMap::from([(
+                "ACM200101AB1".into(),
+                VendorId::new("V-ACERO-MX"),
+            )]),
             fx_rate_override: None,
         },
         &mut queue,
@@ -2042,6 +2072,8 @@ fn test_invoice_match_copilot_idoc_xml_malformed_x12_and_overbilled_xrechnung() 
     .to_xml()
     .expect("serialize IDoc XML");
 
+    let mut de_vendor_map = BTreeMap::new();
+    de_vendor_map.insert("DE123456789".to_string(), VendorId::new("V-ANTRIEB-DE"));
     let idoc_xml_rep = run_invoice_match_copilot(
         &InvoiceMatchRequest {
             company: CompanyCode::new("DE01"),
@@ -2053,7 +2085,7 @@ fn test_invoice_match_copilot_idoc_xml_malformed_x12_and_overbilled_xrechnung() 
             purchase_orders: vec![po_de.clone()],
             po_id_hint: None,
             vendor_id_override: None,
-            vendor_tax_id_map: BTreeMap::new(),
+            vendor_tax_id_map: de_vendor_map,
             fx_rate_override: None,
         },
         &mut queue,
@@ -2230,5 +2262,2686 @@ fn test_sap_repair_copilot_cross_currency_price_alignment_and_reverse_counterpar
     // Only the intentional cross-currency warning (IC-CURRENCY-MISMATCH between MXN PO and USD SO) remains.
     assert_eq!(ver.anomalies_after, 1);
     assert_eq!(ver.after_report.anomalies[0].code, "IC-CURRENCY-MISMATCH");
+}
+
+// ============================================================================
+// Wave 8 Regression Tests: RT4-P0-06, RT4-P0-07, RT4-P0-08, RT4-P0-09,
+//                          RT4-P0-10, RT4-P1-01
+// ============================================================================
+
+#[test]
+fn rt4_p0_06_cfdi_multibyte_utf8_fecha_no_panic() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let hostile_cfdi = r#"<cfdi:Comprobante Fecha="aééééé"/>"#.as_bytes().to_vec();
+
+    let report = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("MX01"),
+            plant: Some(PlantId::new("MX-01")),
+            functional_currency: Currency::MXN,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::Cfdi40Xml(hostile_cfdi),
+            purchase_orders: vec![],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: BTreeMap::new(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("hostile multi-byte UTF-8 Fecha must never panic");
+
+    assert!(!report.approved_for_posting_proposal);
+    assert!(matches!(
+        report.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+}
+
+#[test]
+fn rt4_p0_07_concurrent_execute_with_single_execution_sqlite_wal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let store = Arc::new(bomcad_erp_core::SqliteWalServerStore::open_in_memory().unwrap());
+    let agent = agent_actor("US01");
+    let buyer = human_actor("alice-buyer", vec![Role::Buyer], vec!["US01"]);
+
+    let mut q_init = ApprovalQueue::new();
+    let prop = q_init
+        .propose(
+            store.as_ref(),
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-RACE-PO-01".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Concurrent Draft PO Test".into(),
+                summary: "Verify atomic single execution under SqliteWalServerStore".into(),
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Buyer],
+                evidence: serde_json::json!({}),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-RACE-001".into(),
+                    vendor_id: VendorId::new("V-RACE"),
+                    part_id: PartId::new("PART-RACE"),
+                    description: "Race test part".into(),
+                    quantity: dec("10"),
+                    unit: Unit::Ea,
+                    unit_price: dec("50.00"),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2026, 6, 1),
+                    lead_days: 5,
+                    expedite: false,
+                },
+            },
+        )
+        .unwrap();
+    q_init
+        .approve(store.as_ref(), &prop.id, &buyer, Some("Approved".into()))
+        .unwrap();
+
+    let barrier = Arc::new(Barrier::new(4));
+    let callback_runs = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let st = store.clone();
+        let bar = barrier.clone();
+        let runs = callback_runs.clone();
+        let actor = buyer.clone();
+        let pid = prop.id.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut q = ApprovalQueue::replay(st.as_ref()).unwrap();
+            bar.wait();
+            q.execute_with(st.as_ref(), &pid, &actor, |_p| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                let po = PurchaseOrder::draft(
+                    "PO-RACE-001",
+                    CompanyCode::new("US01"),
+                    PlantId::new("US-01"),
+                    VendorId::new("V-RACE"),
+                    Currency::USD,
+                    Currency::USD,
+                    Decimal::ONE,
+                    None,
+                    vec![PoLine {
+                        line_no: 1,
+                        part_id: PartId::new("PART-RACE"),
+                        description: "Race test part".into(),
+                        ordered_qty: dec("10"),
+                        received_qty: Decimal::ZERO,
+                        invoiced_qty: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: dec("50.00"),
+                        weight_kg_per_unit: None,
+                        wbs_id: None,
+                        expected_delivery: Some(d(2026, 6, 1)),
+                    }],
+                    &actor,
+                    st.as_ref(),
+                    "race-test",
+                )?;
+                Ok(serde_json::json!({ "po_id": po.id }))
+            })
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "exactly 1 concurrent execute_with call may succeed"
+    );
+    assert_eq!(
+        callback_runs.load(Ordering::SeqCst),
+        1,
+        "executor callback must run exactly once"
+    );
+
+    let po_events = store
+        .query(&EventFilter {
+            event_type: Some("po.drafted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(po_events.len(), 1, "must record exactly 1 po.drafted event");
+
+    let exec_events = store
+        .query(&EventFilter {
+            event_type: Some(bomcad_copilots::EVENT_EXECUTED.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        exec_events.len(),
+        1,
+        "must record exactly 1 copilot.executed event"
+    );
+}
+
+#[test]
+fn rt4_p0_08_unrecognized_seller_tax_id_blocked_as_vendor_mismatch() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let po = build_received_po(
+        "PO-BOSCH-100",
+        "DE01",
+        "DE-01",
+        "V-LEGIT-BOSCH",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("5"),
+        dec("400.00"),
+        &store,
+    );
+
+    let mut fraud_inv = sample_de_tax_invoice(
+        "INV-FRAUD-999",
+        "PO-BOSCH-100",
+        "VT-SLIPRING-8P",
+        dec("5"),
+        dec("400.00"),
+    );
+    fraud_inv.seller.tax_id = "DE999999999".into(); // Fraudulent unmapped tax ID!
+    let edi_wire = Edi810::from_tax_invoice(&fraud_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+
+    let mut vendor_map = BTreeMap::new();
+    vendor_map.insert("DE111111111".to_string(), VendorId::new("V-LEGIT-BOSCH"));
+
+    // 1. With populated vendor_tax_id_map: unrecognized DE999999999 MUST trigger VendorMismatch!
+    let rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(edi_wire.clone()),
+            purchase_orders: vec![po.clone()],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: vendor_map,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep.approved_for_posting_proposal);
+    match &rep.proposal.action_payload {
+        ProposalAction::BlockInvoiceException {
+            vendor_id,
+            match_block_reasons,
+            ..
+        } => {
+            assert_eq!(
+                vendor_id.as_ref().map(|v| v.as_str()),
+                Some("UNVERIFIED:DE999999999")
+            );
+            assert!(
+                match_block_reasons
+                    .iter()
+                    .any(|r| r.to_ascii_lowercase().contains("vendor mismatch")),
+                "expected vendor mismatch block reason, got: {match_block_reasons:?}"
+            );
+        }
+        other => panic!("expected BlockInvoiceException for unrecognized tax ID, got {other:?}"),
+    }
+
+    // 2. Even with an EMPTY vendor_tax_id_map: non-empty unverified seller_tax_id MUST STILL block!
+    let rep_empty = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(edi_wire),
+            purchase_orders: vec![po],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: BTreeMap::new(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(!rep_empty.approved_for_posting_proposal);
+    assert!(matches!(
+        rep_empty.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+}
+
+#[test]
+fn rt4_p0_09_rbac_and_ap_sod_buyer_cannot_approve_or_execute_eco_or_ap() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let buyer = human_actor("bob-buyer", vec![Role::Buyer], vec!["DE01", "US01"]);
+    let planner = human_actor("pat-planner", vec![Role::Planner], vec!["DE01", "US01"]);
+    let engineer = human_actor("eva-eng", vec![Role::Engineer], vec!["DE01", "US01"]);
+    let accountant = human_actor("claire-acct", vec![Role::Accountant], vec!["DE01", "US01"]);
+
+    // (a) Shortage Copilot ApprovedSubstituteSwap requires ONLY Role::Engineer (Permission::ApproveEco).
+    let mut init_stock = BTreeMap::new();
+    init_stock.insert(PartId::new("ASSY-A"), Decimal::ZERO);
+    init_stock.insert(PartId::new("MOTOR-OLD"), Decimal::ZERO);
+    let mrp_input = MrpInput {
+        planning_date: d(2026, 4, 1),
+        calendar: BusinessCalendar::standard_mon_fri("US-01-STD"),
+        parts: vec![
+            MrpPart {
+                part_id: PartId::new("ASSY-A"),
+                plant: PlantId::new("US-01"),
+                lead_days: 3,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: dec("1000"),
+            },
+            MrpPart {
+                part_id: PartId::new("MOTOR-OLD"),
+                plant: PlantId::new("US-01"),
+                lead_days: 20,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: dec("500"),
+            },
+        ],
+        bom_edges: vec![BomEdge::new("ASSY-A", "MOTOR-OLD", Decimal::ONE)],
+        initial_stock: init_stock,
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-SOD-1".into(),
+            part_id: PartId::new("ASSY-A"),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 4, 15),
+            qty: dec("2"),
+        }],
+    };
+    let short_rep = run_shortage_copilot(
+        &ShortageCopilotRequest {
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            functional_currency: Currency::USD,
+            mrp_input,
+            baseline_mrp: None,
+            aps_config: None,
+            substitute_candidates: vec![SubstituteCandidate {
+                replaces_part_id: PartId::new("MOTOR-OLD"),
+                substitute_part_id: PartId::new("MOTOR-SUB"),
+                parent_part_id: Some(PartId::new("ASSY-A")),
+                description: "3D-verified motor".into(),
+                vendor_id: VendorId::new("V-MOTOR"),
+                unit: Unit::Ea,
+                unit_cost: dec("520"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                lead_days: 2,
+                initial_stock: dec("5"),
+                assembly_scene: build_motor_housing_scene("MOTOR-SUB", 58.0),
+                fit_specs: vec![SubstituteFitSpec::clearance(
+                    "bore-clear",
+                    "Motor bore clearance",
+                    "MOTOR-SUB",
+                    "MOTOR-HOUSING",
+                    1.0,
+                )],
+            }],
+            cross_plant_options: vec![],
+            expedite_options: vec![],
+            fit_options: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    let sub_prop = short_rep
+        .proposals
+        .iter()
+        .find(|p| matches!(p.action_payload, ProposalAction::ApprovedSubstituteSwap { .. }))
+        .expect("substitute swap proposal");
+    assert_eq!(sub_prop.required_human_roles, vec![Role::Engineer]);
+
+    // Buyer and Planner MUST be denied Unauthorized on ApprovedSubstituteSwap!
+    assert!(matches!(
+        queue.approve(&store, &sub_prop.id, &buyer, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        queue.approve(&store, &sub_prop.id, &planner, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    // Engineer succeeds; Buyer STILL cannot execute even after Engineer approves!
+    queue
+        .approve(&store, &sub_prop.id, &engineer, Some("ECO OK".into()))
+        .unwrap();
+    assert!(matches!(
+        queue.execute(&store, &sub_prop.id, &buyer),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    queue.execute(&store, &sub_prop.id, &engineer).unwrap();
+
+    // (b) Invoice Match PostApInvoice requires ONLY Role::Accountant (Permission::PostInvoice + PostJournal).
+    let po_de = build_received_po(
+        "PO-SOD-DE-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("4"),
+        dec("400.00"),
+        &store,
+    );
+    let de_inv = sample_de_tax_invoice(
+        "INV-SOD-01",
+        "PO-SOD-DE-1",
+        "VT-SLIPRING-8P",
+        dec("4"),
+        dec("400.00"),
+    );
+    let edi_wire = Edi810::from_tax_invoice(&de_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let mut vmap = BTreeMap::new();
+    vmap.insert("DE123456789".to_string(), VendorId::new("V-ANTRIEB-DE"));
+    let inv_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(edi_wire),
+            purchase_orders: vec![po_de],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: vmap,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(inv_rep.approved_for_posting_proposal);
+    assert_eq!(inv_rep.proposal.required_human_roles, vec![Role::Accountant]);
+
+    // Buyer MUST be denied Unauthorized (Segregation of Duties)!
+    assert!(matches!(
+        queue.approve(&store, &inv_rep.proposal.id, &buyer, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    queue
+        .approve(&store, &inv_rep.proposal.id, &accountant, Some("AP OK".into()))
+        .unwrap();
+    assert!(matches!(
+        queue.execute(&store, &inv_rep.proposal.id, &buyer),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    queue
+        .execute(&store, &inv_rep.proposal.id, &accountant)
+        .unwrap();
+}
+
+#[test]
+fn rt4_p0_10_cross_instance_duplicate_propose_cannot_resurrect_rejected() {
+    let store = InMemoryEventStore::new();
+    let agent = agent_actor("US01");
+    let engineer = human_actor("eva-eng", vec![Role::Engineer], vec!["US01"]);
+
+    let mut q1 = ApprovalQueue::new();
+    q1.propose(
+        &store,
+        &agent,
+        ProposalRequest {
+            id: Some("PROP-RESURRECT".into()),
+            copilot_kind: CopilotKind::ShortageReschedule,
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            title: "Original Eng Proposal".into(),
+            summary: "Requires Engineer".into(),
+            severity: ProposalSeverity::High,
+            required_human_roles: vec![Role::Engineer],
+            evidence: serde_json::json!({}),
+            action_payload: ProposalAction::DraftPo {
+                po_id: "PO-RES-1".into(),
+                vendor_id: VendorId::new("V-1"),
+                part_id: PartId::new("P-1"),
+                description: "Test".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("10"),
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                needed_by: d(2026, 6, 1),
+                lead_days: 5,
+                expedite: false,
+            },
+        },
+    )
+    .unwrap();
+    q1.reject(&store, "PROP-RESURRECT", &engineer, "Unsafe change")
+        .unwrap();
+
+    // Fresh queue instance attempts to resurrect PROP-RESURRECT with downgraded Buyer role -> REJECTED!
+    let mut q2 = ApprovalQueue::new();
+    let dup_err = q2
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-RESURRECT".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Resurrected Proposal".into(),
+                summary: "Downgraded to Buyer".into(),
+                severity: ProposalSeverity::Info,
+                required_human_roles: vec![Role::Buyer],
+                evidence: serde_json::json!({}),
+                action_payload: ProposalAction::DraftPo {
+                    po_id: "PO-RES-1".into(),
+                    vendor_id: VendorId::new("V-1"),
+                    part_id: PartId::new("P-1"),
+                    description: "Test".into(),
+                    quantity: dec("1"),
+                    unit: Unit::Ea,
+                    unit_price: dec("10"),
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate_to_functional: Decimal::ONE,
+                    needed_by: d(2026, 6, 1),
+                    lead_days: 5,
+                    expedite: false,
+                },
+            },
+        )
+        .expect_err("cross-instance duplicate proposal ID must be rejected");
+    assert!(matches!(dup_err, ErpError::Validation(ref m) if m.contains("duplicate proposal id")));
+
+    // Defense-in-depth: even if a raw forged `copilot.proposed` event is appended directly to store,
+    // `ApprovalQueue::replay` MUST ignore it and preserve Rejected + [Role::Engineer]!
+    let mut forged = q1.get("PROP-RESURRECT").unwrap().clone();
+    forged.status = ProposalStatus::PendingApproval;
+    forged.required_human_roles = vec![Role::Buyer];
+    let forged_ev = bomcad_erp_core::EventEnvelope::new(
+        CompanyCode::new("US01"),
+        Some(PlantId::new("US-01")),
+        "attacker",
+        "forged",
+        bomcad_copilots::AGGREGATE_TYPE,
+        "PROP-RESURRECT",
+        bomcad_copilots::EVENT_PROPOSED,
+        serde_json::to_value(&forged).unwrap(),
+    );
+    store.append(&[forged_ev]).unwrap();
+
+    let replayed = ApprovalQueue::replay(&store).unwrap();
+    let p = replayed.get("PROP-RESURRECT").unwrap();
+    assert_eq!(p.status, ProposalStatus::Rejected);
+    assert_eq!(p.required_human_roles, vec![Role::Engineer]);
+}
+
+#[test]
+fn rt4_p1_01_real_ap_posting_sap_repair_events_and_operations_projection() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let admin = Actor::system_admin("ops-admin");
+    let accountant = human_actor("claire-acct", vec![Role::Accountant], vec!["DE01"]);
+
+    // 1. PostApInvoice execution MUST write real `journal.posted` AND `po.invoice_matched` events!
+    let po_de = build_received_po(
+        "PO-REAL-AP-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("5"),
+        dec("300.00"),
+        &store,
+    );
+    let de_inv = sample_de_tax_invoice(
+        "INV-REAL-AP-1",
+        "PO-REAL-AP-1",
+        "VT-SLIPRING-8P",
+        dec("5"),
+        dec("300.00"),
+    );
+    let edi_wire = Edi810::from_tax_invoice(&de_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let mut vmap = BTreeMap::new();
+    vmap.insert("DE123456789".to_string(), VendorId::new("V-ANTRIEB-DE"));
+    let inv_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(edi_wire),
+            purchase_orders: vec![po_de],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: vmap,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    queue
+        .approve(&store, &inv_rep.proposal.id, &accountant, Some("Post AP".into()))
+        .unwrap();
+    let exec_ap = queue
+        .execute(&store, &inv_rep.proposal.id, &accountant)
+        .unwrap();
+    assert_eq!(exec_ap.execution_result.as_ref().unwrap()["status"], "posted");
+
+    // Verify real `journal.posted` in store & balanced GL trial balance!
+    let je_events = store
+        .query(&EventFilter {
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        je_events
+            .iter()
+            .any(|e| e.aggregate_id == "JE-INV-V-ANTRIEB-DE-INV-REAL-AP-1"),
+        "PostApInvoice must emit real vendor-scoped journal.posted event"
+    );
+    let tb = bomcad_finance::FinanceEngine::default()
+        .trial_balance(&store, &CompanyCode::new("DE01"), d(2026, 4, 30))
+        .unwrap();
+    assert_eq!(tb.total_debits, tb.total_credits);
+    assert!(tb.total_debits >= dec("1500.00"));
+
+    // Verify real `po.invoice_matched` updated PO to PoStatus::Invoiced!
+    let po_replayed = PurchaseOrder::replay_from_store(&store, "PO-REAL-AP-1").unwrap();
+    assert_eq!(po_replayed.status, bomcad_procure::PoStatus::Invoiced);
+    assert_eq!(po_replayed.lines[0].invoiced_qty, dec("5"));
+
+    // 2. SAP Repair execution emits real `sap.*` + `sto.created` domain mutation events (not no-op stub!)
+    let dirty_snapshot = build_dirty_three_entity_sap_snapshot();
+    let before_report = federate_and_audit(&dirty_snapshot, &InMemoryEventStore::new()).unwrap();
+    let sap_rep =
+        run_sap_repair_copilot(&before_report, &dirty_snapshot, &mut queue, &store, &agent)
+            .unwrap();
+    let mut ids = Vec::new();
+    for p in &sap_rep.proposals {
+        queue
+            .approve(&store, &p.id, &admin, Some("Apply SAP repair".into()))
+            .unwrap();
+        ids.push(p.id.clone());
+    }
+    let (executed_sap, verification) = bomcad_copilots::execute_and_apply_sap_repairs(
+        &mut queue,
+        &store,
+        &admin,
+        &ids,
+        &dirty_snapshot,
+    )
+    .unwrap();
+    assert_eq!(verification.anomalies_after, 0);
+    for ex in &executed_sap {
+        let res = ex.execution_result.as_ref().unwrap();
+        assert_ne!(
+            res["status"], "approved_for_snapshot_repair",
+            "SAP repair action must emit real domain mutation, not no-op stub"
+        );
+        assert!(res.get("domain_event_id").is_some());
+    }
+
+    // 3. Also execute a BlockInvoiceException + ApprovedSubstituteSwap and verify CopilotOperationsProjection!
+    let bad_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810("BAD-X12".into()),
+            purchase_orders: vec![],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: BTreeMap::new(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    queue
+        .approve(&store, &bad_rep.proposal.id, &accountant, Some("Quarantine".into()))
+        .unwrap();
+    queue
+        .execute(&store, &bad_rep.proposal.id, &accountant)
+        .unwrap();
+
+    let ops_proj = bomcad_copilots::CopilotOperationsProjection::replay(&store).unwrap();
+    assert!(
+        !ops_proj.stock_transfers.is_empty(),
+        "sto.created events must be projected into CopilotOperationsProjection"
+    );
+    assert!(
+        !ops_proj.blocked_invoices.is_empty(),
+        "ap.invoice_blocked events must be projected into CopilotOperationsProjection"
+    );
+    assert_eq!(
+        ops_proj.sap_repairs.len(),
+        7,
+        "all 7 executed SAP repair actions must emit and project domain mutation events"
+    );
+}
+
+#[test]
+fn rt4_p2_p0_04_ubl_xml_price_base_quantity_division_overflow_does_not_panic() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let po_de = build_received_po(
+        "PO-UBL-OVF-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "PART-1",
+        dec("1"),
+        dec("100.00"),
+        &store,
+    );
+
+    let hostile_ubl = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ubl:Invoice xmlns:ubl="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+             xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+             xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:ID>INV-UBL-DIV-OVF</cbc:ID>
+  <cbc:IssueDate>2026-04-15</cbc:IssueDate>
+  <cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode>
+  <cac:OrderReference><cbc:ID>PO-UBL-OVF-1</cbc:ID></cac:OrderReference>
+  <cac:InvoiceLine>
+    <cbc:ID>1</cbc:ID>
+    <cbc:InvoicedQuantity unitCode="C62">1</cbc:InvoicedQuantity>
+    <cbc:LineExtensionAmount currencyID="EUR">100.00</cbc:LineExtensionAmount>
+    <cac:Item><cbc:Name>PART-1</cbc:Name></cac:Item>
+    <cac:Price>
+      <cbc:PriceAmount currencyID="EUR">1000000000000000000000000000</cbc:PriceAmount>
+      <cbc:BaseQuantity unitCode="C62">0.000001</cbc:BaseQuantity>
+    </cac:Price>
+  </cac:InvoiceLine>
+</ubl:Invoice>"#;
+
+    let report = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::XRechnungUblXml(hostile_ubl.as_bytes().to_vec()),
+            purchase_orders: vec![po_de],
+            po_id_hint: Some("PO-UBL-OVF-1".into()),
+            vendor_id_override: Some(VendorId::new("V-ANTRIEB-DE")),
+            vendor_tax_id_map: BTreeMap::new(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("hostile UBL division overflow must return structured blocked report without panic");
+
+    assert!(!report.approved_for_posting_proposal);
+    assert!(matches!(
+        report.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+}
+
+#[test]
+fn rt3_p2_010_shortage_copilot_and_approval_queue_enforce_sto_source_company_scope() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+
+    let us_only_agent = agent_actor("US01");
+    let global_agent = global_agent_actor();
+    let planner_us_only = human_actor("planner-us", vec![Role::Planner], vec!["US01"]);
+    let planner_de_only = human_actor("planner-de", vec![Role::Planner], vec!["DE01"]);
+    let planner_both = human_actor("planner-both", vec![Role::Planner], vec!["US01", "DE01"]);
+
+    let mrp_input = MrpInput {
+        planning_date: d(2026, 4, 1),
+        calendar: BusinessCalendar::standard_mon_fri("US-STD"),
+        parts: vec![MrpPart {
+            part_id: PartId::new("VT-MOTOR-STD"),
+            plant: PlantId::new("US-01"),
+            lead_days: 20,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: dec("800.00"),
+        }],
+        bom_edges: vec![],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-SCOPE-1".into(),
+            part_id: PartId::new("VT-MOTOR-STD"),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 4, 10),
+            qty: dec("5"),
+        }],
+    };
+    let foreign_opt = CrossPlantStockOption {
+        from_company: CompanyCode::new("DE01"),
+        from_plant: PlantId::new("DE-01"),
+        from_storage_location: StorageLocation::new("FG01"),
+        to_storage_location: StorageLocation::new("RAW1"),
+        part_id: PartId::new("VT-MOTOR-STD"),
+        available_qty: dec("25"),
+        unit: Unit::Ea,
+        transit_working_days: 2,
+        transfer_cost_per_unit: dec("35.00"),
+        currency: Currency::USD,
+    };
+
+    // 1. US01-only agent running shortage copilot MUST NOT see or propose DE01 stock!
+    let scoped_rep = run_shortage_copilot(
+        &ShortageCopilotRequest {
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            functional_currency: Currency::USD,
+            mrp_input: mrp_input.clone(),
+            baseline_mrp: None,
+            aps_config: None,
+            cross_plant_options: vec![foreign_opt.clone()],
+            expedite_options: vec![],
+            substitute_candidates: vec![],
+            fit_options: None,
+        },
+        &mut queue,
+        &store,
+        &us_only_agent,
+    )
+    .unwrap();
+    assert!(
+        !scoped_rep
+            .proposals
+            .iter()
+            .any(|p| matches!(p.action_payload, ProposalAction::IntercompanySto { .. })),
+        "US01-only actor must not receive IntercompanySto proposals reading DE01 stock"
+    );
+
+    // 2. Direct ApprovalQueue::propose of DE01 -> US01 STO by US01-only agent MUST be Unauthorized!
+    let sto_req = ProposalRequest {
+        id: Some("PROP-STO-SCOPE-CHECK".into()),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Cross-company STO DE01 -> US01".into(),
+        summary: "Transfer 5 EA from DE01/DE-01 to US01/US-01".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Planner],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::IntercompanySto {
+            sto_id: "STO-DE01-US01-SCOPE".into(),
+            from_company: CompanyCode::new("DE01"),
+            from_plant: PlantId::new("DE-01"),
+            from_storage_location: StorageLocation::new("FG01"),
+            to_company: CompanyCode::new("US01"),
+            to_plant: PlantId::new("US-01"),
+            to_storage_location: StorageLocation::new("RAW1"),
+            part_id: PartId::new("VT-MOTOR-STD"),
+            quantity: dec("5"),
+            unit: Unit::Ea,
+            estimated_lead_days: 2,
+            transfer_cost_per_unit: dec("35.00"),
+            currency: Currency::USD,
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &us_only_agent, sto_req.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // 3. Global agent proposes the STO; single-company planners MUST be rejected on approve AND execute!
+    let prop = queue.propose(&store, &global_agent, sto_req).unwrap();
+    assert!(matches!(
+        queue.approve(&store, &prop.id, &planner_us_only, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        queue.approve(&store, &prop.id, &planner_de_only, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // Dual-scope planner approves; US01-only and DE01-only planners STILL cannot execute!
+    queue
+        .approve(&store, &prop.id, &planner_both, Some("Both entities authorized".into()))
+        .unwrap();
+    assert!(matches!(
+        queue.execute(&store, &prop.id, &planner_us_only),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        queue.execute(&store, &prop.id, &planner_de_only),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    let executed = queue.execute(&store, &prop.id, &planner_both).unwrap();
+    assert_eq!(executed.status, ProposalStatus::Executed);
+}
+
+#[test]
+fn rt4_p2_p1_04_post_ap_invoice_multi_company_shared_po_and_rejects_missing_po() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let admin = Actor::system_admin("po-setup");
+    let accountant_us = human_actor("acct-us", vec![Role::Accountant], vec!["US01"]);
+
+    // 1. Draft & receive PO-SHARED-100 in US01, AND draft PO-SHARED-100 in DE01 in the SAME store!
+    let po_us = build_received_po(
+        "PO-SHARED-100",
+        "US01",
+        "US-01",
+        "V-US-PARTS",
+        Currency::USD,
+        "VT-BEARING-6208",
+        dec("10"),
+        dec("50.00"),
+        &store,
+    );
+    let _po_de = PurchaseOrder::draft(
+        "PO-SHARED-100",
+        CompanyCode::new("DE01"),
+        PlantId::new("DE-01"),
+        VendorId::new("V-DE-PARTS"),
+        Currency::EUR,
+        Currency::EUR,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("VT-BEARING-6208"),
+            description: "DE Bearing".into(),
+            ordered_qty: dec("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("45.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 4, 20)),
+        }],
+        &admin,
+        &store,
+        "po-setup",
+    )
+    .unwrap();
+
+    // Build US01 X12 810 invoice for PO-SHARED-100
+    let mut us_inv = sample_de_tax_invoice(
+        "INV-SHARED-US-1",
+        "PO-SHARED-100",
+        "VT-BEARING-6208",
+        dec("10"),
+        dec("50.00"),
+    );
+    us_inv.company = CompanyCode::new("US01");
+    us_inv.currency = Currency::USD;
+    us_inv.lines[0].tax_rate = Decimal::ZERO;
+    us_inv.lines[0].tax_amount = Decimal::ZERO;
+    us_inv.tax_total = Decimal::ZERO;
+    us_inv.grand_total = us_inv.subtotal;
+    let edi_wire = Edi810::from_tax_invoice(&us_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+
+    let rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(edi_wire.clone()),
+            purchase_orders: vec![po_us],
+            po_id_hint: None,
+            vendor_id_override: Some(VendorId::new("V-US-PARTS")),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-US-PARTS"),
+            )]),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(rep.approved_for_posting_proposal);
+
+    queue
+        .approve(&store, &rep.proposal.id, &accountant_us, Some("Post US01 AP".into()))
+        .unwrap();
+    let exec = queue
+        .execute(&store, &rep.proposal.id, &accountant_us)
+        .expect("PostApInvoice must resolve PO-SHARED-100 scoped to US01 without multi-company ambiguity");
+    assert_eq!(exec.status, ProposalStatus::Executed);
+
+    // US01 PO-SHARED-100 is now Invoiced, while DE01 PO-SHARED-100 remains untouched Draft!
+    let us_replayed =
+        PurchaseOrder::replay_from_store_for_company(&store, &CompanyCode::new("US01"), "PO-SHARED-100")
+            .unwrap();
+    let de_replayed =
+        PurchaseOrder::replay_from_store_for_company(&store, &CompanyCode::new("DE01"), "PO-SHARED-100")
+            .unwrap();
+    assert_eq!(us_replayed.status, bomcad_procure::PoStatus::Invoiced);
+    assert_eq!(de_replayed.status, bomcad_procure::PoStatus::Draft);
+
+    // 2. Missing / forged PO bypass regression (RT-4 stub removal):
+    //    If a PostApInvoice proposal targets a PO that does NOT exist in EventStore,
+    //    execute MUST fail with ErpError::NotFound and post ZERO GL journals!
+    let empty_store = InMemoryEventStore::new();
+    let mut forged_queue = ApprovalQueue::new();
+    let fake_po_store = InMemoryEventStore::new();
+    let unpersisted_po = build_received_po(
+        "PO-GHOST-999",
+        "US01",
+        "US-01",
+        "V-US-PARTS",
+        Currency::USD,
+        "VT-BEARING-6208",
+        dec("10"),
+        dec("50.00"),
+        &fake_po_store,
+    );
+    let mut ghost_inv = us_inv;
+    ghost_inv.invoice_id = "INV-GHOST-999".into();
+    ghost_inv.buyer_reference = Some("PO-GHOST-999".into());
+    ghost_inv.reference_po = Some("PO-GHOST-999".into());
+    let ghost_edi = Edi810::from_tax_invoice(&ghost_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let ghost_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(ghost_edi),
+            purchase_orders: vec![unpersisted_po],
+            po_id_hint: None,
+            vendor_id_override: Some(VendorId::new("V-US-PARTS")),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-US-PARTS"),
+            )]),
+            fx_rate_override: None,
+        },
+        &mut forged_queue,
+        &empty_store,
+        &agent,
+    )
+    .unwrap();
+    assert!(ghost_rep.approved_for_posting_proposal);
+    forged_queue
+        .approve(&empty_store, &ghost_rep.proposal.id, &accountant_us, None)
+        .unwrap();
+    let ghost_err = forged_queue
+        .execute(&empty_store, &ghost_rep.proposal.id, &accountant_us)
+        .expect_err("PostApInvoice against PO absent from EventStore must fail, never blind-post GL");
+    assert!(
+        matches!(ghost_err, ErpError::NotFound(_)),
+        "expected ErpError::NotFound for unpersisted PO, got {ghost_err:?}"
+    );
+    let posted_jes = empty_store
+        .query(&EventFilter {
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        posted_jes.is_empty(),
+        "forged/missing PO must post zero journal.posted events"
+    );
+}
+
+#[test]
+fn rt4_p2_p0_02_queue_rejects_excessive_evidence_tolerance_override() {
+    use bomcad_erp_core::{accounts, FiscalPeriod, JournalEntry, JournalLine, Money};
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let accountant = human_actor("acct-cap", vec![Role::Accountant], vec!["US01"]);
+
+    let po = build_received_po(
+        "PO-TOL-CAP-01",
+        "US01",
+        "US-01",
+        "V-US-PARTS",
+        Currency::USD,
+        "VT-MTR-IEC132",
+        dec("4"),
+        dec("950.00"),
+        &store,
+    );
+
+    // Craft an overbilled 10x invoice (qty=40 vs 4 received) and embed an abusive 1000% tolerance
+    // in `proposal.evidence["tolerance"]` directly.
+    let overbill_vi = bomcad_procure::VendorInvoice {
+        invoice_id: "INV-OVERBILL-CAP".into(),
+        company: CompanyCode::new("US01"),
+        vendor_id: VendorId::new("V-US-PARTS"),
+        po_id: po.id.clone(),
+        invoice_date: d(2026, 6, 3),
+        posting_date: d(2026, 6, 3),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![bomcad_procure::VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("VT-MTR-IEC132"),
+            invoiced_qty: dec("40"),
+            invoiced_unit_price: dec("950.00"),
+            invoiced_amount: Some(dec("38000.00")),
+        }],
+    };
+    let preview_je = JournalEntry {
+        id: "JE-OVERBILL-PREVIEW".into(),
+        company: CompanyCode::new("US01"),
+        posting_date: d(2026, 6, 3),
+        document_date: d(2026, 6, 3),
+        period: FiscalPeriod::new(2026, 6).unwrap(),
+        reference: "INV-OVERBILL-CAP".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "agent".into(),
+        lines: vec![
+            JournalLine::debit(accounts::GR_IR_CLEARING, dec("3800.00"), Currency::USD, "GR/IR"),
+            JournalLine::debit(accounts::PURCHASE_PRICE_VARIANCE, dec("34200.00"), Currency::USD, "PPV"),
+            JournalLine::credit(accounts::ACCOUNTS_PAYABLE, dec("38000.00"), Currency::USD, "AP"),
+        ],
+    };
+
+    let prop = queue
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-ABUSE-TOL".into()),
+                copilot_kind: CopilotKind::InvoiceThreeWayMatch,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Abusive 10x overbill".into(),
+                summary: "Embedded tolerance bypass attempt".into(),
+                severity: ProposalSeverity::High,
+                required_human_roles: vec![Role::Accountant],
+                evidence: serde_json::json!({
+                    "tolerance": {
+                        "qty_pct": "100",
+                        "price_pct": "0.05",
+                        "abs_amount": "50000.00"
+                    }
+                }),
+                action_payload: ProposalAction::PostApInvoice {
+                    invoice_id: "INV-OVERBILL-CAP".into(),
+                    po_id: po.id,
+                    vendor_id: VendorId::new("V-US-PARTS"),
+                    format: "edi-x12-810".into(),
+                    total_invoice_amount: Money::new(dec("38000.00"), Currency::USD),
+                    total_gr_ir_amount: Money::new(dec("3800.00"), Currency::USD),
+                    total_ppv: Money::new(dec("34200.00"), Currency::USD),
+                    fiscal_uuid: None,
+                    journal_entry_preview: Box::new(preview_je),
+                    vendor_invoice: Box::new(overbill_vi),
+                },
+            },
+        )
+        .unwrap();
+
+    queue.approve(&store, &prop.id, &accountant, None).unwrap();
+    let exec_err = queue
+        .execute(&store, &prop.id, &accountant)
+        .expect_err("ApprovalQueue::execute must reject embedded tolerances exceeding AP policy caps");
+    assert!(
+        matches!(exec_err, ErpError::Validation(_)),
+        "expected ErpError::Validation for excessive tolerance cap, got {exec_err:?}"
+    );
+    let posted_jes = store
+        .query(&EventFilter {
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        posted_jes.iter().all(|e| e.aggregate_id != "JE-OVERBILL-PREVIEW"),
+        "overbilled AP journal must not be posted"
+    );
+}
+
+#[test]
+fn regression_rt4_p3_p0_01_approval_queue_blocks_cross_company_sap_repairs_and_auditor_bypass() {
+    use bomcad_copilots::{
+        CounterpartyOrderLineSpec, EVENT_APPROVED, EVENT_PROPOSED, IntercompanyAlignSide,
+        SapTargetSystem,
+    };
+    use bomcad_sap_bridge::RescueTransferLeg;
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let global_agent = global_agent_actor();
+    let admin = Actor::system_admin("global-admin");
+
+    let buyer_mx = Actor {
+        id: "buyer-mx".into(),
+        display_name: "MX Buyer".into(),
+        roles: vec![Role::Buyer],
+        allowed_companies: vec![CompanyCode::new("MX01")],
+        allowed_plants: vec![PlantId::new("MX-01")],
+    };
+    let buyer_us = Actor {
+        id: "buyer-us".into(),
+        display_name: "US Buyer".into(),
+        roles: vec![Role::Buyer],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let auditor_us = Actor {
+        id: "auditor-us".into(),
+        display_name: "US Auditor".into(),
+        roles: vec![Role::Auditor],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let agent_auditor = Actor {
+        id: "agent-auditor".into(),
+        display_name: "Agent+Auditor".into(),
+        roles: vec![Role::Agent, Role::Auditor],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let eng_de = Actor {
+        id: "eng-de".into(),
+        display_name: "DE Engineer".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![CompanyCode::new("DE01")],
+        allowed_plants: vec![PlantId::new("DE-01")],
+    };
+
+    // 1) MX01-only Buyer cannot propose, approve, or execute RescueB1Stockout draining US01/US-01!
+    let rescue_req = ProposalRequest {
+        id: Some("PROP-RESCUE-ESCAPE".into()),
+        copilot_kind: CopilotKind::SapDirtyDataRepair,
+        company: CompanyCode::new("MX01"),
+        plant: Some(PlantId::new("MX-01")),
+        title: "Rescue MX01 from US01".into(),
+        summary: "Drain US01/US-01 stock to MX01/MX-01".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Buyer, Role::Planner],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::RescueB1Stockout {
+            b1_company: CompanyCode::new("MX01"),
+            b1_plant: PlantId::new("MX-01"),
+            b1_doc_num: "B1-SO-500".into(),
+            customer_code: "C-MX-1".into(),
+            canonical_part_id: PartId::new("VT-MTR-100"),
+            b1_item_code: "MX-MTR-100".into(),
+            shortfall_qty: dec("5"),
+            rescued_qty: dec("5"),
+            unit: Unit::Ea,
+            legs: vec![RescueTransferLeg {
+                from_company: CompanyCode::new("US01"),
+                from_plant: PlantId::new("US-01"),
+                from_storage_location: StorageLocation::new("FG01"),
+                to_company: CompanyCode::new("MX01"),
+                to_plant: PlantId::new("MX-01"),
+                to_warehouse: StorageLocation::new("WH01"),
+                canonical_part_id: PartId::new("VT-MTR-100"),
+                b1_item_code: "MX-MTR-100".into(),
+                transfer_qty: dec("5"),
+                unit: Unit::Ea,
+                donor_unrestricted_before: dec("20"),
+                donor_safety_stock: dec("5"),
+                estimated_lead_days: 3,
+            }],
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &buyer_mx, rescue_req.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    let rescue_prop = queue.propose(&store, &global_agent, rescue_req).unwrap();
+    assert!(matches!(
+        queue.approve(&store, &rescue_prop.id, &buyer_mx, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    queue.approve(&store, &rescue_prop.id, &admin, None).unwrap();
+    assert!(matches!(
+        queue.execute(&store, &rescue_prop.id, &buyer_mx),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // 2) US01-only Buyer cannot propose, approve, or execute CreateCounterpartyOrder targeting DE01!
+    let cp_req = ProposalRequest {
+        id: Some("PROP-CP-ESCAPE".into()),
+        copilot_kind: CopilotKind::SapDirtyDataRepair,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Counterparty in DE01".into(),
+        summary: "Cross-company counterparty order".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Buyer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::CreateCounterpartyOrder {
+            source_system: SapTargetSystem::S4Hana,
+            source_company: CompanyCode::new("US01"),
+            source_doc_num: "SO-US-99".into(),
+            target_system: SapTargetSystem::BusinessOne,
+            target_company: CompanyCode::new("DE01"),
+            target_plant: Some(PlantId::new("DE-01")),
+            counterparty_doc_num: "PO-DE-99".into(),
+            partner_code: "V-US01".into(),
+            currency: Currency::EUR,
+            doc_date: d(2026, 4, 15),
+            due_date: Some(d(2026, 4, 30)),
+            lines: vec![CounterpartyOrderLineSpec {
+                line_no: 10,
+                canonical_part_id: PartId::new("P-1"),
+                target_item_code: "P-1".into(),
+                quantity: dec("2"),
+                unit_price: dec("100.00"),
+                net_value: dec("200.00"),
+                unit: "EA".into(),
+                warehouse_or_plant: "DE-01".into(),
+            }],
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &buyer_us, cp_req.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    let cp_prop = queue.propose(&store, &global_agent, cp_req).unwrap();
+    assert!(matches!(
+        queue.approve(&store, &cp_prop.id, &buyer_us, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    queue.approve(&store, &cp_prop.id, &admin, None).unwrap();
+    assert!(matches!(
+        queue.execute(&store, &cp_prop.id, &buyer_us),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // 3) Same cross-company & domain permission checks on FixSapUom, BreakSapBomCycle, AlignIntercompanyPrice!
+    let uom_req = ProposalRequest {
+        id: Some("PROP-UOM-DE".into()),
+        copilot_kind: CopilotKind::SapDirtyDataRepair,
+        company: CompanyCode::new("US01"),
+        plant: None,
+        title: "Fix DE01 UoM".into(),
+        summary: "Cross-company UoM fix".into(),
+        severity: ProposalSeverity::Warning,
+        required_human_roles: vec![Role::Buyer, Role::Engineer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::FixSapUom {
+            target_system: SapTargetSystem::S4Hana,
+            company: CompanyCode::new("DE01"),
+            table: "MARA".into(),
+            record_key: "MARA:P-1".into(),
+            part_id: "P-1".into(),
+            field: "MEINS".into(),
+            invalid_uom: "PCSX".into(),
+            standardized_uom: "EA".into(),
+            parent_part: None,
+            bom_id: None,
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &buyer_us, uom_req.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    let uom_prop = queue.propose(&store, &global_agent, uom_req).unwrap();
+    // DE Engineer lacks ManageMasterData AND US01 header scope -> must be denied!
+    assert!(matches!(
+        queue.approve(&store, &uom_prop.id, &eng_de, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    let cyc_req = ProposalRequest {
+        id: Some("PROP-CYC-DE".into()),
+        copilot_kind: CopilotKind::SapDirtyDataRepair,
+        company: CompanyCode::new("US01"),
+        plant: None,
+        title: "Break DE01 BOM cycle".into(),
+        summary: "Cross-company cycle break".into(),
+        severity: ProposalSeverity::Critical,
+        required_human_roles: vec![Role::Buyer, Role::Engineer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::BreakSapBomCycle {
+            target_system: SapTargetSystem::S4Hana,
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            cycle_path: vec!["A".into(), "B".into(), "A".into()],
+            edge_parent: "B".into(),
+            edge_child: "A".into(),
+            bom_id: Some("BOM-1".into()),
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &buyer_us, cyc_req.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    let cyc_prop = queue.propose(&store, &global_agent, cyc_req).unwrap();
+    let global_buyer = Actor {
+        id: "global-buyer".into(),
+        display_name: "Global Buyer".into(),
+        roles: vec![Role::Buyer],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    // Global Buyer lacks Permission::ApproveEco -> must be denied on BreakSapBomCycle!
+    assert!(matches!(
+        queue.approve(&store, &cyc_prop.id, &global_buyer, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    let ic_price_req = ProposalRequest {
+        id: Some("PROP-IC-PRICE-ESCAPE".into()),
+        copilot_kind: CopilotKind::SapDirtyDataRepair,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Align IC price across US01/DE01".into(),
+        summary: "Cross-company price align".into(),
+        severity: ProposalSeverity::Critical,
+        required_human_roles: vec![Role::Buyer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::AlignIntercompanyPrice {
+            b1_company: CompanyCode::new("US01"),
+            b1_po_doc_num: "PO-1".into(),
+            s4_company: CompanyCode::new("DE01"),
+            s4_so_vbeln: "SO-1".into(),
+            part_id: "P-1".into(),
+            b1_item_code: "P-1".into(),
+            current_b1_unit_price: dec("90.00"),
+            b1_currency: Currency::USD,
+            target_unit_price: dec("100.00"),
+            s4_currency: Currency::USD,
+            align_side: IntercompanyAlignSide::AlignB1ToS4,
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &buyer_us, ic_price_req),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    // 4) Read-only Role::Auditor MUST be rejected in required_human_roles AND on approve/execute!
+    let sto_auditor_req = ProposalRequest {
+        id: Some("PROP-AUDITOR-BYPASS".into()),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "STO with Auditor role".into(),
+        summary: "Attempt to allow read-only auditor approval".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Auditor],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::IntercompanySto {
+            sto_id: "STO-AUD-1".into(),
+            from_company: CompanyCode::new("US01"),
+            from_plant: PlantId::new("US-01"),
+            from_storage_location: StorageLocation::new("FG01"),
+            to_company: CompanyCode::new("US01"),
+            to_plant: PlantId::new("US-01"),
+            to_storage_location: StorageLocation::new("RAW1"),
+            part_id: PartId::new("P-1"),
+            quantity: dec("2"),
+            unit: Unit::Ea,
+            estimated_lead_days: 1,
+            transfer_cost_per_unit: dec("10.00"),
+            currency: Currency::USD,
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &global_agent, sto_auditor_req),
+        Err(ErpError::Validation(_))
+    ));
+
+    // Even if a forged legacy proposal event in EventStore lists Role::Auditor in required_human_roles,
+    // verify_human_authority MUST still deny both Role::Auditor and [Role::Agent, Role::Auditor]!
+    let forged_prop = bomcad_copilots::ApprovalProposal {
+        id: "PROP-FORGED-AUDITOR".into(),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Forged legacy auditor proposal".into(),
+        summary: "Legacy event test".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Auditor],
+        proposed_by_actor: global_agent.id.clone(),
+        proposed_at: chrono::Utc::now(),
+        status: ProposalStatus::PendingApproval,
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::IntercompanySto {
+            sto_id: "STO-AUD-FORGED".into(),
+            from_company: CompanyCode::new("US01"),
+            from_plant: PlantId::new("US-01"),
+            from_storage_location: StorageLocation::new("FG01"),
+            to_company: CompanyCode::new("US01"),
+            to_plant: PlantId::new("US-01"),
+            to_storage_location: StorageLocation::new("RAW1"),
+            part_id: PartId::new("P-1"),
+            quantity: dec("2"),
+            unit: Unit::Ea,
+            estimated_lead_days: 1,
+            transfer_cost_per_unit: dec("10.00"),
+            currency: Currency::USD,
+        },
+        decided_by: None,
+        decided_at: None,
+        decision_note: None,
+        executed_by: None,
+        executed_at: None,
+        execution_result: None,
+    };
+    let forged_ev = bomcad_erp_core::EventEnvelope::new(
+        CompanyCode::new("US01"),
+        Some(PlantId::new("US-01")),
+        &global_agent.id,
+        "legacy-writer",
+        bomcad_copilots::AGGREGATE_TYPE,
+        &forged_prop.id,
+        EVENT_PROPOSED,
+        serde_json::to_value(&forged_prop).unwrap(),
+    );
+    store.append(&[forged_ev]).unwrap();
+    let mut replayed_q = ApprovalQueue::replay(&store).unwrap();
+    assert!(matches!(
+        replayed_q.approve(&store, &forged_prop.id, &auditor_us, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        replayed_q.approve(&store, &forged_prop.id, &agent_auditor, None),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    // Even if approved by Admin, Auditor STILL cannot execute!
+    let approve_ev = bomcad_erp_core::EventEnvelope::new(
+        CompanyCode::new("US01"),
+        Some(PlantId::new("US-01")),
+        &admin.id,
+        "legacy-writer",
+        bomcad_copilots::AGGREGATE_TYPE,
+        &forged_prop.id,
+        EVENT_APPROVED,
+        serde_json::json!({
+            "proposal_id": forged_prop.id,
+            "decided_by": admin.id,
+            "decided_at": chrono::Utc::now(),
+            "decision_note": "admin",
+        }),
+    );
+    store.append(&[approve_ev]).unwrap();
+    let mut replayed_q2 = ApprovalQueue::replay(&store).unwrap();
+    assert!(matches!(
+        replayed_q2.execute(&store, &forged_prop.id, &auditor_us),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        replayed_q2.execute(&store, &forged_prop.id, &agent_auditor),
+        Err(ErpError::Unauthorized { .. })
+    ));
+}
+
+#[test]
+fn regression_rt4_p3_p0_03_post_ap_invoice_distinct_vendors_and_atomic_gl_rollback() {
+    use bomcad_erp_core::{accounts, FiscalPeriod, JournalEntry, JournalLine, Money};
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let accountant = human_actor("acc-de", vec![Role::Accountant], vec!["DE01"]);
+
+    let de = CompanyCode::new("DE01");
+    let plant = PlantId::new("DE-01");
+    let vendor_a = VendorId::new("V-VENDOR-A");
+    let vendor_b = VendorId::new("V-VENDOR-B");
+
+    // Create and receive PO-VENDOR-A-1 and PO-VENDOR-B-2 in DE01.
+    let po_a = build_received_po(
+        "PO-VENDOR-A-1",
+        "DE01",
+        "DE-01",
+        "V-VENDOR-A",
+        Currency::EUR,
+        "PART-SHARED-INV",
+        dec("5"),
+        dec("100.00"),
+        &store,
+    );
+    let po_b = build_received_po(
+        "PO-VENDOR-B-2",
+        "DE01",
+        "DE-01",
+        "V-VENDOR-B",
+        Currency::EUR,
+        "PART-SHARED-INV",
+        dec("5"),
+        dec("120.00"),
+        &store,
+    );
+
+    // 1) BOTH vendors issue identical invoice number "INV-2026-001" — must NOT collide!
+    let make_ap_proposal = |prop_id: &str, po: &PurchaseOrder, vendor: &VendorId, unit_price: Decimal, je_id: &str| {
+        let total = unit_price * dec("5");
+        let vi = bomcad_procure::VendorInvoice {
+            invoice_id: "INV-2026-001".into(),
+            company: de.clone(),
+            vendor_id: vendor.clone(),
+            po_id: po.id.clone(),
+            invoice_date: d(2026, 6, 3),
+            posting_date: d(2026, 6, 3),
+            currency: Currency::EUR,
+            functional_currency: Currency::EUR,
+            fx_rate_to_functional: Decimal::ONE,
+            lines: vec![bomcad_procure::VendorInvoiceLine {
+                line_no: 1,
+                po_line_no: 1,
+                part_id: PartId::new("PART-SHARED-INV"),
+                invoiced_qty: dec("5"),
+                invoiced_unit_price: unit_price,
+                invoiced_amount: Some(total),
+            }],
+        };
+        let je = JournalEntry {
+            id: je_id.into(),
+            company: de.clone(),
+            posting_date: d(2026, 6, 3),
+            document_date: d(2026, 6, 3),
+            period: FiscalPeriod::new(2026, 6).unwrap(),
+            reference: "INV-2026-001".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: accountant.id.clone(),
+            lines: vec![
+                JournalLine::debit(accounts::GR_IR_CLEARING, total, Currency::EUR, "GR/IR"),
+                JournalLine::credit(accounts::ACCOUNTS_PAYABLE, total, Currency::EUR, "AP"),
+            ],
+        };
+        ProposalRequest {
+            id: Some(prop_id.into()),
+            copilot_kind: CopilotKind::InvoiceThreeWayMatch,
+            company: de.clone(),
+            plant: Some(plant.clone()),
+            title: format!("Post AP {} {}", vendor, po.id),
+            summary: "Shared invoice number across distinct vendors".into(),
+            severity: ProposalSeverity::Info,
+            required_human_roles: vec![Role::Accountant],
+            evidence: serde_json::json!({}),
+            action_payload: ProposalAction::PostApInvoice {
+                invoice_id: "INV-2026-001".into(),
+                po_id: po.id.clone(),
+                vendor_id: vendor.clone(),
+                format: "xrechnung".into(),
+                total_invoice_amount: Money::new(total, Currency::EUR),
+                total_gr_ir_amount: Money::new(total, Currency::EUR),
+                total_ppv: Money::zero(Currency::EUR),
+                fiscal_uuid: None,
+                journal_entry_preview: Box::new(je),
+                vendor_invoice: Box::new(vi),
+            },
+        }
+    };
+
+    let prop_a = queue
+        .propose(
+            &store,
+            &agent,
+            make_ap_proposal("PROP-AP-VA", &po_a, &vendor_a, dec("100.00"), "JE-INV-INV-2026-001"),
+        )
+        .unwrap();
+    queue.approve(&store, &prop_a.id, &accountant, None).unwrap();
+    let exec_a = queue.execute(&store, &prop_a.id, &accountant).unwrap();
+    assert_eq!(
+        exec_a.execution_result.as_ref().unwrap()["journal_entry_id"],
+        "JE-INV-V-VENDOR-A-INV-2026-001"
+    );
+
+    // 2) Force a GL posting failure on PO-VENDOR-B-2 using an explicit duplicate journal ID
+    //    ("JE-INV-V-VENDOR-A-INV-2026-001" already posted above) -> MUST fail cleanly AND leave
+    //    PO-VENDOR-B-2 completely untouched (invoiced_qty == 0, ZERO split-brain)!
+    let prop_b_collide = queue
+        .propose(
+            &store,
+            &agent,
+            make_ap_proposal(
+                "PROP-AP-VB-COLLIDE",
+                &po_b,
+                &vendor_b,
+                dec("120.00"),
+                "JE-INV-V-VENDOR-A-INV-2026-001",
+            ),
+        )
+        .unwrap();
+    queue
+        .approve(&store, &prop_b_collide.id, &accountant, None)
+        .unwrap();
+    let err_dup = queue
+        .execute(&store, &prop_b_collide.id, &accountant)
+        .expect_err("explicit duplicate journal ID must fail GL posting");
+    assert!(matches!(err_dup, ErpError::Validation(_)), "{err_dup:?}");
+
+    let po_b_after_fail =
+        PurchaseOrder::replay_from_store_for_company(&store, &de, "PO-VENDOR-B-2").unwrap();
+    assert_eq!(
+        po_b_after_fail.lines[0].invoiced_qty,
+        Decimal::ZERO,
+        "failed GL posting must NEVER mutate PO subledger invoiced_qty (atomic rollback)"
+    );
+
+    // 3) Now execute Vendor B with standard unscoped preview ID "JE-INV-INV-2026-001" -> auto-scoped
+    //    to "JE-INV-V-VENDOR-B-INV-2026-001", succeeds cleanly, and both PO & GL stay 100% in sync!
+    let prop_b_ok = queue
+        .propose(
+            &store,
+            &agent,
+            make_ap_proposal("PROP-AP-VB-OK", &po_b, &vendor_b, dec("120.00"), "JE-INV-INV-2026-001"),
+        )
+        .unwrap();
+    queue.approve(&store, &prop_b_ok.id, &accountant, None).unwrap();
+    let exec_b = queue.execute(&store, &prop_b_ok.id, &accountant).unwrap();
+    assert_eq!(
+        exec_b.execution_result.as_ref().unwrap()["journal_entry_id"],
+        "JE-INV-V-VENDOR-B-INV-2026-001"
+    );
+
+    let po_b_final =
+        PurchaseOrder::replay_from_store_for_company(&store, &de, "PO-VENDOR-B-2").unwrap();
+    assert_eq!(po_b_final.lines[0].invoiced_qty, dec("5"));
+    assert_eq!(po_b_final.status, bomcad_procure::PoStatus::Invoiced);
+
+    let tb = bomcad_finance::FinanceEngine::default()
+        .trial_balance(&store, &de, d(2026, 6, 30))
+        .unwrap();
+    assert_eq!(tb.total_debits, tb.total_credits);
+    assert_eq!(tb.total_debits, dec("1100.00"));
+}
+
+#[test]
+fn regression_rt4_p3_p0_04_queue_overflow_rejected_and_panic_never_bricks_proposal() {
+    use bomcad_copilots::{EVENT_APPROVED, EVENT_EXECUTION_FAILED, EVENT_PROPOSED};
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let admin = Actor::system_admin("admin-ovf");
+
+    // 1) propose() rejects IntercompanySto and DraftPo whose quantity * price overflows Decimal!
+    let ovf_sto_req = ProposalRequest {
+        id: Some("PROP-OVF-STO".into()),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Overflow STO".into(),
+        summary: "Decimal::MAX * 2".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Buyer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::IntercompanySto {
+            sto_id: "STO-OVF-1".into(),
+            from_company: CompanyCode::new("US01"),
+            from_plant: PlantId::new("US-01"),
+            from_storage_location: StorageLocation::new("FG01"),
+            to_company: CompanyCode::new("US01"),
+            to_plant: PlantId::new("US-01"),
+            to_storage_location: StorageLocation::new("RAW1"),
+            part_id: PartId::new("P-1"),
+            quantity: Decimal::MAX,
+            unit: Unit::Ea,
+            estimated_lead_days: 1,
+            transfer_cost_per_unit: dec("2"),
+            currency: Currency::USD,
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &agent, ovf_sto_req),
+        Err(ErpError::Validation(_))
+    ));
+
+    let ovf_po_req = ProposalRequest {
+        id: Some("PROP-OVF-PO".into()),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Overflow DraftPo".into(),
+        summary: "Decimal::MAX * 2".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Buyer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::DraftPo {
+            po_id: "PO-OVF-1".into(),
+            vendor_id: VendorId::new("V-1"),
+            part_id: PartId::new("P-1"),
+            description: "Overflow part".into(),
+            quantity: Decimal::MAX,
+            unit: Unit::Ea,
+            unit_price: dec("2"),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            needed_by: d(2026, 6, 1),
+            lead_days: 5,
+            expedite: false,
+        },
+    };
+    assert!(matches!(
+        queue.propose(&store, &agent, ovf_po_req),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 2) Even if a legacy/persisted approved proposal already holds Decimal::MAX * 2 in EventStore,
+    //    execute() MUST return Err(Validation) cleanly (never panic) and emit EVENT_EXECUTION_FAILED!
+    let legacy_prop = bomcad_copilots::ApprovalProposal {
+        id: "PROP-LEGACY-OVF-STO".into(),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Legacy overflow STO".into(),
+        summary: "Legacy event test".into(),
+        severity: ProposalSeverity::High,
+        required_human_roles: vec![Role::Buyer],
+        proposed_by_actor: agent.id.clone(),
+        proposed_at: chrono::Utc::now(),
+        status: ProposalStatus::PendingApproval,
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::IntercompanySto {
+            sto_id: "STO-LEGACY-OVF".into(),
+            from_company: CompanyCode::new("US01"),
+            from_plant: PlantId::new("US-01"),
+            from_storage_location: StorageLocation::new("FG01"),
+            to_company: CompanyCode::new("US01"),
+            to_plant: PlantId::new("US-01"),
+            to_storage_location: StorageLocation::new("RAW1"),
+            part_id: PartId::new("P-1"),
+            quantity: Decimal::MAX,
+            unit: Unit::Ea,
+            estimated_lead_days: 1,
+            transfer_cost_per_unit: dec("2"),
+            currency: Currency::USD,
+        },
+        decided_by: None,
+        decided_at: None,
+        decision_note: None,
+        executed_by: None,
+        executed_at: None,
+        execution_result: None,
+    };
+    store
+        .append(&[
+            bomcad_erp_core::EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                &agent.id,
+                "legacy",
+                bomcad_copilots::AGGREGATE_TYPE,
+                &legacy_prop.id,
+                EVENT_PROPOSED,
+                serde_json::to_value(&legacy_prop).unwrap(),
+            ),
+            bomcad_erp_core::EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                &admin.id,
+                "legacy",
+                bomcad_copilots::AGGREGATE_TYPE,
+                &legacy_prop.id,
+                EVENT_APPROVED,
+                serde_json::json!({
+                    "proposal_id": legacy_prop.id,
+                    "decided_by": admin.id,
+                    "decided_at": chrono::Utc::now(),
+                    "decision_note": "approved",
+                }),
+            ),
+        ])
+        .unwrap();
+
+    let mut q_legacy = ApprovalQueue::replay(&store).unwrap();
+    let ovf_err = q_legacy
+        .execute(&store, &legacy_prop.id, &admin)
+        .expect_err("legacy overflow proposal must return Err(Validation), never panic");
+    assert!(matches!(ovf_err, ErpError::Validation(_)), "{ovf_err:?}");
+    let legacy_events = store
+        .query(&EventFilter {
+            aggregate_type: Some(bomcad_copilots::AGGREGATE_TYPE.into()),
+            aggregate_id: Some(legacy_prop.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        legacy_events
+            .iter()
+            .any(|e| e.event_type == EVENT_EXECUTION_FAILED),
+        "failed execution must persist copilot.execution_failed so proposal is not bricked"
+    );
+
+    // 3) If a custom executor panics inside execute_with, catch_unwind records EVENT_EXECUTION_FAILED
+    //    so a subsequent retry succeeds cleanly without permanent in-flight bricking!
+    let ok_prop = queue
+        .propose(
+            &store,
+            &agent,
+            ProposalRequest {
+                id: Some("PROP-PANIC-RECOVER".into()),
+                copilot_kind: CopilotKind::ShortageReschedule,
+                company: CompanyCode::new("US01"),
+                plant: Some(PlantId::new("US-01")),
+                title: "Panic recovery test".into(),
+                summary: "Verify catch_unwind releases claim".into(),
+                severity: ProposalSeverity::Info,
+                required_human_roles: vec![Role::Buyer],
+                evidence: serde_json::json!({}),
+                action_payload: ProposalAction::IntercompanySto {
+                    sto_id: "STO-RECOVER-1".into(),
+                    from_company: CompanyCode::new("US01"),
+                    from_plant: PlantId::new("US-01"),
+                    from_storage_location: StorageLocation::new("FG01"),
+                    to_company: CompanyCode::new("US01"),
+                    to_plant: PlantId::new("US-01"),
+                    to_storage_location: StorageLocation::new("RAW1"),
+                    part_id: PartId::new("P-1"),
+                    quantity: dec("1"),
+                    unit: Unit::Ea,
+                    estimated_lead_days: 1,
+                    transfer_cost_per_unit: dec("10.00"),
+                    currency: Currency::USD,
+                },
+            },
+        )
+        .unwrap();
+    queue.approve(&store, &ok_prop.id, &admin, None).unwrap();
+
+    let panic_err = queue
+        .execute_with(
+            &store,
+            &ok_prop.id,
+            &admin,
+            |_| -> bomcad_erp_core::ErpResult<serde_json::Value> {
+                panic!("simulated executor crash");
+            },
+        )
+        .expect_err("panicking executor must return Err instead of unwinding and bricking");
+    assert!(panic_err.to_string().contains("simulated executor crash"));
+
+    // Replay and retry MUST succeed cleanly (NOT stuck with "proposal already executed")!
+    let mut replayed = ApprovalQueue::replay(&store).unwrap();
+    let recovered = replayed
+        .execute(&store, &ok_prop.id, &admin)
+        .expect("proposal must remain retryable after caught executor panic");
+    assert_eq!(recovered.status, ProposalStatus::Executed);
+}
+
+#[test]
+fn regression_rt4_p3_p0_02_and_p1_04_invoice_vendor_spoof_and_sap_repair_scoping() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+
+    let po = build_received_po(
+        "PO-BOSCH-9001",
+        "US01",
+        "US-01",
+        "V-LEGIT-BOSCH",
+        Currency::USD,
+        "VT-MTR-IEC132",
+        dec("4"),
+        dec("100.00"),
+        &store,
+    );
+    let mut vendor_map = BTreeMap::new();
+    vendor_map.insert("DE111111111".to_string(), VendorId::new("V-LEGIT-BOSCH"));
+
+    // 1. Fraudulent seller_tax_id ("DE999999999") MUST NOT be bypassed by vendor_id_override!
+    let mut fraud_inv = sample_de_tax_invoice(
+        "INV-FRAUD-999",
+        "PO-BOSCH-9001",
+        "VT-MTR-IEC132",
+        dec("4"),
+        dec("100.00"),
+    );
+    fraud_inv.company = CompanyCode::new("US01");
+    fraud_inv.currency = Currency::USD;
+    fraud_inv.seller.legal_name = "Fraud Co".into();
+    fraud_inv.seller.tax_id = "DE999999999".into();
+    fraud_inv.lines[0].tax_rate = Decimal::ZERO;
+    fraud_inv.lines[0].tax_amount = Decimal::ZERO;
+    fraud_inv.tax_total = Decimal::ZERO;
+    fraud_inv.grand_total = fraud_inv.subtotal;
+    let fraud_edi = Edi810::from_tax_invoice(&fraud_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+
+    let fraud_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(fraud_edi),
+            purchase_orders: vec![po.clone()],
+            po_id_hint: Some("PO-BOSCH-9001".into()),
+            vendor_id_override: Some(VendorId::new("V-LEGIT-BOSCH")),
+            vendor_tax_id_map: vendor_map.clone(),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(
+        !fraud_rep.approved_for_posting_proposal,
+        "vendor_id_override must NEVER bypass unrecognized seller_tax_id DE999999999"
+    );
+    assert!(matches!(
+        fraud_rep.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+
+    // 2. Blank/omitted seller_tax_id MUST NOT impersonate a PO vendor that has a registered tax ID!
+    let mut blank_inv = fraud_inv;
+    blank_inv.invoice_id = "INV-BLANK-TAX-1".into();
+    blank_inv.seller.tax_id = String::new();
+    let blank_edi = Edi810::from_tax_invoice(&blank_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let blank_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::EdiX12_810(blank_edi),
+            purchase_orders: vec![po],
+            po_id_hint: Some("PO-BOSCH-9001".into()),
+            vendor_id_override: None,
+            vendor_tax_id_map: vendor_map,
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .unwrap();
+    assert!(
+        !blank_rep.approved_for_posting_proposal,
+        "blank seller_tax_id must be blocked as UNVERIFIED:MISSING_TAX_ID when PO vendor has registered tax ID"
+    );
+    match &blank_rep.proposal.action_payload {
+        ProposalAction::BlockInvoiceException { vendor_id, .. } => {
+            assert_eq!(
+                vendor_id.as_ref().map(|v| v.as_str()),
+                Some("UNVERIFIED:MISSING_TAX_ID")
+            );
+        }
+        other => panic!("expected BlockInvoiceException for blank tax ID, got {other:?}"),
+    }
+
+    // 3. RT4-P3-P1-04 & RT3-P3-P0-02: run_sap_repair_from_anomalies scopes anomalies & rescue legs
+    //    BEFORE proposing so scoped actors never leak foreign stock or abort with partial writes!
+    let snap = SapLandscapeSnapshot::new("SCOPED-REPAIR-TEST", d(2026, 4, 15));
+    let anomalies = vec![
+        bomcad_sap_bridge::ShadowAnomaly {
+            code: "MD-INVALID-UOM".into(),
+            severity: bomcad_sap_bridge::AnomalySeverity::Warning,
+            category: bomcad_sap_bridge::AnomalyCategory::DirtyMasterData,
+            entities: vec![CompanyCode::new("US01")],
+            record_id: "MARA:P-US-1".into(),
+            description: "Invalid UoM PCSX on US01".into(),
+            remediation: "Change PCSX to EA".into(),
+            rescue_plan: None,
+        },
+        bomcad_sap_bridge::ShadowAnomaly {
+            code: "MD-INVALID-UOM".into(),
+            severity: bomcad_sap_bridge::AnomalySeverity::Warning,
+            category: bomcad_sap_bridge::AnomalyCategory::DirtyMasterData,
+            entities: vec![CompanyCode::new("DE01")],
+            record_id: "MARA:P-DE-1".into(),
+            description: "Invalid UoM PCSX on DE01".into(),
+            remediation: "Change PCSX to EA".into(),
+            rescue_plan: None,
+        },
+        bomcad_sap_bridge::ShadowAnomaly {
+            code: "ATP-BLIND-B1-STOCKOUT".into(),
+            severity: bomcad_sap_bridge::AnomalySeverity::Critical,
+            category: bomcad_sap_bridge::AnomalyCategory::BlindRegionalAtpGap,
+            entities: vec![CompanyCode::new("MX01"), CompanyCode::new("DE01")],
+            record_id: "ORDR:MX01:9001:MX-MTR".into(),
+            description: "MX01 stockout rescuable from DE01".into(),
+            remediation: "Transfer from DE01/DE-01".into(),
+            rescue_plan: Some(bomcad_sap_bridge::RescueTransferPlan {
+                b1_entity: CompanyCode::new("MX01"),
+                b1_plant: PlantId::new("MX-01"),
+                b1_doc_num: "9001".into(),
+                customer_code: "C-MX-1".into(),
+                canonical_part_id: PartId::new("MOTOR-48V"),
+                b1_item_code: "MX-MTR".into(),
+                demanded_qty: dec("10"),
+                local_available_qty: Decimal::ZERO,
+                shortfall_qty: dec("10"),
+                rescued_qty: dec("10"),
+                remaining_gap_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                legs: vec![bomcad_sap_bridge::RescueTransferLeg {
+                    from_company: CompanyCode::new("DE01"),
+                    from_plant: PlantId::new("DE-01"),
+                    from_storage_location: StorageLocation::new("FG01"),
+                    to_company: CompanyCode::new("MX01"),
+                    to_plant: PlantId::new("MX-01"),
+                    to_warehouse: StorageLocation::new("WH01"),
+                    canonical_part_id: PartId::new("MOTOR-48V"),
+                    b1_item_code: "MX-MTR".into(),
+                    transfer_qty: dec("10"),
+                    unit: Unit::Ea,
+                    donor_unrestricted_before: dec("50"),
+                    donor_safety_stock: dec("5"),
+                    estimated_lead_days: 4,
+                }],
+            }),
+        },
+    ];
+
+    let eng_us = Actor {
+        id: "eng-us".into(),
+        display_name: "US Engineer".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![],
+    };
+    let agent_mx = Actor {
+        id: "agent-mx".into(),
+        display_name: "MX Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![CompanyCode::new("MX01")],
+        allowed_plants: vec![PlantId::new("MX-01")],
+    };
+
+    let rep_store = InMemoryEventStore::new();
+    let mut rep_q = ApprovalQueue::new();
+    let us_rep = bomcad_copilots::run_sap_repair_from_anomalies(
+        &anomalies,
+        &snap,
+        &mut rep_q,
+        &rep_store,
+        &eng_us,
+    )
+    .expect("US01 Engineer must succeed without 403 partial write on DE01 anomaly");
+    assert_eq!(us_rep.total_anomalies_scanned, 1);
+    assert_eq!(us_rep.actionable_proposals_enqueued, 1);
+    assert_eq!(us_rep.proposals[0].company, CompanyCode::new("US01"));
+
+    let mx_store = InMemoryEventStore::new();
+    let mut mx_q = ApprovalQueue::new();
+    let mx_rep = bomcad_copilots::run_sap_repair_from_anomalies(
+        &anomalies,
+        &snap,
+        &mut mx_q,
+        &mx_store,
+        &agent_mx,
+    )
+    .expect("MX01 Agent must succeed cleanly with 0 unauthorized DE01 rescue proposals");
+    assert_eq!(mx_rep.total_anomalies_scanned, 0);
+    assert_eq!(mx_rep.actionable_proposals_enqueued, 0);
+    assert!(mx_rep.proposals.is_empty());
+    assert_eq!(mx_store.latest_seq().unwrap(), 0);
+}
+
+#[test]
+fn regression_rt4_p0_01_credit_notes_across_all_4_formats_never_propose_post_ap_invoice() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let tol = MatchTolerance::new(dec("0.00"), dec("0.05"), dec("250.00")).unwrap();
+
+    // 1. DeEuCompliancePack UBL 2.1 <CreditNote> TypeCode 381 (positive qty=10, price=100 EUR)
+    let po_de = build_received_po(
+        "PO-CN-DE-1",
+        "DE01",
+        "DE-01",
+        "V-ANTRIEB-DE",
+        Currency::EUR,
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+        &store,
+    );
+    let mut de_cn = sample_de_tax_invoice(
+        "CN-DE-381-01",
+        "PO-CN-DE-1",
+        "VT-SLIPRING-8P",
+        dec("10"),
+        dec("100.00"),
+    );
+    de_cn.kind = InvoiceKind::CreditNote;
+    let de_art = DeEuCompliancePack::default()
+        .generate_einvoice(&de_cn)
+        .expect("generate valid UBL CreditNote 381");
+    assert!(de_art.validation.as_ref().is_some_and(|v| v.valid));
+    let de_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("DE01"),
+            plant: Some(PlantId::new("DE-01")),
+            functional_currency: Currency::EUR,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::XRechnungUblXml(de_art.content),
+            purchase_orders: vec![po_de],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-ANTRIEB-DE"),
+            )]),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("UBL credit note handled cleanly");
+    assert!(de_rep.validation.valid);
+    assert!(
+        !de_rep.approved_for_posting_proposal,
+        "UBL CreditNote 381 must NEVER propose PostApInvoice"
+    );
+    assert!(matches!(
+        de_rep.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+
+    // 2. MxCfdiPack CFDI 4.0 TipoDeComprobante='E' (CreditNote / Egreso)
+    let po_mx = build_received_po(
+        "PO-CN-MX-1",
+        "MX01",
+        "MX-01",
+        "V-ACERO-MX",
+        Currency::MXN,
+        "VT-DRUM-600",
+        dec("4"),
+        dec("1500.00"),
+        &store,
+    );
+    let csd = CsdCredentials::generate_rsa2048(
+        "ACERO MONTERREY SA DE CV",
+        "ACM200101AB1",
+        "30001000000500003416",
+    )
+    .unwrap();
+    let mx_pack = MxCfdiPack::new().with_csd(csd);
+    let pac = MockPacTransport::new();
+    let mx_cn = TaxInvoice {
+        invoice_id: "MX-CN-8001".into(),
+        company: CompanyCode::new("MX01"),
+        series: "NC".into(),
+        folio: "8001".into(),
+        kind: InvoiceKind::CreditNote,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 4, 14, 14, 30, 0).unwrap(),
+        due_date: d(2026, 5, 14),
+        currency: Currency::MXN,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "ACERO MONTERREY SA DE CV".into(),
+            tax_id: "ACM200101AB1".into(),
+            country_iso2: "MX".into(),
+            postal_code: "64000".into(),
+            state: "NL".into(),
+            city: "Monterrey".into(),
+            street: "Av. Industrial 100".into(),
+            tax_regime: Some("601".into()),
+            email: Some("facturacion@acero-mx.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "VOLTTRACK MEXICO SA DE CV".into(),
+            tax_id: "VTM200101CD2".into(),
+            country_iso2: "MX".into(),
+            postal_code: "66000".into(),
+            state: "NL".into(),
+            city: "Apodaca".into(),
+            street: "Parque Industrial Norte 50".into(),
+            tax_regime: Some("601".into()),
+            email: Some("ap@volttrack-mx.example".into()),
+            electronic_address: None,
+            electronic_scheme: None,
+            exemption_certificate: None,
+        },
+        payment_terms: "Contado".into(),
+        payment_method: "PUE".into(),
+        payment_form: "03".into(),
+        buyer_reference: Some("G02".into()),
+        export_code: Some("01".into()),
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-DRUM-600"),
+            description: "600mm Welded Steel Cable Spool Drum".into(),
+            quantity: dec("4"),
+            unit: Unit::Ea,
+            unit_price: dec("1500.00"),
+            line_total: dec("6000.00"),
+            commodity_code: Some("26121600".into()),
+            tax_category: "02".into(),
+            tax_rate: dec("0.16"),
+            tax_amount: dec("960.00"),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: dec("6000.00"),
+        tax_total: dec("960.00"),
+        withholding_total: Decimal::ZERO,
+        grand_total: dec("6960.00"),
+        reference_po: Some("PO-CN-MX-1".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let cfdi_cn_art = pac.submit(mx_pack.generate_einvoice(&mx_cn).unwrap()).unwrap();
+    let mx_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("MX01"),
+            plant: Some(PlantId::new("MX-01")),
+            functional_currency: Currency::MXN,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::Cfdi40Xml(cfdi_cn_art.content),
+            purchase_orders: vec![po_mx],
+            po_id_hint: Some("PO-CN-MX-1".into()),
+            vendor_id_override: Some(VendorId::new("V-ACERO-MX")),
+            vendor_tax_id_map: BTreeMap::from([(
+                "ACM200101AB1".into(),
+                VendorId::new("V-ACERO-MX"),
+            )]),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("CFDI Egreso handled cleanly");
+    assert!(mx_rep.validation.valid);
+    assert!(
+        !mx_rep.approved_for_posting_proposal,
+        "CFDI TipoDeComprobante='E' must NEVER propose PostApInvoice"
+    );
+    assert!(matches!(
+        mx_rep.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+
+    // 3. ANSI X12 810 BIG07='CR' (Credit Note)
+    let po_us = build_received_po(
+        "PO-CN-US-1",
+        "US01",
+        "US-01",
+        "V-BEARINGS-US",
+        Currency::USD,
+        "VT-BEARING-6208",
+        dec("10"),
+        dec("50.00"),
+        &store,
+    );
+    let mut us_cn = sample_de_tax_invoice(
+        "CN-X12-01",
+        "PO-CN-US-1",
+        "VT-BEARING-6208",
+        dec("10"),
+        dec("50.00"),
+    );
+    us_cn.company = CompanyCode::new("US01");
+    us_cn.currency = Currency::USD;
+    us_cn.kind = InvoiceKind::CreditNote;
+    us_cn.lines[0].tax_rate = Decimal::ZERO;
+    us_cn.lines[0].tax_amount = Decimal::ZERO;
+    us_cn.tax_total = Decimal::ZERO;
+    us_cn.grand_total = us_cn.subtotal;
+
+    let edi_cn = Edi810::from_tax_invoice(&us_cn, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let edi_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::EdiX12_810(edi_cn),
+            purchase_orders: vec![po_us.clone()],
+            po_id_hint: None,
+            vendor_id_override: Some(VendorId::new("V-BEARINGS-US")),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-BEARINGS-US"),
+            )]),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("EDI 810 CR handled cleanly");
+    assert!(edi_rep.validation.valid);
+    assert!(
+        !edi_rep.approved_for_posting_proposal,
+        "EDI X12 810 BIG07='CR' must NEVER propose PostApInvoice"
+    );
+    assert!(matches!(
+        edi_rep.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+
+    // 4. SAP IDoc INVOIC02 BSART='CRME' (Credit Memo)
+    us_cn.invoice_id = "CN-IDOC-01".into();
+    let idoc_cn = Invoic02Idoc::from_tax_invoice(
+        &us_cn,
+        EdiDc40::new("900099", "INVOIC02", "INVOIC", d(2026, 4, 14)),
+    )
+    .to_flat()
+    .unwrap();
+    let idoc_rep = run_invoice_match_copilot(
+        &InvoiceMatchRequest {
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 4, 15),
+            tolerance: tol,
+            payload: IncomingInvoicePayload::SapIdocInvoic02(idoc_cn),
+            purchase_orders: vec![po_us],
+            po_id_hint: None,
+            vendor_id_override: Some(VendorId::new("V-BEARINGS-US")),
+            vendor_tax_id_map: BTreeMap::from([(
+                "DE123456789".into(),
+                VendorId::new("V-BEARINGS-US"),
+            )]),
+            fx_rate_override: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("IDoc INVOIC02 CRME handled cleanly");
+    assert!(idoc_rep.validation.valid);
+    assert!(
+        !idoc_rep.approved_for_posting_proposal,
+        "SAP IDoc INVOIC02 BSART='CRME' must NEVER propose PostApInvoice"
+    );
+    assert!(matches!(
+        idoc_rep.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+}
+
+#[test]
+fn regression_rt4_p0_04_substitute_swap_clash_guard_blocks_nan_and_negative_values() {
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = agent_actor("US01");
+    let engineer = human_actor("eng-clash", vec![Role::Engineer], vec!["US01"]);
+
+    let bad_cases = [
+        ("nan_interference_neg_gap", -5.0_f64, f64::NAN),
+        ("neg_interference_neg_gap", -25.0_f64, -500.0_f64),
+        ("zero_interference_neg_gap", -12.0_f64, 0.0_f64),
+        ("nan_gap_zero_interference", f64::NAN, 0.0_f64),
+        ("inf_gap_zero_interference", f64::INFINITY, 0.0_f64),
+        ("pos_gap_neg_interference", 2.0_f64, -1.0_f64),
+        ("pos_gap_inf_interference", 2.0_f64, f64::INFINITY),
+    ];
+
+    for (label, min_gap, interference) in bad_cases {
+        let req = ProposalRequest {
+            id: Some(format!("PROP-CLASH-{label}")),
+            copilot_kind: CopilotKind::ShortageReschedule,
+            company: CompanyCode::new("US01"),
+            plant: Some(PlantId::new("US-01")),
+            title: format!("Hostile swap {label}"),
+            summary: "Attempting clash guard bypass".into(),
+            severity: ProposalSeverity::High,
+            required_human_roles: vec![Role::Engineer],
+            evidence: serde_json::json!({}),
+            action_payload: ProposalAction::ApprovedSubstituteSwap {
+                parent_part_id: PartId::new("ASSY-A"),
+                original_part_id: PartId::new("PART-OLD"),
+                substitute_part_id: PartId::new("PART-BAD"),
+                plant: PlantId::new("US-01"),
+                qty_per: dec("1"),
+                measured_min_gap_mm: min_gap,
+                measured_interference_mm3: interference,
+                cost_delta: Decimal::ZERO,
+                delivery_recovery_days: 5,
+                draft_po: None,
+            },
+        };
+        let err = queue
+            .propose(&store, &agent, req)
+            .expect_err(&format!("propose must reject {label}"));
+        assert!(
+            matches!(err, ErpError::Validation(_)),
+            "expected Validation for {label}, got {err:?}"
+        );
+    }
+
+    // Also verify execute_default_action independently rejects a tampered negative-gap proposal
+    // injected directly into EventStore (defense-in-depth at execution time).
+    let tampered_store = InMemoryEventStore::new();
+    let prop_id = "PROP-TAMPERED-NEG-GAP";
+    let tampered_prop = bomcad_copilots::ApprovalProposal {
+        id: prop_id.into(),
+        copilot_kind: CopilotKind::ShortageReschedule,
+        company: CompanyCode::new("US01"),
+        plant: Some(PlantId::new("US-01")),
+        title: "Tampered negative gap swap".into(),
+        summary: "Injected directly".into(),
+        severity: ProposalSeverity::High,
+        status: ProposalStatus::PendingApproval,
+        proposed_by_actor: agent.id.clone(),
+        proposed_at: Utc::now(),
+        required_human_roles: vec![Role::Engineer],
+        evidence: serde_json::json!({}),
+        action_payload: ProposalAction::ApprovedSubstituteSwap {
+            parent_part_id: PartId::new("ASSY-A"),
+            original_part_id: PartId::new("PART-OLD"),
+            substitute_part_id: PartId::new("PART-CLASH"),
+            plant: PlantId::new("US-01"),
+            qty_per: dec("1"),
+            measured_min_gap_mm: -12.0,
+            measured_interference_mm3: -500.0,
+            cost_delta: Decimal::ZERO,
+            delivery_recovery_days: 5,
+            draft_po: None,
+        },
+        decided_by: None,
+        decided_at: None,
+        decision_note: None,
+        executed_by: None,
+        executed_at: None,
+        execution_result: None,
+    };
+    let env = bomcad_erp_core::EventEnvelope::new(
+        CompanyCode::new("US01"),
+        Some(PlantId::new("US-01")),
+        &agent.id,
+        "test-inject",
+        "copilot_proposal",
+        prop_id,
+        "copilot.proposed",
+        serde_json::to_value(&tampered_prop).unwrap(),
+    );
+    tampered_store.append(&[env]).unwrap();
+    let mut replayed_q = ApprovalQueue::replay(&tampered_store).unwrap();
+    replayed_q
+        .approve(&tampered_store, prop_id, &engineer, Some("approve".into()))
+        .unwrap();
+    let exec_err = replayed_q
+        .execute(&tampered_store, prop_id, &engineer)
+        .expect_err("execute must reject negative gap/interference even if injected in EventStore");
+    assert!(
+        matches!(exec_err, ErpError::Validation(_)),
+        "expected Validation on tampered execute, got {exec_err:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p1_01_shortage_copilot_all_pairs_sweep_rejects_unlisted_solid_collision() {
+    use bomcad_configurator::geometry::box_solid;
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = agent_actor("US01");
+
+    // 3-solid assembly scene:
+    // - substitute: [0..10]^3
+    // - housing:    [20..30]^3 (clearly separated from substitute -> explicit FitSpec PASSES)
+    // - frame:      [2..12]^3  (overlaps substitute on [2..10]^3 = 8*8*8 = 512 mm³, NOT in FitSpec!)
+    let substitute = box_solid("substitute", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None).unwrap();
+    let housing = box_solid("housing", [20.0, 20.0, 20.0], [30.0, 30.0, 30.0], None).unwrap();
+    let frame = box_solid("frame", [2.0, 2.0, 2.0], [12.0, 12.0, 12.0], None).unwrap();
+    let scene = finalize_scene(
+        vec![substitute, housing, frame],
+        serde_json::json!({"scene": "shortage-3solid-collision"}),
+    )
+    .unwrap();
+
+    let mut initial_stock = BTreeMap::new();
+    initial_stock.insert(PartId::new("ASSY-3S"), Decimal::ZERO);
+    initial_stock.insert(PartId::new("ORIG-PART"), Decimal::ZERO);
+
+    let mrp_input = MrpInput {
+        planning_date: d(2026, 4, 1),
+        calendar: BusinessCalendar::standard_mon_fri("US-01-STD"),
+        parts: vec![
+            MrpPart {
+                part_id: PartId::new("ASSY-3S"),
+                plant: PlantId::new("US-01"),
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: dec("200"),
+            },
+            MrpPart {
+                part_id: PartId::new("ORIG-PART"),
+                plant: PlantId::new("US-01"),
+                lead_days: 20,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: dec("50"),
+            },
+        ],
+        bom_edges: vec![BomEdge::new("ASSY-3S", "ORIG-PART", dec("1"))],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-3S-1".into(),
+            source: DemandSource::SalesOrder,
+            part_id: PartId::new("ASSY-3S"),
+            plant: PlantId::new("US-01"),
+            qty: dec("5"),
+            due_date: d(2026, 4, 5),
+        }],
+        initial_stock,
+        scheduled_receipts: Vec::new(),
+    };
+
+    let candidate = SubstituteCandidate {
+        substitute_part_id: PartId::new("SUB-COLLIDING"),
+        replaces_part_id: PartId::new("ORIG-PART"),
+        parent_part_id: Some(PartId::new("ASSY-3S")),
+        description: "Colliding Substitute".into(),
+        vendor_id: VendorId::new("V-SUB"),
+        unit: Unit::Ea,
+        unit_cost: dec("55"),
+        currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lead_days: 2,
+        initial_stock: dec("20"),
+        assembly_scene: scene,
+        // Only checks substitute vs housing (passes!), omitting colliding frame!
+        fit_specs: vec![SubstituteFitSpec::clearance(
+            "fit-sub-housing",
+            "Substitute vs Housing",
+            "substitute",
+            "housing",
+            1.0,
+        )],
+    };
+
+    let report = run_shortage_copilot(
+        &ShortageCopilotRequest {
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US-01"),
+            functional_currency: Currency::USD,
+            mrp_input,
+            baseline_mrp: None,
+            aps_config: None,
+            cross_plant_options: Vec::new(),
+            expedite_options: Vec::new(),
+            substitute_candidates: vec![candidate],
+            fit_options: None,
+        },
+        &mut queue,
+        &store,
+        &agent,
+    )
+    .expect("shortage copilot runs");
+
+    assert_eq!(
+        report.verified_substitutes.len(),
+        0,
+        "substitute colliding with unlisted frame solid must NOT be verified"
+    );
+    assert_eq!(report.rejected_substitutes.len(), 1);
+    assert!(
+        report.rejected_substitutes[0].total_interference_mm3 > 400.0,
+        "expected ~512 mm³ interference with unlisted frame solid, got {}",
+        report.rejected_substitutes[0].total_interference_mm3
+    );
+    assert!(
+        !report
+            .proposals
+            .iter()
+            .any(|p| matches!(p.action_payload, ProposalAction::ApprovedSubstituteSwap { .. })),
+        "must not enqueue ApprovedSubstituteSwap for colliding substitute"
+    );
 }
 

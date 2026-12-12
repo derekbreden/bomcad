@@ -179,6 +179,21 @@ impl SupersessionMap {
                     let resolved_kit = kit_res.current_part.clone();
                     if kit_res.requires_engineering_review {
                         requires_engineering_review = true;
+                        blocked_by_rule = kit_res.blocked_by_rule.or_else(|| Some(rule.clone()));
+                        notes.push(format!(
+                            "[{} | {}] {} -> {} (BLOCKED — adapter kit '{}' requires engineering review): {}",
+                            rule.eco_id,
+                            rule.effective_date,
+                            rule.old_part,
+                            rule.new_part,
+                            kit_part,
+                            rule.notes
+                        ));
+                        for kn in kit_res.compatibility_notes {
+                            notes.push(format!("  (kit supersession) {kn}"));
+                        }
+                        hops.push(rule.clone());
+                        break;
                     }
                     notes.push(format!(
                         "[{} | {}] {} -> {} (Adapter Kit Required: {}): {}",
@@ -201,6 +216,11 @@ impl SupersessionMap {
                             to_part: rule.new_part.clone(),
                             notes: rule.notes.clone(),
                         });
+                    }
+                    for sub_kit in kit_res.required_adapter_kits {
+                        if seen_kits.insert(sub_kit.resolved_kit_part.clone()) {
+                            required_adapter_kits.push(sub_kit);
+                        }
                     }
                     hops.push(rule.clone());
                     current = rule.new_part.clone();

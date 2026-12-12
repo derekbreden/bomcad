@@ -20,7 +20,9 @@ pub fn schemas_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas")
 }
 
-/// Escapes special characters for XML element text and double-quoted attribute values.
+/// Escapes special characters for XML element text and double-quoted attribute values,
+/// stripping characters that are illegal in XML 1.0 (control chars outside TAB/LF/CR and
+/// Unicode noncharacters `U+FFFE`/`U+FFFF`).
 pub fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -30,6 +32,10 @@ pub fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if matches!(
+                c as u32,
+                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF
+            ) => {}
             c => out.push(c),
         }
     }
@@ -56,6 +62,15 @@ pub fn format_tax_fixed(value: Decimal, dp: u32) -> String {
     round_tax(value, dp).to_string()
 }
 
+/// Formats a unit price with adaptive precision: at least `min_dp` and up to `max_dp`
+/// fractional digits (half-away-from-zero rounding), preserving sub-cent precision
+/// (e.g. `0.0025` -> `"0.0025"`, `12.5` -> `"12.50"`).
+pub fn format_unit_price_fixed(value: Decimal, min_dp: u32, max_dp: u32) -> String {
+    let rounded = round_tax(value, max_dp).normalize();
+    let dp = rounded.scale().clamp(min_dp, max_dp);
+    format_tax_fixed(rounded, dp)
+}
+
 /// Resolves the OpenSSL binary path, preferring Homebrew OpenSSL 3 on macOS.
 pub fn openssl_bin() -> &'static str {
     const HOMEBREW_OPENSSL: &str = "/opt/homebrew/bin/openssl";
@@ -64,6 +79,37 @@ pub fn openssl_bin() -> &'static str {
     } else {
         "openssl"
     }
+}
+
+/// Validates XML well-formedness offline (`xmllint --nonet --noout -`).
+pub fn validate_well_formed_xml(xml: &[u8]) -> ErpResult<XmlLintOutcome> {
+    run_xmllint(xml, &["--nonet", "--noout", "-"], None)
+}
+
+/// Canonicalizes an XML document or fragment using W3C Canonical XML 1.0 (`xmllint --nonet --c14n -`).
+pub fn canonicalize_xml_c14n(xml_fragment: &str) -> ErpResult<Vec<u8>> {
+    let mut child = Command::new("xmllint")
+        .args(["--nonet", "--c14n", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ErpError::Storage(format!("failed to spawn xmllint --c14n: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(xml_fragment.as_bytes())
+            .map_err(ErpError::Io)?;
+    }
+
+    let output = child.wait_with_output().map_err(ErpError::Io)?;
+    if !output.status.success() {
+        return Err(ErpError::Validation(format!(
+            "xmllint --c14n failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
 }
 
 /// Validates an XML document offline (`--nonet`) against an XSD schema using a local XML catalog.

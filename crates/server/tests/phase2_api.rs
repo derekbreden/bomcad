@@ -39,7 +39,7 @@ use bomcad_ops::{
     ComponentReservation, Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId,
     WorkCenterKind, WorkOrder, WorkOrderId, WorkOrderStatus,
 };
-use bomcad_procure::{GoodsReceipt, GoodsReceiptLine, PoLine, PoStatus, PurchaseOrder};
+use bomcad_procure::{GoodsReceipt, GoodsReceiptLine, PoLine, PoStatus, PurchaseOrder, Vendor};
 use bomcad_server::{
     AppState, ComplianceRecord, ErpStateSnapshot, ServerConfig, serve_on_listener,
 };
@@ -1863,6 +1863,18 @@ async fn test_phase2_copilot_rbac_idempotency_and_live_sse_lifecycle() {
             country_iso2: "US".into(),
             calendar_id: "US-01-STD".into(),
             default_storage_location: StorageLocation::new("RAW1"),
+        }],
+        vendors: vec![Vendor {
+            id: VendorId::new("V-NORD"),
+            name: "NordDrive Industrial".into(),
+            country: "US".into(),
+            tax_id: Some("42-1111111".into()),
+            default_currency: Currency::USD,
+            payment_terms: "Net 30".into(),
+            preferred_rank: 1,
+            active: true,
+            email: None,
+            notes: None,
         }],
         purchase_orders: vec![po],
         mrp_input: Some(mrp_input),

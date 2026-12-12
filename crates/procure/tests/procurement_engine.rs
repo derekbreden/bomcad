@@ -1324,3 +1324,1624 @@ proptest! {
         }
     }
 }
+
+// ============================================================================
+// Wave 8 Pass 1 Permanent Regression Tests (RT1-P1-02, RT1-P1-03)
+// ============================================================================
+
+#[test]
+fn rt1_p1_02_landed_cost_largest_remainder_never_produces_negative_shares() {
+    let targets: Vec<LandedCostTargetLine> = (1..=5)
+        .map(|i| LandedCostTargetLine {
+            gr_id: "GR-SMALL".into(),
+            po_id: "PO-SMALL".into(),
+            po_line_no: i,
+            part_id: PartId::new(format!("P-{i}")),
+            quantity: d("1"),
+            line_value: d("100.00"),
+            total_weight_kg: d("1"),
+            lot_id: None,
+            wbs_id: None,
+        })
+        .collect();
+
+    // Case 1: $0.03 USD across 5 equal lines (formerly dumped -0.02 onto largest_idx -> -0.01!).
+    let res_usd = allocate_landed_cost(
+        &LandedCostCharge {
+            id: "LC-USD-003".into(),
+            cost_type: LandedCostType::Freight,
+            description: "Tiny USD freight".into(),
+            amount: Money::new(d("0.03"), Currency::USD),
+            basis: AllocationBasis::ByValue,
+            vendor_id: None,
+            credit_account: None,
+        },
+        &targets,
+        &LandedCostPostingContext {
+            company: CompanyCode::new("US01"),
+            posting_date: sample_date(),
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            posted_by: "acct".into(),
+        },
+    )
+    .unwrap();
+    res_usd.journal_entry.validate_balanced().unwrap();
+    assert!(res_usd.allocations.iter().all(|a| a.allocated_amount.amount >= Decimal::ZERO));
+    let sum_usd: Decimal = res_usd.allocations.iter().map(|a| a.allocated_amount.amount).sum();
+    assert_eq!(sum_usd, d("0.03"));
+
+    // Case 2: 3 JPY across 5 equal lines + FX conversion to USD.
+    let res_jpy = allocate_landed_cost(
+        &LandedCostCharge {
+            id: "LC-JPY-3".into(),
+            cost_type: LandedCostType::CustomsDuty,
+            description: "Tiny JPY duty".into(),
+            amount: Money::new(d("3"), Currency::JPY),
+            basis: AllocationBasis::ByValue,
+            vendor_id: None,
+            credit_account: None,
+        },
+        &targets,
+        &LandedCostPostingContext {
+            company: CompanyCode::new("US01"),
+            posting_date: sample_date(),
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: d("0.0067"),
+            posted_by: "acct".into(),
+        },
+    )
+    .unwrap();
+    res_jpy.journal_entry.validate_balanced().unwrap();
+    assert!(res_jpy.allocations.iter().all(|a| a.allocated_amount.amount >= Decimal::ZERO));
+    let sum_jpy: Decimal = res_jpy.allocations.iter().map(|a| a.allocated_amount.amount).sum();
+    assert_eq!(sum_jpy, d("3"));
+
+    // Case 3: $0.60 across 100 equal lines.
+    let hundred: Vec<LandedCostTargetLine> = (1..=100)
+        .map(|i| LandedCostTargetLine {
+            gr_id: "GR-100".into(),
+            po_id: "PO-100".into(),
+            po_line_no: i,
+            part_id: PartId::new(format!("H-{i}")),
+            quantity: d("1"),
+            line_value: d("10.00"),
+            total_weight_kg: Decimal::ZERO,
+            lot_id: None,
+            wbs_id: None,
+        })
+        .collect();
+    let res_100 = allocate_landed_cost(
+        &LandedCostCharge {
+            id: "LC-100".into(),
+            cost_type: LandedCostType::Brokerage,
+            description: "100-line split".into(),
+            amount: Money::new(d("0.60"), Currency::USD),
+            basis: AllocationBasis::ByValue,
+            vendor_id: None,
+            credit_account: None,
+        },
+        &hundred,
+        &LandedCostPostingContext {
+            company: CompanyCode::new("US01"),
+            posting_date: sample_date(),
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            posted_by: "acct".into(),
+        },
+    )
+    .unwrap();
+    res_100.journal_entry.validate_balanced().unwrap();
+    assert!(res_100.allocations.iter().all(|a| a.allocated_amount.amount >= Decimal::ZERO));
+    let sum_100: Decimal = res_100.allocations.iter().map(|a| a.allocated_amount.amount).sum();
+    assert_eq!(sum_100, d("0.60"));
+}
+
+#[test]
+fn rt1_p1_03_gr_ir_clears_exact_zero_across_fx_partial_rounding_qty_tol_and_blocks_dup_invoice() {
+    let store = InMemoryEventStore::new();
+    let buyer = actor_with_role("buyer", Role::Buyer);
+    let wh = actor_with_role("wh", Role::WarehouseOperator);
+    let acct = actor_with_role("acct", Role::Accountant);
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+
+    let net_fn_acct = |jes: &[&bomcad_erp_core::JournalEntry], code: &str| -> Decimal {
+        jes.iter()
+            .flat_map(|je| je.lines.iter())
+            .filter(|l| l.account.as_str() == code)
+            .map(|l| l.functional_debit - l.functional_credit)
+            .sum()
+    };
+
+    // 1) FX residual: PO 100 ea @ 10.00 EUR, GR @ fx=1.08 ($1,080), invoice @ fx=1.12 ($1,120).
+    let mut po_fx = PurchaseOrder::draft(
+        "PO-FX-GRIR",
+        co.clone(),
+        plant.clone(),
+        VendorId::new("V-EU"),
+        Currency::EUR,
+        Currency::USD,
+        d("1.08"),
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("EU-PART"),
+            description: "EU part".into(),
+            ordered_qty: d("100"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("10.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_fx.approve(&buyer, &store, "w1").unwrap();
+    let (_gr, gr_je) = po_fx
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-FX-1".into(),
+                receipt_date: sample_date(),
+                delivery_note: None,
+                fx_rate_to_functional: Some(d("1.08")),
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("100"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &wh,
+            &store,
+            "w1",
+        )
+        .unwrap();
+
+    let inv_fx = VendorInvoice {
+        invoice_id: "INV-FX-1".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-EU"),
+        po_id: po_fx.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::EUR,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: d("1.12"),
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("EU-PART"),
+            invoiced_qty: d("100"),
+            invoiced_unit_price: d("10.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let match_fx = match_and_post_vendor_invoice(
+        &mut po_fx,
+        &inv_fx,
+        &MatchTolerance::strict(),
+        &acct,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    let inv_je = match &match_fx {
+        ThreeWayMatchResult::Matched { journal_entry, .. }
+        | ThreeWayMatchResult::MatchedWithVariance { journal_entry, .. } => journal_entry,
+        ThreeWayMatchResult::Blocked { reasons, .. } => panic!("unexpected block: {reasons:?}"),
+    };
+    // GL 2110 must clear to exact $0.00 USD and $40.00 FX loss routed to 6100!
+    assert_eq!(net_fn_acct(&[&gr_je, inv_je], accounts::GR_IR_CLEARING), Decimal::ZERO);
+    assert_eq!(net_fn_acct(&[&gr_je, inv_je], accounts::FX_REALIZED_GAIN_LOSS), d("40.00"));
+
+    // 4) Duplicate invoice_id match on the same PO must be rejected!
+    let dup_err = match_and_post_vendor_invoice(
+        &mut po_fx,
+        &inv_fx,
+        &MatchTolerance::new(d("1.0"), d("0.1"), d("10000")).unwrap(),
+        &acct,
+        &store,
+        "w1",
+    )
+    .unwrap_err();
+    assert!(matches!(dup_err, ErpError::Validation(_)));
+
+    // 2) Partial GR penny rounding: PO 3 ea @ $10.335 USD, 3 partial GRs of 1 ea ($10.34*3=$31.02),
+    // 1 invoice for 3 ea ($31.00) -> 2110 clears to exact $0.00, -$0.02 routed to 5100 PPV.
+    let mut po_rnd = PurchaseOrder::draft(
+        "PO-RND-GRIR",
+        co.clone(),
+        plant.clone(),
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("RND-PART"),
+            description: "Fractional price part".into(),
+            ordered_qty: d("3"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("10.335"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_rnd.approve(&buyer, &store, "w1").unwrap();
+    let mut gr_jes = Vec::new();
+    for i in 1..=3 {
+        let (_, je) = po_rnd
+            .receive_goods(
+                GoodsReceiptRequest {
+                    gr_id: format!("GR-RND-{i}"),
+                    receipt_date: sample_date(),
+                    delivery_note: None,
+                    fx_rate_to_functional: None,
+                    lines: vec![GoodsReceiptLineInput {
+                        po_line_no: 1,
+                        quantity_received: d("1"),
+                        lot_id: None,
+                        storage_location: None,
+                    }],
+                },
+                &wh,
+                &store,
+                "w1",
+            )
+            .unwrap();
+        gr_jes.push(je);
+    }
+    let inv_rnd = VendorInvoice {
+        invoice_id: "INV-RND-1".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-US"),
+        po_id: po_rnd.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("RND-PART"),
+            invoiced_qty: d("3"),
+            invoiced_unit_price: d("10.335"),
+            invoiced_amount: None,
+        }],
+    };
+    let match_rnd = match_and_post_vendor_invoice(
+        &mut po_rnd,
+        &inv_rnd,
+        &MatchTolerance::strict(),
+        &acct,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    let inv_rnd_je = match &match_rnd {
+        ThreeWayMatchResult::Matched { journal_entry, .. }
+        | ThreeWayMatchResult::MatchedWithVariance { journal_entry, .. } => journal_entry,
+        ThreeWayMatchResult::Blocked { reasons, .. } => panic!("unexpected block: {reasons:?}"),
+    };
+    let all_rnd: Vec<&bomcad_erp_core::JournalEntry> = gr_jes
+        .iter()
+        .chain(std::iter::once(inv_rnd_je))
+        .collect();
+    assert_eq!(net_fn_acct(&all_rnd, accounts::GR_IR_CLEARING), Decimal::ZERO);
+    assert_eq!(net_fn_acct(&all_rnd, accounts::PURCHASE_PRICE_VARIANCE), d("-0.02"));
+
+    // 3) Qty tolerance overbill (10.5 invoiced vs 10 received): 2110 still clears to exact $0.00!
+    let mut po_qty = PurchaseOrder::draft(
+        "PO-QTY-TOL",
+        co.clone(),
+        plant,
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("QTY-PART"),
+            description: "Bulk part".into(),
+            ordered_qty: d("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("10.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_qty.approve(&buyer, &store, "w1").unwrap();
+    let (_, gr_qty_je) = po_qty
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-QTY-1".into(),
+                receipt_date: sample_date(),
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("10"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &wh,
+            &store,
+            "w1",
+        )
+        .unwrap();
+    let inv_qty = VendorInvoice {
+        invoice_id: "INV-QTY-1".into(),
+        company: co,
+        vendor_id: VendorId::new("V-US"),
+        po_id: po_qty.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("QTY-PART"),
+            invoiced_qty: d("10.5"),
+            invoiced_unit_price: d("10.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let match_qty = match_and_post_vendor_invoice(
+        &mut po_qty,
+        &inv_qty,
+        &MatchTolerance::new(d("0.10"), Decimal::ZERO, d("10.00")).unwrap(),
+        &acct,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    let inv_qty_je = match &match_qty {
+        ThreeWayMatchResult::Matched { journal_entry, .. }
+        | ThreeWayMatchResult::MatchedWithVariance { journal_entry, .. } => journal_entry,
+        ThreeWayMatchResult::Blocked { reasons, .. } => panic!("unexpected block: {reasons:?}"),
+    };
+    assert_eq!(net_fn_acct(&[&gr_qty_je, inv_qty_je], accounts::GR_IR_CLEARING), Decimal::ZERO);
+    assert_eq!(net_fn_acct(&[&gr_qty_je, inv_qty_je], accounts::PURCHASE_PRICE_VARIANCE), d("5.00"));
+}
+
+// ============================================================================
+// Wave 8 Pass 2 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt1_p2_p0_04_closed_period_and_same_currency_fx_guards_in_po_and_match3() {
+    use bomcad_erp_core::{EventEnvelope, EventStore, FiscalPeriod, PeriodStatus};
+
+    let store = InMemoryEventStore::new();
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let buyer = Actor {
+        id: "buyer".into(),
+        display_name: "buyer".into(),
+        roles: vec![Role::Buyer, Role::WarehouseOperator, Role::Accountant],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let mut po = PurchaseOrder::draft(
+        "PO-LOCK-1",
+        co.clone(),
+        plant.clone(),
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("PART-LOCK"),
+            description: "Locked part".into(),
+            ordered_qty: d("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("50.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&buyer, &store, "w1").unwrap();
+
+    // Same-currency PO MUST reject fx_rate != 1 in receive_goods (even in open period).
+    let fx_err = po
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-BAD-FX".into(),
+                receipt_date: NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
+                delivery_note: None,
+                fx_rate_to_functional: Some(d("1.50")),
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("10"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &buyer,
+            &store,
+            "w1",
+        )
+        .unwrap_err();
+    assert!(matches!(fx_err, ErpError::Validation(_)));
+
+    // Close 2026-01 -> receive_goods in 2026-01 MUST fail with ClosedPeriod and leave PO untouched!
+    store
+        .append(&[EventEnvelope::new(
+            co.clone(),
+            None,
+            "admin",
+            "fin",
+            "period",
+            FiscalPeriod::new(2026, 1).unwrap().key(),
+            "period.closed",
+            serde_json::json!({ "period": { "year": 2026, "period": 1 }, "status": PeriodStatus::Closed }),
+        )])
+        .unwrap();
+
+    let gr_closed_err = po
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-CLOSED-JAN".into(),
+                receipt_date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("10"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &buyer,
+            &store,
+            "w1",
+        )
+        .unwrap_err();
+    assert!(matches!(gr_closed_err, ErpError::ClosedPeriod { .. }));
+    assert_eq!(po.status, PoStatus::Approved);
+
+    // Receive cleanly in open 2026-02, then attempt match_and_post_vendor_invoice into closed 2026-01 -> MUST fail!
+    po.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-OPEN-FEB".into(),
+            receipt_date: NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("10"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+
+    let inv_closed = VendorInvoice {
+        invoice_id: "INV-CLOSED-JAN".into(),
+        company: co,
+        vendor_id: VendorId::new("V-US"),
+        po_id: po.id.clone(),
+        invoice_date: NaiveDate::from_ymd_opt(2026, 1, 20).unwrap(),
+        posting_date: NaiveDate::from_ymd_opt(2026, 1, 20).unwrap(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("PART-LOCK"),
+            invoiced_qty: d("10"),
+            invoiced_unit_price: d("50.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let inv_err = match_and_post_vendor_invoice(
+        &mut po,
+        &inv_closed,
+        &MatchTolerance::strict(),
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap_err();
+    assert!(matches!(inv_err, ErpError::ClosedPeriod { .. }));
+    assert_eq!(po.lines[0].invoiced_qty, Decimal::ZERO);
+}
+
+#[test]
+fn rt1_p2_p1_01_telescoping_partial_invoices_qty_tol_across_partial_grs_and_fn_ccy_guard() {
+    let store = InMemoryEventStore::new();
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let actor = Actor {
+        id: "all".into(),
+        display_name: "all".into(),
+        roles: vec![Role::Buyer, Role::WarehouseOperator, Role::Accountant],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let net_fn_acct = |entries: &[&bomcad_erp_core::JournalEntry], code: &str| -> Decimal {
+        entries
+            .iter()
+            .flat_map(|je| je.lines.iter())
+            .filter(|l| l.account.as_str() == code)
+            .fold(Decimal::ZERO, |acc, l| acc + l.functional_debit - l.functional_credit)
+    };
+
+    // A) 5 Ea @ $0.204 -> single GR of 5 credits 2110 $1.02; 5 partial invoices of 1 Ea each must clear exact $1.02 (0.00 residual).
+    let mut po_a = PurchaseOrder::draft(
+        "PO-TELESCOPE",
+        co.clone(),
+        plant.clone(),
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("SCREW"),
+            description: "M3 screw".into(),
+            ordered_qty: d("5"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("0.204"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_a.approve(&actor, &store, "w1").unwrap();
+    let (_, gr_a_je) = po_a
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-TEL-1".into(),
+                receipt_date: sample_date(),
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("5"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &actor,
+            &store,
+            "w1",
+        )
+        .unwrap();
+
+    let mut inv_a_jes = Vec::new();
+    for i in 1..=5 {
+        let inv = VendorInvoice {
+            invoice_id: format!("INV-TEL-{i}"),
+            company: co.clone(),
+            vendor_id: VendorId::new("V-US"),
+            po_id: po_a.id.clone(),
+            invoice_date: sample_date(),
+            posting_date: sample_date(),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            lines: vec![VendorInvoiceLine {
+                line_no: 1,
+                po_line_no: 1,
+                part_id: PartId::new("SCREW"),
+                invoiced_qty: d("1"),
+                invoiced_unit_price: d("0.204"),
+                invoiced_amount: None,
+            }],
+        };
+        let res = match_and_post_vendor_invoice(
+            &mut po_a,
+            &inv,
+            &MatchTolerance::strict(),
+            &actor,
+            &store,
+            "w1",
+        )
+        .unwrap();
+        let je = match res {
+            ThreeWayMatchResult::Matched { journal_entry, .. }
+            | ThreeWayMatchResult::MatchedWithVariance { journal_entry, .. } => journal_entry,
+            ThreeWayMatchResult::Blocked { reasons, .. } => panic!("unexpected block: {reasons:?}"),
+        };
+        inv_a_jes.push(je);
+    }
+    let refs_a: Vec<&bomcad_erp_core::JournalEntry> = std::iter::once(&gr_a_je)
+        .chain(inv_a_jes.iter())
+        .collect();
+    assert_eq!(net_fn_acct(&refs_a, accounts::GR_IR_CLEARING), Decimal::ZERO);
+
+    // B) Qty tolerance across partial GRs: 10 Ea @ $100, qty_pct=0.20 ->
+    //    GR-1=5 ($500), INV-1=6 ($600 -> $500 GR/IR + $100 PPV), GR-2=5 ($500), INV-2=4 ($400)
+    //    -> 2110 GR/IR == 0.00 AND 5100 PPV == 0.00!
+    let mut po_b = PurchaseOrder::draft(
+        "PO-QTY-SPLIT",
+        co.clone(),
+        plant,
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("MOTOR-100"),
+            description: "Motor".into(),
+            ordered_qty: d("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("100.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po_b.approve(&actor, &store, "w1").unwrap();
+    let tol_b = MatchTolerance::new(d("0.20"), Decimal::ZERO, d("200.00")).unwrap();
+
+    let (_, gr1_je) = po_b
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-SP-1".into(),
+                receipt_date: sample_date(),
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("5"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &actor,
+            &store,
+            "w1",
+        )
+        .unwrap();
+    let inv1 = VendorInvoice {
+        invoice_id: "INV-SP-1".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-US"),
+        po_id: po_b.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("MOTOR-100"),
+            invoiced_qty: d("6"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let inv1_je = match match_and_post_vendor_invoice(&mut po_b, &inv1, &tol_b, &actor, &store, "w1").unwrap() {
+        ThreeWayMatchResult::Matched { journal_entry, .. }
+        | ThreeWayMatchResult::MatchedWithVariance { journal_entry, .. } => journal_entry,
+        ThreeWayMatchResult::Blocked { reasons, .. } => panic!("unexpected block: {reasons:?}"),
+    };
+
+    let (_, gr2_je) = po_b
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-SP-2".into(),
+                receipt_date: sample_date(),
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("5"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &actor,
+            &store,
+            "w1",
+        )
+        .unwrap();
+    let inv2 = VendorInvoice {
+        invoice_id: "INV-SP-2".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-US"),
+        po_id: po_b.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("MOTOR-100"),
+            invoiced_qty: d("4"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let inv2_je = match match_and_post_vendor_invoice(&mut po_b, &inv2, &tol_b, &actor, &store, "w1").unwrap() {
+        ThreeWayMatchResult::Matched { journal_entry, .. }
+        | ThreeWayMatchResult::MatchedWithVariance { journal_entry, .. } => journal_entry,
+        ThreeWayMatchResult::Blocked { reasons, .. } => panic!("unexpected block: {reasons:?}"),
+    };
+    let refs_b = [&gr1_je, &inv1_je, &gr2_je, &inv2_je];
+    assert_eq!(net_fn_acct(&refs_b, accounts::GR_IR_CLEARING), Decimal::ZERO);
+    assert_eq!(net_fn_acct(&refs_b, accounts::PURCHASE_PRICE_VARIANCE), Decimal::ZERO);
+
+    // C) Mismatched invoice.functional_currency != po.functional_currency AND same-ccy fx != 1 rejected.
+    let bad_fn = VendorInvoice {
+        invoice_id: "INV-BAD-FN".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-US"),
+        po_id: po_b.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::EUR,
+        fx_rate_to_functional: d("0.90"),
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("MOTOR-100"),
+            invoiced_qty: d("1"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    assert!(matches!(
+        three_way_match(&po_b, &bad_fn, &MatchTolerance::strict(), "acct"),
+        Err(ErpError::CurrencyMismatch {
+            expected: Currency::USD,
+            actual: Currency::EUR
+        })
+    ));
+
+    let bad_fx = VendorInvoice {
+        invoice_id: "INV-BAD-FX".into(),
+        company: co,
+        vendor_id: VendorId::new("V-US"),
+        po_id: po_b.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: d("1.25"),
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("MOTOR-100"),
+            invoiced_qty: d("1"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    assert!(matches!(
+        three_way_match(&po_b, &bad_fx, &MatchTolerance::strict(), "acct"),
+        Err(ErpError::Validation(_))
+    ));
+}
+
+#[test]
+fn rt1_p2_p1_08_forked_stores_do_not_leak_matched_invoice_ids_via_global_cache() {
+    let store_a = InMemoryEventStore::new();
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let actor = Actor {
+        id: "fork-user".into(),
+        display_name: "fork-user".into(),
+        roles: vec![Role::Buyer, Role::WarehouseOperator, Role::Accountant],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let mut po_a = PurchaseOrder::draft(
+        "PO-FORK-1",
+        co.clone(),
+        plant,
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("FORK-PART"),
+            description: "Fork part".into(),
+            ordered_qty: d("5"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("20.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &actor,
+        &store_a,
+        "w1",
+    )
+    .unwrap();
+    po_a.approve(&actor, &store_a, "w1").unwrap();
+    po_a.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-FORK-1".into(),
+            receipt_date: sample_date(),
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("5"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &actor,
+        &store_a,
+        "w1",
+    )
+    .unwrap();
+
+    // Fork store_b BEFORE matching INV-FORK-1 in store_a.
+    let store_b = InMemoryEventStore::fork_from(&store_a).unwrap();
+
+    let inv = VendorInvoice {
+        invoice_id: "INV-FORK-1".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-US"),
+        po_id: "PO-FORK-1".into(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("FORK-PART"),
+            invoiced_qty: d("5"),
+            invoiced_unit_price: d("20.00"),
+            invoiced_amount: None,
+        }],
+    };
+    match_and_post_vendor_invoice(&mut po_a, &inv, &MatchTolerance::strict(), &actor, &store_a, "w1")
+        .unwrap();
+
+    // Matching the exact same INV-FORK-1 in isolated store_b MUST succeed!
+    let mut po_b = PurchaseOrder::replay_from_store_for_company(&store_b, &co, "PO-FORK-1").unwrap();
+    let res_b =
+        match_and_post_vendor_invoice(&mut po_b, &inv, &MatchTolerance::strict(), &actor, &store_b, "w1")
+            .unwrap();
+    assert!(matches!(res_b, ThreeWayMatchResult::Matched { .. }));
+}
+
+#[test]
+fn rt5_p2_p1_05_sourcing_selects_strictly_cheaper_higher_price_break_tier() {
+    let mut catalog = SourcingCatalog::new();
+    let v_bambu = make_vendor("V-BAMBU", "Bambu Lab", "US", Currency::USD, 1);
+    catalog.vendors.insert(v_bambu.id.clone(), v_bambu);
+    let pir = PurchasingInfoRecord {
+        id: "PIR-PETG-CLEAR".into(),
+        vendor_id: VendorId::new("V-BAMBU"),
+        part_id: PartId::new("petg-clear"),
+        vendor_part_number: Some("PETG-HF-CLR".into()),
+        unit: Unit::Roll,
+        currency: Currency::USD,
+        price_breaks: vec![
+            PriceBreak { min_qty: d("1"), unit_price: d("15.99") },
+            PriceBreak { min_qty: d("2"), unit_price: d("15.1905") },
+            PriceBreak { min_qty: d("4"), unit_price: d("14.391") },
+            PriceBreak { min_qty: d("6"), unit_price: d("13.5915") },
+            PriceBreak { min_qty: d("10"), unit_price: d("11.193") },
+        ],
+        pack_size: Decimal::ONE,
+        moq: Decimal::ONE,
+        lead_days: 5,
+        preferred_rank: 1,
+        country: "US".into(),
+        tax_id: None,
+        valid_from: None,
+        valid_to: None,
+        active: true,
+    };
+    catalog.pirs.insert(pir.id.clone(), pir);
+
+    let best = catalog
+        .best_source_for(&PartId::new("petg-clear"), d("9"), None, None, sample_date())
+        .unwrap();
+    assert_eq!(best.order_qty, d("10"));
+    assert_eq!(best.unit_price.amount, d("11.193"));
+    assert_eq!(best.extended_cost.amount, d("111.93"));
+}
+
+#[test]
+fn rt4_p2_p0_02_match3_abs_amount_caps_quantity_overbill_ppv() {
+    let store = InMemoryEventStore::new();
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let actor = Actor {
+        id: "buyer".into(),
+        display_name: "buyer".into(),
+        roles: vec![Role::Buyer, Role::WarehouseOperator, Role::Accountant],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let mut po = PurchaseOrder::draft(
+        "PO-QTY-ABS-CAP",
+        co.clone(),
+        plant,
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("VT-MTR-IEC132"),
+            description: "Gearmotor".into(),
+            ordered_qty: d("4"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("950.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&actor, &store, "w1").unwrap();
+    po.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-QTY-ABS-1".into(),
+            receipt_date: sample_date(),
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("4"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+
+    // Invoice bills qty=40 ($38,000) against qty=4 received ($3,800) at exact PO unit price $950.
+    // Even if qty_pct is huge, `abs_amount = $50.00` MUST cap the $34,200 quantity-overbill PPV!
+    let inv = VendorInvoice {
+        invoice_id: "INV-QTY-OVERBILL".into(),
+        company: co,
+        vendor_id: VendorId::new("V-US"),
+        po_id: po.id.clone(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("VT-MTR-IEC132"),
+            invoiced_qty: d("40"),
+            invoiced_unit_price: d("950.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let wide_qty_tol = MatchTolerance::new(d("100"), d("0.05"), d("50.00")).unwrap();
+    let res = three_way_match(&po, &inv, &wide_qty_tol, "acct").unwrap();
+    match res {
+        ThreeWayMatchResult::Blocked { reasons, .. } => {
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| matches!(r, MatchBlockReason::AmountVarianceExceedsTolerance { .. })),
+                "expected AmountVarianceExceedsTolerance for $34,200 qty overbill PPV, got {reasons:?}"
+            );
+        }
+        other => panic!("expected Blocked on $34,200 qty overbill PPV vs $50 abs cap, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// Wave 8 Pass 3 Permanent Regression Tests (RT1-P3-P0-05, RT1-P3-P1-01, RT5-P3-P0-03)
+// ============================================================================
+
+#[test]
+fn rt1_p3_p0_05_landed_cost_large_charge_and_weights_never_panic() {
+    let targets = vec![
+        LandedCostTargetLine {
+            gr_id: "GR-BIG-1".into(),
+            po_id: "PO-BIG-1".into(),
+            po_line_no: 1,
+            part_id: PartId::new("BIG-A"),
+            quantity: d("1000"),
+            line_value: d("10000000000000.00"),
+            total_weight_kg: d("1000"),
+            lot_id: None,
+            wbs_id: None,
+        },
+        LandedCostTargetLine {
+            gr_id: "GR-BIG-1".into(),
+            po_id: "PO-BIG-1".into(),
+            po_line_no: 2,
+            part_id: PartId::new("BIG-B"),
+            quantity: d("1000"),
+            line_value: d("10000000000000.00"),
+            total_weight_kg: d("1000"),
+            lot_id: None,
+            wbs_id: None,
+        },
+    ];
+    let charge = LandedCostCharge {
+        id: "LC-BIG".into(),
+        cost_type: LandedCostType::Freight,
+        description: "Large freight".into(),
+        amount: Money::new(d("100000000000000.00"), Currency::USD),
+        basis: AllocationBasis::ByValue,
+        vendor_id: None,
+        credit_account: None,
+    };
+    let ctx = LandedCostPostingContext {
+        company: CompanyCode::new("US01"),
+        posting_date: sample_date(),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        posted_by: "acct".into(),
+    };
+    let res = allocate_landed_cost(&charge, &targets, &ctx).unwrap();
+    assert_eq!(res.allocations.len(), 2);
+    assert_eq!(res.allocations[0].allocated_amount.amount, d("50000000000000.00"));
+    assert_eq!(res.allocations[1].allocated_amount.amount, d("50000000000000.00"));
+    assert!(res.journal_entry.validate_balanced().is_ok());
+
+    // Genuine Decimal overflow (e.g. Decimal::MAX charge scaled to cents) must return Err, not panic.
+    let overflow_charge = LandedCostCharge {
+        id: "LC-MAX".into(),
+        cost_type: LandedCostType::Freight,
+        description: "Overflow".into(),
+        amount: Money::new(Decimal::MAX, Currency::USD),
+        basis: AllocationBasis::ByValue,
+        vendor_id: None,
+        credit_account: None,
+    };
+    assert!(matches!(
+        allocate_landed_cost(&overflow_charge, &targets, &ctx),
+        Err(bomcad_erp_core::ErpError::Validation(_))
+    ));
+}
+
+#[test]
+fn rt1_p3_p1_01_po_replay_from_store_does_not_double_count_cleared_gr_qty() {
+    let store = InMemoryEventStore::new();
+    let co = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let actor = Actor {
+        id: "admin".into(),
+        display_name: "Admin".into(),
+        roles: vec![Role::Buyer, Role::WarehouseOperator, Role::Accountant],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let mut po = PurchaseOrder::draft(
+        "PO-5A",
+        co.clone(),
+        plant,
+        VendorId::new("V-US"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("P-5A"),
+            description: "Part 5A".into(),
+            ordered_qty: d("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("100.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&actor, &store, "w1").unwrap();
+    po.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-5A".into(),
+            receipt_date: sample_date(),
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("10"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+
+    // Match partial INV-1 for 5 Ea.
+    let inv1 = VendorInvoice {
+        invoice_id: "INV-5A-1".into(),
+        company: co.clone(),
+        vendor_id: VendorId::new("V-US"),
+        po_id: "PO-5A".into(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("P-5A"),
+            invoiced_qty: d("5"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let m1 = match_and_post_vendor_invoice(
+        &mut po,
+        &inv1,
+        &MatchTolerance::strict(),
+        &actor,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    assert!(matches!(m1, ThreeWayMatchResult::Matched { .. }));
+
+    // Call read-only replay_from_store MULTIPLE times!
+    let replayed1 = PurchaseOrder::replay_from_store(&store, "PO-5A").unwrap();
+    let replayed2 = PurchaseOrder::replay_from_store(&store, "PO-5A").unwrap();
+
+    // Now pure three_way_match for the remaining 5 Ea MUST return Matched with $500 GR/IR clearing and $0 PPV!
+    let inv2 = VendorInvoice {
+        invoice_id: "INV-5A-2".into(),
+        company: co,
+        vendor_id: VendorId::new("V-US"),
+        po_id: "PO-5A".into(),
+        invoice_date: sample_date(),
+        posting_date: sample_date(),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("P-5A"),
+            invoiced_qty: d("5"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    for candidate in [&replayed1, &replayed2] {
+        match three_way_match(candidate, &inv2, &MatchTolerance::strict(), "admin").unwrap() {
+            ThreeWayMatchResult::Matched { lines, .. } => {
+                assert_eq!(lines[0].gr_ir_clearing_amount.amount, d("500.00"));
+                assert_eq!(lines[0].price_variance.amount, Decimal::ZERO);
+            }
+            other => panic!("expected Matched for remaining 5 Ea after replay_from_store, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn rt5_p3_p0_03_sourcing_order_qty_and_rank_reject_decimal_overflow_without_panicking() {
+    let vendor = Vendor {
+        id: VendorId::new("V-OVR"),
+        name: "Overflow Vendor".into(),
+        country: "US".into(),
+        tax_id: None,
+        default_currency: Currency::USD,
+        payment_terms: "Net30".into(),
+        preferred_rank: 1,
+        active: true,
+        email: None,
+        notes: None,
+    };
+    let pir_small_pack = PurchasingInfoRecord {
+        id: "PIR-OVR-PACK".into(),
+        vendor_id: VendorId::new("V-OVR"),
+        part_id: PartId::new("P-OVR"),
+        vendor_part_number: None,
+        currency: Currency::USD,
+        unit: Unit::Ea,
+        moq: Decimal::ONE,
+        pack_size: Decimal::new(1, 4), // 0.0001
+        lead_days: 5,
+        preferred_rank: 1,
+        country: "US".into(),
+        tax_id: None,
+        price_breaks: vec![PriceBreak {
+            min_qty: Decimal::ONE,
+            unit_price: d("1.00"),
+        }],
+        valid_from: None,
+        valid_to: None,
+        active: true,
+    };
+    // Decimal::MAX / 0.0001 overflows Decimal -> must return Err(Validation), not panic!
+    assert!(matches!(
+        pir_small_pack.order_qty_for(Decimal::MAX),
+        Err(bomcad_erp_core::ErpError::Validation(_))
+    ));
+
+    let pir_max_price = PurchasingInfoRecord {
+        id: "PIR-OVR-PRICE".into(),
+        pack_size: Decimal::ONE,
+        price_breaks: vec![PriceBreak {
+            min_qty: Decimal::ONE,
+            unit_price: Decimal::MAX,
+        }],
+        ..pir_small_pack
+    };
+    assert!(matches!(
+        rank_sources_for(
+            &[vendor],
+            &[pir_max_price],
+            &PartId::new("P-OVR"),
+            d("2"),
+            None,
+            None,
+            sample_date(),
+        ),
+        Err(bomcad_erp_core::ErpError::Validation(_))
+    ));
+}
+
+// ============================================================================
+// Wave 8 Pass 4 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt1_p4_p0_05_and_rt5_p4_p0_04_rfq_compare_convert_and_match3_checked_arithmetic_and_dates() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let buyer = actor_with_role("buyer", Role::Buyer);
+    let wh = actor_with_role("wh", Role::WarehouseOperator);
+    let today = sample_date();
+
+    // 1) Rfq::compare_quotes with quantity=Decimal::MAX, unit_price=2 -> Err(Validation), no panic.
+    let mut rfq_mul = Rfq::create(
+        "RFQ-OVR-MUL",
+        company.clone(),
+        plant.clone(),
+        None,
+        vec![RfqLine {
+            line_no: 1,
+            part_id: PartId::new("P-OVR"),
+            description: "Overflow part".into(),
+            quantity: Decimal::MAX,
+            unit: Unit::Ea,
+            wbs_id: None,
+            weight_kg_per_unit: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    rfq_mul
+        .add_quote(VendorQuote {
+            quote_id: "Q-MUL".into(),
+            vendor_id: VendorId::new("V-1"),
+            currency: Currency::USD,
+            valid_until: today,
+            quoted_at: Utc::now(),
+            lines: vec![VendorQuoteLine {
+                rfq_line_no: 1,
+                unit_price: Decimal::from(2),
+                lead_days: 5,
+                pack_size: Decimal::ONE,
+                moq: Decimal::ONE,
+                notes: None,
+            }],
+        })
+        .unwrap();
+    let mul_res = std::panic::catch_unwind(|| rfq_mul.compare_quotes(Currency::USD, None, today))
+        .expect("compare_quotes must not panic on qty * unit_price overflow");
+    assert!(matches!(mul_res, Err(ErpError::Validation(_))));
+
+    // 2) Rfq::compare_quotes & convert_rfq_to_po with tiny pack_size (0.01) + Decimal::MAX qty -> Err(Validation).
+    let mut rfq_pack = Rfq::create(
+        "RFQ-OVR-PACK",
+        company.clone(),
+        plant.clone(),
+        None,
+        vec![RfqLine {
+            line_no: 1,
+            part_id: PartId::new("P-OVR"),
+            description: "Small pack overflow".into(),
+            quantity: Decimal::MAX,
+            unit: Unit::Ea,
+            wbs_id: None,
+            weight_kg_per_unit: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    rfq_pack
+        .add_quote(VendorQuote {
+            quote_id: "Q-PACK".into(),
+            vendor_id: VendorId::new("V-1"),
+            currency: Currency::USD,
+            valid_until: today,
+            quoted_at: Utc::now(),
+            lines: vec![VendorQuoteLine {
+                rfq_line_no: 1,
+                unit_price: d("0.01"),
+                lead_days: 5,
+                pack_size: d("0.01"),
+                moq: Decimal::ONE,
+                notes: None,
+            }],
+        })
+        .unwrap();
+    let pack_cmp = std::panic::catch_unwind(|| rfq_pack.compare_quotes(Currency::USD, None, today))
+        .expect("compare_quotes must not panic on qty / pack_size overflow");
+    assert!(matches!(pack_cmp, Err(ErpError::Validation(_))));
+    let pack_conv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        convert_rfq_to_po(
+            &mut rfq_pack,
+            "Q-PACK",
+            "PO-PACK-FAIL",
+            Currency::USD,
+            Decimal::ONE,
+            today,
+            &buyer,
+            &store,
+            "w1",
+        )
+    }))
+    .expect("convert_rfq_to_po must not panic on qty / pack_size overflow");
+    assert!(matches!(pack_conv, Err(ErpError::Validation(_))));
+
+    // 3) Two quotes at unit_price = 0.01 and unit_price = Decimal::MAX + lead_days = u32::MAX.
+    let mut rfq_lead = Rfq::create(
+        "RFQ-LEAD-MAX",
+        company.clone(),
+        plant.clone(),
+        None,
+        vec![RfqLine {
+            line_no: 1,
+            part_id: PartId::new("P-LEAD"),
+            description: "Lead overflow".into(),
+            quantity: Decimal::ONE,
+            unit: Unit::Ea,
+            wbs_id: None,
+            weight_kg_per_unit: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    rfq_lead
+        .add_quote(VendorQuote {
+            quote_id: "Q-CHEAP".into(),
+            vendor_id: VendorId::new("V-1"),
+            currency: Currency::USD,
+            valid_until: today,
+            quoted_at: Utc::now(),
+            lines: vec![VendorQuoteLine {
+                rfq_line_no: 1,
+                unit_price: d("0.01"),
+                lead_days: u32::MAX,
+                pack_size: Decimal::ONE,
+                moq: Decimal::ONE,
+                notes: None,
+            }],
+        })
+        .unwrap();
+    rfq_lead
+        .add_quote(VendorQuote {
+            quote_id: "Q-MAX".into(),
+            vendor_id: VendorId::new("V-2"),
+            currency: Currency::USD,
+            valid_until: today,
+            quoted_at: Utc::now(),
+            lines: vec![VendorQuoteLine {
+                rfq_line_no: 1,
+                unit_price: Decimal::MAX,
+                lead_days: 5,
+                pack_size: Decimal::ONE,
+                moq: Decimal::ONE,
+                notes: None,
+            }],
+        })
+        .unwrap();
+    let cmp_two = std::panic::catch_unwind(|| rfq_lead.compare_quotes(Currency::USD, None, today))
+        .expect("compare_quotes with 0.01 and Decimal::MAX must not panic")
+        .unwrap();
+    assert_eq!(cmp_two.ranked_quotes[0].quote_id, "Q-CHEAP");
+
+    let lead_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        convert_rfq_to_po(
+            &mut rfq_lead,
+            "Q-CHEAP",
+            "PO-LEAD-FAIL",
+            Currency::USD,
+            Decimal::ONE,
+            today,
+            &buyer,
+            &store,
+            "w1",
+        )
+    }))
+    .expect("convert_rfq_to_po must not panic on lead_days = u32::MAX");
+    assert!(matches!(lead_res, Err(ErpError::Validation(_))));
+
+    // 4) three_way_match checked arithmetic on hostile VendorInvoiceLine inputs.
+    let mut po = PurchaseOrder::draft(
+        "PO-M3-OVR",
+        company.clone(),
+        plant,
+        VendorId::new("V-1"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::new("P-M3"),
+            description: "Penny part".into(),
+            ordered_qty: d("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: d("0.01"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &buyer,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po.approve(&buyer, &store, "w1").unwrap();
+    po.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-M3-1".into(),
+            receipt_date: today,
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("5"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &wh,
+        &store,
+        "w1",
+    )
+    .unwrap();
+
+    let tol = MatchTolerance::new(d("0"), d("0.05"), d("10.00")).unwrap();
+    // 4a) invoiced_qty * invoiced_unit_price overflow
+    let inv_mul = VendorInvoice {
+        invoice_id: "INV-OVR-MUL".into(),
+        company: company.clone(),
+        vendor_id: VendorId::new("V-1"),
+        po_id: po.id.clone(),
+        invoice_date: today,
+        posting_date: today,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("P-M3"),
+            invoiced_qty: Decimal::MAX,
+            invoiced_unit_price: Decimal::from(2),
+            invoiced_amount: None,
+        }],
+    };
+    let m3_mul = std::panic::catch_unwind(|| three_way_match(&po, &inv_mul, &tol, "acct"))
+        .expect("three_way_match must not panic on invoiced_qty * invoiced_unit_price overflow");
+    assert!(matches!(m3_mul, Err(ErpError::Validation(_))));
+
+    // 4b) (invoiced_unit_price - po.unit_price) / po.unit_price overflow (Decimal::MAX / 0.01)
+    let inv_pct = VendorInvoice {
+        invoice_id: "INV-OVR-PCT".into(),
+        company,
+        vendor_id: VendorId::new("V-1"),
+        po_id: po.id.clone(),
+        invoice_date: today,
+        posting_date: today,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("P-M3"),
+            invoiced_qty: Decimal::ONE,
+            invoiced_unit_price: Decimal::MAX,
+            invoiced_amount: None,
+        }],
+    };
+    let m3_pct = std::panic::catch_unwind(|| three_way_match(&po, &inv_pct, &tol, "acct"))
+        .expect("three_way_match must not panic on price_diff / po.unit_price overflow");
+    assert!(matches!(m3_pct, Err(ErpError::Validation(_))));
+}

@@ -12,7 +12,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -326,10 +326,36 @@ pub struct CreateSalesOrderRequest {
     pub to_item: Vec<CreateSalesOrderItemRequest>,
 }
 
-fn round_money_scale(v: Decimal, dp: u32) -> Decimal {
+fn checked_round_money_scale(v: Decimal, dp: u32, field: &str) -> WireResult<Decimal> {
     let mut r = v.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
-    r.rescale(dp);
-    r
+    if r.scale() < dp {
+        let shift = dp - r.scale();
+        let Some(factor) = 10i128.checked_pow(shift) else {
+            return Err(WireError::ODataValidation(format!(
+                "{field} overflows decimal precision"
+            )));
+        };
+        const MAX_DECIMAL_MANTISSA: u128 = (1u128 << 96) - 1;
+        let fits = r
+            .mantissa()
+            .checked_mul(factor)
+            .is_some_and(|scaled| scaled.unsigned_abs() <= MAX_DECIMAL_MANTISSA);
+        if !fits {
+            return Err(WireError::ODataValidation(format!(
+                "{field} overflows decimal precision"
+            )));
+        }
+        r.rescale(dp);
+    }
+    Ok(r)
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn default_ea() -> String {
@@ -390,8 +416,20 @@ impl ODataDataset {
         }
     }
 
-    /// Hydrates all 5 S/4HANA OData v4 entity sets directly from an [`S4Extract`].
+    /// Hydrates all 5 S/4HANA OData v4 entity sets directly from an [`S4Extract`],
+    /// saturating on hostile Decimal overflows so server startup never panics.
     pub fn from_s4_extract(extract: &S4Extract) -> Self {
+        Self::from_s4_extract_inner(extract, false)
+            .expect("non-strict S/4 extract hydration is infallible")
+    }
+
+    /// Strictly hydrates all 5 S/4HANA OData v4 entity sets from an [`S4Extract`],
+    /// returning `Err(WireError::ODataValidation(_))` if any `VBAP` or `EKPO` total overflows.
+    pub fn try_from_s4_extract(extract: &S4Extract) -> WireResult<Self> {
+        Self::from_s4_extract_inner(extract, true)
+    }
+
+    fn from_s4_extract_inner(extract: &S4Extract, strict: bool) -> WireResult<Self> {
         let ds = Self::new();
 
         // 1. A_Product (MARA + MARC)
@@ -441,7 +479,7 @@ impl ODataDataset {
                 }
             })
             .collect();
-        *ds.products.write().expect("lock") = products;
+        *write_lock(&ds.products) = products;
 
         // 2. MaterialBOM (STKO + STPO)
         let mut stpo_by_bom: BTreeMap<&str, Vec<_>> = BTreeMap::new();
@@ -501,113 +539,145 @@ impl ODataDataset {
                 }
             })
             .collect();
-        *ds.boms.write().expect("lock") = boms;
+        *write_lock(&ds.boms) = boms;
 
         // 3. A_SalesOrder (VBAK + VBAP)
         let mut vbap_by_so: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for p in &extract.vbap {
             vbap_by_so.entry(p.vbeln.as_str()).or_default().push(p);
         }
-        let sales_orders: Vec<SalesOrderEntity> = extract
-            .vbak
-            .iter()
-            .map(|h| {
-                let items: Vec<SalesOrderItemEntity> = vbap_by_so
-                    .get(h.vbeln.as_str())
-                    .map(|rows| {
-                        rows.iter()
-                            .map(|p| SalesOrderItemEntity {
-                                sales_order: h.vbeln.clone(),
-                                sales_order_item: p.posnr.clone(),
-                                material: p.matnr.clone(),
-                                item_text: p.matnr.clone(),
-                                requested_quantity: p.kwmeng,
-                                requested_quantity_unit: if p.vrkme.is_empty() {
-                                    "EA".to_string()
-                                } else {
-                                    p.vrkme.clone()
-                                },
-                                net_amount: p.netwr,
-                                production_plant: p.werks.clone(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let total_net: Decimal = items.iter().map(|i| i.net_amount).sum();
-                let plant = items
-                    .first()
-                    .map(|i| i.production_plant.clone())
-                    .unwrap_or_default();
-                SalesOrderEntity {
-                    sales_order: h.vbeln.clone(),
-                    sales_order_type: "OR".to_string(),
-                    sales_organization: h.vkorg.clone(),
-                    sold_to_party: h.kunnr.clone(),
-                    purchase_order_by_customer: h.bstnk.clone(),
-                    transaction_currency: h.waerk.clone(),
-                    total_net_amount: total_net,
-                    sales_order_date: h.audat,
-                    requested_delivery_date: h.vdatu,
-                    overall_status: "A".to_string(),
-                    plant,
-                    to_item: items,
-                }
-            })
-            .collect();
-        *ds.sales_orders.write().expect("lock") = sales_orders;
+        let mut sales_orders: Vec<SalesOrderEntity> = Vec::with_capacity(extract.vbak.len());
+        for h in &extract.vbak {
+            let items: Vec<SalesOrderItemEntity> = vbap_by_so
+                .get(h.vbeln.as_str())
+                .map(|rows| {
+                    rows.iter()
+                        .map(|p| SalesOrderItemEntity {
+                            sales_order: h.vbeln.clone(),
+                            sales_order_item: p.posnr.clone(),
+                            material: p.matnr.clone(),
+                            item_text: p.matnr.clone(),
+                            requested_quantity: p.kwmeng,
+                            requested_quantity_unit: if p.vrkme.is_empty() {
+                                "EA".to_string()
+                            } else {
+                                p.vrkme.clone()
+                            },
+                            net_amount: p.netwr,
+                            production_plant: p.werks.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let total_net = if strict {
+                items
+                    .iter()
+                    .try_fold(Decimal::ZERO, |acc, i| acc.checked_add(i.net_amount))
+                    .ok_or_else(|| {
+                        WireError::ODataValidation(format!(
+                            "S/4 VBAK '{}' VBAP.NETWR sum overflow",
+                            h.vbeln
+                        ))
+                    })?
+            } else {
+                items
+                    .iter()
+                    .fold(Decimal::ZERO, |acc, i| acc.saturating_add(i.net_amount))
+            };
+            let plant = items
+                .first()
+                .map(|i| i.production_plant.clone())
+                .unwrap_or_default();
+            sales_orders.push(SalesOrderEntity {
+                sales_order: h.vbeln.clone(),
+                sales_order_type: "OR".to_string(),
+                sales_organization: h.vkorg.clone(),
+                sold_to_party: h.kunnr.clone(),
+                purchase_order_by_customer: h.bstnk.clone(),
+                transaction_currency: h.waerk.clone(),
+                total_net_amount: total_net,
+                sales_order_date: h.audat,
+                requested_delivery_date: h.vdatu,
+                overall_status: "A".to_string(),
+                plant,
+                to_item: items,
+            });
+        }
+        *write_lock(&ds.sales_orders) = sales_orders;
 
         // 4. PurchaseOrder (EKKO + EKPO)
         let mut ekpo_by_po: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for p in &extract.ekpo {
             ekpo_by_po.entry(p.ebeln.as_str()).or_default().push(p);
         }
-        let purchase_orders: Vec<PurchaseOrderEntity> = extract
-            .ekko
-            .iter()
-            .map(|h| {
-                let items: Vec<PurchaseOrderItemEntity> = ekpo_by_po
-                    .get(h.ebeln.as_str())
-                    .map(|rows| {
-                        rows.iter()
-                            .map(|p| PurchaseOrderItemEntity {
-                                purchase_order: h.ebeln.clone(),
-                                purchase_order_item: p.ebelp.clone(),
-                                material: p.matnr.clone(),
-                                item_text: p.matnr.clone(),
-                                order_quantity: p.menge,
-                                quantity_unit: if p.meins.is_empty() {
-                                    "EA".to_string()
-                                } else {
-                                    p.meins.clone()
-                                },
-                                net_price_amount: p.netpr,
-                                plant: p.werks.clone(),
-                                account_assignment_category: p.knttp.clone(),
-                                wbs_element: p.ps_psp_pnr.clone(),
-                            })
-                            .collect()
+        let mut purchase_orders: Vec<PurchaseOrderEntity> = Vec::with_capacity(extract.ekko.len());
+        for h in &extract.ekko {
+            let items: Vec<PurchaseOrderItemEntity> = ekpo_by_po
+                .get(h.ebeln.as_str())
+                .map(|rows| {
+                    rows.iter()
+                        .map(|p| PurchaseOrderItemEntity {
+                            purchase_order: h.ebeln.clone(),
+                            purchase_order_item: p.ebelp.clone(),
+                            material: p.matnr.clone(),
+                            item_text: p.matnr.clone(),
+                            order_quantity: p.menge,
+                            quantity_unit: if p.meins.is_empty() {
+                                "EA".to_string()
+                            } else {
+                                p.meins.clone()
+                            },
+                            net_price_amount: p.netpr,
+                            plant: p.werks.clone(),
+                            account_assignment_category: p.knttp.clone(),
+                            wbs_element: p.ps_psp_pnr.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let total_net = if strict {
+                items.iter().try_fold(Decimal::ZERO, |acc, i| {
+                    let line_ext = i
+                        .order_quantity
+                        .checked_mul(i.net_price_amount)
+                        .ok_or_else(|| {
+                            WireError::ODataValidation(format!(
+                                "S/4 EKKO '{}' item '{}' EKPO.MENGE * NETPR overflow",
+                                h.ebeln, i.purchase_order_item
+                            ))
+                        })?
+                        .round_dp(2);
+                    acc.checked_add(line_ext).ok_or_else(|| {
+                        WireError::ODataValidation(format!(
+                            "S/4 EKKO '{}' total net amount sum overflow",
+                            h.ebeln
+                        ))
                     })
-                    .unwrap_or_default();
-                let total_net: Decimal = items
-                    .iter()
-                    .map(|i| (i.order_quantity * i.net_price_amount).round_dp(2))
-                    .sum();
-                let plant = items.first().map(|i| i.plant.clone()).unwrap_or_default();
-                PurchaseOrderEntity {
-                    purchase_order: h.ebeln.clone(),
-                    company_code: h.bukrs.clone(),
-                    purchase_order_type: "NB".to_string(),
-                    supplier: h.lifnr.clone(),
-                    document_currency: h.waers.clone(),
-                    purchase_order_date: h.bedat,
-                    total_net_amount: total_net,
-                    plant,
-                    status: "05".to_string(),
-                    to_purchase_order_item: items,
-                }
-            })
-            .collect();
-        *ds.purchase_orders.write().expect("lock") = purchase_orders;
+                })?
+            } else {
+                items.iter().fold(Decimal::ZERO, |acc, i| {
+                    let line_ext = i
+                        .order_quantity
+                        .saturating_mul(i.net_price_amount)
+                        .round_dp(2);
+                    acc.saturating_add(line_ext)
+                })
+            };
+            let plant = items.first().map(|i| i.plant.clone()).unwrap_or_default();
+            purchase_orders.push(PurchaseOrderEntity {
+                purchase_order: h.ebeln.clone(),
+                company_code: h.bukrs.clone(),
+                purchase_order_type: "NB".to_string(),
+                supplier: h.lifnr.clone(),
+                document_currency: h.waers.clone(),
+                purchase_order_date: h.bedat,
+                total_net_amount: total_net,
+                plant,
+                status: "05".to_string(),
+                to_purchase_order_item: items,
+            });
+        }
+        *write_lock(&ds.purchase_orders) = purchase_orders;
 
         // 5. A_MaterialDocumentHeader (MB51 grouped by MBLNR)
         let mut mb51_by_doc: BTreeMap<&str, Vec<_>> = BTreeMap::new();
@@ -673,29 +743,29 @@ impl ODataDataset {
                 }
             })
             .collect();
-        *ds.material_documents.write().expect("lock") = mat_docs;
+        *write_lock(&ds.material_documents) = mat_docs;
 
-        ds
+        Ok(ds)
     }
 
     pub fn add_product(&self, entity: ProductEntity) {
-        self.products.write().expect("lock").push(entity);
+        write_lock(&self.products).push(entity);
     }
 
     pub fn add_bom(&self, entity: MaterialBomEntity) {
-        self.boms.write().expect("lock").push(entity);
+        write_lock(&self.boms).push(entity);
     }
 
     pub fn add_sales_order(&self, entity: SalesOrderEntity) {
-        self.sales_orders.write().expect("lock").push(entity);
+        write_lock(&self.sales_orders).push(entity);
     }
 
     pub fn add_purchase_order(&self, entity: PurchaseOrderEntity) {
-        self.purchase_orders.write().expect("lock").push(entity);
+        write_lock(&self.purchase_orders).push(entity);
     }
 
     pub fn add_material_document(&self, entity: MaterialDocumentHeaderEntity) {
-        self.material_documents.write().expect("lock").push(entity);
+        write_lock(&self.material_documents).push(entity);
     }
 
     /// Inserts a live BOMCAD [`PurchaseOrder`] into the `PurchaseOrder` OData v4 entity set.
@@ -780,7 +850,7 @@ impl ODataDataset {
     }
 
     pub fn sales_order_count(&self) -> usize {
-        self.sales_orders.read().expect("lock").len()
+        read_lock(&self.sales_orders).len()
     }
 
     fn create_sales_order(&self, req: CreateSalesOrderRequest) -> WireResult<SalesOrderEntity> {
@@ -797,24 +867,8 @@ impl ODataDataset {
         let currency = Currency::new(&req.transaction_currency)?;
         let dp = currency.minor_units();
 
-        let mut orders = self.sales_orders.write().expect("lock");
-        let so_id = match req.sales_order.filter(|s| !s.trim().is_empty()) {
-            Some(explicit) => {
-                if orders.iter().any(|o| o.sales_order == explicit) {
-                    return Err(WireError::ODataValidation(format!(
-                        "SalesOrder '{explicit}' already exists"
-                    )));
-                }
-                explicit
-            }
-            None => {
-                let mut seq = self.next_so_seq.write().expect("lock");
-                *seq += 1;
-                format!("SO-{}", *seq)
-            }
-        };
-
-        let mut items = Vec::with_capacity(req.to_item.len());
+        // Validate and compute all line/header monetary amounts BEFORE acquiring any write lock.
+        let mut prepared_items = Vec::with_capacity(req.to_item.len());
         let mut computed_total = Decimal::ZERO;
         for (idx, it) in req.to_item.into_iter().enumerate() {
             if it.material.trim().is_empty() {
@@ -827,44 +881,163 @@ impl ODataDataset {
                     "to_Item[{idx}].RequestedQuantity must be positive"
                 )));
             }
+            if let Some(n) = it.net_amount
+                && n < Decimal::ZERO
+            {
+                return Err(WireError::ODataValidation(format!(
+                    "to_Item[{idx}].NetAmount cannot be negative, got {n}"
+                )));
+            }
+            if let Some(u) = it.unit_price
+                && u < Decimal::ZERO
+            {
+                return Err(WireError::ODataValidation(format!(
+                    "to_Item[{idx}].UnitPrice cannot be negative, got {u}"
+                )));
+            }
             let net_amount = match (it.net_amount, it.unit_price) {
-                (Some(n), _) => round_money_scale(n, dp),
-                (None, Some(u)) => round_money_scale(it.requested_quantity * u, dp),
-                (None, None) => round_money_scale(Decimal::ZERO, dp),
+                (Some(n), Some(u)) => {
+                    let rounded_n =
+                        checked_round_money_scale(n, dp, &format!("to_Item[{idx}].NetAmount"))?;
+                    let raw = it.requested_quantity.checked_mul(u).ok_or_else(|| {
+                        WireError::ODataValidation(format!(
+                            "to_Item[{idx}] amount overflow (RequestedQuantity * UnitPrice)"
+                        ))
+                    })?;
+                    let rounded_expected =
+                        checked_round_money_scale(raw, dp, &format!("to_Item[{idx}].NetAmount"))?;
+                    let diff = rounded_n.checked_sub(rounded_expected).ok_or_else(|| {
+                        WireError::ODataValidation(format!(
+                            "to_Item[{idx}].NetAmount reconciliation overflow"
+                        ))
+                    })?;
+                    if diff.abs() > Decimal::new(1, dp) {
+                        return Err(WireError::ODataValidation(format!(
+                            "to_Item[{idx}].NetAmount ({rounded_n}) does not reconcile with RequestedQuantity * UnitPrice ({rounded_expected})"
+                        )));
+                    }
+                    rounded_n
+                }
+                (Some(n), None) => {
+                    checked_round_money_scale(n, dp, &format!("to_Item[{idx}].NetAmount"))?
+                }
+                (None, Some(u)) => {
+                    let raw = it.requested_quantity.checked_mul(u).ok_or_else(|| {
+                        WireError::ODataValidation(format!(
+                            "to_Item[{idx}] amount overflow (RequestedQuantity * UnitPrice)"
+                        ))
+                    })?;
+                    checked_round_money_scale(raw, dp, &format!("to_Item[{idx}].NetAmount"))?
+                }
+                (None, None) => checked_round_money_scale(Decimal::ZERO, dp, "NetAmount")?,
             };
-            computed_total += net_amount;
+            computed_total = computed_total.checked_add(net_amount).ok_or_else(|| {
+                WireError::ODataValidation("TotalNetAmount overflow when summing items".into())
+            })?;
             let plant = if it.production_plant.is_empty() {
                 req.plant.clone()
             } else {
                 it.production_plant
             };
-            items.push(SalesOrderItemEntity {
-                sales_order: so_id.clone(),
-                sales_order_item: it
-                    .sales_order_item
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{:06}", (idx + 1) * 10)),
-                material: it.material,
-                item_text: it.item_text,
-                requested_quantity: it.requested_quantity,
-                requested_quantity_unit: it.requested_quantity_unit,
+            let item_no = it
+                .sales_order_item
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{:06}", (idx + 1) * 10));
+            prepared_items.push((
+                item_no,
+                it.material,
+                it.item_text,
+                it.requested_quantity,
+                it.requested_quantity_unit,
                 net_amount,
-                production_plant: plant,
-            });
+                plant,
+            ));
         }
 
-        let total_net_amount = req
-            .total_net_amount
-            .map(|t| round_money_scale(t, dp))
-            .unwrap_or_else(|| round_money_scale(computed_total, dp));
+        let rounded_computed = checked_round_money_scale(computed_total, dp, "TotalNetAmount")?;
+        let total_net_amount = match req.total_net_amount {
+            Some(t) => {
+                if t < Decimal::ZERO {
+                    return Err(WireError::ODataValidation(format!(
+                        "TotalNetAmount cannot be negative, got {t}"
+                    )));
+                }
+                let rounded_t = checked_round_money_scale(t, dp, "TotalNetAmount")?;
+                let diff = rounded_t.checked_sub(rounded_computed).ok_or_else(|| {
+                    WireError::ODataValidation("TotalNetAmount reconciliation overflow".into())
+                })?;
+                if diff.abs() > Decimal::new(1, dp) {
+                    return Err(WireError::ODataValidation(format!(
+                        "TotalNetAmount ({rounded_t}) does not reconcile with sum(to_Item[*].NetAmount) ({rounded_computed})"
+                    )));
+                }
+                rounded_t
+            }
+            None => rounded_computed,
+        };
         let plant = if !req.plant.is_empty() {
             req.plant
         } else {
-            items
+            prepared_items
                 .first()
-                .map(|i| i.production_plant.clone())
+                .map(|i| i.6.clone())
                 .unwrap_or_default()
         };
+
+        let explicit_so = req
+            .sales_order
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut orders = write_lock(&self.sales_orders);
+        let so_id = match explicit_so {
+            Some(explicit) => {
+                if orders.iter().any(|o| o.sales_order == explicit) {
+                    return Err(WireError::ODataValidation(format!(
+                        "SalesOrder '{explicit}' already exists"
+                    )));
+                }
+                if let Some(num_part) = explicit.strip_prefix("SO-")
+                    && let Ok(n) = num_part.parse::<u64>()
+                {
+                    let mut seq = write_lock(&self.next_so_seq);
+                    if n > *seq {
+                        *seq = n;
+                    }
+                }
+                explicit
+            }
+            None => {
+                let mut seq = write_lock(&self.next_so_seq);
+                loop {
+                    *seq = seq.checked_add(1).ok_or_else(|| {
+                        WireError::ODataValidation("SalesOrder sequence overflow".into())
+                    })?;
+                    let candidate = format!("SO-{}", *seq);
+                    if !orders.iter().any(|o| o.sales_order == candidate) {
+                        break candidate;
+                    }
+                }
+            }
+        };
+
+        let items: Vec<SalesOrderItemEntity> = prepared_items
+            .into_iter()
+            .map(
+                |(item_no, material, item_text, qty, unit, net_amount, prod_plant)| {
+                    SalesOrderItemEntity {
+                        sales_order: so_id.clone(),
+                        sales_order_item: item_no,
+                        material,
+                        item_text,
+                        requested_quantity: qty,
+                        requested_quantity_unit: unit,
+                        net_amount,
+                        production_plant: prod_plant,
+                    }
+                },
+            )
+            .collect();
 
         let created = SalesOrderEntity {
             sales_order: so_id,
@@ -1133,6 +1306,60 @@ pub enum FilterExpr {
     Not(Box<FilterExpr>),
 }
 
+impl Drop for FilterExpr {
+    fn drop(&mut self) {
+        let mut stack: Vec<FilterExpr> = Vec::new();
+        let placeholder = || FilterExpr::Compare {
+            field: String::new(),
+            op: CompareOp::Eq,
+            value: FilterLiteral::Null,
+        };
+        match self {
+            FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+                stack.push(std::mem::replace(a.as_mut(), placeholder()));
+                stack.push(std::mem::replace(b.as_mut(), placeholder()));
+            }
+            FilterExpr::Not(inner) => {
+                stack.push(std::mem::replace(inner.as_mut(), placeholder()));
+            }
+            _ => {}
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+                    stack.push(std::mem::replace(a.as_mut(), placeholder()));
+                    stack.push(std::mem::replace(b.as_mut(), placeholder()));
+                }
+                FilterExpr::Not(inner) => {
+                    stack.push(std::mem::replace(inner.as_mut(), placeholder()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl FilterExpr {
+    fn referenced_fields(&self) -> Vec<&str> {
+        let mut fields = Vec::new();
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                FilterExpr::Compare { field, .. }
+                | FilterExpr::Contains { field, .. }
+                | FilterExpr::StartsWith { field, .. }
+                | FilterExpr::EndsWith { field, .. } => fields.push(field.as_str()),
+                FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                FilterExpr::Not(inner) => stack.push(inner),
+            }
+        }
+        fields
+    }
+}
+
 /// Parsed OData v4 system query options (`$filter`, `$top`, `$skip`, `$orderby`, `$select`, `$count`, `$expand`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ODataQuery {
@@ -1251,6 +1478,48 @@ impl ODataQuery {
         Ok(q)
     }
 
+    /// Validates that every field path referenced in `$filter` belongs to `allowed_fields`.
+    pub fn validate_filter_fields(&self, allowed_fields: &[&str]) -> WireResult<()> {
+        if let Some(ref expr) = self.filter {
+            for field in expr.referenced_fields() {
+                if !allowed_fields.contains(&field) {
+                    return Err(WireError::ODataQuery(format!(
+                        "unknown field '{field}' in $filter"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that every field referenced in `$filter`, `$orderby`, and `$select`
+    /// belongs to `allowed_fields`.
+    pub fn validate_schema_fields(&self, allowed_fields: &[&str]) -> WireResult<()> {
+        self.validate_filter_fields(allowed_fields)?;
+        for clause in &self.orderby {
+            if !allowed_fields.contains(&clause.field.as_str()) {
+                return Err(WireError::ODataQuery(format!(
+                    "unknown field '{}' in $orderby",
+                    clause.field
+                )));
+            }
+        }
+        self.validate_select_fields(allowed_fields)?;
+        Ok(())
+    }
+
+    /// Validates that every field referenced in `$select` belongs to `allowed_fields`.
+    pub fn validate_select_fields(&self, allowed_fields: &[&str]) -> WireResult<()> {
+        for field in &self.select {
+            if !allowed_fields.contains(&field.as_str()) {
+                return Err(WireError::ODataQuery(format!(
+                    "unknown field '{field}' in $select"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates this query (`$filter`, `$orderby`, `$count`, `$skip`, `$top`, `$expand`, `$select`)
     /// over a collection of serializable entities and returns `(total_filtered_count, projected_json_values)`.
     pub fn apply<T: Serialize>(
@@ -1258,9 +1527,51 @@ impl ODataQuery {
         items: &[T],
         nav_props: &[&str],
     ) -> WireResult<(usize, Vec<Value>)> {
-        let mut rows: Vec<Value> = Vec::with_capacity(items.len());
-        for item in items {
-            let val = serde_json::to_value(item)?;
+        let serialized: Vec<Value> = items
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?;
+
+        if !serialized.is_empty() {
+            const NULLABLE_OPTIONAL_FIELDS: &[&str] = &[
+                "ValidityStartDate",
+                "ValidityEndDate",
+                "SalesOrderDate",
+                "RequestedDeliveryDate",
+                "PurchaseOrderDate",
+            ];
+            let field_exists = |field: &str| {
+                serialized.iter().any(|val| lookup_field(val, field).is_some())
+                    || NULLABLE_OPTIONAL_FIELDS.contains(&field)
+            };
+            if let Some(ref expr) = self.filter {
+                for field in expr.referenced_fields() {
+                    if !field_exists(field) {
+                        return Err(WireError::ODataQuery(format!(
+                            "unknown field '{field}' in $filter"
+                        )));
+                    }
+                }
+            }
+            for clause in &self.orderby {
+                if !field_exists(&clause.field) {
+                    return Err(WireError::ODataQuery(format!(
+                        "unknown field '{}' in $orderby",
+                        clause.field
+                    )));
+                }
+            }
+            for field in &self.select {
+                if !field_exists(field) {
+                    return Err(WireError::ODataQuery(format!(
+                        "unknown field '{field}' in $select"
+                    )));
+                }
+            }
+        }
+
+        let mut rows: Vec<Value> = Vec::with_capacity(serialized.len());
+        for val in serialized {
             if let Some(ref expr) = self.filter
                 && !eval_filter(expr, &val)
             {
@@ -1303,7 +1614,18 @@ enum Token {
     Comma,
 }
 
+const MAX_FILTER_LEN: usize = 8_192;
+const MAX_FILTER_TOKENS: usize = 512;
+const MAX_FILTER_DEPTH: usize = 32;
+const MAX_FILTER_NODES: usize = 256;
+
 fn tokenize_filter(input: &str) -> WireResult<Vec<Token>> {
+    if input.len() > MAX_FILTER_LEN {
+        return Err(WireError::ODataQuery(format!(
+            "$filter length {} exceeds maximum of {MAX_FILTER_LEN} bytes",
+            input.len()
+        )));
+    }
     let mut tokens = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -1313,6 +1635,11 @@ fn tokenize_filter(input: &str) -> WireResult<Vec<Token>> {
         if c.is_whitespace() {
             i += 1;
             continue;
+        }
+        if tokens.len() >= MAX_FILTER_TOKENS {
+            return Err(WireError::ODataQuery(format!(
+                "$filter exceeds maximum of {MAX_FILTER_TOKENS} tokens"
+            )));
         }
         match c {
             '(' => {
@@ -1398,9 +1725,35 @@ fn tokenize_filter(input: &str) -> WireResult<Vec<Token>> {
 struct FilterParser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
+    nodes: usize,
 }
 
 impl FilterParser {
+    fn enter_depth(&mut self) -> WireResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_FILTER_DEPTH {
+            return Err(WireError::ODataQuery(format!(
+                "$filter nesting depth exceeds maximum of {MAX_FILTER_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn count_node(&mut self) -> WireResult<()> {
+        self.nodes += 1;
+        if self.nodes > MAX_FILTER_NODES {
+            return Err(WireError::ODataQuery(format!(
+                "$filter complexity exceeds maximum of {MAX_FILTER_NODES} AST nodes"
+            )));
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -1423,6 +1776,7 @@ impl FilterParser {
         let mut left = self.parse_and()?;
         while self.peek_ident_eq("or") {
             self.next();
+            self.count_node()?;
             let right = self.parse_and()?;
             left = FilterExpr::Or(Box::new(left), Box::new(right));
         }
@@ -1433,6 +1787,7 @@ impl FilterParser {
         let mut left = self.parse_not()?;
         while self.peek_ident_eq("and") {
             self.next();
+            self.count_node()?;
             let right = self.parse_not()?;
             left = FilterExpr::And(Box::new(left), Box::new(right));
         }
@@ -1442,7 +1797,11 @@ impl FilterParser {
     fn parse_not(&mut self) -> WireResult<FilterExpr> {
         if self.peek_ident_eq("not") {
             self.next();
-            let inner = self.parse_not()?;
+            self.enter_depth()?;
+            self.count_node()?;
+            let res = self.parse_not();
+            self.leave_depth();
+            let inner = res?;
             Ok(FilterExpr::Not(Box::new(inner)))
         } else {
             self.parse_primary()
@@ -1453,7 +1812,10 @@ impl FilterParser {
         match self.peek() {
             Some(Token::LParen) => {
                 self.next();
-                let expr = self.parse_or()?;
+                self.enter_depth()?;
+                let res = self.parse_or();
+                self.leave_depth();
+                let expr = res?;
                 match self.next() {
                     Some(Token::RParen) => Ok(expr),
                     _ => Err(WireError::ODataQuery(
@@ -1467,6 +1829,7 @@ impl FilterParser {
                     _ => unreachable!(),
                 };
                 if matches!(self.peek(), Some(Token::LParen)) {
+                    self.count_node()?;
                     let func_expr = self.parse_func_call(&ident)?;
                     // Support optional `eq true` / `eq false` / `ne true` / `ne false` suffix.
                     if matches!(self.peek(), Some(Token::Ident(op)) if op.eq_ignore_ascii_case("eq") || op.eq_ignore_ascii_case("ne"))
@@ -1487,6 +1850,7 @@ impl FilterParser {
                         let invert = (op_str.eq_ignore_ascii_case("eq") && !expected_bool)
                             || (op_str.eq_ignore_ascii_case("ne") && expected_bool);
                         if invert {
+                            self.count_node()?;
                             Ok(FilterExpr::Not(Box::new(func_expr)))
                         } else {
                             Ok(func_expr)
@@ -1495,6 +1859,7 @@ impl FilterParser {
                         Ok(func_expr)
                     }
                 } else {
+                    self.count_node()?;
                     let op = self.parse_compare_op()?;
                     let value = self.parse_literal()?;
                     Ok(FilterExpr::Compare {
@@ -1595,7 +1960,12 @@ fn parse_filter_expr(input: &str) -> WireResult<FilterExpr> {
     if tokens.is_empty() {
         return Err(WireError::ODataQuery("empty $filter expression".into()));
     }
-    let mut parser = FilterParser { tokens, pos: 0 };
+    let mut parser = FilterParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        nodes: 0,
+    };
     let expr = parser.parse_or()?;
     if let Some(extra) = parser.peek() {
         return Err(WireError::ODataQuery(format!(
@@ -1702,24 +2072,43 @@ fn compare_by_clauses(a: &Value, b: &Value, clauses: &[OrderByClause]) -> Orderi
     Ordering::Equal
 }
 
-fn compare_json_values(a: Option<&Value>, b: Option<&Value>) -> Ordering {
-    match (a, b) {
-        (None | Some(Value::Null), None | Some(Value::Null)) => Ordering::Equal,
-        (None | Some(Value::Null), Some(_)) => Ordering::Less,
-        (Some(_), None | Some(Value::Null)) => Ordering::Greater,
-        (Some(va), Some(vb)) => {
-            if let (Some(da), Some(db)) = (value_to_decimal(va), value_to_decimal(vb)) {
-                return da.cmp(&db);
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum JsonSortKey<'a> {
+    Null,
+    Bool(bool),
+    Numeric(Decimal),
+    OtherNumber(String),
+    String(&'a str),
+    Array(String),
+    Object(String),
+}
+
+fn json_sort_key(v: Option<&Value>) -> JsonSortKey<'_> {
+    match v {
+        None | Some(Value::Null) => JsonSortKey::Null,
+        Some(Value::Bool(b)) => JsonSortKey::Bool(*b),
+        Some(Value::Number(n)) => {
+            let s = n.to_string();
+            if let Ok(d) = s.parse::<Decimal>() {
+                JsonSortKey::Numeric(d)
+            } else {
+                JsonSortKey::OtherNumber(s)
             }
-            if let (Some(ba), Some(bb)) = (va.as_bool(), vb.as_bool()) {
-                return ba.cmp(&bb);
-            }
-            if let (Some(sa), Some(sb)) = (va.as_str(), vb.as_str()) {
-                return sa.cmp(sb);
-            }
-            va.to_string().cmp(&vb.to_string())
         }
+        Some(Value::String(s)) => {
+            if let Ok(d) = s.trim().parse::<Decimal>() {
+                JsonSortKey::Numeric(d)
+            } else {
+                JsonSortKey::String(s.as_str())
+            }
+        }
+        Some(val @ Value::Array(_)) => JsonSortKey::Array(val.to_string()),
+        Some(val @ Value::Object(_)) => JsonSortKey::Object(val.to_string()),
     }
+}
+
+fn compare_json_values(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    json_sort_key(a).cmp(&json_sort_key(b))
 }
 
 fn project_entity(val: Value, query: &ODataQuery, nav_props: &[&str]) -> Value {
@@ -1871,7 +2260,7 @@ async fn handle_list_products(State(ds): State<Arc<ODataDataset>>, uri: Uri) -> 
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.products.read().expect("lock");
+    let guard = read_lock(&ds.products);
     collection_response("A_Product", &guard, &query, &["to_Plant"])
 }
 
@@ -1890,7 +2279,7 @@ async fn handle_get_product_by_key(
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.products.read().expect("lock");
+    let guard = read_lock(&ds.products);
     match guard.iter().find(|p| p.product == key) {
         Some(entity) => single_entity_response("A_Product", entity, &query, &["to_Plant"]),
         None => odata_error(
@@ -1905,7 +2294,7 @@ async fn handle_list_boms(State(ds): State<Arc<ODataDataset>>, uri: Uri) -> Resp
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.boms.read().expect("lock");
+    let guard = read_lock(&ds.boms);
     collection_response("MaterialBOM", &guard, &query, &["to_BillOfMaterialItem"])
 }
 
@@ -1924,7 +2313,7 @@ async fn handle_get_bom_by_key(
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.boms.read().expect("lock");
+    let guard = read_lock(&ds.boms);
     match guard.iter().find(|b| b.bill_of_material == key) {
         Some(entity) => {
             single_entity_response("MaterialBOM", entity, &query, &["to_BillOfMaterialItem"])
@@ -1941,7 +2330,7 @@ async fn handle_list_sales_orders(State(ds): State<Arc<ODataDataset>>, uri: Uri)
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.sales_orders.read().expect("lock");
+    let guard = read_lock(&ds.sales_orders);
     collection_response("A_SalesOrder", &guard, &query, &["to_Item"])
 }
 
@@ -1960,7 +2349,7 @@ async fn handle_get_sales_order_by_key(
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.sales_orders.read().expect("lock");
+    let guard = read_lock(&ds.sales_orders);
     match guard.iter().find(|o| o.sales_order == key) {
         Some(entity) => single_entity_response("A_SalesOrder", entity, &query, &["to_Item"]),
         None => odata_error(
@@ -2003,7 +2392,7 @@ async fn handle_list_purchase_orders(State(ds): State<Arc<ODataDataset>>, uri: U
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.purchase_orders.read().expect("lock");
+    let guard = read_lock(&ds.purchase_orders);
     collection_response(
         "PurchaseOrder",
         &guard,
@@ -2027,7 +2416,7 @@ async fn handle_get_purchase_order_by_key(
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.purchase_orders.read().expect("lock");
+    let guard = read_lock(&ds.purchase_orders);
     match guard.iter().find(|p| p.purchase_order == key) {
         Some(entity) => single_entity_response(
             "PurchaseOrder",
@@ -2047,7 +2436,7 @@ async fn handle_list_material_docs(State(ds): State<Arc<ODataDataset>>, uri: Uri
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.material_documents.read().expect("lock");
+    let guard = read_lock(&ds.material_documents);
     collection_response(
         "A_MaterialDocumentHeader",
         &guard,
@@ -2071,7 +2460,7 @@ async fn handle_get_material_doc_by_key(
         Ok(q) => q,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let guard = ds.material_documents.read().expect("lock");
+    let guard = read_lock(&ds.material_documents);
     match guard.iter().find(|d| d.material_document == key) {
         Some(entity) => single_entity_response(
             "A_MaterialDocumentHeader",
@@ -2086,12 +2475,85 @@ async fn handle_get_material_doc_by_key(
     }
 }
 
+fn entity_set_schema_fields(entity_set: &str) -> Option<&'static [&'static str]> {
+    match entity_set {
+        "A_Product" => Some(&[
+            "Product",
+            "ProductType",
+            "BaseUnit",
+            "ProductDescription",
+            "GrossWeight",
+            "WeightUnit",
+            "Plant",
+            "MRPType",
+            "PlannedDeliveryDurationInDays",
+            "SafetyStockQuantity",
+            "IsPhantom",
+            "to_Plant",
+        ]),
+        "MaterialBOM" => Some(&[
+            "BillOfMaterial",
+            "Material",
+            "Plant",
+            "BillOfMaterialVariantUsage",
+            "BillOfMaterialVariant",
+            "BOMHeaderQuantityInBaseUnit",
+            "BOMHeaderBaseUnit",
+            "ValidityStartDate",
+            "ValidityEndDate",
+            "to_BillOfMaterialItem",
+        ]),
+        "A_SalesOrder" => Some(&[
+            "SalesOrder",
+            "SalesOrderType",
+            "SalesOrganization",
+            "SoldToParty",
+            "PurchaseOrderByCustomer",
+            "TransactionCurrency",
+            "TotalNetAmount",
+            "SalesOrderDate",
+            "RequestedDeliveryDate",
+            "OverallSDProcessStatus",
+            "Plant",
+            "to_Item",
+        ]),
+        "PurchaseOrder" => Some(&[
+            "PurchaseOrder",
+            "CompanyCode",
+            "PurchaseOrderType",
+            "Supplier",
+            "DocumentCurrency",
+            "PurchaseOrderDate",
+            "TotalNetAmount",
+            "Plant",
+            "PurchasingProcessingStatus",
+            "to_PurchaseOrderItem",
+        ]),
+        "A_MaterialDocumentHeader" => Some(&[
+            "MaterialDocument",
+            "MaterialDocumentYear",
+            "PostingDate",
+            "DocumentDate",
+            "GoodsMovementCode",
+            "ReferenceDocument",
+            "Plant",
+            "to_MaterialDocumentItem",
+        ]),
+        _ => None,
+    }
+}
+
 fn collection_response<T: Serialize>(
     entity_set: &str,
     items: &[T],
     query: &ODataQuery,
     nav_props: &[&str],
 ) -> Response {
+    if let Some(allowed) = entity_set_schema_fields(entity_set)
+        && let Err(e) = query.validate_schema_fields(allowed)
+    {
+        return odata_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
     let (total_count, values) = match query.apply(items, nav_props) {
         Ok(r) => r,
         Err(e) => return odata_error(StatusCode::BAD_REQUEST, e.to_string()),
@@ -2122,6 +2584,11 @@ fn single_entity_response<T: Serialize>(
     query: &ODataQuery,
     nav_props: &[&str],
 ) -> Response {
+    if let Some(allowed) = entity_set_schema_fields(entity_set)
+        && let Err(e) = query.validate_select_fields(allowed)
+    {
+        return odata_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
     let raw = match serde_json::to_value(entity) {
         Ok(v) => v,
         Err(e) => return odata_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2146,17 +2613,47 @@ fn single_entity_response<T: Serialize>(
     (StatusCode::OK, odata_json_headers(), Json(Value::Object(map))).into_response()
 }
 
+fn parse_odata_quoted_key(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                // Unescaped single quote inside quoted string literal.
+                return None;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 fn parse_entity_key(segment: &str, entity_set: &str) -> Option<String> {
     let rest = segment.strip_prefix(entity_set)?;
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
-    // Support both A_Product('MATNR') and A_Product(Product='MATNR')
-    let key_part = if let Some((_, rhs)) = inner.split_once('=') {
+    if inner.is_empty() {
+        return None;
+    }
+    // Support both A_Product('A=B') and A_Product(Product='A=B'):
+    // check quoted positional keys BEFORE splitting on '=' so '=' inside quotes is preserved!
+    if inner.starts_with('\'') {
+        return parse_odata_quoted_key(inner);
+    }
+    let key_part = if let Some((lhs, rhs)) = inner.split_once('=') {
+        if lhs.trim().is_empty() {
+            return None;
+        }
         rhs.trim()
     } else {
         inner
     };
-    if let Some(quoted) = key_part.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        Some(quoted.replace("''", "'"))
+    if key_part.starts_with('\'') {
+        parse_odata_quoted_key(key_part)
     } else if !key_part.is_empty() {
         Some(key_part.to_string())
     } else {

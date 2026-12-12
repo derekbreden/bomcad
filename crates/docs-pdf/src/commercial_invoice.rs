@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::pdf_writer::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
 };
-use crate::{format_amount, format_fixed, format_money, format_qty, PdfError, PdfResult};
+use crate::{
+    format_amount, format_fixed, format_money, format_qty, format_unit_price, PdfError, PdfResult,
+};
 
 /// ICC Incoterms 2020 trade term codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,7 +283,7 @@ pub fn render_commercial_invoice_pdf(data: &CommercialInvoiceData) -> PdfResult<
             CellContent::Bold(l.country_of_origin.to_ascii_uppercase()),
             CellContent::Monospace(format!("{} {}", format_qty(l.quantity), l.unit.code())),
             CellContent::Monospace(format_fixed(l.net_mass_kg, 2)),
-            CellContent::Monospace(format_amount(l.unit_value, data.currency)),
+            CellContent::Monospace(format_unit_price(l.unit_value, data.currency)),
             CellContent::Monospace(format_amount(ext.amount, data.currency)),
         ]));
     }

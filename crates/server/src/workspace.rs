@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use bomcad_ecm::{BlastRadiusReport, Eco};
 use bomcad_erp_core::{
-    BusinessCalendar, CompanyCode, CompanyProfile, Currency, EventFilter, EventStore, FxRate,
-    FxTable, Money, PartId, PlantId, PlantProfile, Unit,
+    Actor, BusinessCalendar, CompanyCode, CompanyProfile, Currency, EventFilter, EventStore,
+    FxRate, FxTable, Money, PartId, PlantId, PlantProfile, Unit,
 };
 use bomcad_eto::EtoProject;
 use bomcad_field::{InstalledAsset, SpareCatalog, SpareCatalogPrice, SupersessionMap};
@@ -351,7 +351,9 @@ impl ErpStateSnapshot {
         Some(ApsConfig::new(work_centers, routings, open_work_orders))
     }
 
-    /// Builds a live [`SpareCatalog`] combining explicit `spare_catalog` and `spare_prices`.
+    /// Builds a live [`SpareCatalog`] combining explicit `spare_catalog`, `spare_prices`, and
+    /// the workspace [`FxTable`] so multi-currency adapter kits resolve consistently across preview
+    /// and commit paths.
     pub fn build_spare_catalog(&self) -> SpareCatalog {
         let mut cat = self.spare_catalog.clone().unwrap_or_default();
         for (part_str, price) in &self.spare_prices {
@@ -362,6 +364,9 @@ impl ErpStateSnapshot {
                     .unwrap_or_else(|| format!("Spare part {part_str}"));
                 cat.insert(SpareCatalogPrice::new(pid, desc, Unit::Ea, *price, 5));
             }
+        }
+        if cat.fx_table.is_none() {
+            cat = cat.with_fx_table(self.fx_table());
         }
         cat
     }
@@ -387,20 +392,35 @@ impl ErpStateSnapshot {
     /// Builds a live multi-plant [`GlobalAtpNetwork`] by replaying [`StockLedger::project`] across
     /// all companies and wiring plant receipts, BOM/MRP masters, finite APS configs, and transfer lanes.
     pub fn build_global_atp_network(&self, store: &dyn EventStore) -> Result<GlobalAtpNetwork> {
+        self.build_global_atp_network_for_actor(store, &Actor::system_admin("bomcad-system"))
+    }
+
+    /// Builds an `actor`-scoped multi-plant [`GlobalAtpNetwork`] including ONLY companies, plants,
+    /// stock ledgers, manufacturing masters, and transfer lanes authorized for `actor`.
+    pub fn build_global_atp_network_for_actor(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+    ) -> Result<GlobalAtpNetwork> {
         let mut network = GlobalAtpNetwork::new();
 
-        // Replay live stock ledgers once per company.
+        // Replay live stock ledgers only for authorized companies.
         let mut ledgers: BTreeMap<CompanyCode, StockLedger> = BTreeMap::new();
         for co in self.known_companies(store) {
+            if !actor.can_access_scope(&co, None) {
+                continue;
+            }
             let ledger = StockLedger::project(store, &co)
                 .with_context(|| format!("projecting stock ledger for {co}"))?;
             ledgers.insert(co, ledger);
         }
 
-        // Collect plant profiles; if none configured, infer from ledger positions and MRP parts.
+        // Collect authorized plant profiles; if none configured, infer from authorized ledger
+        // positions and transfer lanes.
         let mut plant_entries: Vec<(CompanyCode, PlantId, BusinessCalendar)> = self
             .plants
             .iter()
+            .filter(|p| actor.can_access_scope(&p.company, Some(&p.id)))
             .map(|p| {
                 (
                     p.company.clone(),
@@ -410,22 +430,42 @@ impl ErpStateSnapshot {
             })
             .collect();
 
-        if plant_entries.is_empty() {
+        if self.plants.is_empty() {
             let mut seen: BTreeSet<(CompanyCode, PlantId)> = BTreeSet::new();
             for (co, ledger) in &ledgers {
                 for pos in ledger.positions() {
-                    seen.insert((co.clone(), pos.key.plant.clone()));
+                    if actor.can_access_scope(co, Some(&pos.key.plant)) {
+                        seen.insert((co.clone(), pos.key.plant.clone()));
+                    }
                 }
             }
             for lane in &self.transfer_lanes {
-                seen.insert((lane.from_company.clone(), lane.from_plant.clone()));
-                seen.insert((lane.to_company.clone(), lane.to_plant.clone()));
+                if actor.can_access_scope(&lane.from_company, Some(&lane.from_plant)) {
+                    seen.insert((lane.from_company.clone(), lane.from_plant.clone()));
+                }
+                if actor.can_access_scope(&lane.to_company, Some(&lane.to_plant)) {
+                    seen.insert((lane.to_company.clone(), lane.to_plant.clone()));
+                }
             }
             for (co, plant) in seen {
                 let cal = BusinessCalendar::standard_mon_fri(format!("{plant}-STD"));
                 plant_entries.push((co, plant, cal));
             }
         }
+
+        let authorized_plants: BTreeSet<PlantId> =
+            plant_entries.iter().map(|(_, p, _)| p.clone()).collect();
+        let authorized_mrp_parts: BTreeSet<PartId> = self
+            .mrp_input
+            .as_ref()
+            .map(|mrp| {
+                mrp.parts
+                    .iter()
+                    .filter(|p| authorized_plants.contains(&p.plant))
+                    .map(|p| p.part_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         for (company, plant, cal) in plant_entries {
             let mut snap = match ledgers.get(&company) {
@@ -446,17 +486,30 @@ impl ErpStateSnapshot {
                     .filter(|p| p.plant == plant)
                     .cloned()
                     .collect();
+                let bom_edges: Vec<_> = mrp
+                    .bom_edges
+                    .iter()
+                    .filter(|e| {
+                        authorized_mrp_parts.contains(&e.parent)
+                            && authorized_mrp_parts.contains(&e.child)
+                    })
+                    .cloned()
+                    .collect();
                 let aps = self.build_aps_config(Some(&plant));
                 snap = snap
                     .with_scheduled_receipts(receipts)
-                    .with_manufacturing(parts, mrp.bom_edges.clone(), aps);
+                    .with_manufacturing(parts, bom_edges, aps);
             }
 
             network.add_plant(snap);
         }
 
         for lane in &self.transfer_lanes {
-            network.add_lane(lane.clone());
+            if actor.can_access_scope(&lane.from_company, Some(&lane.from_plant))
+                && actor.can_access_scope(&lane.to_company, Some(&lane.to_plant))
+            {
+                network.add_lane(lane.clone());
+            }
         }
 
         Ok(network)
@@ -513,6 +566,69 @@ impl ErpStateSnapshot {
                     .find(|l| &l.from_plant == plant)
                     .map(|l| l.from_company.clone())
             })
+            .or_else(|| {
+                self.work_orders
+                    .iter()
+                    .find(|wo| &wo.plant == plant)
+                    .map(|wo| wo.company.clone())
+            })
+            .or_else(|| {
+                self.purchase_orders
+                    .iter()
+                    .find(|po| &po.plant == plant)
+                    .map(|po| po.company.clone())
+            })
+            .or_else(|| {
+                self.sales_orders
+                    .iter()
+                    .find(|so| &so.plant == plant)
+                    .map(|so| so.company.clone())
+            })
+            .or_else(|| {
+                self.field_assets
+                    .iter()
+                    .find(|a| &a.plant == plant)
+                    .map(|a| a.company.clone())
+            })
+    }
+
+    /// Resolves the owning [`CompanyCode`] for `plant` across master profiles, operational docs,
+    /// and persisted `EventStore` envelopes (with country-prefix fallback against known companies).
+    pub fn company_for_plant_with_store(
+        &self,
+        plant: &PlantId,
+        store: &dyn EventStore,
+    ) -> Option<CompanyCode> {
+        if let Some(co) = self.company_for_plant(plant) {
+            return Some(co);
+        }
+        if let Ok(events) = store.query(&EventFilter {
+            plant: Some(plant.clone()),
+            limit: Some(1),
+            ..Default::default()
+        }) {
+            if let Some(ev) = events.first() {
+                return Some(ev.company.clone());
+            }
+        }
+        // Fallback: match plant prefix (e.g. `DE-01` -> `DE01`, `MX-01` -> `MX01`) against known companies.
+        let prefix = plant
+            .as_str()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if prefix.len() >= 2 {
+            let known = self.known_companies(store);
+            let matches: Vec<CompanyCode> = known
+                .into_iter()
+                .filter(|c| c.as_str().to_ascii_uppercase().starts_with(&prefix))
+                .collect();
+            if matches.len() == 1 {
+                return matches.into_iter().next();
+            }
+        }
+        None
     }
 
     pub fn reporting_currency(&self) -> Currency {

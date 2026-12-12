@@ -311,7 +311,9 @@ pub fn openssl_bin() -> &'static str {
     }
 }
 
-/// Escapes special characters for XML element text and double-quoted attribute values.
+/// Escapes special characters for XML element text and double-quoted attribute values,
+/// stripping characters that are illegal in XML 1.0 (control chars outside TAB/LF/CR and
+/// Unicode noncharacters `U+FFFE`/`U+FFFF`).
 pub fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -321,6 +323,10 @@ pub fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if matches!(
+                c as u32,
+                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF
+            ) => {}
             c => out.push(c),
         }
     }

@@ -28,10 +28,13 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 use crate::de_eu::{is_eu_member_state, validate_eu_vat_id};
-use crate::xml_util::{escape_xml, format_tax_fixed, round_tax, schemas_dir, validate_xsd};
+use crate::xml_util::{
+    escape_xml, format_tax_fixed, format_unit_price_fixed, round_tax, schemas_dir, validate_xsd,
+};
 
 pub const CII_RSM_NS: &str = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100";
 pub const CII_RAM_NS: &str =
@@ -374,7 +377,7 @@ impl FrFacturXPack {
             let _ = writeln!(
                 xml,
                 "          <ram:ChargeAmount>{}</ram:ChargeAmount>",
-                format_tax_fixed(line.unit_price, 2)
+                format_unit_price_fixed(line.unit_price, 2, 6)
             );
             let _ = writeln!(
                 xml,
@@ -399,11 +402,13 @@ impl FrFacturXPack {
                 "          <ram:CategoryCode>{}</ram:CategoryCode>",
                 escape_xml(&line.tax_category)
             );
-            let _ = writeln!(
-                xml,
-                "          <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>",
-                format_tax_fixed(pct, 2)
-            );
+            if line.tax_category != "O" {
+                let _ = writeln!(
+                    xml,
+                    "          <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>",
+                    format_tax_fixed(pct, 2)
+                );
+            }
             xml.push_str("        </ram:ApplicableTradeTax>\n");
             xml.push_str("        <ram:SpecifiedTradeSettlementLineMonetarySummation>\n");
             let _ = writeln!(
@@ -649,6 +654,9 @@ impl FrFacturXPack {
                 "E" => {
                     xml.push_str("        <ram:ExemptionReason>Operation exoneree de TVA conformement au CGI</ram:ExemptionReason>\n");
                 }
+                "O" => {
+                    xml.push_str("        <ram:ExemptionReason>Not subject to VAT</ram:ExemptionReason>\n");
+                }
                 _ => {}
             }
             let _ = writeln!(
@@ -668,16 +676,18 @@ impl FrFacturXPack {
                 "G" => {
                     xml.push_str("        <ram:ExemptionReasonCode>VATEX-EU-G</ram:ExemptionReasonCode>\n");
                 }
-                "E" => {
+                "O" => {
                     xml.push_str("        <ram:ExemptionReasonCode>VATEX-EU-O</ram:ExemptionReasonCode>\n");
                 }
                 _ => {}
             }
-            let _ = writeln!(
-                xml,
-                "        <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>",
-                format_tax_fixed(*pct, 2)
-            );
+            if cat != "O" {
+                let _ = writeln!(
+                    xml,
+                    "        <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>",
+                    format_tax_fixed(*pct, 2)
+                );
+            }
             xml.push_str("      </ram:ApplicableTradeTax>\n");
         }
 
@@ -822,6 +832,8 @@ impl CompliancePack for FrFacturXPack {
                 let cat_upper = line.tax_category.trim().to_ascii_uppercase();
                 let (cat, rate) = if cat_upper == "E" || cat_upper == "EXEMPT" {
                     ("E".to_string(), Decimal::ZERO)
+                } else if cat_upper == "O" {
+                    ("O".to_string(), Decimal::ZERO)
                 } else if cat_upper == "INTERMEDIATE"
                     || cat_upper == "S10"
                     || cat_upper == "FR_10"
@@ -907,8 +919,8 @@ impl CompliancePack for FrFacturXPack {
     }
 
     fn validate_artifact(&self, artifact: &ComplianceArtifact) -> ErpResult<ValidationReport> {
-        if artifact.format == "fr-fec-txt"
-            || artifact.filename.to_ascii_uppercase().contains("FEC")
+        if artifact.format.eq_ignore_ascii_case("fr-fec-txt")
+            || artifact.filename.to_ascii_lowercase().ends_with(".txt")
         {
             let content = std::str::from_utf8(&artifact.content)
                 .map_err(|e| ErpError::Validation(format!("FEC file is not valid UTF-8: {e}")))?;
@@ -1069,6 +1081,52 @@ struct ParsedCiiHeaderTax {
     basis_amount: Option<Decimal>,
     category_code: String,
     rate_percent: Option<Decimal>,
+    exemption_reason_code: Option<String>,
+}
+
+#[derive(Default)]
+struct ParsedCiiLine {
+    line_total: Option<Decimal>,
+    category_code: String,
+    rate_percent: Option<Decimal>,
+}
+
+#[derive(Default)]
+struct ParsedCiiAllowanceCharge {
+    charge_indicator: Option<bool>,
+    actual_amount: Option<Decimal>,
+    category_code: String,
+    rate_percent: Option<Decimal>,
+}
+
+fn cii_en16931_tax_group_key(
+    category_code: &str,
+    rate_percent: Option<Decimal>,
+) -> (String, Option<Decimal>) {
+    let cat = category_code.trim().to_ascii_uppercase();
+    let rate = match cat.as_str() {
+        "O" => rate_percent.map(|p| p.normalize()),
+        "Z" | "E" | "AE" | "K" | "G" => match rate_percent {
+            None => Some(Decimal::ZERO),
+            Some(p) if p.is_zero() => Some(Decimal::ZERO),
+            Some(p) => Some(p.normalize()),
+        },
+        _ => rate_percent.map(|p| p.normalize()),
+    };
+    (cat, rate)
+}
+
+fn cii_en16931_category_taxable_rule(category_code: &str) -> &'static str {
+    match category_code {
+        "S" => "BR-S-08",
+        "Z" => "BR-Z-08",
+        "E" => "BR-E-08",
+        "AE" => "BR-AE-08",
+        "K" => "BR-K-08",
+        "G" => "BR-G-08",
+        "O" => "BR-O-08",
+        _ => "BR-CO-13",
+    }
 }
 
 fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(), String> {
@@ -1085,26 +1143,50 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
     let mut seller_vat = String::new();
     let mut buyer_vat = String::new();
 
-    let mut line_totals: Vec<Decimal> = Vec::new();
+    let mut parsed_lines: Vec<ParsedCiiLine> = Vec::new();
+    let mut current_line: Option<ParsedCiiLine> = None;
+    let mut doc_allowance_charges: Vec<ParsedCiiAllowanceCharge> = Vec::new();
+    let mut current_doc_ac: Option<ParsedCiiAllowanceCharge> = None;
     let mut header_taxes: Vec<ParsedCiiHeaderTax> = Vec::new();
     let mut current_tax: Option<ParsedCiiHeaderTax> = None;
 
     let mut sum_line_total: Option<Decimal> = None;
+    let mut sum_allowance_total: Option<Decimal> = None;
+    let mut sum_charge_total: Option<Decimal> = None;
     let mut sum_tax_basis: Option<Decimal> = None;
-    let mut sum_tax_total: Option<Decimal> = None;
+    let mut tax_total_amounts: Vec<(Option<String>, Decimal)> = Vec::new();
+    let mut current_tax_total_ccy: Option<String> = None;
     let mut sum_grand_total: Option<Decimal> = None;
     let mut sum_due_payable: Option<Decimal> = None;
     let mut sum_prepaid: Option<Decimal> = None;
+    let mut sum_rounding: Option<Decimal> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 path.push(local);
-                if path.join("/")
-                    == "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax"
-                {
-                    current_tax = Some(ParsedCiiHeaderTax::default());
+                let joined = path.join("/");
+                match joined.as_str() {
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem" => {
+                        current_line = Some(ParsedCiiLine::default());
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax" => {
+                        current_tax = Some(ParsedCiiHeaderTax::default());
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge" => {
+                        current_doc_ac = Some(ParsedCiiAllowanceCharge::default());
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
+                        current_tax_total_ccy = e.attributes().flatten().find_map(|attr| {
+                            if attr.key.local_name().as_ref() == b"currencyID" {
+                                attr.unescape_value().ok().map(|v| v.trim().to_ascii_uppercase())
+                            } else {
+                                None
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(t)) => {
@@ -1131,13 +1213,49 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                         buyer_vat = text;
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/InvoiceCurrencyCode" => {
-                        invoice_currency = text;
+                        invoice_currency = text.to_ascii_uppercase();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/ApplicableTradeTax/CategoryCode" => {
+                        if let Some(line) = current_line.as_mut() {
+                            line.category_code = text;
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
+                        if let Some(line) = current_line.as_mut() {
+                            line.rate_percent = text.parse::<Decimal>().ok();
+                        }
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem/SpecifiedLineTradeSettlement/SpecifiedTradeSettlementLineMonetarySummation/LineTotalAmount" => {
-                        if let Ok(d) = text.parse::<Decimal>() {
-                            line_totals.push(d);
-                        } else {
-                            errors.push(format!("[CII-Math] non-numeric line LineTotalAmount '{text}'"));
+                        if let Some(line) = current_line.as_mut() {
+                            if let Ok(d) = text.parse::<Decimal>() {
+                                line.line_total = Some(d);
+                            } else {
+                                errors.push(format!("[CII-Math] non-numeric line LineTotalAmount '{text}'"));
+                            }
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/ChargeIndicator/Indicator" => {
+                        if let Some(ac) = current_doc_ac.as_mut() {
+                            ac.charge_indicator = match text.as_str() {
+                                "true" | "1" => Some(true),
+                                "false" | "0" => Some(false),
+                                _ => None,
+                            };
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/ActualAmount" => {
+                        if let Some(ac) = current_doc_ac.as_mut() {
+                            ac.actual_amount = text.parse::<Decimal>().ok();
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/CategoryTradeTax/CategoryCode" => {
+                        if let Some(ac) = current_doc_ac.as_mut() {
+                            ac.category_code = text;
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge/CategoryTradeTax/RateApplicablePercent" => {
+                        if let Some(ac) = current_doc_ac.as_mut() {
+                            ac.rate_percent = text.parse::<Decimal>().ok();
                         }
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/CalculatedAmount" => {
@@ -1155,6 +1273,11 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                             tax.category_code = text;
                         }
                     }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/ExemptionReasonCode" => {
+                        if let Some(tax) = current_tax.as_mut() {
+                            tax.exemption_reason_code = Some(text);
+                        }
+                    }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax/RateApplicablePercent" => {
                         if let Some(tax) = current_tax.as_mut() {
                             tax.rate_percent = text.parse::<Decimal>().ok();
@@ -1163,17 +1286,31 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/LineTotalAmount" => {
                         sum_line_total = text.parse::<Decimal>().ok();
                     }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/AllowanceTotalAmount" => {
+                        sum_allowance_total = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/ChargeTotalAmount" => {
+                        sum_charge_total = text.parse::<Decimal>().ok();
+                    }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxBasisTotalAmount" => {
                         sum_tax_basis = text.parse::<Decimal>().ok();
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
-                        sum_tax_total = text.parse::<Decimal>().ok();
+                        if let Ok(d) = text.parse::<Decimal>() {
+                            tax_total_amounts.push((current_tax_total_ccy.take(), d));
+                        } else {
+                            errors.push(format!("[BR-CO-14] non-numeric TaxTotalAmount '{text}'"));
+                            current_tax_total_ccy = None;
+                        }
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/GrandTotalAmount" => {
                         sum_grand_total = text.parse::<Decimal>().ok();
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TotalPrepaidAmount" => {
                         sum_prepaid = text.parse::<Decimal>().ok();
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/RoundingAmount" => {
+                        sum_rounding = text.parse::<Decimal>().ok();
                     }
                     "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/DuePayableAmount" => {
                         sum_due_payable = text.parse::<Decimal>().ok();
@@ -1182,12 +1319,27 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
                 }
             }
             Ok(Event::End(_)) => {
-                if path.join("/")
-                    == "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax"
-                {
-                    if let Some(tax) = current_tax.take() {
-                        header_taxes.push(tax);
+                let joined = path.join("/");
+                match joined.as_str() {
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/IncludedSupplyChainTradeLineItem" => {
+                        if let Some(line) = current_line.take() {
+                            parsed_lines.push(line);
+                        }
                     }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/ApplicableTradeTax" => {
+                        if let Some(tax) = current_tax.take() {
+                            header_taxes.push(tax);
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeAllowanceCharge" => {
+                        if let Some(ac) = current_doc_ac.take() {
+                            doc_allowance_charges.push(ac);
+                        }
+                    }
+                    "CrossIndustryInvoice/SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement/SpecifiedTradeSettlementHeaderMonetarySummation/TaxTotalAmount" => {
+                        current_tax_total_ccy = None;
+                    }
+                    _ => {}
                 }
                 path.pop();
             }
@@ -1219,11 +1371,16 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
     if let Err(e) = validate_fr_vat_id(&seller_vat) {
         errors.push(format!("[Factur-X] invalid Seller FR VAT ID: {e}"));
     }
-    if line_totals.is_empty() {
-        errors.push("[Factur-X] invoice must have at least one IncludedSupplyChainTradeLineItem".into());
+    if parsed_lines.is_empty() {
+        errors.push(
+            "[Factur-X] invoice must have at least one IncludedSupplyChainTradeLineItem".into(),
+        );
     }
 
-    let lines_sum: Decimal = line_totals.iter().copied().sum();
+    let lines_sum: Decimal = parsed_lines
+        .iter()
+        .filter_map(|l| l.line_total)
+        .sum();
     if let Some(lta) = sum_line_total {
         if round_tax(lta, 2) != round_tax(lines_sum, 2) {
             errors.push(format!(
@@ -1234,64 +1391,272 @@ fn validate_cii_en16931_semantics(xml: &str, errors: &mut Vec<String>) -> Result
         errors.push("[Factur-X] missing Header LineTotalAmount".into());
     }
 
+    // BR-CO-11 / BR-CO-12: Document-level allowances & charges reconciliation.
+    let allowance_total = sum_allowance_total.unwrap_or(Decimal::ZERO);
+    let charge_total = sum_charge_total.unwrap_or(Decimal::ZERO);
+    let sum_doc_allowances: Decimal = round_tax(
+        doc_allowance_charges
+            .iter()
+            .filter(|ac| ac.charge_indicator == Some(false))
+            .filter_map(|ac| ac.actual_amount)
+            .sum::<Decimal>(),
+        2,
+    );
+    let sum_doc_charges: Decimal = round_tax(
+        doc_allowance_charges
+            .iter()
+            .filter(|ac| ac.charge_indicator == Some(true))
+            .filter_map(|ac| ac.actual_amount)
+            .sum::<Decimal>(),
+        2,
+    );
+    if (sum_allowance_total.is_some() || !sum_doc_allowances.is_zero())
+        && round_tax(allowance_total, 2) != sum_doc_allowances
+    {
+        errors.push(format!(
+            "[BR-CO-11] Header AllowanceTotalAmount ({allowance_total}) != sum(document allowances) ({sum_doc_allowances})"
+        ));
+    }
+    if (sum_charge_total.is_some() || !sum_doc_charges.is_zero())
+        && round_tax(charge_total, 2) != sum_doc_charges
+    {
+        errors.push(format!(
+            "[BR-CO-12] Header ChargeTotalAmount ({charge_total}) != sum(document charges) ({sum_doc_charges})"
+        ));
+    }
+
     let mut tax_basis_sum = Decimal::ZERO;
     let mut tax_calc_sum = Decimal::ZERO;
+    let mut header_basis_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
     for (idx, tax) in header_taxes.iter().enumerate() {
+        let cat = tax.category_code.as_str();
         let basis = tax.basis_amount.unwrap_or(Decimal::ZERO);
         let calc = tax.calculated_amount.unwrap_or(Decimal::ZERO);
-        let rate_pct = tax.rate_percent.unwrap_or(Decimal::ZERO);
         tax_basis_sum += basis;
         tax_calc_sum += calc;
+        let group_key = cii_en16931_tax_group_key(&tax.category_code, tax.rate_percent);
+        *header_basis_by_group.entry(group_key).or_insert(Decimal::ZERO) += basis;
 
+        if let Some(code_raw) = tax.exemption_reason_code.as_deref() {
+            let code = code_raw.trim().to_ascii_uppercase();
+            match code.as_str() {
+                "VATEX-EU-G" if cat != "G" => errors.push(format!(
+                    "[PEPPOL-EN16931-P0104] ApplicableTradeTax[{idx}] Tax Category G MUST be used when ExemptionReasonCode is VATEX-EU-G (got '{cat}')"
+                )),
+                "VATEX-EU-O" if cat != "O" => errors.push(format!(
+                    "[PEPPOL-EN16931-P0105] ApplicableTradeTax[{idx}] Tax Category O MUST be used when ExemptionReasonCode is VATEX-EU-O (got '{cat}')"
+                )),
+                "VATEX-EU-IC" if cat != "K" => errors.push(format!(
+                    "[PEPPOL-EN16931-P0106] ApplicableTradeTax[{idx}] Tax Category K MUST be used when ExemptionReasonCode is VATEX-EU-IC (got '{cat}')"
+                )),
+                "VATEX-EU-AE" if cat != "AE" => errors.push(format!(
+                    "[PEPPOL-EN16931-P0107] ApplicableTradeTax[{idx}] Tax Category AE MUST be used when ExemptionReasonCode is VATEX-EU-AE (got '{cat}')"
+                )),
+                "VATEX-EU-D" | "VATEX-EU-F" | "VATEX-EU-I" | "VATEX-EU-J" if cat != "E" => {
+                    errors.push(format!(
+                        "[PEPPOL-EN16931-P0108] ApplicableTradeTax[{idx}] Tax Category E MUST be used when ExemptionReasonCode is {code} (got '{cat}')"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        match cat {
+            "S" => match tax.rate_percent {
+                None => errors.push(format!(
+                    "[BR-S-05] ApplicableTradeTax[{idx}] category S missing RateApplicablePercent"
+                )),
+                Some(r) if r <= Decimal::ZERO => errors.push(format!(
+                    "[BR-S-05] ApplicableTradeTax[{idx}] category S RateApplicablePercent must be > 0 (got {r})"
+                )),
+                Some(_) => {}
+            },
+            "Z" | "E" | "AE" | "K" | "G" => {
+                match tax.rate_percent {
+                    None => errors.push(format!(
+                        "[BR-{cat}-05] ApplicableTradeTax[{idx}] category '{cat}' missing RateApplicablePercent"
+                    )),
+                    Some(r) if !r.is_zero() => errors.push(format!(
+                        "[BR-{cat}-05] ApplicableTradeTax[{idx}] category '{cat}' must have RateApplicablePercent = 0 (got {r})"
+                    )),
+                    Some(_) => {}
+                }
+                if !round_tax(calc, 2).is_zero() {
+                    errors.push(format!(
+                        "[BR-{cat}-09] ApplicableTradeTax[{idx}] category '{cat}' CalculatedAmount must be 0 (got {calc})"
+                    ));
+                }
+            }
+            "O" => {
+                if tax.rate_percent.is_some() {
+                    errors.push(format!(
+                        "[BR-O-05] ApplicableTradeTax[{idx}] category O MUST NOT contain RateApplicablePercent"
+                    ));
+                }
+                if !round_tax(calc, 2).is_zero() {
+                    errors.push(format!(
+                        "[BR-O-09] ApplicableTradeTax[{idx}] category O CalculatedAmount must be 0 (got {calc})"
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        let rate_pct = tax.rate_percent.unwrap_or(Decimal::ZERO);
         let expected_calc = round_tax(basis * (rate_pct / Decimal::from(100)), 2);
         if round_tax(calc, 2) != expected_calc {
             errors.push(format!(
                 "[BR-CO-17] ApplicableTradeTax[{idx}] CalculatedAmount ({calc}) != BasisAmount ({basis}) * Rate ({rate_pct}%) = {expected_calc}"
             ));
         }
-        if tax.category_code == "AE" {
-            if !rate_pct.is_zero() {
-                errors.push("[BR-AE-05] Reverse-charge category AE must have RateApplicablePercent = 0".into());
-            }
-            if buyer_vat.is_empty() {
-                errors.push("[BR-AE-02] Reverse-charge category AE requires Buyer VAT ID".into());
-            }
-        }
-        if tax.category_code == "G" && !rate_pct.is_zero() {
-            errors.push("[BR-G-05] Export category G must have RateApplicablePercent = 0".into());
+        if cat == "AE" && buyer_vat.is_empty() {
+            errors.push("[BR-AE-02] Reverse-charge category AE requires Buyer VAT ID".into());
         }
     }
 
+    // Reconcile line sums + document charges - document allowances per (CategoryCode, RateApplicablePercent)
+    // against header ApplicableTradeTax/BasisAmount (BR-S/Z/E/AE/K/G/O-08).
+    let mut expected_basis_by_group: BTreeMap<(String, Option<Decimal>), Decimal> = BTreeMap::new();
+    for line in &parsed_lines {
+        let key = cii_en16931_tax_group_key(&line.category_code, line.rate_percent);
+        *expected_basis_by_group.entry(key).or_insert(Decimal::ZERO) +=
+            line.line_total.unwrap_or(Decimal::ZERO);
+    }
+    for ac in &doc_allowance_charges {
+        let amt = ac.actual_amount.unwrap_or(Decimal::ZERO);
+        let key = cii_en16931_tax_group_key(&ac.category_code, ac.rate_percent);
+        let entry = expected_basis_by_group.entry(key).or_insert(Decimal::ZERO);
+        match ac.charge_indicator {
+            Some(true) => *entry += amt,
+            Some(false) => *entry -= amt,
+            None => {}
+        }
+    }
+
+    let all_tax_keys: BTreeSet<(String, Option<Decimal>)> = expected_basis_by_group
+        .keys()
+        .chain(header_basis_by_group.keys())
+        .cloned()
+        .collect();
+    for key in all_tax_keys {
+        let rule = cii_en16931_category_taxable_rule(&key.0);
+        match (
+            expected_basis_by_group.get(&key),
+            header_basis_by_group.get(&key),
+        ) {
+            (Some(&exp), Some(&act)) => {
+                let exp_r = round_tax(exp, 2);
+                let act_r = round_tax(act, 2);
+                if act_r != exp_r {
+                    errors.push(format!(
+                        "[{rule}] ApplicableTradeTax category '{}' rate {:?} BasisAmount ({act_r}) != reconciled line/allowance/charge net sum ({exp_r})",
+                        key.0, key.1
+                    ));
+                }
+            }
+            (Some(&exp), None) => {
+                errors.push(format!(
+                    "[{rule}] missing header ApplicableTradeTax for category '{}' rate {:?} (expected BasisAmount {})",
+                    key.0,
+                    key.1,
+                    round_tax(exp, 2)
+                ));
+            }
+            (None, Some(&act)) => {
+                errors.push(format!(
+                    "[{rule}] unexpected header ApplicableTradeTax for category '{}' rate {:?} with BasisAmount {} (no matching invoice lines or document allowances/charges)",
+                    key.0,
+                    key.1,
+                    round_tax(act, 2)
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Select BT-110 (<ram:TaxTotalAmount currencyID="<InvoiceCurrencyCode>">) without letting an
+    // optional BT-111 VAT-accounting-currency <ram:TaxTotalAmount> overwrite it.
+    let mut invoice_ccy_tax_totals: Vec<Decimal> = Vec::new();
+    for (ccy_opt, amt) in &tax_total_amounts {
+        match ccy_opt.as_deref() {
+            Some(ccy) if ccy == invoice_currency => invoice_ccy_tax_totals.push(*amt),
+            None if !invoice_currency.is_empty() => invoice_ccy_tax_totals.push(*amt),
+            _ => {}
+        }
+    }
+    if invoice_ccy_tax_totals.len() > 1 {
+        errors.push(format!(
+            "[BR-CO-14] duplicate TaxTotalAmount elements for InvoiceCurrencyCode '{invoice_currency}'"
+        ));
+    }
+    let sum_tax_total = invoice_ccy_tax_totals.first().copied();
+
+    // BR-CO-13: TaxBasisTotalAmount == LineTotalAmount - AllowanceTotalAmount + ChargeTotalAmount
+    //           == sum(ApplicableTradeTax/BasisAmount).
     if let Some(tbt) = sum_tax_basis {
+        let base_lta = sum_line_total.unwrap_or(lines_sum);
+        let expected_tbt = round_tax(base_lta - allowance_total + charge_total, 2);
+        if round_tax(tbt, 2) != expected_tbt {
+            errors.push(format!(
+                "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != LineTotalAmount ({base_lta}) - AllowanceTotalAmount ({allowance_total}) + ChargeTotalAmount ({charge_total}) = {expected_tbt}"
+            ));
+        }
         if round_tax(tbt, 2) != round_tax(tax_basis_sum, 2) {
             errors.push(format!(
                 "[BR-CO-13] TaxBasisTotalAmount ({tbt}) != sum(ApplicableTradeTax/BasisAmount) ({tax_basis_sum})"
             ));
         }
-        if let Some(tt) = sum_tax_total {
-            if round_tax(tt, 2) != round_tax(tax_calc_sum, 2) {
+    } else {
+        errors.push("[BR-CO-13] missing Header TaxBasisTotalAmount".into());
+    }
+
+    // BR-CO-14: Always evaluate even when optional <ram:TaxTotalAmount> is omitted.
+    let tax_calc_sum_r = round_tax(tax_calc_sum, 2);
+    if let Some(tt) = sum_tax_total {
+        if round_tax(tt, 2) != tax_calc_sum_r {
+            errors.push(format!(
+                "[BR-CO-14] TaxTotalAmount ({tt}) != sum(ApplicableTradeTax/CalculatedAmount) ({tax_calc_sum})"
+            ));
+        }
+    } else if !tax_calc_sum_r.is_zero() {
+        errors.push(format!(
+            "[BR-CO-14] missing TaxTotalAmount in invoice currency '{invoice_currency}' when sum(ApplicableTradeTax/CalculatedAmount) is {tax_calc_sum_r}"
+        ));
+    }
+
+    // BR-CO-15: GrandTotalAmount == TaxBasisTotalAmount + TaxTotalAmount (or tax_calc_sum if omitted).
+    let effective_tax_total = sum_tax_total.unwrap_or(tax_calc_sum);
+    match (sum_tax_basis, sum_grand_total) {
+        (Some(tbt), Some(gt)) => {
+            let expected_gt = round_tax(tbt + effective_tax_total, 2);
+            if round_tax(gt, 2) != expected_gt {
                 errors.push(format!(
-                    "[BR-CO-14] TaxTotalAmount ({tt}) != sum(ApplicableTradeTax/CalculatedAmount) ({tax_calc_sum})"
+                    "[BR-CO-15] GrandTotalAmount ({gt}) != TaxBasisTotalAmount ({tbt}) + TaxTotal ({effective_tax_total}) = {expected_gt}"
                 ));
             }
-            if let Some(gt) = sum_grand_total {
-                let expected_gt = round_tax(tbt + tt, 2);
-                if round_tax(gt, 2) != expected_gt {
-                    errors.push(format!(
-                        "[BR-CO-15] GrandTotalAmount ({gt}) != TaxBasisTotalAmount ({tbt}) + TaxTotalAmount ({tt}) = {expected_gt}"
-                    ));
-                }
-                if let Some(due) = sum_due_payable {
-                    let prepaid = sum_prepaid.unwrap_or(Decimal::ZERO);
-                    let expected_due = round_tax(gt - prepaid, 2);
-                    if round_tax(due, 2) != expected_due {
-                        errors.push(format!(
-                            "[BR-CO-16] DuePayableAmount ({due}) != GrandTotalAmount ({gt}) - TotalPrepaidAmount ({prepaid}) = {expected_due}"
-                        ));
-                    }
-                }
+        }
+        (_, None) => {
+            errors.push("[BR-CO-15] missing Header GrandTotalAmount".into());
+        }
+        _ => {}
+    }
+
+    // BR-CO-16: DuePayableAmount == GrandTotalAmount - TotalPrepaidAmount + RoundingAmount.
+    match (sum_grand_total, sum_due_payable) {
+        (Some(gt), Some(due)) => {
+            let prepaid = sum_prepaid.unwrap_or(Decimal::ZERO);
+            let rounding = sum_rounding.unwrap_or(Decimal::ZERO);
+            let expected_due = round_tax(gt - prepaid + rounding, 2);
+            if round_tax(due, 2) != expected_due {
+                errors.push(format!(
+                    "[BR-CO-16] DuePayableAmount ({due}) != GrandTotalAmount ({gt}) - TotalPrepaidAmount ({prepaid}) + RoundingAmount ({rounding}) = {expected_due}"
+                ));
             }
         }
+        (_, None) => {
+            errors.push("[BR-CO-16] missing Header DuePayableAmount".into());
+        }
+        _ => {}
     }
 
     Ok(())
@@ -1350,6 +1715,92 @@ pub struct FecExportBundle {
 
 fn format_fec_amount(amount: Decimal) -> String {
     format_tax_fixed(amount, 2).replace('.', ",")
+}
+
+/// Rounds per-line functional amounts to 2 decimal places using largest-remainder cent allocation
+/// so a mathematically balanced sub-cent journal entry always exports with exact 2dp equality
+/// `sum(Debit) == sum(Credit)` per DGFiP Article A.47 A-1 du LPF.
+fn allocate_fec_entry_cents(values: &[Decimal], target_2dp: Decimal) -> ErpResult<Vec<Decimal>> {
+    let mut rounded: Vec<Decimal> = values.iter().map(|&v| round_tax(v, 2)).collect();
+    let sum_rounded: Decimal = rounded.iter().copied().sum();
+    let diff = round_tax(target_2dp - sum_rounded, 2);
+    if diff.is_zero() {
+        return Ok(rounded);
+    }
+
+    let cent = Decimal::new(1, 2);
+    let diff_cents = (diff * Decimal::from(100))
+        .trunc()
+        .to_i64()
+        .ok_or_else(|| ErpError::Validation("FEC cent allocation overflow".into()))?;
+
+    if diff_cents > 0 {
+        let mut candidates: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v > Decimal::ZERO)
+            .map(|(i, _)| i)
+            .collect();
+        candidates.sort_by(|&a, &b| {
+            let rem_a = values[a] - rounded[a];
+            let rem_b = values[b] - rounded[b];
+            rem_b.cmp(&rem_a).then(a.cmp(&b))
+        });
+        if candidates.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "FEC entry cannot reconcile post-rounding difference of +{diff} without positive lines"
+            )));
+        }
+        for step in 0..(diff_cents as usize) {
+            let idx = candidates[step % candidates.len()];
+            rounded[idx] = round_tax(rounded[idx] + cent, 2);
+        }
+    } else {
+        let need = (-diff_cents) as usize;
+        let mut candidates: Vec<usize> = rounded
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r >= cent)
+            .map(|(i, _)| i)
+            .collect();
+        candidates.sort_by(|&a, &b| {
+            let rem_a = values[a] - rounded[a];
+            let rem_b = values[b] - rounded[b];
+            rem_a.cmp(&rem_b).then(a.cmp(&b))
+        });
+        if candidates.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "FEC entry cannot reconcile post-rounding difference of {diff} without non-zero lines"
+            )));
+        }
+        let mut remaining = need;
+        while remaining > 0 {
+            let mut progressed = false;
+            for &idx in &candidates {
+                if remaining == 0 {
+                    break;
+                }
+                if rounded[idx] >= cent {
+                    rounded[idx] = round_tax(rounded[idx] - cent, 2);
+                    remaining -= 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                return Err(ErpError::Validation(format!(
+                    "FEC entry post-rounding debit/credit difference ({diff}) could not be allocated"
+                )));
+            }
+        }
+    }
+
+    let final_sum: Decimal = rounded.iter().copied().sum();
+    if round_tax(final_sum, 2) != target_2dp {
+        return Err(ErpError::Validation(format!(
+            "FEC entry post-rounding total ({final_sum}) != expected ({target_2dp})"
+        )));
+    }
+    Ok(rounded)
 }
 
 fn sanitize_fec_field(s: &str) -> String {
@@ -1426,18 +1877,44 @@ pub fn generate_fec_export(req: &FecExportRequest) -> ErpResult<FecExportBundle>
             .unwrap_or(je.posting_date)
             .format("%Y%m%d")
             .to_string();
-        let piece_ref = sanitize_fec_field(if je.reference.trim().is_empty() {
-            &je.id
-        } else {
-            &je.reference
-        });
+        let piece_ref = {
+            let sanitized_ref = sanitize_fec_field(&je.reference);
+            if !sanitized_ref.is_empty() {
+                sanitized_ref
+            } else {
+                let sanitized_id = sanitize_fec_field(&je.id);
+                if !sanitized_id.is_empty() {
+                    sanitized_id
+                } else {
+                    ecriture_num.clone()
+                }
+            }
+        };
 
-        for line in &je.lines {
-            let compte_num = sanitize_fec_field(line.account.as_str());
+        let raw_debits: Vec<Decimal> = je.lines.iter().map(|l| l.functional_debit).collect();
+        let raw_credits: Vec<Decimal> = je.lines.iter().map(|l| l.functional_credit).collect();
+        let exact_debit_total: Decimal = raw_debits.iter().copied().sum();
+        let exact_credit_total: Decimal = raw_credits.iter().copied().sum();
+        let target_2dp = round_tax(exact_debit_total, 2);
+        if round_tax(exact_credit_total, 2) != target_2dp {
+            return Err(ErpError::Validation(format!(
+                "FEC entry '{}' unbalanced after 2dp rounding: debit={} credit={}",
+                je.id, exact_debit_total, exact_credit_total
+            )));
+        }
+        let allocated_debits = allocate_fec_entry_cents(&raw_debits, target_2dp)?;
+        let allocated_credits = allocate_fec_entry_cents(&raw_credits, target_2dp)?;
+
+        for (line_idx, line) in je.lines.iter().enumerate() {
+            let compte_num = {
+                let c = sanitize_fec_field(line.account.as_str());
+                if c.is_empty() { "000000".into() } else { c }
+            };
             let compte_lib = req
                 .account_labels
                 .get(&compte_num)
                 .map(|s| sanitize_fec_field(s))
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| default_account_label(&compte_num));
 
             let is_aux = compte_num.starts_with("411")
@@ -1448,30 +1925,36 @@ pub fn generate_fec_export(req: &FecExportRequest) -> ErpResult<FecExportBundle>
                 let aux_num = meta
                     .and_then(|m| m.comp_aux_num.as_deref())
                     .map(sanitize_fec_field)
+                    .filter(|s| !s.is_empty())
                     .or_else(|| {
                         line.partner_company
                             .as_ref()
                             .map(|c| sanitize_fec_field(c.as_str()))
+                            .filter(|s| !s.is_empty())
                     })
                     .unwrap_or_default();
                 let aux_lib = meta
                     .and_then(|m| m.comp_aux_lib.as_deref())
                     .map(sanitize_fec_field)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| aux_num.clone());
                 (aux_num, aux_lib)
             } else {
                 (String::new(), String::new())
             };
 
-            let ecriture_lib = sanitize_fec_field(if line.memo.trim().is_empty() {
-                &piece_ref
-            } else {
-                &line.memo
-            });
+            let ecriture_lib = {
+                let sanitized_memo = sanitize_fec_field(&line.memo);
+                if !sanitized_memo.is_empty() {
+                    sanitized_memo
+                } else {
+                    piece_ref.clone()
+                }
+            };
 
             // FEC amounts are reported in functional currency (EUR for France), with foreign currency in Montantdevise/Idevise
-            let debit = format_fec_amount(line.functional_debit);
-            let credit = format_fec_amount(line.functional_credit);
+            let debit = format_fec_amount(allocated_debits[line_idx]);
+            let credit = format_fec_amount(allocated_credits[line_idx]);
 
             let (ecriture_let, date_let) = if is_aux {
                 let let_code = meta
@@ -1548,12 +2031,27 @@ fn parse_fec_decimal(raw: &str) -> Result<Decimal, String> {
             "FEC amount '{raw}' uses '.' instead of mandatory French comma decimal separator ','"
         ));
     }
+    if let Some((_, frac)) = trimmed.split_once(',') {
+        if frac.contains(',') {
+            return Err(format!("invalid FEC decimal '{raw}'"));
+        }
+        if frac.len() > 2 {
+            return Err(format!(
+                "FEC amount '{raw}' exceeds maximum 2 fractional digits (euro cent precision per DGFiP Art. A.47 A-1)"
+            ));
+        }
+    }
     let normalized = trimmed.replace(',', ".");
     let val = normalized
         .parse::<Decimal>()
         .map_err(|_| format!("invalid FEC decimal '{raw}'"))?;
     if val < Decimal::ZERO {
         return Err(format!("FEC amount '{raw}' cannot be negative"));
+    }
+    if val.scale() > 2 {
+        return Err(format!(
+            "FEC amount '{raw}' exceeds maximum 2 fractional digits (euro cent precision per DGFiP Art. A.47 A-1)"
+        ));
     }
     Ok(val)
 }
@@ -1741,7 +2239,7 @@ pub fn validate_fec_export(filename: &str, content: &str) -> ValidationReport {
     }
 
     for (ec_num, (debits, credits)) in &entry_balances {
-        if round_tax(*debits, 2) != round_tax(*credits, 2) {
+        if *debits != *credits {
             errors.push(format!(
                 "[FEC-Balance] EcritureNum '{ec_num}' unbalanced: sum(Debit)={debits} != sum(Credit)={credits}"
             ));

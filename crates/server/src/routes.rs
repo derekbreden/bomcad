@@ -1,22 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bomcad_erp_core::{
-    CompanyCode, Currency, ErpError, EventEnvelope, EventFilter, PartId, Permission, PlantId,
+    AccountCode, CompanyCode, Currency, ErpError, ErpOrigin, EventEnvelope, EventFilter,
+    FiscalPeriod, JournalEntry, PartId, Permission, PlantId, accounts,
 };
 use bomcad_eto::earned_value;
-use bomcad_field::{preview_spare_from_3d_pick, resolve_spare_from_3d_pick};
+use bomcad_field::{preview_spare_from_3d_pick, resolve_spare_from_3d_pick_with_fx};
 use bomcad_finance::FinanceEngine;
-use bomcad_ledger::{InventoryReconciliation, PartStockSummary, StockBucket, StockLedger, StockPosition};
+use bomcad_ledger::{
+    InventoryReconciliation, PartStockSummary, StockBucket, StockEventPayload, StockLedger,
+    StockPosition, ValuationMethod,
+};
 use bomcad_mrp::{run_mrp, schedule_finite_capacity};
 use chrono::{NaiveDate, Utc};
 use futures_util::stream::{self, Stream};
@@ -27,13 +32,18 @@ use tokio::sync::broadcast::error::RecvError;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::odata_rbac::odata_rbac_middleware;
 use crate::ops_api::{
-    AtpRequest, WhatIfRequest, compute_overview, list_configurator_families, run_cpq_configure,
-    run_hsm_reconciliation, run_multi_plant_atp, run_what_if, safe_join_under,
-    validate_compliance_bytes_with_hint,
+    AtpRequest, WhatIfRequest, build_scoped_aps_config, compute_overview_for_actor,
+    filter_sap_audit_value_for_actor, list_configurator_families, run_cpq_configure,
+    run_hsm_reconciliation, run_multi_plant_atp_for_actor, run_what_if_for_actor,
+    safe_join_under, scope_mrp_input_for_actor, validate_compliance_bytes_with_hint,
 };
 use crate::phase2_routes::attach_phase2_routes;
-use crate::rbac::{authorize, extract_actor, write_permission_for_aggregate};
+use crate::rbac::{
+    authorize, authorize_any_company, extract_actor, is_agent_or_auditor_only,
+    write_permission_for_aggregate,
+};
 use crate::state::AppState;
 use crate::workspace::{detect_hsm_root, normalize_compliance_rel};
 
@@ -126,7 +136,9 @@ pub fn build_router(state: AppState) -> Router {
 
     router = attach_phase2_routes(router);
 
-    let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone());
+    let odata = bomcad_wire::odata_router(state.inner.odata_dataset.clone()).layer(
+        middleware::from_fn_with_state(state.clone(), odata_rbac_middleware),
+    );
     let web_viewer_dir = state.inner.web_viewer_dir.clone();
     let web_erp_dir = state.inner.web_erp_dir.clone();
 
@@ -171,8 +183,21 @@ async fn fallback_status_page(State(state): State<AppState>) -> Html<String> {
 
 async fn serve_cad_file(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(file): AxumPath<String>,
 ) -> Response {
+    let actor = match extract_actor(&headers, &state.inner.default_actor) {
+        Ok(a) => a,
+        Err((st, msg)) => return (st, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    };
+    let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
+    if let Err((st, msg)) = authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+    {
+        return (st, Json(json!({ "ok": false, "error": msg }))).into_response();
+    }
+
     // Strictly allow single path segments only to prevent directory traversal.
     if file.is_empty()
         || file.contains('/')
@@ -187,25 +212,41 @@ async fn serve_cad_file(
             .into_response();
     }
 
-    let candidates = [
-        state.inner.cpq_cache_dir.join(&file),
-        state.inner.workspace.join("cad").join(&file),
-        state.inner.workspace.join(&file),
+    // Strict CAD file extension allowlist — never serve arbitrary workspace files (e.g. server.sqlite).
+    let lower = file.to_ascii_lowercase();
+    let mime = if lower.ends_with(".mesh") {
+        "application/octet-stream"
+    } else if lower.ends_with(".glb") {
+        "model/gltf-binary"
+    } else if lower.ends_with(".gltf") {
+        "model/gltf+json"
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "unsupported CAD file extension; only .mesh, .glb, and .gltf are allowed"
+            })),
+        )
+            .into_response();
+    };
+
+    // Confined strictly to `cpq_cache_dir` and `<workspace>/cad/` (never `<workspace>/` root),
+    // with canonicalized symlink containment enforced by `safe_join_under`.
+    let candidate_bases = [
+        state.inner.cpq_cache_dir.clone(),
+        state.inner.workspace.join("cad"),
     ];
 
-    for path in candidates {
-        if path.is_file() {
-            match fs::read(&path) {
+    let mut rejected_symlink = false;
+    for base in &candidate_bases {
+        if !base.is_dir() {
+            continue;
+        }
+        let raw_candidate = base.join(&file);
+        match safe_join_under(base, &file) {
+            Some(path) if path.is_file() => match fs::read(&path) {
                 Ok(bytes) => {
-                    let mime = if file.ends_with(".glb") {
-                        "model/gltf-binary"
-                    } else if file.ends_with(".gltf") {
-                        "model/gltf+json"
-                    } else if file.ends_with(".json") {
-                        "application/json"
-                    } else {
-                        "application/octet-stream"
-                    };
                     let mut resp = (StatusCode::OK, bytes).into_response();
                     resp.headers_mut()
                         .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -222,8 +263,20 @@ async fn serve_cad_file(
                     )
                         .into_response();
                 }
+            },
+            None if fs::symlink_metadata(&raw_candidate).is_ok() => {
+                rejected_symlink = true;
             }
+            _ => {}
         }
+    }
+
+    if rejected_symlink {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "CAD file symlink escapes allowed directory" })),
+        )
+            .into_response();
     }
 
     (
@@ -265,10 +318,12 @@ async fn api_health(State(state): State<AppState>) -> ApiResult {
 async fn api_overview(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
-    let overview = compute_overview(&state).map_err(map_erp_err)?;
+    let overview = compute_overview_for_actor(&state, &actor).map_err(map_erp_err)?;
     ok_json(overview)
 }
 
@@ -278,8 +333,10 @@ async fn api_stream(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let rx = state.inner.sse_tx.subscribe();
     let latest_seq = store.latest_seq().unwrap_or(0);
@@ -293,16 +350,19 @@ async fn api_stream(
     );
 
     let initial_stream = stream::once(async move { Ok::<Event, Infallible>(init) });
-    let live_stream = stream::unfold(rx, |mut rx| async move {
+    let live_stream = stream::unfold((rx, actor), |(mut rx, actor)| async move {
         loop {
             match rx.recv().await {
                 Ok(envelope) => {
+                    if !actor.can_access_scope(&envelope.company, envelope.plant.as_ref()) {
+                        continue;
+                    }
                     let data = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into());
                     let ev = Event::default()
                         .event("erp_event")
                         .id(envelope.id.to_string())
                         .data(data);
-                    return Some((Ok::<Event, Infallible>(ev), rx));
+                    return Some((Ok::<Event, Infallible>(ev), (rx, actor)));
                 }
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,
@@ -336,25 +396,51 @@ async fn api_events(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
+
     let company = q
         .company
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(CompanyCode::new);
-    let scope_co = company
-        .clone()
-        .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
-    authorize(&actor, Permission::ReadAll, &scope_co, None).map_err(map_rbac_err)?;
+    let plant = q
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new);
+
+    match (&company, &plant) {
+        (Some(co), Some(pl)) => {
+            authorize(&actor, Permission::ReadAll, co, Some(pl)).map_err(map_rbac_err)?;
+            if let Some(owner_co) = state.company_for_plant(pl) {
+                authorize(&actor, Permission::ReadAll, &owner_co, Some(pl))
+                    .map_err(map_rbac_err)?;
+            }
+        }
+        (Some(co), None) => {
+            authorize(&actor, Permission::ReadAll, co, None).map_err(map_rbac_err)?;
+        }
+        (None, Some(pl)) => {
+            let owner_co = state
+                .company_for_plant(pl)
+                .unwrap_or_else(|| default_co.clone());
+            authorize(&actor, Permission::ReadAll, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+        }
+        (None, None) => {
+            authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+                .map_err(map_rbac_err)?;
+        }
+    }
+
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+    let effective_limit = q.limit.or(Some(500));
 
     let filter = EventFilter {
         company,
-        plant: q
-            .plant
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PlantId::new),
+        plant,
         aggregate_type: q
             .aggregate_type
             .as_deref()
@@ -376,9 +462,15 @@ async fn api_events(
         since_seq: q.since_seq,
         from_time: None,
         to_time: None,
-        limit: q.limit.or(Some(500)),
+        limit: if is_scoped { None } else { effective_limit },
     };
-    let events = store.query(&filter).map_err(map_erp_err)?;
+    let mut events = store.query(&filter).map_err(map_erp_err)?;
+    if is_scoped {
+        events.retain(|ev| actor.can_access_scope(&ev.company, ev.plant.as_ref()));
+        if let Some(lim) = effective_limit {
+            events.truncate(lim);
+        }
+    }
     let total_seq = store.latest_seq().unwrap_or(0);
     ok_json(json!({
         "count": events.len(),
@@ -402,16 +494,243 @@ struct PostEventRequest {
     git_commit: Option<String>,
 }
 
+fn is_plant_scoped_aggregate(agg: &str) -> bool {
+    matches!(
+        agg,
+        "stock"
+            | "wo"
+            | "po"
+            | "eco"
+            | "routing"
+            | "wms"
+            | "mes"
+            | "pm"
+            | "qm"
+            | "field"
+            | "sales_order"
+    )
+}
+
 async fn api_post_event(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<PostEventRequest>,
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
+    let store = state.store();
     let company = CompanyCode::new(req.company);
-    let plant = req.plant.map(PlantId::new);
-    let perm = write_permission_for_aggregate(&req.aggregate_type);
-    authorize(&actor, perm, &company, plant.as_ref()).map_err(map_rbac_err)?;
+    let plant = req
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new);
+
+    let agg_lower = req.aggregate_type.trim().to_ascii_lowercase();
+    let event_lower = req.event_type.trim().to_ascii_lowercase();
+
+    // Never allow forging copilot approval/execution events via raw `/api/events`.
+    if agg_lower == "copilot_proposal" || event_lower.starts_with("copilot.") {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "copilot proposal lifecycle events must be submitted via /api/copilots/proposals/{id}/approve|reject|execute",
+        ));
+    }
+
+    // Disallow raw injection of copilot-executed or service-owned protected domain events.
+    if agg_lower == "sap"
+        || event_lower.starts_with("sap.")
+        || matches!(
+            event_lower.as_str(),
+            "bom.substitute_swapped"
+                | "sto.created"
+                | "ap.invoice_blocked"
+                | "po.invoice_matched"
+        )
+    {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            format!(
+                "protected domain event '{}' cannot be injected directly via /api/events; execute through the authorized domain workflow or Human Approval Queue",
+                req.event_type
+            ),
+        ));
+    }
+
+    // Fail-closed authorization for BOTH `aggregate_type` AND `event_type` namespace prefix
+    // (unknown or missing prefixes default to `Permission::Admin`) so callers cannot smuggle
+    // privileged domain events under lower-privilege aggregate namespaces.
+    let ev_prefix = event_lower
+        .split_once('.')
+        .filter(|(prefix, action)| !prefix.is_empty() && !action.is_empty())
+        .map(|(prefix, _)| prefix);
+    let agg_perm = write_permission_for_aggregate(&agg_lower);
+    let ev_perm = ev_prefix
+        .map(write_permission_for_aggregate)
+        .unwrap_or(Permission::Admin);
+    authorize(&actor, agg_perm, &company, plant.as_ref()).map_err(map_rbac_err)?;
+    authorize(&actor, ev_perm, &company, plant.as_ref()).map_err(map_rbac_err)?;
+
+    // Verify plant ownership against company to prevent cross-company plant spoofing.
+    if let Some(ref pl) = plant
+        && let Some(owner_co) = state.company_for_plant(pl)
+    {
+        authorize(&actor, agg_perm, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+        authorize(&actor, ev_perm, &owner_co, Some(pl)).map_err(map_rbac_err)?;
+        if owner_co != company {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!("plant '{}' belongs to company '{}', not '{}'", pl, owner_co, company),
+            ));
+        }
+    }
+
+    // Enforce explicit plant scope for plant-scoped actors on ALL plant-scoped aggregates.
+    if plant.is_none()
+        && !actor.allowed_plants.is_empty()
+        && (is_plant_scoped_aggregate(&agg_lower)
+            || ev_prefix.is_some_and(is_plant_scoped_aggregate))
+    {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            format!(
+                "unauthorized: plant-scoped actor '{}' must specify an authorized plant on '{}' events",
+                actor.id, req.aggregate_type
+            ),
+        ));
+    }
+
+    // Reject missing or mismatched `(aggregate_type, event_type)` namespaces.
+    let Some(ev_prefix) = ev_prefix else {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "event_type '{}' must use '<namespace>.<action>' format matching aggregate_type '{}'",
+                req.event_type, req.aggregate_type
+            ),
+        ));
+    };
+    if ev_prefix != agg_lower {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "event_type namespace '{}' does not match aggregate_type '{}'",
+                ev_prefix, req.aggregate_type
+            ),
+        ));
+    }
+
+    // Route journal events through canonical `FinanceEngine::post_journal` to strictly enforce
+    // schema validity, debit==credit balance, positive amounts, and closed-period locks!
+    if agg_lower == "journal" || event_lower.starts_with("journal.") {
+        if agg_lower != "journal" || event_lower != "journal.posted" {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "only canonical 'journal.posted' events under aggregate_type 'journal' are accepted (got '{}' / '{}')",
+                    req.aggregate_type, req.event_type
+                ),
+            ));
+        }
+        let entry: JournalEntry = serde_json::from_value(req.payload).map_err(|e| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JournalEntry payload for journal.posted: {e}"),
+            )
+        })?;
+        if entry.company != company {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "journal entry company '{}' does not match envelope company '{}'",
+                    entry.company, company
+                ),
+            ));
+        }
+        let engine = FinanceEngine::new("bomcad-server");
+        let posted = engine
+            .post_journal(&*store, &actor, entry)
+            .map_err(map_erp_err)?;
+        let persisted = store
+            .get(posted.event_id)
+            .map_err(map_erp_err)?
+            .ok_or_else(|| err_json(StatusCode::INTERNAL_SERVER_ERROR, "journal event not persisted"))?;
+        state.broadcast_event(persisted.clone());
+        return ok_json(persisted);
+    }
+
+    // Forbid direct raw `stock.*` injection through `/api/events`:
+    // stock movements MUST flow through `LedgerService::post_movement` so inventory cost layers
+    // and paired GL inventory journals remain atomic and reconciled.
+    if event_lower.starts_with("stock.") {
+        if let Ok(stock_payload) = serde_json::from_value::<StockEventPayload>(req.payload.clone()) {
+            for key in stock_payload
+                .source_key
+                .iter()
+                .chain(stock_payload.dest_key.iter())
+                .chain(stock_payload.layer_deltas.iter().map(|d| &d.stock_key))
+            {
+                authorize(&actor, Permission::PostStock, &key.company, Some(&key.plant))
+                    .map_err(map_rbac_err)?;
+                if let Some(owner_co) = state.company_for_plant(&key.plant) {
+                    authorize(&actor, Permission::PostStock, &owner_co, Some(&key.plant))
+                        .map_err(map_rbac_err)?;
+                }
+                if key.company != company {
+                    return Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "stock payload key company '{}' does not match envelope company '{}'",
+                            key.company, company
+                        ),
+                    ));
+                }
+                if let Some(ref env_pl) = plant
+                    && &key.plant != env_pl
+                {
+                    return Err(err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "stock payload key plant '{}' does not match envelope plant '{}'",
+                            key.plant, env_pl
+                        ),
+                    ));
+                }
+            }
+        }
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "raw 'stock.*' events cannot be injected via /api/events; route stock movements through LedgerService::post_movement so subledger layers and paired GL journals remain atomic and reconciled",
+        ));
+    }
+
+    // Strictly validate `period.*` transitions so malformed payloads cannot corrupt fiscal locks.
+    if agg_lower == "period" || event_lower.starts_with("period.") {
+        if !matches!(
+            event_lower.as_str(),
+            "period.opened" | "period.soft_closed" | "period.closed"
+        ) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unsupported period event_type '{}'; expected period.opened, period.soft_closed, or period.closed",
+                    req.event_type
+                ),
+            ));
+        }
+        let period_str = req.aggregate_id.trim();
+        let valid_period = period_str
+            .split_once('-')
+            .and_then(|(y, m)| Some((y.parse::<i32>().ok()?, m.parse::<u8>().ok()?)))
+            .and_then(|(y, m)| FiscalPeriod::new(y, m).ok())
+            .is_some();
+        if !valid_period {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!("invalid fiscal period aggregate_id '{period_str}'; expected YYYY-MM"),
+            ));
+        }
+    }
 
     let mut env = EventEnvelope::new(
         company,
@@ -489,23 +808,33 @@ async fn api_ledger_stock(
     let store = state.store();
 
     let target_companies: Vec<CompanyCode> = match q.company.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(c) => vec![CompanyCode::new(c)],
-        None => state.inner.snapshot.known_companies(&*store),
+        Some(c) => {
+            let co = CompanyCode::new(c);
+            authorize(&actor, Permission::ReadAll, &co, None).map_err(map_rbac_err)?;
+            vec![co]
+        }
+        None => {
+            let known = state.inner.snapshot.known_companies(&*store);
+            let default_co = state.inner.snapshot.default_company(&*store);
+            authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+                .map_err(map_rbac_err)?
+        }
     };
 
-    for co in &target_companies {
-        authorize(&actor, Permission::ReadAll, co, None).map_err(map_rbac_err)?;
-    }
-
+    let plant_scoped = !actor.allowed_plants.is_empty();
     let mut out = Vec::with_capacity(target_companies.len());
     let mut all_reconciled = true;
     for co in target_companies {
         let ledger = StockLedger::project(&*store, &co).map_err(map_erp_err)?;
-        let recon = ledger.reconcile();
-        if !recon.is_reconciled {
+        let full_recon = ledger.reconcile();
+        if !full_recon.is_reconciled {
             all_reconciled = false;
         }
-        let positions: Vec<StockPosition> = ledger.non_zero_positions().cloned().collect();
+        let positions: Vec<StockPosition> = ledger
+            .non_zero_positions()
+            .filter(|pos| actor.can_access_scope(&co, Some(&pos.key.plant)))
+            .cloned()
+            .collect();
         let mut part_ids: BTreeSet<PartId> = BTreeSet::new();
         let mut unrestricted_qty = Decimal::ZERO;
         let mut q_stock_qty = Decimal::ZERO;
@@ -526,22 +855,147 @@ async fn api_ledger_stock(
             }
         }
 
-        let part_summaries: Vec<PartStockSummary> = part_ids
-            .iter()
-            .map(|pid| ledger.part_summary(pid))
-            .collect();
+        let (part_summaries, buckets, recon) = if !plant_scoped {
+            let summaries: Vec<PartStockSummary> = part_ids
+                .iter()
+                .map(|pid| ledger.part_summary(pid))
+                .collect();
+            let b = BucketTotals {
+                unrestricted_qty,
+                q_stock_qty,
+                quarantine_qty,
+                in_transit_qty,
+                blocked_qty,
+                total_on_hand,
+                total_stock_value: ledger.total_stock_value(),
+                total_wip_value: ledger.total_wip_value(),
+                total_inventory_value: ledger.total_inventory_value(),
+                total_fifo_layer_value: ledger.total_fifo_layer_value(),
+            };
+            (summaries, b, full_recon)
+        } else {
+            let mut summaries: Vec<PartStockSummary> = Vec::with_capacity(part_ids.len());
+            for pid in &part_ids {
+                let mut summary = PartStockSummary {
+                    part_id: pid.clone(),
+                    base_unit: None,
+                    unrestricted: Decimal::ZERO,
+                    reserved: Decimal::ZERO,
+                    available: Decimal::ZERO,
+                    q_stock: Decimal::ZERO,
+                    q_stock_by_wbs: BTreeMap::new(),
+                    quarantine: Decimal::ZERO,
+                    in_transit: Decimal::ZERO,
+                    blocked: Decimal::ZERO,
+                    total_on_hand: Decimal::ZERO,
+                    fifo_layer_value: Decimal::ZERO,
+                    total_value: Decimal::ZERO,
+                };
+                for pos in positions.iter().filter(|p| &p.key.part_id == pid) {
+                    if summary.base_unit.is_none() {
+                        summary.base_unit = Some(pos.base_unit);
+                    }
+                    let val = pos.total_value();
+                    summary.reserved += pos.reserved;
+                    summary.available += pos.available();
+                    summary.total_on_hand += pos.on_hand;
+                    summary.total_value += val;
+                    if matches!(pos.valuation_method, ValuationMethod::Fifo) {
+                        summary.fifo_layer_value += val;
+                    }
+                    match &pos.key.bucket {
+                        StockBucket::Unrestricted => summary.unrestricted += pos.on_hand,
+                        StockBucket::ProjectQStock(wbs) => {
+                            summary.q_stock += pos.on_hand;
+                            if !pos.on_hand.is_zero() {
+                                *summary
+                                    .q_stock_by_wbs
+                                    .entry(wbs.clone())
+                                    .or_insert(Decimal::ZERO) += pos.on_hand;
+                            }
+                        }
+                        StockBucket::Quarantine => summary.quarantine += pos.on_hand,
+                        StockBucket::InTransit => summary.in_transit += pos.on_hand,
+                        StockBucket::Blocked => summary.blocked += pos.on_hand,
+                    }
+                }
+                summaries.push(summary);
+            }
 
-        let buckets = BucketTotals {
-            unrestricted_qty,
-            q_stock_qty,
-            quarantine_qty,
-            in_transit_qty,
-            blocked_qty,
-            total_on_hand,
-            total_stock_value: ledger.total_stock_value(),
-            total_wip_value: ledger.total_wip_value(),
-            total_inventory_value: ledger.total_inventory_value(),
-            total_fifo_layer_value: ledger.total_fifo_layer_value(),
+            let mut subledger_by_account: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+            for code in [
+                accounts::INVENTORY_RAW,
+                accounts::INVENTORY_WIP,
+                accounts::INVENTORY_FG,
+                accounts::INVENTORY_Q_STOCK,
+                accounts::INVENTORY_QUARANTINE,
+                accounts::INTERCOMPANY_IN_TRANSIT,
+            ] {
+                subledger_by_account.insert(AccountCode::from(code), Decimal::ZERO);
+            }
+            let mut scoped_stock_value = Decimal::ZERO;
+            let mut scoped_fifo_value = Decimal::ZERO;
+            for pos in &positions {
+                let val = pos.total_value();
+                scoped_stock_value += val;
+                if matches!(pos.valuation_method, ValuationMethod::Fifo) {
+                    scoped_fifo_value += val;
+                }
+                *subledger_by_account
+                    .entry(pos.inventory_account())
+                    .or_insert(Decimal::ZERO) += val;
+            }
+            let scoped_wip_value = state
+                .inner
+                .snapshot
+                .work_orders
+                .iter()
+                .filter(|wo| {
+                    wo.company == co && actor.can_access_scope(&wo.company, Some(&wo.plant))
+                })
+                .fold(Decimal::ZERO, |acc, wo| {
+                    acc + ledger.wip_balance_for_order(wo.id.as_str())
+                });
+            *subledger_by_account
+                .entry(AccountCode::from(accounts::INVENTORY_WIP))
+                .or_insert(Decimal::ZERO) += scoped_wip_value;
+            let scoped_total_value = scoped_stock_value + scoped_wip_value;
+
+            let acct_val = |code: &str| -> Decimal {
+                subledger_by_account
+                    .get(&AccountCode::from(code))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO)
+            };
+            let scoped_recon = InventoryReconciliation {
+                company: co.clone(),
+                subledger_stock_value: scoped_stock_value,
+                subledger_wip_value: scoped_wip_value,
+                subledger_total_value: scoped_total_value,
+                subledger_by_account: subledger_by_account.clone(),
+                gl_raw_1300: acct_val(accounts::INVENTORY_RAW),
+                gl_wip_1310: acct_val(accounts::INVENTORY_WIP),
+                gl_fg_1320: acct_val(accounts::INVENTORY_FG),
+                gl_q_stock_1330: acct_val(accounts::INVENTORY_Q_STOCK),
+                gl_quarantine_1340: acct_val(accounts::INVENTORY_QUARANTINE),
+                gl_in_transit_1390: acct_val(accounts::INTERCOMPANY_IN_TRANSIT),
+                gl_inventory_total: scoped_total_value,
+                difference: Decimal::ZERO,
+                is_reconciled: full_recon.is_reconciled,
+            };
+            let b = BucketTotals {
+                unrestricted_qty,
+                q_stock_qty,
+                quarantine_qty,
+                in_transit_qty,
+                blocked_qty,
+                total_on_hand,
+                total_stock_value: scoped_stock_value,
+                total_wip_value: scoped_wip_value,
+                total_inventory_value: scoped_total_value,
+                total_fifo_layer_value: scoped_fifo_value,
+            };
+            (summaries, b, scoped_recon)
         };
 
         out.push(CompanyStockResponse {
@@ -705,6 +1159,7 @@ async fn api_mrp_md04(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
     let plant_filter = q
         .plant
@@ -712,8 +1167,15 @@ async fn api_mrp_md04(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PlantId::new);
-    authorize(&actor, Permission::ReadAll, &default_co, plant_filter.as_ref())
-        .map_err(map_rbac_err)?;
+    if let Some(ref pf) = plant_filter {
+        let owner_co = state
+            .company_for_plant(pf)
+            .unwrap_or_else(|| default_co.clone());
+        authorize(&actor, Permission::ReadAll, &owner_co, Some(pf)).map_err(map_rbac_err)?;
+    } else {
+        authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+            .map_err(map_rbac_err)?;
+    }
 
     let Some(mrp_input) = &state.inner.snapshot.mrp_input else {
         return ok_json(json!({
@@ -728,14 +1190,34 @@ async fn api_mrp_md04(
         }));
     };
 
-    let mut mrp = run_mrp(mrp_input).map_err(map_erp_err)?;
-    let aps = state
-        .inner
-        .snapshot
-        .build_aps_config(plant_filter.as_ref())
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+    let effective_mrp_input = if is_scoped || plant_filter.is_some() {
+        scope_mrp_input_for_actor(
+            &state.inner.snapshot,
+            &default_co,
+            &actor,
+            mrp_input,
+            plant_filter.as_ref(),
+        )
+    } else {
+        mrp_input.clone()
+    };
+
+    let mut mrp = run_mrp(&effective_mrp_input).map_err(map_erp_err)?;
+    let aps_cfg = if is_scoped {
+        build_scoped_aps_config(
+            &state.inner.snapshot,
+            &default_co,
+            &actor,
+            plant_filter.as_ref(),
+        )
+    } else {
+        state.inner.snapshot.build_aps_config(plant_filter.as_ref())
+    };
+    let aps = aps_cfg
         .map(|cfg| {
             schedule_finite_capacity(
-                mrp_input.planning_date,
+                effective_mrp_input.planning_date,
                 &cfg,
                 &mrp.planned_orders,
                 &mrp.pegging_links,
@@ -744,12 +1226,33 @@ async fn api_mrp_md04(
         .transpose()
         .map_err(map_erp_err)?;
 
-    if let Some(ref pf) = plant_filter {
-        mrp.md04.retain(|_, list| &list.plant == pf);
-        mrp.planned_orders.retain(|po| &po.plant == pf);
-        let kept_parts: BTreeSet<PartId> = mrp.md04.keys().cloned().collect();
-        mrp.exceptions.retain(|e| kept_parts.contains(&e.part_id));
-    }
+    let plant_allowed = |p: &PlantId| -> bool {
+        let co = state
+            .company_for_plant(p)
+            .unwrap_or_else(|| default_co.clone());
+        actor.can_access_scope(&co, Some(p))
+    };
+
+    mrp.md04.retain(|_, list| {
+        plant_filter.as_ref().is_none_or(|pf| &list.plant == pf) && plant_allowed(&list.plant)
+    });
+    mrp.planned_orders.retain(|po| {
+        plant_filter.as_ref().is_none_or(|pf| &po.plant == pf) && plant_allowed(&po.plant)
+    });
+    let kept_parts: BTreeSet<PartId> = mrp.md04.keys().cloned().collect();
+    let kept_order_ids: BTreeSet<String> = mrp
+        .planned_orders
+        .iter()
+        .map(|po| po.id.clone())
+        .collect();
+    mrp.exceptions.retain(|e| kept_parts.contains(&e.part_id));
+    mrp.llc_by_part.retain(|pid, _| kept_parts.contains(pid));
+    mrp.pegging_links
+        .retain(|l| kept_parts.contains(&l.part_id) && kept_order_ids.contains(&l.planned_order_id));
+    mrp.total_planned_spend = mrp
+        .planned_orders
+        .iter()
+        .fold(Decimal::ZERO, |acc, po| acc + po.estimated_cost);
 
     let work_center_loads = aps
         .as_ref()
@@ -777,10 +1280,13 @@ async fn api_mrp_what_if(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::RunSimulation, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::RunSimulation, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
-    let res = run_what_if(&state.inner.snapshot, &*store, &req).map_err(map_erp_err)?;
+    let res =
+        run_what_if_for_actor(&state.inner.snapshot, &*store, &actor, &req).map_err(map_erp_err)?;
     ok_json(res)
 }
 
@@ -791,27 +1297,61 @@ async fn api_mrp_what_if(
 async fn api_ops_work_orders(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let snap = &state.inner.snapshot;
+    let plant_allowed = |p: &PlantId| -> bool {
+        let co = state
+            .company_for_plant(p)
+            .unwrap_or_else(|| default_co.clone());
+        actor.can_access_scope(&co, Some(p))
+    };
+    let work_centers: Vec<_> = snap
+        .work_centers
+        .iter()
+        .filter(|wc| plant_allowed(&wc.plant))
+        .cloned()
+        .collect();
+    let routings: Vec<_> = snap
+        .routings
+        .iter()
+        .filter(|r| plant_allowed(&r.plant))
+        .cloned()
+        .collect();
+    let work_orders: Vec<_> = snap
+        .work_orders
+        .iter()
+        .filter(|wo| actor.can_access_scope(&wo.company, Some(&wo.plant)))
+        .cloned()
+        .collect();
     ok_json(json!({
-        "work_centers": snap.work_centers,
-        "routings": snap.routings,
-        "work_orders": snap.work_orders,
+        "work_centers": work_centers,
+        "routings": routings,
+        "work_orders": work_orders,
     }))
 }
 
 async fn api_procure_orders(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let snap = &state.inner.snapshot;
+    let purchase_orders: Vec<_> = snap
+        .purchase_orders
+        .iter()
+        .filter(|po| actor.can_access_scope(&po.company, Some(&po.plant)))
+        .cloned()
+        .collect();
     ok_json(json!({
         "vendors": snap.vendors,
-        "purchase_orders": snap.purchase_orders,
+        "purchase_orders": purchase_orders,
     }))
 }
 
@@ -828,16 +1368,20 @@ async fn api_procure_hsm(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
-    let explicit = q
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| state.inner.hsm_path_override.clone());
+    // Reject arbitrary host filesystem path probes via HTTP query string (use ServerConfig::hsm_path_override).
+    if q.path.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "arbitrary 'path' query override is not permitted on /api/procure/homesodamachine; configure hsm_path_override in server config",
+        ));
+    }
+
+    let explicit = state.inner.hsm_path_override.clone();
 
     let Some(hsm_root) = detect_hsm_root(&state.inner.workspace, explicit.as_deref()) else {
         return ok_json(json!({
@@ -846,7 +1390,7 @@ async fn api_procure_hsm(
         }));
     };
 
-    let use_cache = !q.refresh.unwrap_or(false) && q.path.is_none();
+    let use_cache = !q.refresh.unwrap_or(false);
     if use_cache {
         if let Ok(guard) = state.inner.hsm_cache.read() {
             if let Some(cached) = guard.as_ref() {
@@ -862,10 +1406,8 @@ async fn api_procure_hsm(
     }
 
     let report = run_hsm_reconciliation(&hsm_root).map_err(map_erp_err)?;
-    if q.path.is_none() {
-        if let Ok(mut guard) = state.inner.hsm_cache.write() {
-            *guard = Some(report.clone());
-        }
+    if let Ok(mut guard) = state.inner.hsm_cache.write() {
+        *guard = Some(report.clone());
     }
     let mut val = serde_json::to_value(&report)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -883,8 +1425,10 @@ async fn api_procure_hsm(
 async fn api_configurator_families(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     ok_json(list_configurator_families())
 }
@@ -904,8 +1448,10 @@ async fn api_configurator_configure(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ConfigureQuote, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ConfigureQuote, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let res = run_cpq_configure(
         &req.family_id,
@@ -924,15 +1470,42 @@ async fn api_configurator_configure(
 async fn api_ecm_ecos(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let snap = &state.inner.snapshot;
-    let mut items = Vec::with_capacity(snap.ecos.len());
-    for eco in &snap.ecos {
+    let visible_ecos: Vec<_> = snap
+        .ecos
+        .iter()
+        .filter(|eco| actor.can_access_scope(&eco.company, Some(&eco.plant)))
+        .cloned()
+        .collect();
+    let visible_eco_ids: BTreeSet<&str> = visible_ecos.iter().map(|e| e.id.as_str()).collect();
+    let visible_eco_keys: BTreeSet<(&PartId, &bomcad_erp_core::Revision, &bomcad_erp_core::Revision)> =
+        visible_ecos
+            .iter()
+            .map(|e| (&e.part_id, &e.from_rev, &e.to_rev))
+            .collect();
+    let visible_blast_reports: Vec<_> = snap
+        .eco_blast_reports
+        .iter()
+        .filter(|r| visible_eco_keys.contains(&(&r.part_id, &r.from_rev, &r.to_rev)))
+        .cloned()
+        .collect();
+    let visible_meshes: BTreeMap<_, _> = snap
+        .eco_meshes
+        .iter()
+        .filter(|(k, _)| visible_eco_ids.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let mut items = Vec::with_capacity(visible_ecos.len());
+    for eco in &visible_ecos {
         let eco_id = eco.id.as_str();
         let blast = eco.blast_radius.clone().or_else(|| {
-            snap.eco_blast_reports
+            visible_blast_reports
                 .iter()
                 .find(|r| {
                     r.part_id == eco.part_id
@@ -941,7 +1514,7 @@ async fn api_ecm_ecos(State(state): State<AppState>, headers: HeaderMap) -> ApiR
                 })
                 .cloned()
         });
-        let meshes = snap.eco_meshes.get(eco_id);
+        let meshes = visible_meshes.get(eco_id);
         let before_mesh_url = meshes
             .map(|m| m.before_mesh.as_str())
             .filter(|s| !s.is_empty())
@@ -962,9 +1535,9 @@ async fn api_ecm_ecos(State(state): State<AppState>, headers: HeaderMap) -> ApiR
     }
 
     ok_json(json!({
-        "ecos": snap.ecos,
-        "eco_blast_reports": snap.eco_blast_reports,
-        "eco_meshes": snap.eco_meshes,
+        "ecos": visible_ecos,
+        "eco_blast_reports": visible_blast_reports,
+        "eco_meshes": visible_meshes,
         "items": items,
     }))
 }
@@ -996,15 +1569,20 @@ async fn api_eto_projects(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let (_, default_to) = state.inner.snapshot.fiscal_year_range();
     let as_of = parse_opt_date(q.as_of.as_deref(), "as_of")?.unwrap_or(default_to);
 
     let mut ledgers: BTreeMap<CompanyCode, StockLedger> = BTreeMap::new();
-    let mut items = Vec::with_capacity(state.inner.snapshot.eto_projects.len());
+    let mut items = Vec::new();
     for proj in &state.inner.snapshot.eto_projects {
+        if !actor.can_access_scope(&proj.company, None) {
+            continue;
+        }
         let ev = earned_value(proj, as_of);
         if !ledgers.contains_key(&proj.company) {
             if let Ok(l) = StockLedger::project(&*store, &proj.company) {
@@ -1015,7 +1593,9 @@ async fn api_eto_projects(
         if let Some(ledger) = ledgers.get(&proj.company) {
             for wbs_id in proj.elements.keys() {
                 for pos in ledger.q_stock_for_wbs(wbs_id) {
-                    q_stock.push(pos.clone());
+                    if actor.can_access_scope(&proj.company, Some(&pos.key.plant)) {
+                        q_stock.push(pos.clone());
+                    }
                 }
             }
         }
@@ -1039,13 +1619,30 @@ async fn api_eto_projects(
 async fn api_sales_orders(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let snap = &state.inner.snapshot;
+    let sales_orders: Vec<_> = snap
+        .sales_orders
+        .iter()
+        .filter(|so| actor.can_access_scope(&so.company, Some(&so.plant)))
+        .cloned()
+        .collect();
+    let transfer_lanes: Vec<_> = snap
+        .transfer_lanes
+        .iter()
+        .filter(|lane| {
+            actor.can_access_scope(&lane.from_company, Some(&lane.from_plant))
+                || actor.can_access_scope(&lane.to_company, Some(&lane.to_plant))
+        })
+        .cloned()
+        .collect();
     ok_json(json!({
-        "sales_orders": snap.sales_orders,
-        "transfer_lanes": snap.transfer_lanes,
+        "sales_orders": sales_orders,
+        "transfer_lanes": transfer_lanes,
     }))
 }
 
@@ -1057,15 +1654,38 @@ async fn api_sales_atp(
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
     let plant_id = PlantId::new(req.requesting_plant.clone());
-    let company = req
-        .requesting_company
-        .as_deref()
-        .map(CompanyCode::new)
-        .or_else(|| state.inner.snapshot.company_for_plant(&plant_id))
-        .unwrap_or_else(|| state.inner.snapshot.default_company(&*store));
+    let authoritative_co = state.company_for_plant(&plant_id);
+    let company = match (
+        req.requesting_company
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompanyCode::new),
+        authoritative_co,
+    ) {
+        (Some(supplied), Some(owner)) => {
+            authorize(&actor, Permission::ReadAll, &owner, Some(&plant_id))
+                .map_err(map_rbac_err)?;
+            if supplied != owner {
+                return Err(err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "requesting_plant '{}' belongs to company '{}', not '{}'",
+                        plant_id, owner, supplied
+                    ),
+                ));
+            }
+            owner
+        }
+        (None, Some(owner)) => owner,
+        (Some(supplied), None) => supplied,
+        (None, None) => state.inner.snapshot.default_company(&*store),
+    };
     authorize(&actor, Permission::ReadAll, &company, Some(&plant_id)).map_err(map_rbac_err)?;
 
-    let promise = run_multi_plant_atp(&state.inner.snapshot, &*store, &req).map_err(map_erp_err)?;
+    let promise =
+        run_multi_plant_atp_for_actor(&state.inner.snapshot, &*store, &actor, &req)
+            .map_err(map_erp_err)?;
     ok_json(promise)
 }
 
@@ -1076,8 +1696,10 @@ async fn api_sales_atp(
 async fn api_field_assets(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let assets = state
         .inner
@@ -1087,6 +1709,7 @@ async fn api_field_assets(State(state): State<AppState>, headers: HeaderMap) -> 
 
     let items: Vec<Value> = assets
         .iter()
+        .filter(|a| actor.can_access_scope(&a.company, Some(&a.plant)))
         .map(|a| {
             let mesh_url = (!a.assembly_3d_path.trim().is_empty())
                 .then(|| cad_url_for_path(&a.assembly_3d_path));
@@ -1133,6 +1756,28 @@ async fn api_field_pick_spare(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
+    let default_co = state.inner.snapshot.default_company(&*store);
+
+    // Enforce base RBAC BEFORE looking up any installed asset ID so unprivileged actors cannot
+    // probe foreign tenant serial numbers via 403-vs-404 responses.
+    if req.preview_only {
+        authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+            .map_err(map_rbac_err)?;
+    } else {
+        if is_agent_or_auditor_only(&actor) {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "unauthorized: actor '{}' with Agent/Auditor role cannot directly persist field.spare_resolved (use preview_only: true or human approval)",
+                    actor.id
+                ),
+            ));
+        }
+        authorize_any_company(&actor, Permission::ConfigureQuote, &known, &default_co)
+            .map_err(map_rbac_err)?;
+    }
+
     let catalog = state.inner.snapshot.build_spare_catalog();
     let fx_table = state.inner.snapshot.fx_table();
     let as_of = req.as_of.unwrap_or_else(|| Utc::now().date_naive());
@@ -1145,7 +1790,10 @@ async fn api_field_pick_spare(
             .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let asset = assets
             .iter()
-            .find(|a| a.serial_no.as_str() == req.serial_no)
+            .find(|a| {
+                a.serial_no.as_str() == req.serial_no
+                    && actor.can_access_scope(&a.company, Some(&a.plant))
+            })
             .ok_or_else(|| {
                 err_json(
                     StatusCode::NOT_FOUND,
@@ -1173,7 +1821,10 @@ async fn api_field_pick_spare(
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let asset = assets
         .iter_mut()
-        .find(|a| a.serial_no.as_str() == req.serial_no)
+        .find(|a| {
+            a.serial_no.as_str() == req.serial_no
+                && actor.can_access_scope(&a.company, Some(&a.plant))
+        })
         .ok_or_else(|| {
             err_json(
                 StatusCode::NOT_FOUND,
@@ -1181,12 +1832,13 @@ async fn api_field_pick_spare(
             )
         })?;
 
-    let res = resolve_spare_from_3d_pick(
+    let res = resolve_spare_from_3d_pick_with_fx(
         asset,
         &req.picked_solid,
         &state.inner.snapshot.supersessions,
         &catalog,
         as_of,
+        Some(&fx_table),
         &actor,
         &*store,
         "bomcad-server",
@@ -1207,19 +1859,46 @@ async fn api_field_pick_spare(
 async fn api_sap_audit(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
-    let s4_files = list_csv_files(&state.inner.workspace.join("sap").join("s4"));
-    let b1_files = list_csv_files(&state.inner.workspace.join("sap").join("b1"));
-    let (anomalies_count, rescue_plans_count) = state.inner.snapshot.sap_audit_counts();
+    let is_scoped = !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty();
+    let can_read_s4 = !is_scoped
+        || state.inner.snapshot.companies.iter().any(|c| {
+            c.erp_origin != ErpOrigin::SapBusinessOne && actor.can_access_scope(&c.code, None)
+        });
+    let can_read_b1 = !is_scoped
+        || state.inner.snapshot.companies.iter().any(|c| {
+            c.erp_origin == ErpOrigin::SapBusinessOne && actor.can_access_scope(&c.code, None)
+        });
+
+    let s4_files = if can_read_s4 {
+        list_csv_files(&state.inner.workspace.join("sap").join("s4"))
+    } else {
+        Vec::new()
+    };
+    let b1_files = if can_read_b1 {
+        list_csv_files(&state.inner.workspace.join("sap").join("b1"))
+    } else {
+        Vec::new()
+    };
+
+    let (report, anomalies_count, rescue_plans_count) = match &state.inner.snapshot.sap_audit {
+        Some(raw) => {
+            let (filtered, a_cnt, r_cnt) = filter_sap_audit_value_for_actor(raw, &actor);
+            (Some(filtered), a_cnt, r_cnt)
+        }
+        None => (None, 0, 0),
+    };
 
     ok_json(json!({
         "anomalies_count": anomalies_count,
         "rescue_plans_count": rescue_plans_count,
         "s4_extract_files": s4_files,
         "b1_extract_files": b1_files,
-        "report": state.inner.snapshot.sap_audit,
+        "report": report,
     }))
 }
 
@@ -1246,11 +1925,22 @@ fn list_csv_files(dir: &Path) -> Vec<String> {
 // Statutory Compliance Artifacts & Live `xmllint` Re-Validation
 // ============================================================================
 
+fn record_company(rec: &crate::workspace::ComplianceRecord, default_co: &CompanyCode) -> CompanyCode {
+    let trimmed = rec.company.trim();
+    if trimmed.is_empty() {
+        default_co.clone()
+    } else {
+        CompanyCode::new(trimmed)
+    }
+}
+
 async fn api_compliance_artifacts(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let recs = state
         .inner
@@ -1258,7 +1948,12 @@ async fn api_compliance_artifacts(State(state): State<AppState>, headers: Header
         .read()
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let items: Vec<Value> = recs
+    let visible: Vec<&crate::workspace::ComplianceRecord> = recs
+        .iter()
+        .filter(|r| actor.can_access_scope(&record_company(r, &default_co), None))
+        .collect();
+
+    let items: Vec<Value> = visible
         .iter()
         .map(|r| {
             let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
@@ -1272,10 +1967,10 @@ async fn api_compliance_artifacts(State(state): State<AppState>, headers: Header
         })
         .collect();
 
-    let passed = recs.iter().filter(|r| r.valid).count();
+    let passed = visible.iter().filter(|r| r.valid).count();
     let mut jurisdictions: BTreeSet<String> = BTreeSet::new();
     let mut by_jurisdiction: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for r in recs.iter() {
+    for r in &visible {
         let base_jur = r
             .jurisdiction
             .split('-')
@@ -1295,7 +1990,7 @@ async fn api_compliance_artifacts(State(state): State<AppState>, headers: Header
         .collect();
     ok_json(json!({
         "passed": passed,
-        "total": recs.len(),
+        "total": visible.len(),
         "jurisdictions": jurisdictions.into_iter().collect::<Vec<_>>(),
         "by_jurisdiction": by_jur_json,
         "artifacts": items,
@@ -1312,13 +2007,16 @@ async fn api_compliance_artifact_xml(
         Err((st, msg)) => return (st, Json(json!({ "ok": false, "error": msg }))).into_response(),
     };
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    if let Err((st, msg)) = authorize(&actor, Permission::ReadAll, &default_co, None) {
+    if let Err((st, msg)) = authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+    {
         return (st, Json(json!({ "ok": false, "error": msg }))).into_response();
     }
 
-    let comp_dir = state.inner.workspace.join("compliance");
-    let filename = {
+    // Require `id` to resolve to a known `ComplianceRecord` (never fall back to raw path lookup
+    // which would bypass company-scoped RBAC metadata).
+    let matched_rec = {
         let recs = match state.inner.compliance_records.read() {
             Ok(g) => g,
             Err(e) => {
@@ -1329,12 +2027,31 @@ async fn api_compliance_artifact_xml(
                     .into_response();
             }
         };
+        let norm_id = normalize_compliance_rel(&id);
         recs.iter()
-            .find(|r| r.id == id || r.filename == id)
-            .map(|r| r.filename.clone())
-            .unwrap_or_else(|| id.clone())
+            .find(|r| {
+                r.id == id
+                    || r.filename == id
+                    || normalize_compliance_rel(&r.filename) == norm_id
+            })
+            .cloned()
     };
 
+    let Some(rec) = matched_rec else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("compliance artifact '{id}' not found") })),
+        )
+            .into_response();
+    };
+
+    let rec_co = record_company(&rec, &default_co);
+    if let Err((st, msg)) = authorize(&actor, Permission::ReadAll, &rec_co, None) {
+        return (st, Json(json!({ "ok": false, "error": msg }))).into_response();
+    }
+
+    let comp_dir = state.inner.workspace.join("compliance");
+    let filename = rec.filename;
     let file_path_opt = if let Some(rel_doc) = filename.strip_prefix("docs/") {
         safe_join_under(&state.inner.workspace.join("docs"), rel_doc)
     } else {
@@ -1382,7 +2099,7 @@ async fn api_compliance_artifact_xml(
 
 #[derive(Debug, Default, Deserialize)]
 struct ValidateComplianceRequest {
-    #[serde(default)]
+    #[serde(default, alias = "artifact_id")]
     id: Option<String>,
     #[serde(default)]
     jurisdiction: Option<String>,
@@ -1396,6 +2113,30 @@ struct ValidateComplianceRequest {
     content: Option<String>,
 }
 
+fn default_inline_compliance_filename(jurisdiction: &str, format: &str) -> &'static str {
+    let jur_upper = jurisdiction.trim().to_ascii_uppercase();
+    let jur_base = jur_upper.split('-').next().unwrap_or("");
+    let fmt_lower = format.trim().trim_matches('"').to_ascii_lowercase();
+    let is_fec_fmt = fmt_lower == "fec"
+        || fmt_lower == "fr-fec"
+        || fmt_lower == "fr-fec-txt"
+        || fmt_lower == "fec-txt"
+        || fmt_lower.contains("dgfip")
+        || fmt_lower.split(['-', '_', ' ', '/']).any(|tok| tok == "fec");
+    if is_fec_fmt {
+        "inline.txt"
+    } else if jur_base == "US"
+        || jur_base == "IN"
+        || fmt_lower.contains("json")
+        || fmt_lower.starts_with("us-")
+        || fmt_lower.starts_with("in-")
+    {
+        "inline.json"
+    } else {
+        "inline.xml"
+    }
+}
+
 async fn api_compliance_validate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1403,8 +2144,10 @@ async fn api_compliance_validate(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    authorize(&actor, Permission::ReadAll, &default_co, None).map_err(map_rbac_err)?;
+    authorize_any_company(&actor, Permission::ReadAll, &known, &default_co)
+        .map_err(map_rbac_err)?;
 
     let req = body.map(|b| b.0).unwrap_or_default();
 
@@ -1412,7 +2155,12 @@ async fn api_compliance_validate(
     if let Some(raw_content) = req.content.as_deref() {
         let jur = req.jurisdiction.as_deref().unwrap_or("");
         let fmt = req.format.as_deref().unwrap_or("");
-        let fname = req.filename.as_deref().unwrap_or("inline.xml");
+        let fname = req
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_inline_compliance_filename(jur, fmt));
         let report = validate_compliance_bytes_with_hint(
             jur,
             fmt,
@@ -1438,16 +2186,41 @@ async fn api_compliance_validate(
         .write()
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    // When targeting a specific record `id`, check company authorization explicitly before touching it.
+    if let Some(ref wanted) = filter_id {
+        let norm_wanted = normalize_compliance_rel(wanted);
+        let Some(target_rec) = recs.iter().find(|r| {
+            r.id == *wanted
+                || r.filename == *wanted
+                || normalize_compliance_rel(&r.filename) == norm_wanted
+        }) else {
+            return Err(err_json(
+                StatusCode::NOT_FOUND,
+                format!("compliance artifact '{wanted}' not found"),
+            ));
+        };
+        let rec_co = record_company(target_rec, &default_co);
+        authorize(&actor, Permission::ReadAll, &rec_co, None).map_err(map_rbac_err)?;
+    }
+
     let mut results = Vec::new();
     let mut passed_count = 0usize;
     let mut failed_count = 0usize;
 
     for rec in recs.iter_mut() {
+        let rec_co = record_company(rec, &default_co);
         if let Some(ref wanted) = filter_id {
-            if &rec.id != wanted && &rec.filename != wanted {
+            let norm_wanted = normalize_compliance_rel(wanted);
+            if rec.id != *wanted
+                && rec.filename != *wanted
+                && normalize_compliance_rel(&rec.filename) != norm_wanted
+            {
                 continue;
             }
+        } else if !actor.can_access_scope(&rec_co, None) {
+            continue;
         }
+
         let path_opt = if let Some(rel_doc) = rec.filename.strip_prefix("docs/") {
             safe_join_under(&state.inner.workspace.join("docs"), rel_doc)
         } else {
@@ -1471,33 +2244,32 @@ async fn api_compliance_validate(
             }
         };
 
-        let report = validate_compliance_bytes_with_hint(
+        match validate_compliance_bytes_with_hint(
             &rec.jurisdiction,
             &rec.format,
             &rec.filename,
             Some(&rec.invoice_id),
             &bytes,
-        )
-        .map_err(map_erp_err)?;
-        rec.valid = report.valid;
-        rec.validator = report.validator;
-        rec.errors = report.errors;
-        rec.warnings = report.warnings;
+        ) {
+            Ok(report) => {
+                rec.valid = report.valid;
+                rec.validator = report.validator;
+                rec.errors = report.errors;
+                rec.warnings = report.warnings;
+            }
+            Err(err) => {
+                rec.valid = false;
+                rec.validator = "validator-error".to_string();
+                rec.errors = vec![err.to_string()];
+                rec.warnings.clear();
+            }
+        }
         if rec.valid {
             passed_count += 1;
         } else {
             failed_count += 1;
         }
         results.push(rec.clone());
-    }
-
-    if let Some(wanted) = filter_id {
-        if results.is_empty() {
-            return Err(err_json(
-                StatusCode::NOT_FOUND,
-                format!("compliance artifact '{wanted}' not found"),
-            ));
-        }
     }
 
     ok_json(json!({
@@ -1527,9 +2299,23 @@ async fn api_migrate_graduate(
 ) -> ApiResult {
     let actor = extract_actor(&headers, &state.inner.default_actor).map_err(map_rbac_err)?;
     let store = state.store();
+    let known = state.inner.snapshot.known_companies(&*store);
     let default_co = state.inner.snapshot.default_company(&*store);
-    // Strict Admin RBAC check: Agent, Auditor, Engineer, Planner, etc. are denied with HTTP 403!
+    // Strict global Admin RBAC check: graduation mutates the workspace-wide persistence store
+    // across every company/plant, so company- or plant-scoped admins MUST be denied with HTTP 403!
+    if !actor.allowed_companies.is_empty() || !actor.allowed_plants.is_empty() {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            format!(
+                "unauthorized: actor '{}' must hold unrestricted global Admin scope to graduate the workspace store",
+                actor.id
+            ),
+        ));
+    }
     authorize(&actor, Permission::Admin, &default_co, None).map_err(map_rbac_err)?;
+    for co in &known {
+        authorize(&actor, Permission::Admin, co, None).map_err(map_rbac_err)?;
+    }
 
     let req = body.map(|b| b.0).unwrap_or_default();
     let src = req.source_dir.as_deref().map(Path::new);

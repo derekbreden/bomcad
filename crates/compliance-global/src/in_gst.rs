@@ -4,6 +4,7 @@
 //! `jsonschema`, real `SHA-256` IRN calculation, and [`MockNicIrpTransport`] OpenSSL RSA-2048
 //! RS256 JWT signing & verification (`SignedInvoice` + `SignedQRCode`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -111,12 +112,12 @@ fn gstin_char_value(ch: u8) -> Option<u32> {
 /// Computes the official GSTN Luhn mod-36 check character (15th char) from a 14-character GSTIN prefix.
 pub fn compute_gstin_check_char(prefix14: &str) -> ErpResult<char> {
     let norm = prefix14.trim().to_ascii_uppercase();
-    let bytes = norm.as_bytes();
-    if bytes.len() != 14 {
+    if !norm.is_ascii() || norm.len() != 14 {
         return Err(ErpError::Validation(format!(
-            "GSTIN prefix '{prefix14}' must be exactly 14 alphanumeric characters"
+            "GSTIN prefix '{prefix14}' must be exactly 14 ASCII alphanumeric characters"
         )));
     }
+    let bytes = norm.as_bytes();
     let mut sum = 0u32;
     for (idx, &b) in bytes.iter().enumerate() {
         let code_point = gstin_char_value(b).ok_or_else(|| {
@@ -151,12 +152,12 @@ pub fn make_valid_gstin(prefix14: &str) -> ErpResult<String> {
 /// - 15th character matches the GSTN mod-36 check character!
 pub fn validate_gstin(gstin: &str) -> ErpResult<String> {
     let norm = gstin.trim().to_ascii_uppercase();
-    let b = norm.as_bytes();
-    if b.len() != 15 {
+    if !norm.is_ascii() || norm.len() != 15 {
         return Err(ErpError::Validation(format!(
-            "invalid Indian GSTIN '{gstin}': must be exactly 15 characters"
+            "invalid Indian GSTIN '{gstin}': must be exactly 15 ASCII characters"
         )));
     }
+    let b = norm.as_bytes();
     let stcd = &norm[0..2];
     lookup_in_state(stcd)?;
 
@@ -423,9 +424,33 @@ fn compute_in_gst(
     let mut total_sgst = Decimal::ZERO;
     let mut total_igst = Decimal::ZERO;
     let mut computed_lines = Vec::with_capacity(invoice.lines.len());
-    let mut primary_rate = Decimal::ZERO;
+    let mut slab_groups: BTreeMap<Decimal, (Decimal, Decimal, Decimal, Decimal)> = BTreeMap::new();
 
     for line in &mut invoice.lines {
+        if line.quantity.is_zero() {
+            return Err(ErpError::Validation(format!(
+                "IN GST e-Invoice item line {} quantity must be non-zero",
+                line.line_no
+            )));
+        }
+        if line.quantity.is_sign_negative() {
+            if invoice.kind == InvoiceKind::CreditNote {
+                // NIC v1.1 schema enforces `minimum: 0` on Qty/AssAmt/TotInvVal even on DocTyp=CRN;
+                // normalize negative CreditNote quantities via `.abs()`.
+                line.quantity = line.quantity.abs();
+            } else {
+                return Err(ErpError::Validation(format!(
+                    "IN GST e-Invoice item line {} has negative quantity '{}', which violates NIC v1.1 minimum:0 schema constraint",
+                    line.line_no, line.quantity
+                )));
+            }
+        }
+        if line.unit_price.is_sign_negative() {
+            return Err(ErpError::Validation(format!(
+                "IN GST e-Invoice item line {} has negative unit_price '{}', which violates NIC v1.1 minimum:0 schema constraint",
+                line.line_no, line.unit_price
+            )));
+        }
         let hsn = match line.commodity_code.as_deref() {
             Some(c) if !c.trim().is_empty() => validate_hsn(c)?,
             _ => DEFAULT_HSN_CODE.to_string(),
@@ -433,7 +458,6 @@ fn compute_in_gst(
         let is_service = hsn.starts_with("99");
         let ass_amt = round_tax(line.quantity * line.unit_price, 2);
         let gst_rate = resolve_gst_slab_rate(supply_kind, line.tax_rate, pack.default_gst_rate);
-        primary_rate = gst_rate;
 
         let (cgst_amt, sgst_amt, igst_amt) = match supply_kind {
             InSupplyKind::IntraState => {
@@ -464,6 +488,17 @@ fn compute_in_gst(
         total_sgst += sgst_amt;
         total_igst += igst_amt;
 
+        let slab = slab_groups.entry(gst_rate.normalize()).or_insert((
+            Decimal::ZERO,
+            Decimal::ZERO,
+            Decimal::ZERO,
+            Decimal::ZERO,
+        ));
+        slab.0 += ass_amt;
+        slab.1 += cgst_amt;
+        slab.2 += sgst_amt;
+        slab.3 += igst_amt;
+
         computed_lines.push(ComputedGstLine {
             hsn,
             is_service,
@@ -491,36 +526,41 @@ fn compute_in_gst(
     let mut breakdown = Vec::new();
     match supply_kind {
         InSupplyKind::IntraState => {
-            let half_rate = primary_rate / Decimal::from(2);
-            breakdown.push(TaxBreakdownLine {
-                jurisdiction: format!("IN-{seller_stcd}"),
-                tax_type: "CGST".into(),
-                category: "B2B".into(),
-                taxable_base: subtotal,
-                rate: half_rate,
-                amount: total_cgst,
-                reverse_charge: false,
-            });
-            breakdown.push(TaxBreakdownLine {
-                jurisdiction: format!("IN-{seller_stcd}"),
-                tax_type: "SGST".into(),
-                category: "B2B".into(),
-                taxable_base: subtotal,
-                rate: half_rate,
-                amount: total_sgst,
-                reverse_charge: false,
-            });
+            for (gst_rate, (slab_base, slab_cgst, slab_sgst, _)) in slab_groups {
+                let half_rate = gst_rate / Decimal::from(2);
+                let base_r = round_tax(slab_base, 2);
+                breakdown.push(TaxBreakdownLine {
+                    jurisdiction: format!("IN-{seller_stcd}"),
+                    tax_type: "CGST".into(),
+                    category: "B2B".into(),
+                    taxable_base: base_r,
+                    rate: half_rate,
+                    amount: round_tax(slab_cgst, 2),
+                    reverse_charge: false,
+                });
+                breakdown.push(TaxBreakdownLine {
+                    jurisdiction: format!("IN-{seller_stcd}"),
+                    tax_type: "SGST".into(),
+                    category: "B2B".into(),
+                    taxable_base: base_r,
+                    rate: half_rate,
+                    amount: round_tax(slab_sgst, 2),
+                    reverse_charge: false,
+                });
+            }
         }
         InSupplyKind::InterState => {
-            breakdown.push(TaxBreakdownLine {
-                jurisdiction: format!("IN-{seller_stcd}-{buyer_stcd}"),
-                tax_type: "IGST".into(),
-                category: "B2B".into(),
-                taxable_base: subtotal,
-                rate: primary_rate,
-                amount: total_igst,
-                reverse_charge: false,
-            });
+            for (gst_rate, (slab_base, _, _, slab_igst)) in slab_groups {
+                breakdown.push(TaxBreakdownLine {
+                    jurisdiction: format!("IN-{seller_stcd}-{buyer_stcd}"),
+                    tax_type: "IGST".into(),
+                    category: "B2B".into(),
+                    taxable_base: round_tax(slab_base, 2),
+                    rate: gst_rate,
+                    amount: round_tax(slab_igst, 2),
+                    reverse_charge: false,
+                });
+            }
         }
         InSupplyKind::ExportWop => {
             breakdown.push(TaxBreakdownLine {
@@ -685,7 +725,7 @@ impl CompliancePack for InGstPack {
             item.insert("HsnCd".into(), json!(tax.hsn));
             item.insert("Qty".into(), dec_to_json_number(round_tax(line.quantity, 3))?);
             item.insert("Unit".into(), json!(unit_to_gst_uqc(line.unit)));
-            item.insert("UnitPrice".into(), dec_to_json_number(round_tax(line.unit_price, 2))?);
+            item.insert("UnitPrice".into(), dec_to_json_number(round_tax(line.unit_price, 3))?);
             item.insert("TotAmt".into(), dec_to_json_number(tax.ass_amt)?);
             item.insert("Discount".into(), json!(0.0));
             item.insert("PreTaxVal".into(), dec_to_json_number(tax.ass_amt)?);
@@ -789,17 +829,30 @@ impl CompliancePack for InGstPack {
         };
 
         let is_irp_envelope = parsed.get("SignedInvoice").is_some()
-            && parsed.get("SignedQRCode").is_some()
-            && parsed.get("Invoice").is_some();
+            || parsed.get("SignedQRCode").is_some()
+            || parsed.get("Invoice").is_some();
+
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
 
         let invoice_doc = if is_irp_envelope {
-            parsed.get("Invoice").expect("checked Some above")
+            match parsed.get("Invoice") {
+                Some(inv) => inv,
+                None => {
+                    errors.push("[IRP-JWT] IRP envelope missing 'Invoice' object".into());
+                    return Ok(ValidationReport {
+                        valid: false,
+                        validator:
+                            "jsonschema:nic-einvoice-v1.1+gstin-mod36+irn-sha256+jwt-rs256-openssl"
+                                .into(),
+                        errors,
+                        warnings,
+                    });
+                }
+            }
         } else {
             &parsed
         };
-
-        let mut errors = Vec::new();
-        let warnings = Vec::new();
 
         // 1. REAL `jsonschema` validation against official downloaded NIC GST e-Invoice v1.1 JSON Schema.
         let validator = nic_v1_1_schema_validator()?;
@@ -810,9 +863,10 @@ impl CompliancePack for InGstPack {
         // 2. GSTIN mod-36, exact Decimal tax arithmetic, state-code consistency, and SHA-256 IRN verification.
         validate_in_business_rules(invoice_doc, &mut errors);
 
-        // 3. If IRP-registered envelope, cryptographically verify BOTH RS256 JWTs (`SignedInvoice` + `SignedQRCode`).
+        // 3. If IRP-registered envelope, cryptographically verify BOTH RS256 JWTs (`SignedInvoice` + `SignedQRCode`)
+        //    and bind recomputed IRN + all SignedQRCode claims to `invoice_doc`.
         if is_irp_envelope {
-            validate_irp_envelope_jwts(&parsed, invoice_doc, &mut errors);
+            validate_irp_envelope_jwts(&parsed, invoice_doc, &mut errors, &mut warnings);
         }
 
         let validator_name = if is_irp_envelope {
@@ -853,13 +907,15 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         .pointer("/SellerDtls/Stcd")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if let Err(e) = validate_gstin(seller_gstin) {
-        errors.push(format!("[GSTIN-Seller] {e}"));
-    } else if !seller_gstin.starts_with(seller_stcd) {
-        errors.push(format!(
-            "[GSTIN-Seller] SellerDtls.Stcd '{seller_stcd}' != SellerDtls.Gstin prefix '{}'",
-            &seller_gstin[0..2]
-        ));
+    match validate_gstin(seller_gstin) {
+        Err(e) => errors.push(format!("[GSTIN-Seller] {e}")),
+        Ok(norm_seller) if !norm_seller.starts_with(seller_stcd) => {
+            errors.push(format!(
+                "[GSTIN-Seller] SellerDtls.Stcd '{seller_stcd}' != SellerDtls.Gstin prefix '{}'",
+                &norm_seller[0..2]
+            ));
+        }
+        Ok(_) => {}
     }
 
     // Buyer GSTIN mod-36 check (or URP for export)
@@ -886,13 +942,17 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                 "[GSTIN-Buyer] export supply requires Pos='96' and Stcd='96', got Pos='{buyer_pos}', Stcd='{buyer_stcd}'"
             ));
         }
-    } else if let Err(e) = validate_gstin(buyer_gstin) {
-        errors.push(format!("[GSTIN-Buyer] {e}"));
-    } else if !buyer_gstin.starts_with(buyer_stcd) {
-        errors.push(format!(
-            "[GSTIN-Buyer] BuyerDtls.Stcd '{buyer_stcd}' != BuyerDtls.Gstin prefix '{}'",
-            &buyer_gstin[0..2]
-        ));
+    } else {
+        match validate_gstin(buyer_gstin) {
+            Err(e) => errors.push(format!("[GSTIN-Buyer] {e}")),
+            Ok(norm_buyer) if !norm_buyer.starts_with(buyer_stcd) => {
+                errors.push(format!(
+                    "[GSTIN-Buyer] BuyerDtls.Stcd '{buyer_stcd}' != BuyerDtls.Gstin prefix '{}'",
+                    &norm_buyer[0..2]
+                ));
+            }
+            Ok(_) => {}
+        }
     }
 
     // IRN SHA-256 verification (when present in JSON)
@@ -915,12 +975,22 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         ));
     }
 
-    // Exact Decimal tax math across ItemList & ValDtls
-    let is_intra = !is_export && seller_stcd == buyer_stcd;
+    // Exact Decimal tax math across ItemList & ValDtls.
+    // Per IGST Act §7/§8 & NIC e-Invoice rules, intra-state vs inter-state is determined by
+    // SellerDtls.Stcd == BuyerDtls.Pos (Place of Supply), not BuyerDtls.Stcd (and overridden to
+    // inter-state for exports, SEZ supplies, or IgstOnIntra="Y").
+    let igst_on_intra = doc
+        .pointer("/TranDtls/IgstOnIntra")
+        .and_then(Value::as_str)
+        == Some("Y");
+    let is_sez = matches!(sup_typ, "SEZWP" | "SEZWOP");
+    let is_intra = !is_export && !is_sez && !igst_on_intra && seller_stcd == buyer_pos;
     let mut sum_ass = Decimal::ZERO;
     let mut sum_cgst = Decimal::ZERO;
     let mut sum_sgst = Decimal::ZERO;
     let mut sum_igst = Decimal::ZERO;
+    let mut sum_ces = Decimal::ZERO;
+    let mut sum_st_ces = Decimal::ZERO;
     let mut sum_tot_item = Decimal::ZERO;
 
     if let Some(items) = doc.get("ItemList").and_then(Value::as_array) {
@@ -929,14 +999,41 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         }
         for (idx, item) in items.iter().enumerate() {
             let sl = idx + 1;
+            let qty_opt = json_to_dec(item.get("Qty"));
+            let unit_price_opt = json_to_dec(item.get("UnitPrice"));
+            let tot_amt_opt = json_to_dec(item.get("TotAmt"));
+            let discount = json_to_dec(item.get("Discount")).unwrap_or(Decimal::ZERO);
             let ass = json_to_dec(item.get("AssAmt")).unwrap_or(Decimal::ZERO);
             let gst_rt = json_to_dec(item.get("GstRt")).unwrap_or(Decimal::ZERO);
             let cgst = json_to_dec(item.get("CgstAmt")).unwrap_or(Decimal::ZERO);
             let sgst = json_to_dec(item.get("SgstAmt")).unwrap_or(Decimal::ZERO);
             let igst = json_to_dec(item.get("IgstAmt")).unwrap_or(Decimal::ZERO);
             let ces = json_to_dec(item.get("CesAmt")).unwrap_or(Decimal::ZERO);
+            let ces_non_advl = json_to_dec(item.get("CesNonAdvlAmt")).unwrap_or(Decimal::ZERO);
+            let state_ces = json_to_dec(item.get("StateCesAmt")).unwrap_or(Decimal::ZERO);
+            let state_ces_non_advl =
+                json_to_dec(item.get("StateCesNonAdvlAmt")).unwrap_or(Decimal::ZERO);
             let oth = json_to_dec(item.get("OthChrg")).unwrap_or(Decimal::ZERO);
             let tot = json_to_dec(item.get("TotItemVal")).unwrap_or(Decimal::ZERO);
+
+            if let (Some(qty), Some(unit_price), Some(tot_amt)) =
+                (qty_opt, unit_price_opt, tot_amt_opt)
+            {
+                let exp_tot_amt = round_tax(qty * unit_price, 2);
+                if round_tax(tot_amt, 2) != exp_tot_amt {
+                    errors.push(format!(
+                        "[GST-Math] Item {sl}: TotAmt ({tot_amt}) != round(Qty ({qty}) * UnitPrice ({unit_price}), 2) = {exp_tot_amt}"
+                    ));
+                }
+            }
+            if let Some(tot_amt) = tot_amt_opt {
+                let exp_ass = round_tax(tot_amt - discount, 2);
+                if round_tax(ass, 2) != exp_ass {
+                    errors.push(format!(
+                        "[GST-Math] Item {sl}: AssAmt ({ass}) != TotAmt ({tot_amt}) - Discount ({discount}) = {exp_ass}"
+                    ));
+                }
+            }
 
             let rate_frac = gst_rt / Decimal::from(100);
             if sup_typ == "EXPWOP" {
@@ -971,7 +1068,10 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                 }
             }
 
-            let exp_tot_item = round_tax(ass + cgst + sgst + igst + ces + oth, 2);
+            let exp_tot_item = round_tax(
+                ass + cgst + sgst + igst + ces + ces_non_advl + state_ces + state_ces_non_advl + oth,
+                2,
+            );
             if round_tax(tot, 2) != exp_tot_item {
                 errors.push(format!(
                     "[GST-Math] Item {sl}: TotItemVal ({tot}) != AssAmt + taxes ({exp_tot_item})"
@@ -982,6 +1082,8 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
             sum_cgst += cgst;
             sum_sgst += sgst;
             sum_igst += igst;
+            sum_ces += ces + ces_non_advl;
+            sum_st_ces += state_ces + state_ces_non_advl;
             sum_tot_item += tot;
         }
     }
@@ -992,6 +1094,7 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
         let v_sgst = json_to_dec(val_dtls.get("SgstVal")).unwrap_or(Decimal::ZERO);
         let v_igst = json_to_dec(val_dtls.get("IgstVal")).unwrap_or(Decimal::ZERO);
         let v_ces = json_to_dec(val_dtls.get("CesVal")).unwrap_or(Decimal::ZERO);
+        let v_st_ces = json_to_dec(val_dtls.get("StCesVal")).unwrap_or(Decimal::ZERO);
         let v_disc = json_to_dec(val_dtls.get("Discount")).unwrap_or(Decimal::ZERO);
         let v_oth = json_to_dec(val_dtls.get("OthChrg")).unwrap_or(Decimal::ZERO);
         let v_rnd = json_to_dec(val_dtls.get("RndOffAmt")).unwrap_or(Decimal::ZERO);
@@ -1017,7 +1120,20 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
                 "[GST-Math] ValDtls.IgstVal ({v_igst}) != sum(ItemList.IgstAmt) ({sum_igst})"
             ));
         }
-        let exp_tot = round_tax(v_ass + v_cgst + v_sgst + v_igst + v_ces + v_oth + v_rnd - v_disc, 2);
+        if round_tax(v_ces, 2) != round_tax(sum_ces, 2) {
+            errors.push(format!(
+                "[GST-Math] ValDtls.CesVal ({v_ces}) != sum(ItemList.CesAmt + CesNonAdvlAmt) ({sum_ces})"
+            ));
+        }
+        if round_tax(v_st_ces, 2) != round_tax(sum_st_ces, 2) {
+            errors.push(format!(
+                "[GST-Math] ValDtls.StCesVal ({v_st_ces}) != sum(ItemList.StateCesAmt + StateCesNonAdvlAmt) ({sum_st_ces})"
+            ));
+        }
+        let exp_tot = round_tax(
+            v_ass + v_cgst + v_sgst + v_igst + v_ces + v_st_ces + v_oth + v_rnd - v_disc,
+            2,
+        );
         if round_tax(v_tot, 2) != exp_tot {
             errors.push(format!(
                 "[GST-Math] ValDtls.TotInvVal ({v_tot}) != expected ({exp_tot})"
@@ -1033,25 +1149,141 @@ fn validate_in_business_rules(doc: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_irp_envelope_jwts(envelope: &Value, invoice_doc: &Value, errors: &mut Vec<String>) {
-    let pubkey_pem = match envelope.get("PublicKeyPem").and_then(Value::as_str) {
-        Some(p) if !p.trim().is_empty() => p.as_bytes(),
+fn validate_irp_envelope_jwts(
+    envelope: &Value,
+    invoice_doc: &Value,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    // NIC IRP envelope Status must be "ACT" (active); reject cancelled ("CNL") or missing/unknown status.
+    match envelope.get("Status").and_then(Value::as_str) {
+        Some("ACT") => {}
+        Some(other) => {
+            errors.push(format!(
+                "[IRP-JWT] envelope Status must be 'ACT' (active), got '{other}'"
+            ));
+        }
+        None => {
+            errors.push("[IRP-JWT] envelope missing string 'Status' (expected 'ACT')".into());
+        }
+    }
+
+    // Recompute authoritative SHA-256 IRN from `invoice_doc` rather than trusting `envelope["Irn"]`.
+    let seller_gstin = invoice_doc
+        .pointer("/SellerDtls/Gstin")
+        .and_then(Value::as_str);
+    let buyer_gstin = invoice_doc
+        .pointer("/BuyerDtls/Gstin")
+        .and_then(Value::as_str);
+    let doc_typ = invoice_doc
+        .pointer("/DocDtls/Typ")
+        .and_then(Value::as_str);
+    let doc_no = invoice_doc
+        .pointer("/DocDtls/No")
+        .and_then(Value::as_str);
+    let doc_dt = invoice_doc
+        .pointer("/DocDtls/Dt")
+        .and_then(Value::as_str);
+
+    let computed_irn = match (seller_gstin, doc_typ, doc_no, doc_dt) {
+        (Some(sg), Some(dt), Some(dn), Some(dd))
+            if !sg.trim().is_empty() && !dt.trim().is_empty() && !dn.trim().is_empty() =>
+        {
+            match NaiveDate::parse_from_str(dd, "%d/%m/%Y") {
+                Ok(parsed_dt) => {
+                    let fy = indian_financial_year(parsed_dt);
+                    Some(compute_irn(sg, dt, dn, &fy))
+                }
+                Err(_) => {
+                    errors.push(format!(
+                        "[IRP-JWT] cannot compute expected IRN: invalid Invoice DocDtls.Dt '{dd}'"
+                    ));
+                    None
+                }
+            }
+        }
+        _ => {
+            errors.push(
+                "[IRP-JWT] cannot compute expected IRN: Invoice missing SellerDtls.Gstin or DocDtls.{Typ,No,Dt}"
+                    .into(),
+            );
+            None
+        }
+    };
+
+    // Require BOTH `envelope["Irn"]` and `invoice_doc["Irn"]` to be present and equal `computed_irn`.
+    let env_irn = match envelope.get("Irn").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => Some(s),
+        _ => {
+            errors.push("[IRP-JWT] envelope missing non-empty string 'Irn'".into());
+            None
+        }
+    };
+    let inv_irn = match invoice_doc.get("Irn").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => Some(s),
+        _ => {
+            errors.push(
+                "[IRP-JWT] registered envelope Invoice.Irn is missing or null (must equal computed SHA-256 IRN)"
+                    .into(),
+            );
+            None
+        }
+    };
+
+    if let Some(ref expected_irn) = computed_irn {
+        if let Some(actual_env_irn) = env_irn
+            && !actual_env_irn.eq_ignore_ascii_case(expected_irn)
+        {
+            errors.push(format!(
+                "[IRP-JWT] envelope Irn '{actual_env_irn}' != recomputed SHA-256 IRN '{expected_irn}'"
+            ));
+        }
+        if let Some(actual_inv_irn) = inv_irn
+            && !actual_inv_irn.eq_ignore_ascii_case(expected_irn)
+        {
+            errors.push(format!(
+                "[IRP-JWT] Invoice.Irn '{actual_inv_irn}' != recomputed SHA-256 IRN '{expected_irn}'"
+            ));
+        }
+    }
+
+    let pubkey_pem_str = match envelope.get("PublicKeyPem").and_then(Value::as_str) {
+        Some(p) if !p.trim().is_empty() => p,
         _ => {
             errors.push("[IRP-JWT] envelope missing PublicKeyPem for RS256 verification".into());
             return;
         }
     };
-    let expected_irn = envelope
-        .get("Irn")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let pubkey_pem = pubkey_pem_str.as_bytes();
+
+    if let Ok(default_creds) = default_nic_irp_credentials() {
+        let norm_env: String = pubkey_pem_str
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let norm_default: String = String::from_utf8_lossy(&default_creds.public_key_pem)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if norm_env != norm_default {
+            warnings.push(
+                "[IRP-JWT-Trust] RS256 JWTs verified against envelope-embedded PublicKeyPem, which is not pinned to the active trusted NIC IRP public key"
+                    .into(),
+            );
+        }
+    }
 
     // Verify SignedInvoice JWT
     match envelope.get("SignedInvoice").and_then(Value::as_str) {
         Some(jwt) => match verify_rs256_jwt(jwt, pubkey_pem) {
             Ok(claims) => {
-                if claims.get("Irn").and_then(Value::as_str) != Some(expected_irn) {
-                    errors.push("[IRP-JWT] SignedInvoice IRN claim does not match envelope Irn".into());
+                let claim_irn = claims.get("Irn").and_then(Value::as_str);
+                match (&computed_irn, claim_irn) {
+                    (Some(exp), Some(actual)) if actual.eq_ignore_ascii_case(exp) => {}
+                    _ => errors.push(
+                        "[IRP-JWT] SignedInvoice IRN claim does not match recomputed invoice IRN"
+                            .into(),
+                    ),
                 }
                 if let Some(data_str) = claims.get("data").and_then(Value::as_str) {
                     match serde_json::from_str::<Value>(data_str) {
@@ -1073,20 +1305,66 @@ fn validate_irp_envelope_jwts(envelope: &Value, invoice_doc: &Value, errors: &mu
         None => errors.push("[IRP-JWT] missing SignedInvoice JWT".into()),
     }
 
-    // Verify SignedQRCode JWT
+    // Verify SignedQRCode JWT and cross-check every financial and document identity claim.
     match envelope.get("SignedQRCode").and_then(Value::as_str) {
         Some(jwt) => match verify_rs256_jwt(jwt, pubkey_pem) {
             Ok(claims) => {
-                if claims.get("Irn").and_then(Value::as_str) != Some(expected_irn) {
-                    errors.push("[IRP-JWT] SignedQRCode IRN claim does not match envelope Irn".into());
+                let claim_irn = claims.get("Irn").and_then(Value::as_str);
+                match (&computed_irn, claim_irn) {
+                    (Some(exp), Some(actual)) if actual.eq_ignore_ascii_case(exp) => {}
+                    _ => errors.push(
+                        "[IRP-JWT] SignedQRCode IRN claim does not match recomputed invoice IRN"
+                            .into(),
+                    ),
                 }
-                let seller_gstin = invoice_doc.pointer("/SellerDtls/Gstin").and_then(Value::as_str);
-                if claims.get("SellerGstin").and_then(Value::as_str) != seller_gstin {
+                if claims.get("SellerGstin").and_then(Value::as_str) != seller_gstin
+                    || seller_gstin.is_none()
+                {
                     errors.push("[IRP-JWT] SignedQRCode SellerGstin mismatch".into());
                 }
-                let doc_no = invoice_doc.pointer("/DocDtls/No").and_then(Value::as_str);
-                if claims.get("DocNo").and_then(Value::as_str) != doc_no {
+                if claims.get("BuyerGstin").and_then(Value::as_str) != buyer_gstin
+                    || buyer_gstin.is_none()
+                {
+                    errors.push("[IRP-JWT] SignedQRCode BuyerGstin mismatch".into());
+                }
+                if claims.get("DocTyp").and_then(Value::as_str) != doc_typ || doc_typ.is_none() {
+                    errors.push("[IRP-JWT] SignedQRCode DocTyp mismatch".into());
+                }
+                if claims.get("DocNo").and_then(Value::as_str) != doc_no || doc_no.is_none() {
                     errors.push("[IRP-JWT] SignedQRCode DocNo mismatch".into());
+                }
+                if claims.get("DocDt").and_then(Value::as_str) != doc_dt || doc_dt.is_none() {
+                    errors.push("[IRP-JWT] SignedQRCode DocDt mismatch".into());
+                }
+
+                // TotInvVal financial reconciliation
+                let expected_tot = json_to_dec(invoice_doc.pointer("/ValDtls/TotInvVal"));
+                let qr_tot = json_to_dec(claims.get("TotInvVal"));
+                match (expected_tot, qr_tot) {
+                    (Some(exp), Some(act)) if round_tax(exp, 2) == round_tax(act, 2) => {}
+                    (exp, act) => errors.push(format!(
+                        "[IRP-JWT] SignedQRCode TotInvVal ({act:?}) != Invoice ValDtls.TotInvVal ({exp:?})"
+                    )),
+                }
+
+                // ItemCnt & MainHsnCode reconciliation
+                let items = invoice_doc.get("ItemList").and_then(Value::as_array);
+                let expected_item_cnt = items.map(|a| a.len() as u64);
+                let qr_item_cnt = claims.get("ItemCnt").and_then(Value::as_u64);
+                if expected_item_cnt.is_none() || qr_item_cnt != expected_item_cnt {
+                    errors.push(format!(
+                        "[IRP-JWT] SignedQRCode ItemCnt ({qr_item_cnt:?}) != Invoice ItemList length ({expected_item_cnt:?})"
+                    ));
+                }
+                let expected_main_hsn = items
+                    .and_then(|a| a.first())
+                    .and_then(|i| i.get("HsnCd"))
+                    .and_then(Value::as_str);
+                let qr_main_hsn = claims.get("MainHsnCode").and_then(Value::as_str);
+                if expected_main_hsn.is_none() || qr_main_hsn != expected_main_hsn {
+                    errors.push(format!(
+                        "[IRP-JWT] SignedQRCode MainHsnCode ({qr_main_hsn:?}) != Invoice ItemList[0].HsnCd ({expected_main_hsn:?})"
+                    ));
                 }
             }
             Err(e) => errors.push(format!("[IRP-JWT] SignedQRCode RS256 verification failed: {e}")),
@@ -1483,13 +1761,15 @@ fn format_nic_doc_no(series: &str, folio: &str) -> ErpResult<String> {
 }
 
 fn sanitize_nic_text(raw: &str, min_len: usize, max_len: usize, fallback: &str) -> String {
-    let cleaned: String = raw
+    let filtered: String = raw.chars().filter(|&c| c != '"' && c != '\\').collect();
+    let cleaned: String = filtered
         .trim()
         .chars()
-        .filter(|&c| c != '"' && c != '\\')
         .take(max_len)
-        .collect();
-    if cleaned.len() < min_len {
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.chars().count() < min_len {
         fallback.chars().take(max_len).collect()
     } else {
         cleaned

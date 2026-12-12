@@ -3,16 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     AccountCode, Actor, Authorizer, CompanyCode, CompliancePack, Currency, CustomerId, ErpError,
-    ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FxTable, InvoiceKind, LotId, Money,
-    PartId, PartyTaxInfo, Permission, PlantId, Qty, SerialNo, StorageLocation, TaxInvoice,
-    TaxInvoiceLine, Unit, WbsId, accounts,
+    ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FxTable, InMemoryEventStore,
+    InvoiceKind, LotId, Money, PartId, PartyTaxInfo, Permission, PlantId, Qty, SerialNo,
+    StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, WbsId, accounts,
 };
 use bomcad_finance::{FinanceEngine, SubledgerInvoicePosting};
 use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, StockBucket};
@@ -605,6 +605,21 @@ impl SalesOrder {
         Ok(so)
     }
 
+    /// Reconstructs a [`SalesOrder`] deterministically from `so.*` events in `EventStore` for `company`.
+    pub fn replay_from_store_for_company(
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        so_id: &str,
+    ) -> ErpResult<Self> {
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("so".to_string()),
+            aggregate_id: Some(so_id.to_string()),
+            ..Default::default()
+        })?;
+        Self::replay_events(events, so_id)
+    }
+
     /// Reconstructs a [`SalesOrder`] deterministically from `so.*` events in `EventStore`.
     pub fn replay_from_store(store: &dyn EventStore, so_id: &str) -> ErpResult<Self> {
         let events = store.query(&EventFilter {
@@ -612,6 +627,19 @@ impl SalesOrder {
             aggregate_id: Some(so_id.to_string()),
             ..Default::default()
         })?;
+        let companies: std::collections::BTreeSet<CompanyCode> =
+            events.iter().map(|e| e.company.clone()).collect();
+        if companies.len() > 1 {
+            let names: Vec<String> = companies.into_iter().map(|c| c.to_string()).collect();
+            return Err(ErpError::Validation(format!(
+                "ambiguous SO '{so_id}' exists in multiple companies ({}); call replay_from_store_for_company",
+                names.join(", ")
+            )));
+        }
+        Self::replay_events(events, so_id)
+    }
+
+    fn replay_events(events: Vec<EventEnvelope>, so_id: &str) -> ErpResult<Self> {
         let mut so_opt: Option<Self> = None;
         for ev in events {
             match ev.event_type.as_str() {
@@ -780,8 +808,10 @@ pub fn ship_sales_order(
 
     if matches!(
         order.status,
-        SalesOrderStatus::Cancelled | SalesOrderStatus::Closed | SalesOrderStatus::Invoiced
-    ) {
+        SalesOrderStatus::Cancelled | SalesOrderStatus::Closed
+    ) || (order.status == SalesOrderStatus::Invoiced
+        && order.lines.iter().all(|l| l.open_to_ship().is_zero()))
+    {
         return Err(ErpError::Validation(format!(
             "sales order '{}' cannot ship in status {:?}",
             order.id, order.status
@@ -851,6 +881,17 @@ pub fn ship_sales_order(
         }
     }
 
+    // Execute all stock movements against an isolated company snapshot first so any failure on a
+    // later line or missing/duplicate serial aborts cleanly with zero leaked stock/COGS movements;
+    // then commit every stock event, journal event, and `so.shipped` in one atomic batch.
+    let company_snapshot = store.query(&EventFilter {
+        company: Some(order.company.clone()),
+        ..Default::default()
+    })?;
+    let sandbox = InMemoryEventStore::new();
+    sandbox.append(&company_snapshot)?;
+    let mut staged_events: Vec<EventEnvelope> = Vec::new();
+
     let func_ccy = policy.functional_currency(&order.company);
     let mut ship_lines = Vec::with_capacity(req.lines.len());
     let mut total_cogs = Money::zero(func_ccy);
@@ -895,7 +936,15 @@ pub fn ship_sales_order(
             if let Some(partner) = order.partner_company.clone() {
                 mov = mov.with_partner_company(partner);
             }
-            let res = LedgerService::post_movement(store, actor, policy, mov)?;
+            let res = LedgerService::post_movement(&sandbox, actor, policy, mov)?;
+            for mut ev in res.stock_events {
+                ev.seq = None;
+                staged_events.push(ev);
+            }
+            for mut ev in res.journal_events {
+                ev.seq = None;
+                staged_events.push(ev);
+            }
             line_cogs = line_cogs.checked_add(res.total_value)?;
             stock_event_ids.push(res.stock_event_id);
             if let Some(je) = res.journal_entry {
@@ -925,7 +974,15 @@ pub fn ship_sales_order(
                 if let Some(partner) = order.partner_company.clone() {
                     mov = mov.with_partner_company(partner);
                 }
-                let res = LedgerService::post_movement(store, actor, policy, mov)?;
+                let res = LedgerService::post_movement(&sandbox, actor, policy, mov)?;
+                for mut ev in res.stock_events {
+                    ev.seq = None;
+                    staged_events.push(ev);
+                }
+                for mut ev in res.journal_events {
+                    ev.seq = None;
+                    staged_events.push(ev);
+                }
                 line_cogs = line_cogs.checked_add(res.total_value)?;
                 stock_event_ids.push(res.stock_event_id);
                 if let Some(je) = res.journal_entry {
@@ -955,7 +1012,12 @@ pub fn ship_sales_order(
         }
     }
     let all_shipped = next_lines.iter().all(|l| l.open_to_ship().is_zero());
-    let new_status = if all_shipped {
+    let all_invoiced = next_lines
+        .iter()
+        .all(|l| l.invoiced_qty >= l.ordered_qty);
+    let new_status = if all_shipped && all_invoiced {
+        SalesOrderStatus::Invoiced
+    } else if all_shipped {
         SalesOrderStatus::Shipped
     } else {
         SalesOrderStatus::PartiallyShipped
@@ -989,7 +1051,8 @@ pub fn ship_sales_order(
         "so.shipped",
         serde_json::to_value(&payload)?,
     );
-    store.append(&[env])?;
+    staged_events.push(env);
+    store.append(&staged_events)?;
 
     order.lines = next_lines;
     order.status = new_status;
@@ -1016,6 +1079,29 @@ pub fn invoice_sales_order(
     if req.invoice_id.trim().is_empty() {
         return Err(ErpError::Validation("invoice_id cannot be empty".into()));
     }
+    if matches!(order.status, SalesOrderStatus::Cancelled) {
+        return Err(ErpError::Validation(format!(
+            "cannot invoice cancelled sales order '{}'",
+            order.id
+        )));
+    }
+    if matches!(order.status, SalesOrderStatus::Closed)
+        && order
+            .lines
+            .iter()
+            .all(|l| (l.ordered_qty - l.invoiced_qty) <= Decimal::ZERO)
+    {
+        return Err(ErpError::Validation(format!(
+            "cannot invoice closed sales order '{}' with no billable quantities",
+            order.id
+        )));
+    }
+    if order.invoice_ids.iter().any(|id| id == &req.invoice_id) {
+        return Err(ErpError::Validation(format!(
+            "duplicate invoice_id '{}' on sales order '{}'",
+            req.invoice_id, order.id
+        )));
+    }
     if order.customer_id != customer.id {
         return Err(ErpError::Validation(format!(
             "customer '{}' does not match SO '{}' customer '{}'",
@@ -1035,6 +1121,12 @@ pub fn invoice_sales_order(
         return Err(ErpError::Validation(
             "fx_rate_to_functional must be positive".into(),
         ));
+    }
+    if order.currency == order.functional_currency && fx_rate != Decimal::ONE {
+        return Err(ErpError::Validation(format!(
+            "fx_rate_to_functional must be 1 when invoice currency equals functional currency ({})",
+            order.functional_currency
+        )));
     }
 
     let mut inv_lines = Vec::new();
@@ -1099,7 +1191,24 @@ pub fn invoice_sales_order(
         .invoice_date
         .and_time(NaiveTime::from_hms_opt(12, 0, 0).expect("valid noon"))
         .and_utc();
-    let due_date = req.invoice_date + Duration::days(customer.payment_days);
+    if customer.payment_days < 0 || customer.payment_days > 36_500 {
+        return Err(ErpError::Validation(format!(
+            "customer '{}' payment_days ({}) must be in [0, 36500]",
+            customer.id, customer.payment_days
+        )));
+    }
+    let payment_delta = TimeDelta::try_days(customer.payment_days).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "customer '{}' payment_days ({}) out of valid date range",
+            customer.id, customer.payment_days
+        ))
+    })?;
+    let due_date = req.invoice_date.checked_add_signed(payment_delta).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "due_date overflow adding {} payment_days to {}",
+            customer.payment_days, req.invoice_date
+        ))
+    })?;
     let kind = if order.partner_company.is_some() {
         InvoiceKind::Intercompany
     } else {
@@ -1171,7 +1280,8 @@ pub fn invoice_sales_order(
     let all_invoiced = next_lines
         .iter()
         .all(|l| l.invoiced_qty >= l.ordered_qty);
-    let new_status = if all_invoiced {
+    let all_shipped = next_lines.iter().all(|l| l.open_to_ship().is_zero());
+    let new_status = if all_invoiced && all_shipped {
         SalesOrderStatus::Invoiced
     } else {
         order.status

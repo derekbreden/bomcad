@@ -174,8 +174,24 @@ impl PurchasingInfoRecord {
             .min()
             .unwrap_or(Decimal::ONE);
         let floor_qty = requested_qty.max(self.moq).max(lowest_break_min);
-        let packs = (floor_qty / self.pack_size).ceil();
-        let rounded = (packs * self.pack_size).normalize();
+        let packs = floor_qty
+            .checked_div(self.pack_size)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "numeric overflow computing pack count for PIR '{}' (qty={}, pack_size={})",
+                    self.id, floor_qty, self.pack_size
+                ))
+            })?
+            .ceil();
+        let rounded = packs
+            .checked_mul(self.pack_size)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "numeric overflow computing order quantity for PIR '{}' (packs={}, pack_size={})",
+                    self.id, packs, self.pack_size
+                ))
+            })?
+            .normalize();
         Ok(rounded)
     }
 
@@ -272,9 +288,39 @@ pub fn rank_sources_for(
 
     let mut options = Vec::with_capacity(eligible.len());
     for (vendor, pir) in eligible {
-        let order_qty = pir.order_qty_for(qty)?;
-        let unit_price = pir.unit_price_for(order_qty)?;
-        let extended_cost = Money::new(order_qty * unit_price.amount, pir.currency).rounded();
+        let base_qty = pir.order_qty_for(qty)?;
+        let mut order_qty = base_qty;
+        let mut unit_price = pir.unit_price_for(order_qty)?;
+        let base_ext = order_qty.checked_mul(unit_price.amount).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow computing extended cost for PIR '{}' (qty={}, unit_price={})",
+                pir.id, order_qty, unit_price.amount
+            ))
+        })?;
+        let mut extended_cost = Money::new(base_ext, pir.currency).rounded();
+
+        // Also evaluate every higher quantity price-break tier rounded up to pack_size so strictly
+        // cheaper higher tiers (e.g. buying 10 at bulk discount instead of 9 at retail) are chosen.
+        for pb in &pir.price_breaks {
+            if pb.min_qty > base_qty {
+                let cand_qty = pir.order_qty_for(pb.min_qty)?;
+                let cand_unit_price = pir.unit_price_for(cand_qty)?;
+                let cand_ext_amt = cand_qty.checked_mul(cand_unit_price.amount).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow computing price-break extended cost for PIR '{}' (qty={}, unit_price={})",
+                        pir.id, cand_qty, cand_unit_price.amount
+                    ))
+                })?;
+                let cand_ext = Money::new(cand_ext_amt, pir.currency).rounded();
+                if cand_ext.amount < extended_cost.amount
+                    || (cand_ext.amount == extended_cost.amount && cand_qty < order_qty)
+                {
+                    order_qty = cand_qty;
+                    unit_price = cand_unit_price;
+                    extended_cost = cand_ext;
+                }
+            }
+        }
         let comparison_cost = if pir.currency == comparison_ccy {
             extended_cost
         } else {

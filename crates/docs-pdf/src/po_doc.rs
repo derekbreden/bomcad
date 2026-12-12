@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::pdf_writer::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
 };
-use crate::{format_amount, format_money, format_qty, PartyAddress, PdfError, PdfResult};
+use crate::{
+    format_amount, format_money, format_qty, format_unit_price, PartyAddress, PdfError, PdfResult,
+};
 
 /// Contextual party, terms, and layout details for rendering a [`PurchaseOrder`] as PDF.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,7 +200,7 @@ pub fn render_purchase_order_pdf(
             CellContent::Text(desc),
             CellContent::Monospace(format_qty(line.ordered_qty)),
             CellContent::Text(line.unit.code().to_string()),
-            CellContent::Monospace(format_amount(line.unit_price, po.currency)),
+            CellContent::Monospace(format_unit_price(line.unit_price, po.currency)),
             CellContent::Monospace(format_amount(ext.amount, po.currency)),
         ]));
     }

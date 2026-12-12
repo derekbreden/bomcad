@@ -67,21 +67,25 @@ impl BusinessCalendar {
 
     pub fn for_country(country_iso2: &str, year: i32) -> Self {
         let mut cal = Self::standard_mon_fri(format!("{country_iso2}-{year}"));
-        let d = |m, day| NaiveDate::from_ymd_opt(year, m, day).unwrap();
+        let mut add_holiday = |m, day| {
+            if let Some(date) = NaiveDate::from_ymd_opt(year, m, day) {
+                cal.holidays.insert(date);
+            }
+        };
         match country_iso2 {
             "US" => {
-                for h in [d(1, 1), d(7, 4), d(11, 26), d(12, 25)] {
-                    cal.holidays.insert(h);
+                for (m, day) in [(1, 1), (7, 4), (11, 26), (12, 25)] {
+                    add_holiday(m, day);
                 }
             }
             "DE" => {
-                for h in [d(1, 1), d(5, 1), d(10, 3), d(12, 25), d(12, 26)] {
-                    cal.holidays.insert(h);
+                for (m, day) in [(1, 1), (5, 1), (10, 3), (12, 25), (12, 26)] {
+                    add_holiday(m, day);
                 }
             }
             "MX" => {
-                for h in [d(1, 1), d(5, 1), d(9, 16), d(12, 25)] {
-                    cal.holidays.insert(h);
+                for (m, day) in [(1, 1), (5, 1), (9, 16), (12, 25)] {
+                    add_holiday(m, day);
                 }
             }
             _ => {}
@@ -107,10 +111,13 @@ impl BusinessCalendar {
             return start;
         }
         let step = if days > 0 { 1 } else { -1 };
-        let mut remaining = days.abs();
+        let mut remaining = days.unsigned_abs();
         let mut cur = start;
         while remaining > 0 {
-            cur += Duration::days(step);
+            let Some(next) = cur.checked_add_signed(Duration::days(step)) else {
+                break;
+            };
+            cur = next;
             if self.is_working_day(cur) {
                 remaining -= 1;
             }
@@ -124,7 +131,10 @@ impl BusinessCalendar {
 
     pub fn next_working_day(&self, mut date: NaiveDate) -> NaiveDate {
         while !self.is_working_day(date) {
-            date += Duration::days(1);
+            let Some(next) = date.succ_opt() else {
+                break;
+            };
+            date = next;
         }
         date
     }
@@ -142,7 +152,10 @@ impl BusinessCalendar {
         let mut cur = lo;
         let mut count = 0i64;
         while cur < hi {
-            cur += Duration::days(1);
+            let Some(next) = cur.succ_opt() else {
+                break;
+            };
+            cur = next;
             if self.is_working_day(cur) {
                 count += 1;
             }

@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use bomcad_compliance::{DeEuCompliancePack, MxCfdiPack};
 use bomcad_erp_core::{
     Actor, CompanyCode, ComplianceArtifact, CompliancePack, Currency, ErpResult, EventStore,
-    JournalEntry, Money, PartId, PlantId, Role, TaxInvoice, ValidationReport, VendorId,
+    InvoiceKind, JournalEntry, Money, PartId, PlantId, Role, TaxInvoice, ValidationReport,
+    VendorId,
 };
 use bomcad_procure::{
     LineMatchDetail, MatchBlockReason, MatchTolerance, PurchaseOrder, ThreeWayMatchResult,
@@ -132,9 +133,27 @@ struct ParsedLine {
     line_total: Option<Decimal>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedDocumentKind {
+    StandardInvoice,
+    CreditNote { source_code: String },
+    NonPayableDocument { source_code: String },
+}
+
+impl ParsedDocumentKind {
+    fn label(&self) -> String {
+        match self {
+            Self::StandardInvoice => "standard_invoice".to_string(),
+            Self::CreditNote { source_code } => format!("credit_note:{source_code}"),
+            Self::NonPayableDocument { source_code } => format!("non_payable:{source_code}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ParsedInvoiceData {
     invoice_id: String,
+    document_kind: ParsedDocumentKind,
     po_id: Option<String>,
     invoice_date: NaiveDate,
     currency: Currency,
@@ -190,64 +209,100 @@ pub fn run_invoice_match_copilot(
     let mut vendor_invoice_opt: Option<VendorInvoice> = None;
     let mut match_result_opt: Option<ThreeWayMatchResult> = None;
     let mut extra_block_reasons: Vec<String> = Vec::new();
+    let mut extra_guidance: Vec<String> = Vec::new();
+    let mut resolved_vendor_opt: Option<VendorId> = None;
 
     if let Some(parsed) = &parsed_opt {
         if let Some(po) = matched_po {
-            let vendor_id = resolve_vendor_id(req, parsed, po);
-            let fx_rate = if parsed.currency == req.functional_currency {
-                Decimal::ONE
-            } else {
-                parsed
-                    .fx_rate
-                    .or(req.fx_rate_override)
-                    .unwrap_or(po.fx_rate_to_functional)
-            };
-            let inv_lines: Vec<VendorInvoiceLine> = parsed
-                .lines
-                .iter()
-                .map(|l| {
-                    let po_line_no = resolve_po_line_no(po, l);
-                    VendorInvoiceLine {
-                        line_no: l.line_no,
-                        po_line_no,
-                        part_id: l.part_id.clone(),
-                        invoiced_qty: l.quantity,
-                        invoiced_unit_price: l.unit_price,
-                        invoiced_amount: l.line_total,
-                    }
-                })
-                .collect();
-
-            if inv_lines.is_empty() {
-                extra_block_reasons.push("parsed invoice contains zero line items".to_string());
-            } else {
-                let vi = VendorInvoice {
-                    invoice_id: parsed.invoice_id.clone(),
-                    company: req.company.clone(),
-                    vendor_id,
-                    po_id: po.id.clone(),
-                    invoice_date: parsed.invoice_date,
-                    posting_date: req.posting_date,
-                    currency: parsed.currency,
-                    functional_currency: req.functional_currency,
-                    fx_rate_to_functional: fx_rate,
-                    lines: inv_lines,
-                };
-                match three_way_match(po, &vi, &req.tolerance, &actor.id) {
-                    Ok(res) => {
-                        match_result_opt = Some(res);
-                    }
-                    Err(e) => {
-                        extra_block_reasons.push(format!("3-way match validation error: {e}"));
-                    }
-                }
-                vendor_invoice_opt = Some(vi);
+            resolved_vendor_opt = Some(resolve_vendor_id(req, parsed, po));
+        }
+        match &parsed.document_kind {
+            ParsedDocumentKind::CreditNote { source_code } => {
+                extra_block_reasons.push(format!(
+                    "credit note document ({source_code}) cannot be auto-posted as a positive AP invoice liability; requires manual AP credit-memo processing (DR 2100 AP / CR 2110 GR/IR)"
+                ));
+                extra_guidance.push(format!(
+                    "Route credit note '{}' ({source_code}) to Accounts Payable for manual Credit Memo posting (DR 2100 Accounts Payable / CR 2110 GR/IR and decrement PO invoiced quantity) instead of PostApInvoice.",
+                    invoice_id
+                ));
             }
-        } else {
-            extra_block_reasons.push(match &resolved_po_id {
-                Some(pid) => format!("referenced PO '{pid}' not found in active procurement records"),
-                None => "incoming invoice omits PO reference and no matching PO was supplied".into(),
-            });
+            ParsedDocumentKind::NonPayableDocument { source_code } => {
+                extra_block_reasons.push(format!(
+                    "non-payable document type ({source_code}) cannot be auto-posted as an AP vendor invoice liability"
+                ));
+                extra_guidance.push(format!(
+                    "Do not post non-payable document '{}' ({source_code}) as a positive AP liability; process under its dedicated payment-supplement or transport workflow.",
+                    invoice_id
+                ));
+            }
+            ParsedDocumentKind::StandardInvoice => {
+                if let Some(po) = matched_po {
+                    let vendor_id = resolved_vendor_opt
+                        .clone()
+                        .unwrap_or_else(|| resolve_vendor_id(req, parsed, po));
+                    let fx_rate = if parsed.currency == req.functional_currency {
+                        Decimal::ONE
+                    } else {
+                        parsed
+                            .fx_rate
+                            .or(req.fx_rate_override)
+                            .unwrap_or(po.fx_rate_to_functional)
+                    };
+                    let inv_lines: Vec<VendorInvoiceLine> = parsed
+                        .lines
+                        .iter()
+                        .map(|l| {
+                            let po_line_no = resolve_po_line_no(po, l);
+                            VendorInvoiceLine {
+                                line_no: l.line_no,
+                                po_line_no,
+                                part_id: l.part_id.clone(),
+                                invoiced_qty: l.quantity,
+                                invoiced_unit_price: l.unit_price,
+                                invoiced_amount: l.line_total,
+                            }
+                        })
+                        .collect();
+
+                    if inv_lines.is_empty() {
+                        extra_block_reasons
+                            .push("parsed invoice contains zero line items".to_string());
+                    } else {
+                        let vi = VendorInvoice {
+                            invoice_id: parsed.invoice_id.clone(),
+                            company: req.company.clone(),
+                            vendor_id,
+                            po_id: po.id.clone(),
+                            invoice_date: parsed.invoice_date,
+                            posting_date: req.posting_date,
+                            currency: parsed.currency,
+                            functional_currency: req.functional_currency,
+                            fx_rate_to_functional: fx_rate,
+                            lines: inv_lines,
+                        };
+                        match three_way_match(po, &vi, &req.tolerance, &actor.id) {
+                            Ok(res) => {
+                                match_result_opt = Some(res);
+                            }
+                            Err(e) => {
+                                extra_block_reasons
+                                    .push(format!("3-way match validation error: {e}"));
+                            }
+                        }
+                        vendor_invoice_opt = Some(vi);
+                    }
+                } else {
+                    extra_block_reasons.push(match &resolved_po_id {
+                        Some(pid) => {
+                            format!("referenced PO '{pid}' not found in active procurement records")
+                        }
+                        None => {
+                            "incoming invoice omits PO reference and no matching PO was supplied"
+                                .into()
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -327,7 +382,7 @@ pub fn run_invoice_match_copilot(
     // Otherwise: enqueue `BlockInvoiceException` with full schema errors, discrepancies, and guidance!
     let mut match_block_reasons = extra_block_reasons;
     let mut line_discrepancies = Vec::new();
-    let mut guidance = Vec::new();
+    let mut guidance = extra_guidance;
 
     if !validation.valid {
         guidance.push(format!(
@@ -388,6 +443,7 @@ pub fn run_invoice_match_copilot(
     let vendor_id = vendor_invoice_opt
         .as_ref()
         .map(|v| v.vendor_id.clone())
+        .or(resolved_vendor_opt)
         .or_else(|| matched_po.map(|po| po.vendor_id.clone()));
 
     let severity = if !validation.valid {
@@ -422,8 +478,14 @@ pub fn run_invoice_match_copilot(
         )
     };
 
+    let document_kind_label = parsed_opt
+        .as_ref()
+        .map(|p| p.document_kind.label())
+        .unwrap_or_else(|| "unknown".to_string());
+
     let evidence = serde_json::json!({
         "format": &format,
+        "document_kind": &document_kind_label,
         "invoice_id": &invoice_id,
         "po_id": &effective_po_id,
         "seller_name": &seller_name,
@@ -514,6 +576,11 @@ fn enqueue_post_ap_proposal(
         "matched"
     };
 
+    let mut scoped_journal_entry = journal_entry.clone();
+    if scoped_journal_entry.id == format!("JE-INV-{}", vi.invoice_id) {
+        scoped_journal_entry.id = format!("JE-INV-{}-{}", vi.vendor_id, vi.invoice_id);
+    }
+
     let evidence = serde_json::json!({
         "format": format,
         "invoice_id": &vi.invoice_id,
@@ -523,12 +590,13 @@ fn enqueue_post_ap_proposal(
         "seller_tax_id": &seller_tax_id,
         "fiscal_uuid": &fiscal_uuid,
         "validation": validation,
+        "tolerance": &req.tolerance,
         "match_outcome": outcome_label,
         "lines": lines,
         "total_invoice_amount": total_invoice,
         "total_gr_ir_amount": total_gr_ir,
         "total_ppv": total_ppv,
-        "journal_entry_preview": journal_entry,
+        "journal_entry_preview": &scoped_journal_entry,
     });
 
     queue.propose(
@@ -553,10 +621,10 @@ fn enqueue_post_ap_proposal(
                 total_gr_ir,
                 total_ppv,
                 total_invoice,
-                journal_entry.id,
+                scoped_journal_entry.id,
             ),
             severity,
-            required_human_roles: vec![Role::Accountant, Role::Buyer],
+            required_human_roles: vec![Role::Accountant],
             evidence,
             action_payload: ProposalAction::PostApInvoice {
                 invoice_id: vi.invoice_id.clone(),
@@ -567,7 +635,7 @@ fn enqueue_post_ap_proposal(
                 total_gr_ir_amount: total_gr_ir,
                 total_ppv,
                 fiscal_uuid,
-                journal_entry_preview: Box::new(journal_entry.clone()),
+                journal_entry_preview: Box::new(scoped_journal_entry),
                 vendor_invoice: Box::new(vi.clone()),
             },
         },
@@ -705,8 +773,15 @@ fn validate_and_parse_payload(
 }
 
 fn parsed_from_tax_invoice(inv: &TaxInvoice) -> ParsedInvoiceData {
+    let document_kind = match inv.kind {
+        InvoiceKind::CreditNote => ParsedDocumentKind::CreditNote {
+            source_code: "TaxInvoice:CreditNote".to_string(),
+        },
+        InvoiceKind::Standard | InvoiceKind::Intercompany => ParsedDocumentKind::StandardInvoice,
+    };
     ParsedInvoiceData {
         invoice_id: inv.invoice_id.clone(),
+        document_kind,
         po_id: inv.reference_po.clone(),
         invoice_date: inv.issue_datetime.date_naive(),
         currency: inv.currency,
@@ -735,17 +810,40 @@ fn resolve_vendor_id(
     parsed: &ParsedInvoiceData,
     po: &PurchaseOrder,
 ) -> VendorId {
+    if let Some(tax_id) = &parsed.seller_tax_id {
+        let trimmed = tax_id.trim();
+        if !trimmed.is_empty() {
+            let upper = trimmed.to_ascii_uppercase();
+            let mapped = req
+                .vendor_tax_id_map
+                .get(trimmed)
+                .or_else(|| req.vendor_tax_id_map.get(&upper));
+            return match mapped {
+                Some(verified) => {
+                    if let Some(ov) = &req.vendor_id_override
+                        && ov != verified
+                    {
+                        VendorId::new(format!("UNVERIFIED:OVERRIDE_MISMATCH:{ov}"))
+                    } else {
+                        verified.clone()
+                    }
+                }
+                None => VendorId::new(format!("UNVERIFIED:{upper}")),
+            };
+        }
+    }
+
+    if req.vendor_tax_id_map.values().any(|v| v == &po.vendor_id)
+        || req
+            .vendor_id_override
+            .as_ref()
+            .is_some_and(|ov| req.vendor_tax_id_map.values().any(|v| v == ov))
+    {
+        return VendorId::new("UNVERIFIED:MISSING_TAX_ID");
+    }
+
     if let Some(v) = &req.vendor_id_override {
         return v.clone();
-    }
-    if let Some(tax_id) = &parsed.seller_tax_id {
-        if let Some(mapped) = req.vendor_tax_id_map.get(tax_id) {
-            return mapped.clone();
-        }
-        let upper = tax_id.trim().to_ascii_uppercase();
-        if let Some(mapped) = req.vendor_tax_id_map.get(&upper) {
-            return mapped.clone();
-        }
     }
     po.vendor_id.clone()
 }
@@ -874,6 +972,10 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
     let mut buf = Vec::new();
 
     let mut invoice_id = String::new();
+    let mut root_tag: Option<String> = None;
+    let mut doc_type_code: Option<String> = None;
+    let mut saw_credit_note_type_code = false;
+    let mut saw_credit_note_line = false;
     let mut issue_date = fallback_date;
     let mut currency = Currency::EUR;
     let mut po_id: Option<String> = None;
@@ -886,6 +988,12 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = local_name(e.name().as_ref());
+                if path.is_empty() && root_tag.is_none() {
+                    root_tag = Some(name.clone());
+                }
+                if name == "CreditNoteLine" {
+                    saw_credit_note_line = true;
+                }
                 if name == "InvoiceLine" || name == "CreditNoteLine" {
                     current_line = Some(UblLineAcc::default());
                 }
@@ -907,7 +1015,14 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                         .filter(|b| *b > Decimal::ZERO)
                         .unwrap_or(Decimal::ONE);
                     let raw_price = acc.unit_price.unwrap_or(Decimal::ZERO);
-                    let unit_price = (raw_price / base).normalize();
+                    let unit_price = raw_price
+                        .checked_div(base)
+                        .ok_or_else(|| {
+                            format!(
+                                "UBL line {line_no} unit price division overflow (PriceAmount {raw_price} / BaseQuantity {base})"
+                            )
+                        })?
+                        .normalize();
                     lines.push(ParsedLine {
                         line_no,
                         po_line_no: acc.po_line_no,
@@ -928,6 +1043,13 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
                 let p: Vec<&str> = path.iter().map(String::as_str).collect();
                 match p.as_slice() {
                     [_root, "ID"] if invoice_id.is_empty() => invoice_id = text,
+                    [_root, "InvoiceTypeCode"] => {
+                        doc_type_code = Some(text);
+                    }
+                    [_root, "CreditNoteTypeCode"] => {
+                        doc_type_code = Some(text);
+                        saw_credit_note_type_code = true;
+                    }
                     [_root, "IssueDate"] => {
                         if let Ok(d) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
                             issue_date = d;
@@ -1003,8 +1125,31 @@ fn parse_ubl_invoice_xml(xml: &str, fallback_date: NaiveDate) -> Result<ParsedIn
         return Err("UBL XML did not contain Invoice ID or InvoiceLine elements".into());
     }
 
+    let is_credit_type_code = doc_type_code.as_deref().is_some_and(|code| {
+        matches!(
+            code.trim(),
+            "381" | "382" | "396" | "81" | "83" | "261" | "262" | "308" | "458" | "532"
+        )
+    });
+    let is_credit_note = root_tag
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("CreditNote"))
+        || saw_credit_note_type_code
+        || saw_credit_note_line
+        || is_credit_type_code;
+    let document_kind = if is_credit_note {
+        let code = doc_type_code
+            .as_deref()
+            .map(|c| format!("UBL:{c}"))
+            .unwrap_or_else(|| "UBL:CreditNote".to_string());
+        ParsedDocumentKind::CreditNote { source_code: code }
+    } else {
+        ParsedDocumentKind::StandardInvoice
+    };
+
     Ok(ParsedInvoiceData {
         invoice_id,
+        document_kind,
         po_id,
         invoice_date: issue_date,
         currency,
@@ -1027,6 +1172,7 @@ fn parse_cfdi_invoice_xml(
 
     let mut serie: Option<String> = None;
     let mut folio: Option<String> = None;
+    let mut tipo_de_comprobante: Option<String> = None;
     let mut invoice_date = fallback_date;
     let mut currency = Currency::MXN;
     let mut fx_rate: Option<Decimal> = None;
@@ -1055,9 +1201,14 @@ fn parse_cfdi_invoice_xml(
                         let attrs = parse_attrs(e);
                         serie = attrs.get("Serie").cloned().filter(|s| !s.is_empty());
                         folio = attrs.get("Folio").cloned().filter(|s| !s.is_empty());
+                        tipo_de_comprobante = attrs
+                            .get("TipoDeComprobante")
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .filter(|s| !s.is_empty());
                         if let Some(fecha) = attrs.get("Fecha")
-                            && fecha.len() >= 10
-                            && let Ok(d) = NaiveDate::parse_from_str(&fecha[..10], "%Y-%m-%d")
+                            && let Some(date_prefix) =
+                                fecha.split('T').next().and_then(|s| s.get(..10))
+                            && let Ok(d) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
                         {
                             invoice_date = d;
                         }
@@ -1131,8 +1282,22 @@ fn parse_cfdi_invoice_xml(
         return Err("CFDI XML did not contain Comprobante/Concepto elements".into());
     }
 
+    let document_kind = match tipo_de_comprobante.as_deref() {
+        Some("I") => ParsedDocumentKind::StandardInvoice,
+        Some("E") => ParsedDocumentKind::CreditNote {
+            source_code: "CFDI:E".to_string(),
+        },
+        Some(other) => ParsedDocumentKind::NonPayableDocument {
+            source_code: format!("CFDI:{other}"),
+        },
+        None => ParsedDocumentKind::NonPayableDocument {
+            source_code: "CFDI:MISSING_TIPO".to_string(),
+        },
+    };
+
     Ok(ParsedInvoiceData {
         invoice_id,
+        document_kind,
         po_id: None,
         invoice_date,
         currency,

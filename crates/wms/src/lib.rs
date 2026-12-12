@@ -38,12 +38,12 @@ pub use putaway::{
     PutawaySuggestion, RejectedBin, RejectionReason, suggest_putaway_bin,
 };
 pub use scanner::{
-    BarcodePayload, BinConservationReport, CycleCountRecord, CycleCountedPayload, Gs1Data,
-    HuCreatedPayload, HuPackedPayload, HuShippedPayload, LedgerBinReconciliation,
-    PackedStageSlice, PickConfirmedPayload, PickedStageEntry, PutawayConfirmationInput,
-    PutawayConfirmedPayload, PutawayLotMetadata, ScanCommand, ScanOutcome, ScanSession,
-    StockConservationLine, WMS_AGGREGATE_TYPE, WaveCreatedPayload, WaveReleasedPayload,
-    WmsProjection, events, parse_barcode,
+    BarcodePayload, BinConservationReport, CycleCountInput, CycleCountRecord, CycleCountedPayload,
+    Gs1Data, HuCreatedPayload, HuPackedPayload, HuShippedPayload, LedgerBinReconciliation,
+    PackToHandlingUnitInput, PackedStageSlice, PickConfirmedPayload, PickedStageEntry,
+    PutawayConfirmationInput, PutawayConfirmedPayload, PutawayLotMetadata, ScanCommand,
+    ScanOutcome, ScanSession, StockConservationLine, WMS_AGGREGATE_TYPE, WaveCreatedPayload,
+    WaveReleasedPayload, WmsProjection, events, parse_barcode,
 };
 pub use wave::{
     AllocationStrategy, PickTask, PickTaskStatus, PickWave, WaveDemandLine, WaveDemandSource,

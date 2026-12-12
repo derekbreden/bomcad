@@ -284,6 +284,7 @@ pub(crate) fn is_inventory_account(code: &str) -> bool {
             | accounts::INVENTORY_Q_STOCK
             | accounts::INVENTORY_QUARANTINE
             | accounts::INTERCOMPANY_IN_TRANSIT
+            | accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM
     )
 }
 
@@ -334,7 +335,9 @@ pub(crate) fn build_income_statement_from_accounts(
             },
             AccountType::Expense => match code.as_str() {
                 accounts::COGS => cogs += *bal,
-                accounts::INTERCOMPANY_COGS => intercompany_cogs += *bal,
+                accounts::INTERCOMPANY_COGS | accounts::INTERCOMPANY_SELLER_COGS => {
+                    intercompany_cogs += *bal
+                }
                 accounts::PURCHASE_PRICE_VARIANCE => purchase_price_variance += *bal,
                 accounts::MFG_USAGE_VARIANCE => mfg_usage_variance += *bal,
                 accounts::SCRAP_CYCLE_VARIANCE => scrap_cycle_variance += *bal,
@@ -750,7 +753,9 @@ impl FinanceEngine {
                         actual_revenue += line.functional_credit - line.functional_debit;
                     }
                     AccountType::Expense => match line.account.as_str() {
-                        accounts::COGS | accounts::INTERCOMPANY_COGS => {
+                        accounts::COGS
+                        | accounts::INTERCOMPANY_COGS
+                        | accounts::INTERCOMPANY_SELLER_COGS => {
                             cogs += line.functional_debit - line.functional_credit;
                         }
                         _ => {

@@ -1,19 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use bomcad_erp_core::{
     AccountCode, Actor, Authorizer, CompanyCode, CostCenter, Currency, ErpError, ErpResult,
-    EventEnvelope, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine, LotId, Money,
-    PartId, Permission, Qty, WbsId, accounts,
+    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
+    LotId, Money, PartId, PeriodStatus, Permission, PlantId, Qty, WbsId, accounts,
 };
 
 use crate::projection::StockLedger;
 use crate::types::{
-    CostLayer, LayerDelta, LedgerPolicy, MovementRequest, MovementType,
-    PartValuationConfig, PostMovementResult, ReservationDelta, StockBucket, StockEventPayload,
-    StockKey, ValuationMethod,
+    CostLayer, LayerDelta, LedgerPolicy, MovementRequest, MovementType, PartValuationConfig,
+    PostMovementResult, ReservationDelta, StandardCostRevaluationCommand, StockBucket,
+    StockEventPayload, StockKey, ValuationMethod,
 };
 
 /// Atomic MATDOC + ACDOCA posting and reversal service.
@@ -26,10 +26,155 @@ type BuiltMovement = (
 );
 
 struct DepletionOutcome {
+    depleted_qty: Decimal,
     total_value: Decimal,
     layer_deltas: Vec<LayerDelta>,
     reservation_deltas: Vec<ReservationDelta>,
     consumed_slices: Vec<(CostLayer, Decimal, Decimal)>,
+}
+
+const UOM_DUST_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 12); // 1e-12 base units
+
+fn check_single_period_writable(
+    store: &dyn EventStore,
+    actor: &Actor,
+    company: &CompanyCode,
+    period: FiscalPeriod,
+) -> ErpResult<()> {
+    let events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("period".to_string()),
+        aggregate_id: Some(period.key()),
+        ..Default::default()
+    })?;
+
+    let mut status = PeriodStatus::Open;
+    for ev in events {
+        match ev.event_type.as_str() {
+            "period.opened" => status = PeriodStatus::Open,
+            "period.soft_closed" => status = PeriodStatus::SoftClosed,
+            "period.closed" => status = PeriodStatus::Closed,
+            _ => {
+                if let Some(s) = ev
+                    .payload
+                    .get("status")
+                    .and_then(|v| serde_json::from_value::<PeriodStatus>(v.clone()).ok())
+                {
+                    status = s;
+                }
+            }
+        }
+    }
+
+    match status {
+        PeriodStatus::Open => Ok(()),
+        PeriodStatus::SoftClosed if actor.has_permission(Permission::ClosePeriod) => Ok(()),
+        PeriodStatus::SoftClosed | PeriodStatus::Closed => Err(ErpError::ClosedPeriod {
+            company: company.to_string(),
+            period: period.key(),
+        }),
+    }
+}
+
+/// Enforces Closed and SoftClosed fiscal period locks recorded under `aggregate_type = "period"`,
+/// including blocking December postings once year-end Period 13 is Closed/SoftClosed.
+fn ensure_period_writable_for_stock(
+    store: &dyn EventStore,
+    actor: &Actor,
+    company: &CompanyCode,
+    posting_date: NaiveDate,
+) -> ErpResult<()> {
+    let period = FiscalPeriod::from_date(posting_date);
+    check_single_period_writable(store, actor, company, period)?;
+    if period.period == 12 {
+        let p13 = FiscalPeriod::new(period.year, 13)?;
+        check_single_period_writable(store, actor, company, p13)?;
+    }
+    Ok(())
+}
+
+/// Prevents switching a part's ValuationMethod family (Fifo <-> MovingAverage <-> StandardCost)
+/// while positive on-hand stock remains, avoiding mixed/zombie cost layers. When
+/// `enforce_standard_cost_match` is true (receipts / positive gains valuing stock from policy),
+/// also forbids drifting `StandardCost` unit cost on non-zero stock without running MR21 first.
+fn ensure_valuation_method_compatible(
+    ledger: &StockLedger,
+    part_id: &PartId,
+    method: ValuationMethod,
+    enforce_standard_cost_match: bool,
+) -> ErpResult<()> {
+    for pos in ledger.positions() {
+        if &pos.key.part_id == part_id && pos.on_hand > Decimal::ZERO {
+            if std::mem::discriminant(&pos.valuation_method) != std::mem::discriminant(&method) {
+                return Err(ErpError::Validation(format!(
+                    "cannot switch valuation method for part '{}' from {:?} to {:?} while on_hand={} > 0 in {:?} at {}/{}; drain existing stock first",
+                    part_id,
+                    pos.valuation_method,
+                    method,
+                    pos.on_hand,
+                    pos.key.bucket,
+                    pos.key.plant,
+                    pos.key.storage_location
+                )));
+            }
+            if enforce_standard_cost_match
+                && let (
+                    ValuationMethod::StandardCost {
+                        standard_unit_cost: existing_std,
+                    },
+                    ValuationMethod::StandardCost {
+                        standard_unit_cost: incoming_std,
+                    },
+                ) = (pos.valuation_method, method)
+                && existing_std != incoming_std
+            {
+                return Err(ErpError::Validation(format!(
+                    "cannot change standard cost for part '{}' from {} to {} while on_hand={} > 0 in {:?} at {}/{}; run LedgerService::revalue_standard_cost (MR21) first",
+                    part_id,
+                    existing_std,
+                    incoming_std,
+                    pos.on_hand,
+                    pos.key.bucket,
+                    pos.key.plant,
+                    pos.key.storage_location
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects posting any stock movement whose `posting_date` predates an active (unreversed)
+/// `StandardCostRevaluation` (MR21) on any affected stock key.
+fn ensure_not_backdated_before_active_mr21(
+    ledger: &StockLedger,
+    payload: &StockEventPayload,
+    posting_date: NaiveDate,
+) -> ErpResult<()> {
+    let touched_keys: BTreeSet<&StockKey> =
+        payload.layer_deltas.iter().map(|d| &d.stock_key).collect();
+    if touched_keys.is_empty() {
+        return Ok(());
+    }
+    for (h_ev, h_payload) in ledger.stock_history() {
+        if h_payload.movement_type != MovementType::StandardCostRevaluation
+            || ledger.is_event_reversed(h_ev.id)
+        {
+            continue;
+        }
+        if posting_date < h_payload.posting_date
+            && h_payload
+                .layer_deltas
+                .iter()
+                .any(|d| touched_keys.contains(&d.stock_key))
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot post backdated {:?} movement for part '{}' on {} earlier than active standard-cost revaluation (MR21) '{}' on {}",
+                payload.movement_type, payload.part_id, posting_date, h_ev.id, h_payload.posting_date
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct ReceiptValuation {
@@ -62,6 +207,12 @@ impl LedgerService {
                 .unwrap_or_else(|| format!("reversal of {orig_id}"));
             return Self::reverse_movement(store, actor, orig_id, reason, movement.posting_date);
         }
+        if movement.movement_type == MovementType::StandardCostRevaluation {
+            return Err(ErpError::Validation(
+                "use LedgerService::revalue_standard_cost for standard-cost inventory revaluation"
+                    .into(),
+            ));
+        }
 
         // 1. RBAC enforcement on primary company & plant
         Authorizer::check(
@@ -87,9 +238,27 @@ impl LedgerService {
         {
             Authorizer::check(actor, Permission::PostStock, &movement.company, Some(dp))?;
         }
+        if movement.movement_type == MovementType::StoReceive && !is_intercompany_sto_receive
+            && let Some(src_plant) = &movement.source_plant
+        {
+            Authorizer::check(
+                actor,
+                Permission::PostStock,
+                &movement.company,
+                Some(src_plant),
+            )?;
+        }
         if is_intercompany_sto_receive {
             let sender_co = movement.partner_company.as_ref().unwrap();
-            Authorizer::check(actor, Permission::PostStock, sender_co, None)?;
+            let src_plant = movement.source_plant.as_ref().unwrap_or(&movement.plant);
+            Authorizer::check(actor, Permission::PostStock, sender_co, Some(src_plant))?;
+        }
+
+        // 1b. Fiscal period lock enforcement (Closed / SoftClosed)
+        ensure_period_writable_for_stock(store, actor, &movement.company, movement.posting_date)?;
+        if is_intercompany_sto_receive {
+            let sender_co = movement.partner_company.as_ref().unwrap();
+            ensure_period_writable_for_stock(store, actor, sender_co, movement.posting_date)?;
         }
 
         // 2. Part policy, currency & UoM conversion via Qty::convert_to
@@ -138,6 +307,18 @@ impl LedgerService {
 
         // 3. Project current state and determine monotonic timestamp
         let ledger = StockLedger::project(store, &movement.company)?;
+        let enforce_std_match = matches!(
+            movement.movement_type,
+            MovementType::GoodsReceiptPo | MovementType::GoodsReceiptFromOrder
+        ) || is_intercompany_sto_receive
+            || (movement.movement_type == MovementType::CycleCountAdjustment
+                && base_qty.value > Decimal::ZERO);
+        ensure_valuation_method_compatible(
+            &ledger,
+            &movement.part_id,
+            part_cfg.valuation_method,
+            enforce_std_match,
+        )?;
         let occurred_at = resolve_occurred_at(&ledger, movement.posting_date, movement.occurred_at);
 
         // 4. Dispatch by movement type
@@ -271,7 +452,9 @@ impl LedgerService {
                 &part_cfg,
                 &movement,
                 base_qty,
+                tx_ccy,
                 func_ccy,
+                fx_rate,
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
@@ -313,8 +496,12 @@ impl LedgerService {
                 base_qty,
                 func_ccy,
             )?,
-            MovementType::Reversal => unreachable!("handled above"),
+            MovementType::StandardCostRevaluation | MovementType::Reversal => {
+                unreachable!("handled above")
+            }
         };
+
+        ensure_not_backdated_before_active_mr21(&ledger, &payload, movement.posting_date)?;
 
         let total_value = Money::new(payload.total_value, func_ccy);
 
@@ -371,9 +558,269 @@ impl LedgerService {
             stock_events,
             journal_events,
             journal_entry,
-            base_qty,
+            base_qty: Qty::new(payload.base_qty, payload.base_unit),
             total_value,
             variance,
+        })
+    }
+
+    /// Atomically revalues every on-hand `StandardCost` (`STD:*`) layer of `cmd.part_id` in
+    /// `cmd.company` to `cmd.new_standard_cost` (`SAP MR21 / CK40N`), emitting a paired
+    /// `stock.revalued` MATDOC event and balanced `journal.posted` ACDOCA entry so inventory
+    /// subledger and GL control accounts (`1300/1320/1330/1340/1390`) remain reconciled to `0.00`.
+    pub fn revalue_standard_cost(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        cmd: StandardCostRevaluationCommand,
+    ) -> ErpResult<PostMovementResult> {
+        if cmd.new_standard_cost < Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "new_standard_cost cannot be negative".into(),
+            ));
+        }
+        if cmd.reference.trim().is_empty() {
+            return Err(ErpError::Validation(
+                "standard-cost revaluation reference must not be empty".into(),
+            ));
+        }
+        Authorizer::check(actor, Permission::PostJournal, &cmd.company, None)?;
+        ensure_period_writable_for_stock(store, actor, &cmd.company, cmd.posting_date)?;
+
+        let ledger = StockLedger::project(store, &cmd.company)?;
+        let func_ccy = policy.functional_currency(&cmd.company);
+        let dp = func_ccy.minor_units();
+
+        let mut matching_positions = Vec::new();
+        for pos in ledger.positions() {
+            if pos.key.part_id == cmd.part_id && pos.on_hand > Decimal::ZERO {
+                if !matches!(pos.valuation_method, ValuationMethod::StandardCost { .. }) {
+                    return Err(ErpError::Validation(format!(
+                        "cannot standard-cost revalue part '{}' at {}/{}: valuation method is {:?}, expected StandardCost",
+                        cmd.part_id, pos.key.plant, pos.key.storage_location, pos.valuation_method
+                    )));
+                }
+                Authorizer::check(
+                    actor,
+                    Permission::PostStock,
+                    &cmd.company,
+                    Some(&pos.key.plant),
+                )?;
+                matching_positions.push(pos.clone());
+            }
+        }
+
+        let stock_event_id = EventId::now();
+        let occurred_at = resolve_occurred_at(&ledger, cmd.posting_date, None);
+        let new_method = ValuationMethod::StandardCost {
+            standard_unit_cost: cmd.new_standard_cost,
+        };
+
+        let mut layer_deltas = Vec::new();
+        let mut by_account: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+        let mut total_qty = Decimal::ZERO;
+        let mut total_delta = Decimal::ZERO;
+        let mut base_unit = policy.part_config(&cmd.company, &cmd.part_id).base_unit;
+        let mut inv_class = policy.part_config(&cmd.company, &cmd.part_id).inventory_class;
+        let mut first_plant: Option<PlantId> = None;
+
+        for pos in &matching_positions {
+            base_unit = pos.base_unit;
+            inv_class = pos.inventory_class;
+            if first_plant.is_none() {
+                first_plant = Some(pos.key.plant.clone());
+            }
+            let acct = pos.inventory_account();
+            for layer in &pos.layers {
+                if layer.remaining_qty <= Decimal::ZERO {
+                    continue;
+                }
+                total_qty += layer.remaining_qty;
+                let new_val = round_money(layer.remaining_qty * cmd.new_standard_cost, dp);
+                let delta = new_val - layer.remaining_value;
+                if delta.is_zero() {
+                    continue;
+                }
+                total_delta += delta;
+                *by_account.entry(acct.clone()).or_insert(Decimal::ZERO) += delta;
+                layer_deltas.push(LayerDelta {
+                    stock_key: pos.key.clone(),
+                    layer_id: layer.layer_id.clone(),
+                    received_at: layer.received_at,
+                    source_event_id: layer.source_event_id,
+                    unit_cost: cmd.new_standard_cost,
+                    qty_delta: Decimal::ZERO,
+                    value_delta: delta,
+                    currency: func_ccy,
+                    base_unit: pos.base_unit,
+                    inventory_class: pos.inventory_class,
+                    valuation_method: new_method,
+                });
+            }
+        }
+
+        if layer_deltas.is_empty() {
+            return Ok(PostMovementResult {
+                stock_event_id,
+                stock_events: vec![],
+                journal_events: vec![],
+                journal_entry: None,
+                base_qty: Qty::new(total_qty, base_unit),
+                total_value: Money::zero(func_ccy),
+                variance: None,
+            });
+        }
+
+        let variance_account = cmd
+            .variance_account
+            .clone()
+            .unwrap_or_else(|| AccountCode::from(accounts::MFG_USAGE_VARIANCE));
+        let mut je_lines = Vec::new();
+        for (acct, delta) in &by_account {
+            if delta.is_zero() {
+                continue;
+            }
+            let abs = delta.abs();
+            let mut inv_line = if *delta > Decimal::ZERO {
+                JournalLine::debit(
+                    acct.clone(),
+                    abs,
+                    func_ccy,
+                    format!(
+                        "Std cost write-up MR21 {} -> {} ({})",
+                        cmd.part_id, cmd.new_standard_cost, cmd.reference
+                    ),
+                )
+            } else {
+                JournalLine::credit(
+                    acct.clone(),
+                    abs,
+                    func_ccy,
+                    format!(
+                        "Std cost write-down MR21 {} -> {} ({})",
+                        cmd.part_id, cmd.new_standard_cost, cmd.reference
+                    ),
+                )
+            }
+            .with_part(Some(cmd.part_id.clone()), None)
+            .with_wbs(cmd.wbs_id.clone());
+            inv_line.cost_center = cmd.cost_center.clone();
+            je_lines.push(inv_line);
+        }
+
+        if !total_delta.is_zero() {
+            let abs = total_delta.abs();
+            let mut var_line = if total_delta > Decimal::ZERO {
+                JournalLine::credit(
+                    variance_account.clone(),
+                    abs,
+                    func_ccy,
+                    format!("Std cost revaluation variance (favorable) {}", cmd.part_id),
+                )
+            } else {
+                JournalLine::debit(
+                    variance_account.clone(),
+                    abs,
+                    func_ccy,
+                    format!("Std cost revaluation variance (unfavorable) {}", cmd.part_id),
+                )
+            }
+            .with_part(Some(cmd.part_id.clone()), None)
+            .with_wbs(cmd.wbs_id.clone());
+            var_line.cost_center = cmd.cost_center.clone();
+            je_lines.push(var_line);
+        }
+
+        let journal_event_id = EventId::now();
+        let je = make_journal_entry(
+            &cmd.company,
+            cmd.posting_date,
+            &cmd.reference,
+            stock_event_id,
+            &actor.id,
+            je_lines,
+        );
+        je.validate_balanced()?;
+
+        let payload = StockEventPayload {
+            movement_type: MovementType::StandardCostRevaluation,
+            sap_code: "MR21".to_string(),
+            part_id: cmd.part_id.clone(),
+            posting_date: cmd.posting_date,
+            reference: cmd.reference.clone(),
+            base_unit,
+            base_qty: Decimal::ZERO,
+            tx_qty: Qty::new(Decimal::ZERO, base_unit),
+            currency: func_ccy,
+            valuation_method: new_method,
+            inventory_class: inv_class,
+            total_value: total_delta,
+            variance_account: Some(variance_account.clone()),
+            variance_amount: Some(-total_delta),
+            source_key: None,
+            dest_key: None,
+            lot_id: None,
+            serial_no: None,
+            order_id: None,
+            wbs_id: cmd.wbs_id.clone(),
+            partner_company: None,
+            wip_delta: Decimal::ZERO,
+            layer_deltas,
+            reservation_deltas: vec![],
+            journal_event_id: Some(journal_event_id),
+            paired_event_id: None,
+            reason: Some(format!("MR21 standard cost -> {}", cmd.new_standard_cost)),
+        };
+
+        ensure_not_backdated_before_active_mr21(&ledger, &payload, cmd.posting_date)?;
+
+        let mut stock_env = EventEnvelope::new(
+            cmd.company.clone(),
+            first_plant.clone(),
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "stock",
+            cmd.part_id.as_str(),
+            "stock.revalued",
+            serde_json::to_value(&payload)?,
+        )
+        .with_occurred_at(occurred_at);
+        stock_env.id = stock_event_id;
+
+        let mut je_env = EventEnvelope::new(
+            cmd.company.clone(),
+            first_plant,
+            actor.id.clone(),
+            policy.writer_id.clone(),
+            "journal",
+            je.id.clone(),
+            "journal.posted",
+            serde_json::to_value(&je)?,
+        )
+        .with_occurred_at(occurred_at + chrono::Duration::microseconds(1));
+        je_env.id = journal_event_id;
+        je_env.causation_id = Some(stock_event_id);
+
+        let appended = store.append(&[stock_env, je_env])?;
+        let stock_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "stock")
+            .cloned()
+            .collect();
+        let journal_events = appended
+            .iter()
+            .filter(|e| e.aggregate_type == "journal")
+            .cloned()
+            .collect();
+
+        Ok(PostMovementResult {
+            stock_event_id,
+            stock_events,
+            journal_events,
+            journal_entry: Some(je),
+            base_qty: Qty::new(total_qty, base_unit),
+            total_value: Money::new(total_delta, func_ccy),
+            variance: Some((variance_account, Money::new(-total_delta, func_ccy))),
         })
     }
 
@@ -422,6 +869,29 @@ impl LedgerService {
 
         for (idx, (ev, payload)) in targets.iter().enumerate() {
             Authorizer::check(actor, Permission::PostStock, &ev.company, ev.plant.as_ref())?;
+            let mut touched_plants: BTreeSet<(CompanyCode, PlantId)> = BTreeSet::new();
+            if let Some(sk) = &payload.source_key {
+                touched_plants.insert((sk.company.clone(), sk.plant.clone()));
+            }
+            if let Some(dk) = &payload.dest_key {
+                touched_plants.insert((dk.company.clone(), dk.plant.clone()));
+            }
+            for d in &payload.layer_deltas {
+                touched_plants.insert((d.stock_key.company.clone(), d.stock_key.plant.clone()));
+            }
+            for r in &payload.reservation_deltas {
+                touched_plants.insert((r.stock_key.company.clone(), r.stock_key.plant.clone()));
+            }
+            for (co, pl) in &touched_plants {
+                Authorizer::check(actor, Permission::PostStock, co, Some(pl))?;
+            }
+            if posting_date < payload.posting_date {
+                return Err(ErpError::Validation(format!(
+                    "cannot backdate reversal of stock event '{}' to {} before original posting date {}",
+                    ev.id, posting_date, payload.posting_date
+                )));
+            }
+            ensure_period_writable_for_stock(store, actor, &ev.company, posting_date)?;
             let ledger = StockLedger::project(store, &ev.company)?;
             if ledger.is_event_reversed(ev.id) {
                 return Err(ErpError::Validation(format!(
@@ -430,7 +900,18 @@ impl LedgerService {
                 )));
             }
 
-            validate_reversal_feasibility(&ledger, payload)?;
+            let stock_seq_by_id: BTreeMap<EventId, u64> = store
+                .query(&EventFilter {
+                    company: Some(ev.company.clone()),
+                    aggregate_type: Some("stock".to_string()),
+                    ..Default::default()
+                })?
+                .into_iter()
+                .filter_map(|e| e.seq.map(|s| (e.id, s)))
+                .collect();
+            let creation_history = ledger.stock_history_creation_order(&stock_seq_by_id);
+
+            validate_reversal_feasibility(&ledger, &creation_history, ev.id, payload)?;
 
             let rev_stock_id = if idx == 0 {
                 primary_rev_id
@@ -439,21 +920,55 @@ impl LedgerService {
             };
             let occurred_at = resolve_occurred_at(&ledger, posting_date, None);
 
+            let mut prior_methods: BTreeMap<StockKey, ValuationMethod> = BTreeMap::new();
+            if payload.movement_type == MovementType::StandardCostRevaluation {
+                for (h_ev, h_payload) in &creation_history {
+                    if h_ev.id == ev.id {
+                        break;
+                    }
+                    for hd in &h_payload.layer_deltas {
+                        prior_methods.insert(hd.stock_key.clone(), hd.valuation_method);
+                    }
+                }
+            }
+
             let rev_layer_deltas: Vec<LayerDelta> = payload
                 .layer_deltas
                 .iter()
-                .map(|d| LayerDelta {
-                    stock_key: d.stock_key.clone(),
-                    layer_id: d.layer_id.clone(),
-                    received_at: d.received_at,
-                    source_event_id: d.source_event_id,
-                    unit_cost: d.unit_cost,
-                    qty_delta: -d.qty_delta,
-                    value_delta: -d.value_delta,
-                    currency: d.currency,
-                    base_unit: d.base_unit,
-                    inventory_class: d.inventory_class,
-                    valuation_method: d.valuation_method,
+                .map(|d| {
+                    let restored_method =
+                        if payload.movement_type == MovementType::StandardCostRevaluation {
+                            prior_methods
+                                .get(&d.stock_key)
+                                .copied()
+                                .unwrap_or(d.valuation_method)
+                        } else {
+                            d.valuation_method
+                        };
+                    let restored_unit_cost =
+                        if payload.movement_type == MovementType::StandardCostRevaluation {
+                            match restored_method {
+                                ValuationMethod::StandardCost { standard_unit_cost } => {
+                                    standard_unit_cost
+                                }
+                                _ => d.unit_cost,
+                            }
+                        } else {
+                            d.unit_cost
+                        };
+                    LayerDelta {
+                        stock_key: d.stock_key.clone(),
+                        layer_id: d.layer_id.clone(),
+                        received_at: d.received_at,
+                        source_event_id: d.source_event_id,
+                        unit_cost: restored_unit_cost,
+                        qty_delta: -d.qty_delta,
+                        value_delta: -d.value_delta,
+                        currency: d.currency,
+                        base_unit: d.base_unit,
+                        inventory_class: d.inventory_class,
+                        valuation_method: restored_method,
+                    }
                 })
                 .collect();
 
@@ -474,6 +989,21 @@ impl LedgerService {
             let mut rev_je_id_opt: Option<EventId> = None;
 
             if let Some(orig_je_event_id) = payload.journal_event_id {
+                let prior_je_revs = store.query(&EventFilter {
+                    company: Some(ev.company.clone()),
+                    aggregate_type: Some("journal".to_string()),
+                    event_type: Some("journal.reversed".to_string()),
+                    ..Default::default()
+                })?;
+                if prior_je_revs
+                    .iter()
+                    .any(|r| r.reverses == Some(orig_je_event_id))
+                {
+                    return Err(ErpError::Validation(format!(
+                        "paired journal event '{orig_je_event_id}' for stock event '{}' has already been reversed",
+                        ev.id
+                    )));
+                }
                 let orig_je_ev = store.get(orig_je_event_id)?.ok_or_else(|| {
                     ErpError::NotFound(format!(
                         "paired journal event '{orig_je_event_id}' not found for reversal"
@@ -512,6 +1042,16 @@ impl LedgerService {
                 rev_je_env = Some(je_env);
             }
 
+            let rev_valuation_method =
+                if payload.movement_type == MovementType::StandardCostRevaluation {
+                    rev_layer_deltas
+                        .first()
+                        .map(|d| d.valuation_method)
+                        .unwrap_or(payload.valuation_method)
+                } else {
+                    payload.valuation_method
+                };
+
             let rev_payload = StockEventPayload {
                 movement_type: MovementType::Reversal,
                 sap_code: MovementType::Reversal.sap_code().to_string(),
@@ -522,7 +1062,7 @@ impl LedgerService {
                 base_qty: -payload.base_qty,
                 tx_qty: Qty::new(-payload.tx_qty.value, payload.tx_qty.unit),
                 currency: payload.currency,
-                valuation_method: payload.valuation_method,
+                valuation_method: rev_valuation_method,
                 inventory_class: payload.inventory_class,
                 total_value: -payload.total_value,
                 variance_account: payload.variance_account.clone(),
@@ -746,9 +1286,14 @@ impl LedgerService {
             base_qty.value,
             func_ccy,
             m.consume_reservation,
+            m.qty.unit != part_cfg.base_unit,
         )?;
 
         let dp = func_ccy.minor_units();
+        let active_method = ledger
+            .position(&source_key)
+            .map(|p| p.valuation_method)
+            .unwrap_or(part_cfg.valuation_method);
         let (wip_val, usage_var) = if let Some(planned) = m.planned_qty {
             let planned_base = part_cfg.to_base_qty(planned)?;
             if planned_base.value < Decimal::ZERO {
@@ -756,11 +1301,11 @@ impl LedgerService {
                     "planned_qty cannot be negative".into(),
                 ));
             }
-            let wip_v = match part_cfg.valuation_method {
+            let wip_v = match active_method {
                 ValuationMethod::StandardCost { standard_unit_cost } => {
                     round_money(planned_base.value * standard_unit_cost, dp)
                 }
-                _ => round_money(dep.total_value * planned_base.value / base_qty.value, dp),
+                _ => round_money(dep.total_value * planned_base.value / dep.depleted_qty, dp),
             };
             (wip_v, dep.total_value - wip_v)
         } else {
@@ -839,7 +1384,7 @@ impl LedgerService {
             posting_date: m.posting_date,
             reference: m.reference.clone(),
             base_unit: part_cfg.base_unit,
-            base_qty: base_qty.value,
+            base_qty: dep.depleted_qty,
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
@@ -886,19 +1431,6 @@ impl LedgerService {
         }
         validate_q_stock_wbs(&m.bucket, m.wbs_id.as_ref())?;
 
-        let unit_cost = match (m.unit_cost, part_cfg.valuation_method) {
-            (Some(c), _) => c,
-            (None, ValuationMethod::StandardCost { standard_unit_cost }) => {
-                // Express standard unit cost per transaction unit
-                standard_unit_cost * base_qty.value / m.qty.value
-            }
-            (None, _) => {
-                return Err(ErpError::Validation(
-                    "GoodsReceiptFromOrder requires unit_cost for FIFO/MovingAverage parts".into(),
-                ));
-            }
-        };
-
         let dest_key = StockKey::new(
             m.company.clone(),
             m.plant.clone(),
@@ -910,18 +1442,45 @@ impl LedgerService {
         );
         ensure_serial_not_on_hand(ledger, &dest_key)?;
 
-        let rv = compute_receipt_valuation(
-            &dest_key,
-            part_cfg,
-            base_qty.value,
-            m.qty.value,
-            unit_cost,
-            tx_ccy,
-            func_ccy,
-            fx_rate,
-            occurred_at,
-            stock_event_id,
-        );
+        let (rv, effective_tx_ccy) = match (m.unit_cost, part_cfg.valuation_method) {
+            (Some(c), _) => (
+                compute_receipt_valuation(
+                    &dest_key,
+                    part_cfg,
+                    base_qty.value,
+                    m.qty.value,
+                    c,
+                    tx_ccy,
+                    func_ccy,
+                    fx_rate,
+                    occurred_at,
+                    stock_event_id,
+                ),
+                tx_ccy,
+            ),
+            (None, ValuationMethod::StandardCost { standard_unit_cost }) => {
+                // Standard unit cost is denominated in functional currency; compute directly
+                // in func_ccy so a foreign movement currency never multiplies it by fx_rate.
+                let actual_func =
+                    round_money(base_qty.value * standard_unit_cost, func_ccy.minor_units());
+                let rv = compute_receipt_valuation_from_total(
+                    &dest_key,
+                    part_cfg,
+                    base_qty.value,
+                    actual_func,
+                    standard_unit_cost,
+                    func_ccy,
+                    occurred_at,
+                    stock_event_id,
+                );
+                (rv, func_ccy)
+            }
+            (None, _) => {
+                return Err(ErpError::Validation(
+                    "GoodsReceiptFromOrder requires unit_cost for FIFO/MovingAverage parts".into(),
+                ));
+            }
+        };
 
         let inv_acct = dest_key.bucket.inventory_account(part_cfg.inventory_class);
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
@@ -932,7 +1491,7 @@ impl LedgerService {
             AccountCode::from(accounts::INVENTORY_WIP),
             AccountCode::from(accounts::MFG_USAGE_VARIANCE),
             &rv,
-            tx_ccy,
+            effective_tx_ccy,
             func_ccy,
             part_cfg.valuation_method,
             &eff_wbs,
@@ -1275,8 +1834,16 @@ impl LedgerService {
         let sender_co = m.partner_company.clone().ok_or_else(|| {
             ErpError::Validation("intercompany StoReceive requires partner_company".into())
         })?;
+        ensure_period_writable_for_stock(store, actor, &m.company, m.posting_date)?;
+        ensure_period_writable_for_stock(store, actor, &sender_co, m.posting_date)?;
         let sender_ledger = StockLedger::project(store, &sender_co)?;
         let sender_part_cfg = policy.part_config(&sender_co, &m.part_id);
+        ensure_valuation_method_compatible(
+            &sender_ledger,
+            &m.part_id,
+            sender_part_cfg.valuation_method,
+            false,
+        )?;
         let sender_ccy = policy.functional_currency(&sender_co);
         let recv_ccy = policy.functional_currency(&m.company);
 
@@ -1322,6 +1889,7 @@ impl LedgerService {
             base_qty.value,
             sender_ccy,
             false,
+            m.qty.unit != sender_part_cfg.base_unit,
         )?;
         let sender_cost_val = sender_dep.total_value;
 
@@ -1413,14 +1981,14 @@ impl LedgerService {
         );
         recv_je.validate_balanced()?;
 
-        // Sender JE (in sender_ccy): Dr 5050 IC COGS / Cr 1390 In-Transit + Dr 1250 IC AR / Cr 4050 IC Rev
+        // Sender JE (in sender_ccy): Dr 5055 IC Seller COGS / Cr 1390 In-Transit + Dr 1250 IC AR / Cr 4050 IC Rev
         let mut sender_lines = Vec::new();
         sender_lines.push(
             JournalLine::debit(
-                accounts::INTERCOMPANY_COGS,
+                accounts::INTERCOMPANY_SELLER_COGS,
                 sender_cost_val,
                 sender_ccy,
-                format!("IC STO COGS {}", m.reference),
+                format!("IC STO seller COGS {}", m.reference),
             )
             .with_partner(Some(m.company.clone()))
             .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
@@ -1474,7 +2042,7 @@ impl LedgerService {
             posting_date: m.posting_date,
             reference: m.reference.clone(),
             base_unit: sender_part_cfg.base_unit,
-            base_qty: base_qty.value,
+            base_qty: sender_dep.depleted_qty,
             tx_qty: m.qty,
             currency: sender_ccy,
             valuation_method: sender_part_cfg.valuation_method,
@@ -1529,6 +2097,9 @@ impl LedgerService {
             paired_event_id: Some(sender_stock_id),
             reason: m.reason.clone(),
         };
+
+        ensure_not_backdated_before_active_mr21(&sender_ledger, &sender_payload, m.posting_date)?;
+        ensure_not_backdated_before_active_mr21(recv_ledger, &recv_payload, m.posting_date)?;
 
         let mut sender_stock_env = EventEnvelope::new(
             sender_co.clone(),
@@ -1656,11 +2227,12 @@ impl LedgerService {
             base_qty.value,
             func_ccy,
             m.consume_reservation,
+            m.qty.unit != part_cfg.base_unit,
         )?;
 
         let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
         let cogs_acct = if m.partner_company.is_some() {
-            accounts::INTERCOMPANY_COGS
+            accounts::INTERCOMPANY_SELLER_COGS
         } else {
             accounts::COGS
         };
@@ -1703,7 +2275,7 @@ impl LedgerService {
             posting_date: m.posting_date,
             reference: m.reference.clone(),
             base_unit: part_cfg.base_unit,
-            base_qty: base_qty.value,
+            base_qty: dep.depleted_qty,
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
@@ -1763,6 +2335,7 @@ impl LedgerService {
             base_qty.value,
             func_ccy,
             m.consume_reservation,
+            m.qty.unit != part_cfg.base_unit,
         )?;
 
         let src_inv_acct = source_key.bucket.inventory_account(part_cfg.inventory_class);
@@ -1806,7 +2379,7 @@ impl LedgerService {
             posting_date: m.posting_date,
             reference: m.reference.clone(),
             base_unit: part_cfg.base_unit,
-            base_qty: base_qty.value,
+            base_qty: dep.depleted_qty,
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
@@ -1838,7 +2411,9 @@ impl LedgerService {
         part_cfg: &PartValuationConfig,
         m: &MovementRequest,
         base_qty: Qty,
+        tx_ccy: Currency,
         func_ccy: Currency,
+        fx_rate: Decimal,
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
@@ -1873,7 +2448,12 @@ impl LedgerService {
                 }
                 _ => {
                     if let Some(uc) = m.unit_cost {
-                        round_money(m.qty.value * uc, dp)
+                        let tx_total = round_money(m.qty.value * uc, tx_ccy.minor_units());
+                        if tx_ccy == func_ccy {
+                            tx_total
+                        } else {
+                            round_money(tx_total * fx_rate, dp)
+                        }
                     } else if let Some(avg) = ledger
                         .position(&key)
                         .and_then(|p| p.average_unit_cost())
@@ -1978,6 +2558,7 @@ impl LedgerService {
                 abs_qty,
                 func_ccy,
                 m.consume_reservation,
+                m.qty.unit != part_cfg.base_unit,
             )?;
 
             let mut dr = JournalLine::debit(
@@ -2018,7 +2599,7 @@ impl LedgerService {
                 posting_date: m.posting_date,
                 reference: m.reference.clone(),
                 base_unit: part_cfg.base_unit,
-                base_qty: base_qty.value,
+                base_qty: -dep.depleted_qty,
                 tx_qty: m.qty,
                 currency: func_ccy,
                 valuation_method: part_cfg.valuation_method,
@@ -2330,10 +2911,16 @@ impl LedgerService {
             base_qty.value,
             func_ccy,
             m.consume_reservation,
+            m.qty.unit != part_cfg.base_unit,
         )?;
+        let eff_qty = dep.depleted_qty;
 
+        let active_method = ledger
+            .position(&source_key)
+            .map(|p| p.valuation_method)
+            .unwrap_or(part_cfg.valuation_method);
         let mut layer_deltas = dep.layer_deltas;
-        match part_cfg.valuation_method {
+        match active_method {
             ValuationMethod::Fifo => {
                 for (idx, (src_layer, take_qty, taken_val)) in
                     dep.consumed_slices.into_iter().enumerate()
@@ -2349,13 +2936,13 @@ impl LedgerService {
                         currency: func_ccy,
                         base_unit: part_cfg.base_unit,
                         inventory_class: part_cfg.inventory_class,
-                        valuation_method: part_cfg.valuation_method,
+                        valuation_method: active_method,
                     });
                 }
             }
             ValuationMethod::MovingAverage => {
-                let uc = if base_qty.value > Decimal::ZERO {
-                    (dep.total_value / base_qty.value).round_dp(6)
+                let uc = if eff_qty > Decimal::ZERO {
+                    (dep.total_value / eff_qty).round_dp(6)
                 } else {
                     Decimal::ZERO
                 };
@@ -2365,12 +2952,12 @@ impl LedgerService {
                     received_at: occurred_at,
                     source_event_id: stock_event_id,
                     unit_cost: uc,
-                    qty_delta: base_qty.value,
+                    qty_delta: eff_qty,
                     value_delta: dep.total_value,
                     currency: func_ccy,
                     base_unit: part_cfg.base_unit,
                     inventory_class: part_cfg.inventory_class,
-                    valuation_method: part_cfg.valuation_method,
+                    valuation_method: active_method,
                 });
             }
             ValuationMethod::StandardCost { standard_unit_cost } => {
@@ -2380,12 +2967,12 @@ impl LedgerService {
                     received_at: occurred_at,
                     source_event_id: stock_event_id,
                     unit_cost: standard_unit_cost,
-                    qty_delta: base_qty.value,
+                    qty_delta: eff_qty,
                     value_delta: dep.total_value,
                     currency: func_ccy,
                     base_unit: part_cfg.base_unit,
                     inventory_class: part_cfg.inventory_class,
-                    valuation_method: part_cfg.valuation_method,
+                    valuation_method: active_method,
                 });
             }
         }
@@ -2433,7 +3020,7 @@ impl LedgerService {
             posting_date: m.posting_date,
             reference: m.reference.clone(),
             base_unit: part_cfg.base_unit,
-            base_qty: base_qty.value,
+            base_qty: eff_qty,
             tx_qty: m.qty,
             currency: func_ccy,
             valuation_method: part_cfg.valuation_method,
@@ -2642,6 +3229,7 @@ fn deplete_stock(
     qty_base: Decimal,
     func_ccy: Currency,
     consume_reservation: bool,
+    is_uom_converted: bool,
 ) -> ErpResult<DepletionOutcome> {
     let pos = ledger.position(source_key).ok_or_else(|| {
         ErpError::Validation(format!(
@@ -2653,6 +3241,20 @@ fn deplete_stock(
             qty_base
         ))
     })?;
+
+    // Apply explicit UoM conversion dust-drain tolerance (1e-12 base units) when depleting
+    // within 1 ULP / conversion rounding drift of on_hand so 28-digit Decimal division drift
+    // neither blocks issuing physically owned stock nor leaves un-drainable dust behind.
+    let allow_uom_dust = is_uom_converted || pos.on_hand.scale() > 12;
+    let qty_base = if allow_uom_dust
+        && pos.on_hand > Decimal::ZERO
+        && qty_base > Decimal::ZERO
+        && (pos.on_hand - qty_base).abs() <= UOM_DUST_TOLERANCE
+    {
+        pos.on_hand
+    } else {
+        qty_base
+    };
 
     if pos.on_hand < qty_base {
         return Err(ErpError::Validation(format!(
@@ -2668,7 +3270,15 @@ fn deplete_stock(
 
     let mut reservation_deltas = Vec::new();
     if consume_reservation {
-        if pos.reserved < qty_base {
+        let res_consume = if (is_uom_converted || pos.reserved.scale() > 12)
+            && pos.reserved > Decimal::ZERO
+            && (pos.reserved - qty_base).abs() <= UOM_DUST_TOLERANCE
+        {
+            pos.reserved
+        } else {
+            qty_base
+        };
+        if pos.reserved < res_consume {
             return Err(ErpError::Validation(format!(
                 "insufficient reserved stock for part '{}': reserved={}, requested={}",
                 source_key.part_id, pos.reserved, qty_base
@@ -2676,24 +3286,28 @@ fn deplete_stock(
         }
         reservation_deltas.push(ReservationDelta {
             stock_key: source_key.clone(),
-            reserved_delta: -qty_base,
+            reserved_delta: -res_consume,
             base_unit: pos.base_unit,
             currency: func_ccy,
             inventory_class: pos.inventory_class,
             valuation_method: pos.valuation_method,
         });
-    } else if source_key.bucket.can_reserve() && pos.available() < qty_base {
-        return Err(ErpError::Validation(format!(
-            "insufficient available stock for part '{}' in {:?} at {}/{}: available={} (on_hand={}, reserved={}), requested={}",
-            source_key.part_id,
-            source_key.bucket,
-            source_key.plant,
-            source_key.storage_location,
-            pos.available(),
-            pos.on_hand,
-            pos.reserved,
-            qty_base
-        )));
+    } else if source_key.bucket.can_reserve() {
+        let avail = pos.available();
+        let within_dust = allow_uom_dust && (avail - qty_base).abs() <= UOM_DUST_TOLERANCE;
+        if avail < qty_base && !within_dust {
+            return Err(ErpError::Validation(format!(
+                "insufficient available stock for part '{}' in {:?} at {}/{}: available={} (on_hand={}, reserved={}), requested={}",
+                source_key.part_id,
+                source_key.bucket,
+                source_key.plant,
+                source_key.storage_location,
+                avail,
+                pos.on_hand,
+                pos.reserved,
+                qty_base
+            )));
+        }
     }
 
     let dp = func_ccy.minor_units();
@@ -2742,61 +3356,87 @@ fn deplete_stock(
                 )));
             }
         }
-        ValuationMethod::MovingAverage => {
+        ValuationMethod::MovingAverage | ValuationMethod::StandardCost { .. } => {
             let pos_val = pos.total_value();
-            let taken_val = if qty_base == pos.on_hand {
-                pos_val
-            } else {
-                round_money(pos_val * qty_base / pos.on_hand, dp).min(pos_val)
+            let target_val = match pos.valuation_method {
+                ValuationMethod::MovingAverage => {
+                    if qty_base == pos.on_hand {
+                        pos_val
+                    } else {
+                        round_money(pos_val * qty_base / pos.on_hand, dp).min(pos_val)
+                    }
+                }
+                ValuationMethod::StandardCost { standard_unit_cost } => {
+                    if qty_base == pos.on_hand {
+                        pos_val
+                    } else {
+                        round_money(qty_base * standard_unit_cost, dp).min(pos_val)
+                    }
+                }
+                ValuationMethod::Fifo => unreachable!(),
             };
-            let pool = pos.layers.first().ok_or_else(|| {
-                ErpError::Validation("missing MovingAverage valuation layer".into())
-            })?;
-            total_value = taken_val;
-            layer_deltas.push(LayerDelta {
-                stock_key: source_key.clone(),
-                layer_id: pool.layer_id.clone(),
-                received_at: pool.received_at,
-                source_event_id: pool.source_event_id,
-                unit_cost: pool.unit_cost,
-                qty_delta: -qty_base,
-                value_delta: -taken_val,
-                currency: func_ccy,
-                base_unit: part_cfg.base_unit,
-                inventory_class: pos.inventory_class,
-                valuation_method: pos.valuation_method,
-            });
-            consumed_slices.push((pool.clone(), qty_base, taken_val));
-        }
-        ValuationMethod::StandardCost { standard_unit_cost } => {
-            let pos_val = pos.total_value();
-            let taken_val = if qty_base == pos.on_hand {
-                pos_val
-            } else {
-                round_money(qty_base * standard_unit_cost, dp).min(pos_val)
-            };
-            let pool = pos.layers.first().ok_or_else(|| {
-                ErpError::Validation("missing StandardCost valuation layer".into())
-            })?;
-            total_value = taken_val;
-            layer_deltas.push(LayerDelta {
-                stock_key: source_key.clone(),
-                layer_id: pool.layer_id.clone(),
-                received_at: pool.received_at,
-                source_event_id: pool.source_event_id,
-                unit_cost: standard_unit_cost,
-                qty_delta: -qty_base,
-                value_delta: -taken_val,
-                currency: func_ccy,
-                base_unit: part_cfg.base_unit,
-                inventory_class: pos.inventory_class,
-                valuation_method: pos.valuation_method,
-            });
-            consumed_slices.push((pool.clone(), qty_base, taken_val));
+            total_value = target_val;
+
+            // Deplete sequentially across all positive layers without driving any layer negative.
+            let mut remaining_qty = qty_base;
+            let mut remaining_val = target_val;
+            let positive_layers: Vec<&CostLayer> = pos
+                .layers
+                .iter()
+                .filter(|l| l.remaining_qty > Decimal::ZERO)
+                .collect();
+            if positive_layers.is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "missing {:?} valuation layer for part '{}'",
+                    pos.valuation_method, source_key.part_id
+                )));
+            }
+
+            for layer in positive_layers {
+                if remaining_qty.is_zero() {
+                    break;
+                }
+                let take_qty = remaining_qty.min(layer.remaining_qty);
+                let is_last = take_qty == remaining_qty;
+                let take_val = if qty_base == pos.on_hand {
+                    layer.remaining_value
+                } else if is_last {
+                    remaining_val
+                } else {
+                    round_money(target_val * take_qty / qty_base, dp).min(remaining_val)
+                };
+                let delta_unit_cost = match pos.valuation_method {
+                    ValuationMethod::StandardCost { standard_unit_cost } => standard_unit_cost,
+                    _ => layer.unit_cost,
+                };
+                layer_deltas.push(LayerDelta {
+                    stock_key: source_key.clone(),
+                    layer_id: layer.layer_id.clone(),
+                    received_at: layer.received_at,
+                    source_event_id: layer.source_event_id,
+                    unit_cost: delta_unit_cost,
+                    qty_delta: -take_qty,
+                    value_delta: -take_val,
+                    currency: func_ccy,
+                    base_unit: part_cfg.base_unit,
+                    inventory_class: pos.inventory_class,
+                    valuation_method: pos.valuation_method,
+                });
+                consumed_slices.push((layer.clone(), take_qty, take_val));
+                remaining_qty -= take_qty;
+                remaining_val -= take_val;
+            }
+            if !remaining_qty.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "layer quantity mismatch for part '{}': shortfall={remaining_qty}",
+                    source_key.part_id
+                )));
+            }
         }
     }
 
     Ok(DepletionOutcome {
+        depleted_qty: qty_base,
         total_value,
         layer_deltas,
         reservation_deltas,
@@ -2808,8 +3448,57 @@ fn deplete_stock(
 /// reservation, available stock, or cost layer negative, nor duplicate an active serial number.
 fn validate_reversal_feasibility(
     ledger: &StockLedger,
+    creation_history: &[&(EventEnvelope, StockEventPayload)],
+    orig_event_id: EventId,
     payload: &StockEventPayload,
 ) -> ErpResult<()> {
+    if let Some(orig_idx) = creation_history
+        .iter()
+        .position(|(h_ev, _)| h_ev.id == orig_event_id)
+    {
+        let affected_keys: BTreeSet<&StockKey> =
+            payload.layer_deltas.iter().map(|d| &d.stock_key).collect();
+        if !affected_keys.is_empty() {
+            let subsequent_ids: BTreeSet<EventId> = creation_history[orig_idx + 1..]
+                .iter()
+                .map(|(h_ev, _)| h_ev.id)
+                .collect();
+            for (h_ev, h_payload) in &creation_history[orig_idx + 1..] {
+                if ledger.is_event_reversed(h_ev.id) {
+                    continue;
+                }
+                if h_ev
+                    .reverses
+                    .is_some_and(|target| subsequent_ids.contains(&target))
+                {
+                    continue;
+                }
+                if h_payload.layer_deltas.is_empty() {
+                    continue;
+                }
+                let touches_affected = h_payload
+                    .layer_deltas
+                    .iter()
+                    .any(|d| affected_keys.contains(&d.stock_key));
+                if !touches_affected {
+                    continue;
+                }
+                if payload.movement_type == MovementType::StandardCostRevaluation {
+                    return Err(ErpError::Validation(format!(
+                        "cannot reverse standard-cost revaluation (MR21) '{}': affected position for part '{}' has subsequent movement '{}' ({:?}); reverse subsequent movements first or post a new MR21 revaluation",
+                        orig_event_id, payload.part_id, h_ev.id, h_payload.movement_type
+                    )));
+                }
+                if h_payload.movement_type == MovementType::StandardCostRevaluation {
+                    return Err(ErpError::Validation(format!(
+                        "cannot reverse movement '{}' for part '{}': subsequent standard-cost revaluation (MR21) '{}' is active on this stock position; reverse the MR21 revaluation first",
+                        orig_event_id, payload.part_id, h_ev.id
+                    )));
+                }
+            }
+        }
+    }
+
     let mut layer_net: BTreeMap<(&StockKey, &str), (Decimal, Decimal)> = BTreeMap::new();
     let mut key_qty_net: BTreeMap<&StockKey, Decimal> = BTreeMap::new();
     let mut key_res_net: BTreeMap<&StockKey, Decimal> = BTreeMap::new();

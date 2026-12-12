@@ -18,7 +18,7 @@
 //! 6. **Blind Regional B1 ATP Gaps** (`BlindRegionalAtpGap`): open B1 `ORDR` stockouts where core
 //!    S/4 `MARD` holds transferable unrestricted stock, with an exact [`RescueTransferPlan`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -132,7 +132,7 @@ impl AuditSummary {
             rescue_plan_count: rescue_plans.len(),
             total_rescued_qty: rescue_plans
                 .iter()
-                .fold(Decimal::ZERO, |acc, p| acc + p.rescued_qty),
+                .fold(Decimal::ZERO, |acc, p| acc.saturating_add(p.rescued_qty)),
             ..Self::default()
         };
         for a in anomalies {
@@ -871,12 +871,33 @@ fn audit_drifted_and_broken_boms(
     let mara_index = build_mara_index(snapshot);
     let s4_entities = all_s4_companies(snapshot);
 
-    // Map STKO STLNR -> WERKS for STPO rows that omit WERKS.
+    // Map STKO STLNR -> (WERKS, STLAN, STLAL) for STPO rows and track plant-specific BOM header overrides.
     let mut stlnr_plant: BTreeMap<String, String> = BTreeMap::new();
+    let mut stlnr_usage_alt: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut plant_bom_headers: BTreeMap<PlantId, BTreeSet<(String, String, String)>> =
+        BTreeMap::new();
     for s4 in &snapshot.s4_extracts {
         for hdr in &s4.stko {
-            if !hdr.werks.trim().is_empty() {
-                stlnr_plant.insert(hdr.stlnr.trim().to_string(), hdr.werks.trim().to_string());
+            let stlnr = hdr.stlnr.trim().to_string();
+            let werks = hdr.werks.trim().to_string();
+            let stlan = hdr.stlan.trim().to_string();
+            let stlal = hdr.stlal.trim().to_string();
+            let matnr = hdr.matnr.trim().to_string();
+            stlnr_usage_alt.insert(stlnr.clone(), (stlan.clone(), stlal.clone()));
+            if !werks.is_empty() {
+                stlnr_plant.insert(stlnr, werks.clone());
+                let active_hdr = match (hdr.datuv, hdr.datub) {
+                    (Some(from), Some(to)) => snapshot.as_of_date >= from && snapshot.as_of_date <= to,
+                    (Some(from), None) => snapshot.as_of_date >= from,
+                    (None, Some(to)) => snapshot.as_of_date <= to,
+                    (None, None) => true,
+                };
+                if active_hdr && !matnr.is_empty() {
+                    plant_bom_headers
+                        .entry(PlantId::from(werks.as_str()))
+                        .or_default()
+                        .insert((matnr, stlan, stlal));
+                }
             }
         }
     }
@@ -885,6 +906,7 @@ fn audit_drifted_and_broken_boms(
     // s4_boms[(company, plant)][parent][child] = (qty, Option<Unit>)
     type BomMap = BTreeMap<String, BTreeMap<String, (Decimal, Option<Unit>)>>;
     let mut s4_boms_by_scope: BTreeMap<(CompanyCode, PlantId), BomMap> = BTreeMap::new();
+    let mut s4_global_edges: Vec<(String, String, String, String)> = Vec::new();
     let mut s4_children_any_plant: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut s4_children_by_plant: BTreeMap<(PlantId, String), BTreeSet<String>> = BTreeMap::new();
     let mut s4_mard_stock: BTreeMap<(PlantId, String), Decimal> = BTreeMap::new();
@@ -895,7 +917,8 @@ fn audit_drifted_and_broken_boms(
         for m in &s4.mard {
             let plant = PlantId::from(m.werks.trim());
             let matnr = m.matnr.trim().to_string();
-            *s4_mard_stock.entry((plant, matnr)).or_insert(Decimal::ZERO) += m.total_stock();
+            let entry = s4_mard_stock.entry((plant, matnr)).or_insert(Decimal::ZERO);
+            *entry = entry.saturating_add(m.total_stock());
         }
 
         for marc in &s4.marc {
@@ -1033,20 +1056,57 @@ fn audit_drifted_and_broken_boms(
                 .or_default()
                 .insert(child.clone());
 
+            let (stlan, stlal) = stlnr_usage_alt
+                .get(item.stlnr.trim())
+                .cloned()
+                .unwrap_or_default();
+            if werks == "GLOBAL" {
+                s4_global_edges.push((parent.clone(), child.clone(), stlan, stlal));
+            } else {
+                plant_bom_headers
+                    .entry(plant.clone())
+                    .or_default()
+                    .insert((parent.clone(), stlan, stlal));
+            }
+
             let unit = Unit::parse(&item.meins).ok();
             let entry = s4_boms_by_scope
-                .entry((co, plant))
+                .entry((co.clone(), plant.clone()))
                 .or_default()
-                .entry(parent)
+                .entry(parent.clone())
                 .or_default()
-                .entry(child)
+                .entry(child.clone())
                 .or_insert((Decimal::ZERO, unit));
-            entry.0 += item.menge;
+            match entry.0.checked_add(item.menge) {
+                Some(sum) => entry.0 = sum,
+                None => {
+                    entry.0 = entry.0.saturating_add(item.menge);
+                    anomalies.push(ShadowAnomaly {
+                        code: "BOM-QTY-OVERFLOW".into(),
+                        severity: AnomalySeverity::Critical,
+                        category: AnomalyCategory::DriftedOrBrokenBom,
+                        entities: vec![co],
+                        record_id: format!("STPO:{}:{parent}:{child}", item.stlnr),
+                        description: format!(
+                            "S/4 STPO component quantity sum overflow for '{parent} -> {child}' in plant '{plant}'"
+                        ),
+                        remediation: format!(
+                            "Verify STPO MENGE quantities for '{parent} -> {child}' in BOM '{}'",
+                            item.stlnr
+                        ),
+                        rescue_plan: None,
+                    });
+                }
+            }
         }
     }
 
-    // 2a. S/4 BOM Cycles (per plant scope)
+    // 2a. S/4 BOM Cycles (GLOBAL scope + per named plant with applicable GLOBAL BOMs merged)
+    let mut global_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
     for ((co, plant), bom_map) in &s4_boms_by_scope {
+        if plant.as_str() != "GLOBAL" {
+            continue;
+        }
         let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (parent, children) in bom_map {
             for child in children.keys() {
@@ -1054,6 +1114,48 @@ fn audit_drifted_and_broken_boms(
             }
         }
         for cycle in detect_cycles(&adj) {
+            global_cycles.insert(cycle.clone());
+            let path = cycle.join(" -> ");
+            anomalies.push(ShadowAnomaly {
+                code: "BOM-CYCLE".into(),
+                severity: AnomalySeverity::Critical,
+                category: AnomalyCategory::DriftedOrBrokenBom,
+                entities: vec![co.clone()],
+                record_id: format!("STPO:{plant}:CYCLE:{}", cycle[0]),
+                description: format!("Circular BOM dependency detected in S/4 plant '{plant}': {path}"),
+                remediation: format!(
+                    "Break the circular parent-child BOM link in '{path}' before MRP/cost rollup"
+                ),
+                rescue_plan: None,
+            });
+        }
+    }
+
+    for ((co, plant), bom_map) in &s4_boms_by_scope {
+        if plant.as_str() == "GLOBAL" {
+            continue;
+        }
+        let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (parent, children) in bom_map {
+            for child in children.keys() {
+                adj.entry(parent.clone()).or_default().insert(child.clone());
+            }
+        }
+        let overridden = plant_bom_headers.get(plant);
+        for (g_parent, g_child, g_stlan, g_stlal) in &s4_global_edges {
+            let is_overridden = overridden.is_some_and(|set| {
+                set.contains(&(g_parent.clone(), g_stlan.clone(), g_stlal.clone()))
+            });
+            if !is_overridden {
+                adj.entry(g_parent.clone())
+                    .or_default()
+                    .insert(g_child.clone());
+            }
+        }
+        for cycle in detect_cycles(&adj) {
+            if global_cycles.contains(&cycle) {
+                continue;
+            }
             let path = cycle.join(" -> ");
             anomalies.push(ShadowAnomaly {
                 code: "BOM-CYCLE".into(),
@@ -1135,14 +1237,16 @@ fn audit_drifted_and_broken_boms(
             .collect();
         let sku_to_corp = build_b1_sku_to_corp(b1);
 
+        let mut b1_raw_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut b1_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut b1_canon_boms: BomMap = BTreeMap::new();
         let mut b1_phantoms: BTreeSet<String> = BTreeSet::new();
         let mut b1_stock_by_item: BTreeMap<String, Decimal> = BTreeMap::new();
         for w in &b1.oitw {
-            *b1_stock_by_item
+            let entry = b1_stock_by_item
                 .entry(w.item_code.trim().to_string())
-                .or_insert(Decimal::ZERO) += w.on_hand;
+                .or_insert(Decimal::ZERO);
+            *entry = entry.saturating_add(w.on_hand);
         }
 
         for line in &b1.itt1 {
@@ -1201,17 +1305,49 @@ fn audit_drifted_and_broken_boms(
                 b1_phantoms.insert(child.clone());
             }
 
-            b1_adj.entry(father.clone()).or_default().insert(child.clone());
+            b1_raw_adj
+                .entry(father.clone())
+                .or_default()
+                .insert(child.clone());
 
             let canon_parent = sku_to_corp.get(&father).cloned().unwrap_or(father);
             let canon_child = sku_to_corp.get(&child).cloned().unwrap_or_else(|| child.clone());
+            b1_adj
+                .entry(canon_parent.clone())
+                .or_default()
+                .insert(canon_child.clone());
+
+            if line.quantity <= Decimal::ZERO {
+                continue;
+            }
             let unit = oitm_units.get(&child).copied().flatten();
             let entry = b1_canon_boms
-                .entry(canon_parent)
+                .entry(canon_parent.clone())
                 .or_default()
-                .entry(canon_child)
+                .entry(canon_child.clone())
                 .or_insert((Decimal::ZERO, unit));
-            entry.0 += line.quantity;
+            match entry.0.checked_add(line.quantity) {
+                Some(sum) => entry.0 = sum,
+                None => {
+                    entry.0 = entry.0.saturating_add(line.quantity);
+                    anomalies.push(ShadowAnomaly {
+                        code: "BOM-QTY-OVERFLOW".into(),
+                        severity: AnomalySeverity::Critical,
+                        category: AnomalyCategory::DriftedOrBrokenBom,
+                        entities: vec![b1.company_code.clone()],
+                        record_id: format!("ITT1:{}:{canon_parent}:{canon_child}", b1.company_code),
+                        description: format!(
+                            "B1 ITT1 component quantity sum overflow for '{canon_parent} -> {canon_child}' in {}",
+                            b1.company_code
+                        ),
+                        remediation: format!(
+                            "Verify ITT1 quantities for '{canon_parent} -> {canon_child}' in {}",
+                            b1.company_code
+                        ),
+                        rescue_plan: None,
+                    });
+                }
+            }
         }
 
         // B1 Cycles
@@ -1234,7 +1370,7 @@ fn audit_drifted_and_broken_boms(
 
         // B1 Broken Phantoms
         for phantom_item in &b1_phantoms {
-            if !b1_adj.get(phantom_item).is_some_and(|c| !c.is_empty()) {
+            if !b1_raw_adj.get(phantom_item).is_some_and(|c| !c.is_empty()) {
                 anomalies.push(ShadowAnomaly {
                     code: "BOM-BROKEN-PHANTOM".into(),
                     severity: AnomalySeverity::Error,
@@ -1296,7 +1432,11 @@ fn audit_drifted_and_broken_boms(
                                     .unwrap_or(*b1_qty),
                                 _ => *b1_qty,
                             };
-                            if (*s4_qty - comparable_b1_qty).abs() > snapshot.config.qty_tolerance {
+                            let qty_drift = match s4_qty.checked_sub(comparable_b1_qty) {
+                                Some(diff) => diff.abs() > snapshot.config.qty_tolerance,
+                                None => true,
+                            };
+                            if qty_drift {
                                 qty_diffs.push(format!(
                                     "{child} (S/4={s4_qty}, B1={b1_qty})"
                                 ));
@@ -1518,80 +1658,203 @@ fn audit_cad_erp_drift(snapshot: &SapLandscapeSnapshot, anomalies: &mut Vec<Shad
             global: &bom_global,
         };
 
-        // Check if any descendant of `node` exists in `cad_counts` (cycle-guarded).
-        fn has_cad_descendant(
-            node: &str,
-            cad_counts: &BTreeMap<PartId, u32>,
-            lookup: &BomLookup<'_>,
-            visiting: &mut BTreeSet<String>,
-        ) -> bool {
-            if !visiting.insert(node.to_string()) {
-                return false;
-            }
-            let found = if let Some(children) = lookup.children(node) {
-                children.iter().any(|c| {
-                    cad_counts.contains_key(&PartId::from(c.child.as_str()))
-                        || has_cad_descendant(&c.child, cad_counts, lookup, visiting)
-                })
-            } else {
-                false
-            };
-            visiting.remove(node);
-            found
-        }
-
         // Collect effective physical ERP BOM components for this scene (exploding phantoms and
-        // non-phantom subassemblies whose descendants are modeled as individual CAD solids).
+        // non-phantom subassemblies whose descendants are modeled as individual CAD solids)
+        // in O(V + E) time using reverse reachability + topological DAG DP.
         let mut erp_parts: BTreeMap<PartId, (Decimal, Option<Unit>)> = BTreeMap::new();
+        let mut cad_bom_overflows: BTreeSet<PartId> = BTreeSet::new();
 
-        #[allow(clippy::too_many_arguments)]
-        fn expand_for_cad(
-            parent: &str,
-            multiplier: Decimal,
+        fn expand_for_cad_dag(
+            root: &str,
             cad_counts: &BTreeMap<PartId, u32>,
             ignored: &BTreeSet<PartId>,
             lookup: &BomLookup<'_>,
-            visiting: &mut BTreeSet<String>,
             out: &mut BTreeMap<PartId, (Decimal, Option<Unit>)>,
+            overflows: &mut BTreeSet<PartId>,
         ) {
-            if !visiting.insert(parent.to_string()) {
-                return;
-            }
-            if let Some(children) = lookup.children(parent) {
-                for comp in children {
-                    let pid = PartId::from(comp.child.as_str());
-                    if ignored.contains(&pid) {
-                        continue;
-                    }
-                    let scaled_qty = multiplier * comp.qty;
-                    let sub_has_bom = lookup.children(&comp.child).is_some_and(|v| !v.is_empty());
-
-                    let should_expand = sub_has_bom
-                        && (comp.is_phantom
-                            || (!cad_counts.contains_key(&pid)
-                                && has_cad_descendant(
-                                    &comp.child,
-                                    cad_counts,
-                                    lookup,
-                                    &mut BTreeSet::new(),
-                                )));
-                    if should_expand {
-                        expand_for_cad(
-                            &comp.child,
-                            scaled_qty,
-                            cad_counts,
-                            ignored,
-                            lookup,
-                            visiting,
-                            out,
-                        );
-                    } else {
-                        let e = out.entry(pid).or_insert((Decimal::ZERO, comp.unit));
-                        e.0 += scaled_qty;
+            // Step 1: Discover all nodes reachable from `root` and build reverse edges for
+            // O(V + E) computation of `has_cad_descendant`.
+            let mut reachable: BTreeSet<String> = BTreeSet::new();
+            let mut rev_adj: HashMap<String, Vec<String>> = HashMap::new();
+            let mut bfs = VecDeque::new();
+            reachable.insert(root.to_string());
+            bfs.push_back(root.to_string());
+            while let Some(u) = bfs.pop_front() {
+                if let Some(children) = lookup.children(&u) {
+                    for c in children {
+                        rev_adj.entry(c.child.clone()).or_default().push(u.clone());
+                        if reachable.insert(c.child.clone()) {
+                            bfs.push_back(c.child.clone());
+                        }
                     }
                 }
             }
-            visiting.remove(parent);
+
+            // Step 2: Reverse BFS from every reachable node present in `cad_counts` to mark
+            // every ancestor that has at least one CAD descendant (O(V + E), cycle-safe).
+            let mut has_cad_desc: HashMap<String, bool> = HashMap::new();
+            let mut rqueue = VecDeque::new();
+            let mut rqueued: BTreeSet<String> = BTreeSet::new();
+            for node in &reachable {
+                if cad_counts.contains_key(&PartId::from(node.as_str()))
+                    && rqueued.insert(node.clone())
+                {
+                    rqueue.push_back(node.clone());
+                }
+            }
+            while let Some(v) = rqueue.pop_front() {
+                if let Some(parents) = rev_adj.get(&v) {
+                    for p in parents {
+                        has_cad_desc.insert(p.clone(), true);
+                        if rqueued.insert(p.clone()) {
+                            rqueue.push_back(p.clone());
+                        }
+                    }
+                }
+            }
+
+            // Step 3: Build the reachable expansion graph from `root`.
+            let mut exp_nodes: BTreeSet<String> = BTreeSet::new();
+            let mut exp_edges: HashMap<String, Vec<(String, Decimal)>> = HashMap::new();
+            let mut leaf_edges: HashMap<String, Vec<(PartId, Decimal, Option<Unit>)>> =
+                HashMap::new();
+            let mut in_degree: HashMap<String, usize> = HashMap::new();
+
+            exp_nodes.insert(root.to_string());
+            in_degree.insert(root.to_string(), 0);
+            let mut discover = VecDeque::new();
+            discover.push_back(root.to_string());
+
+            while let Some(u) = discover.pop_front() {
+                if let Some(children) = lookup.children(&u) {
+                    for comp in children {
+                        let pid = PartId::from(comp.child.as_str());
+                        if ignored.contains(&pid) {
+                            continue;
+                        }
+                        let sub_has_bom =
+                            lookup.children(&comp.child).is_some_and(|v| !v.is_empty());
+                        let should_expand = sub_has_bom
+                            && (comp.is_phantom
+                                || (!cad_counts.contains_key(&pid)
+                                    && has_cad_desc
+                                        .get(&comp.child)
+                                        .copied()
+                                        .unwrap_or(false)));
+                        if should_expand {
+                            exp_edges
+                                .entry(u.clone())
+                                .or_default()
+                                .push((comp.child.clone(), comp.qty));
+                            *in_degree.entry(comp.child.clone()).or_insert(0) += 1;
+                            if exp_nodes.insert(comp.child.clone()) {
+                                discover.push_back(comp.child.clone());
+                            }
+                        } else {
+                            leaf_edges
+                                .entry(u.clone())
+                                .or_default()
+                                .push((pid, comp.qty, comp.unit));
+                        }
+                    }
+                }
+            }
+
+            // Step 4: Topological DP (Kahn's algorithm) to accumulate exact path multipliers in O(V + E).
+            let mut mult: HashMap<String, Decimal> = HashMap::new();
+            let mut node_overflowed: BTreeSet<String> = BTreeSet::new();
+            mult.insert(root.to_string(), Decimal::ONE);
+
+            let mut ready = VecDeque::new();
+            for node in &exp_nodes {
+                if in_degree.get(node).copied().unwrap_or(0) == 0 {
+                    ready.push_back(node.clone());
+                }
+            }
+            let mut processed: BTreeSet<String> = BTreeSet::new();
+
+            loop {
+                while let Some(u) = ready.pop_front() {
+                    if !processed.insert(u.clone()) {
+                        continue;
+                    }
+                    let m = mult.get(&u).copied().unwrap_or(Decimal::ZERO);
+                    let ovf = node_overflowed.contains(&u);
+
+                    if let Some(leaves) = leaf_edges.get(&u) {
+                        for (pid, qty, unit) in leaves {
+                            let scaled_qty = match m.checked_mul(*qty) {
+                                Some(v) => {
+                                    if ovf {
+                                        overflows.insert(pid.clone());
+                                    }
+                                    v
+                                }
+                                None => {
+                                    overflows.insert(pid.clone());
+                                    m.saturating_mul(*qty)
+                                }
+                            };
+                            let e = out.entry(pid.clone()).or_insert((Decimal::ZERO, *unit));
+                            match e.0.checked_add(scaled_qty) {
+                                Some(sum) => e.0 = sum,
+                                None => {
+                                    overflows.insert(pid.clone());
+                                    e.0 = e.0.saturating_add(scaled_qty);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(edges) = exp_edges.get(&u) {
+                        for (v, qty) in edges {
+                            if !processed.contains(v) {
+                                let contrib = match m.checked_mul(*qty) {
+                                    Some(val) => {
+                                        if ovf {
+                                            node_overflowed.insert(v.clone());
+                                        }
+                                        val
+                                    }
+                                    None => {
+                                        node_overflowed.insert(v.clone());
+                                        m.saturating_mul(*qty)
+                                    }
+                                };
+                                let entry = mult.entry(v.clone()).or_insert(Decimal::ZERO);
+                                match entry.checked_add(contrib) {
+                                    Some(sum) => *entry = sum,
+                                    None => {
+                                        node_overflowed.insert(v.clone());
+                                        *entry = entry.saturating_add(contrib);
+                                    }
+                                }
+                                if let Some(deg) = in_degree.get_mut(v) {
+                                    *deg = deg.saturating_sub(1);
+                                    if *deg == 0 {
+                                        ready.push_back(v.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // If a broken cyclic BOM prevented Kahn's algorithm from draining every node,
+                // deterministically break one cycle edge at the first unprocessed node with positive multiplier.
+                if let Some(next_cyclic) = exp_nodes
+                    .iter()
+                    .find(|n| {
+                        !processed.contains(*n)
+                            && mult.get(*n).copied().unwrap_or(Decimal::ZERO) > Decimal::ZERO
+                    })
+                    .cloned()
+                {
+                    ready.push_back(next_cyclic);
+                } else {
+                    break;
+                }
+            }
         }
 
         let scene_label = attachment
@@ -1601,14 +1864,13 @@ fn audit_cad_erp_drift(snapshot: &SapLandscapeSnapshot, anomalies: &mut Vec<Shad
             .unwrap_or_else(|| attachment.scene.digest.clone());
 
         if let Some(root) = &attachment.assembly_part_id {
-            expand_for_cad(
+            expand_for_cad_dag(
                 root.as_str(),
-                Decimal::ONE,
                 &cad_counts,
                 &snapshot.config.cad_ignored_parts,
                 &lookup,
-                &mut BTreeSet::new(),
                 &mut erp_parts,
+                &mut cad_bom_overflows,
             );
         } else {
             // Compare against all non-phantom leaf components across active BOMs.
@@ -1622,10 +1884,32 @@ fn audit_cad_erp_drift(snapshot: &SapLandscapeSnapshot, anomalies: &mut Vec<Shad
                     {
                         continue;
                     }
-                    let e = erp_parts.entry(pid).or_insert((Decimal::ZERO, comp.unit));
-                    e.0 += comp.qty;
+                    let e = erp_parts.entry(pid.clone()).or_insert((Decimal::ZERO, comp.unit));
+                    match e.0.checked_add(comp.qty) {
+                        Some(sum) => e.0 = sum,
+                        None => {
+                            cad_bom_overflows.insert(pid);
+                            e.0 = e.0.saturating_add(comp.qty);
+                        }
+                    }
                 }
             }
+        }
+        for ovf_part in cad_bom_overflows {
+            anomalies.push(ShadowAnomaly {
+                code: "BOM-QTY-OVERFLOW".into(),
+                severity: AnomalySeverity::Critical,
+                category: AnomalyCategory::CadErpDrift,
+                entities: scope_entities.clone(),
+                record_id: format!("BOM-CAD-OVF:{scene_label}:{ovf_part}"),
+                description: format!(
+                    "ERP BOM quantity explosion overflowed for component '{ovf_part}' in CAD scene '{scene_label}'"
+                ),
+                remediation: format!(
+                    "Verify multi-level BOM quantities for '{ovf_part}' under '{scene_label}'"
+                ),
+                rescue_plan: None,
+            });
         }
 
         // 3a. CAD solids unaccounted for in ERP BOM
@@ -1925,29 +2209,77 @@ fn audit_intercompany_rekey_breaks(
 
             // 4c. Aggregate POR1 & VBAP by canonical PartId and check lines, qty, transfer price
             let mut b1_by_part: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+            let mut ic_overflow_parts: BTreeSet<String> = BTreeSet::new();
             for line in por_lines_by_entry.get(&po.doc_entry).into_iter().flatten() {
                 let local = line.item_code.trim().to_string();
                 let canon = sku_to_corp.get(&local).cloned().unwrap_or(local);
                 let e = b1_by_part
-                    .entry(canon)
+                    .entry(canon.clone())
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                e.0 += line.quantity;
-                e.1 += line.quantity * line.price;
+                match e.0.checked_add(line.quantity) {
+                    Some(q) => e.0 = q,
+                    None => {
+                        ic_overflow_parts.insert(canon.clone());
+                        e.0 = e.0.saturating_add(line.quantity);
+                    }
+                }
+                match line
+                    .quantity
+                    .checked_mul(line.price)
+                    .and_then(|ext| e.1.checked_add(ext))
+                {
+                    Some(v) => e.1 = v,
+                    None => {
+                        ic_overflow_parts.insert(canon);
+                        e.1 = e.1.saturating_add(line.quantity.saturating_mul(line.price));
+                    }
+                }
             }
 
             let mut s4_by_part: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
             for line in &s4_so.lines {
                 let canon = line.matnr.trim().to_string();
                 let e = s4_by_part
-                    .entry(canon)
+                    .entry(canon.clone())
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                e.0 += line.kwmeng;
-                e.1 += line.netwr;
+                match e.0.checked_add(line.kwmeng) {
+                    Some(q) => e.0 = q,
+                    None => {
+                        ic_overflow_parts.insert(canon.clone());
+                        e.0 = e.0.saturating_add(line.kwmeng);
+                    }
+                }
+                match e.1.checked_add(line.netwr) {
+                    Some(v) => e.1 = v,
+                    None => {
+                        ic_overflow_parts.insert(canon);
+                        e.1 = e.1.saturating_add(line.netwr);
+                    }
+                }
             }
 
             let all_parts: BTreeSet<&String> =
                 b1_by_part.keys().chain(s4_by_part.keys()).collect();
             for part in all_parts {
+                if ic_overflow_parts.contains(part.as_str()) {
+                    anomalies.push(ShadowAnomaly {
+                        code: "IC-PRICE-OVERFLOW".into(),
+                        severity: AnomalySeverity::Critical,
+                        category: AnomalyCategory::IntercompanyRekeyBreak,
+                        entities: pair_entities.clone(),
+                        record_id: format!("{pair_id}:{part}:PRICE_OVERFLOW"),
+                        description: format!(
+                            "Intercompany line quantity/extended amount arithmetic overflow on '{part}' between B1 PO '{doc_num}' and S/4 SO '{}'",
+                            s4_so.header.vbeln
+                        ),
+                        remediation: format!(
+                            "Correct corrupt quantity or price on '{part}' in {} OPOR '{doc_num}' / {} VBAK '{}'",
+                            b1.company_code, s4_so.company, s4_so.header.vbeln
+                        ),
+                        rescue_plan: None,
+                    });
+                    continue;
+                }
                 match (b1_by_part.get(part), s4_by_part.get(part)) {
                     (Some((b1_qty, _)), None) => {
                         anomalies.push(ShadowAnomaly {
@@ -1986,7 +2318,11 @@ fn audit_intercompany_rekey_breaks(
                         });
                     }
                     (Some((b1_qty, b1_ext)), Some((s4_qty, s4_ext))) => {
-                        if (*b1_qty - *s4_qty).abs() > snapshot.config.qty_tolerance {
+                        let qty_mismatch = b1_qty
+                            .checked_sub(*s4_qty)
+                            .map(|d| d.abs() > snapshot.config.qty_tolerance)
+                            .unwrap_or(true);
+                        if qty_mismatch {
                             anomalies.push(ShadowAnomaly {
                                 code: "IC-QTY-MISMATCH".into(),
                                 severity: AnomalySeverity::Error,
@@ -2006,14 +2342,35 @@ fn audit_intercompany_rekey_breaks(
                         }
 
                         let b1_unit_price = if b1_qty.is_zero() {
-                            Decimal::ZERO
+                            Some(Decimal::ZERO)
                         } else {
-                            (*b1_ext / *b1_qty).round_dp(4)
+                            b1_ext.checked_div(*b1_qty).map(|v| v.round_dp(4))
                         };
                         let s4_unit_price = if s4_qty.is_zero() {
-                            Decimal::ZERO
+                            Some(Decimal::ZERO)
                         } else {
-                            (*s4_ext / *s4_qty).round_dp(4)
+                            s4_ext.checked_div(*s4_qty).map(|v| v.round_dp(4))
+                        };
+                        let (Some(b1_unit_price), Some(s4_unit_price)) =
+                            (b1_unit_price, s4_unit_price)
+                        else {
+                            anomalies.push(ShadowAnomaly {
+                                code: "IC-PRICE-OVERFLOW".into(),
+                                severity: AnomalySeverity::Critical,
+                                category: AnomalyCategory::IntercompanyRekeyBreak,
+                                entities: pair_entities.clone(),
+                                record_id: format!("{pair_id}:{part}:PRICE_OVERFLOW"),
+                                description: format!(
+                                    "Intercompany unit price division overflow on '{part}' between B1 PO '{doc_num}' ({b1_ext}/{b1_qty}) and S/4 SO '{}' ({s4_ext}/{s4_qty})",
+                                    s4_so.header.vbeln
+                                ),
+                                remediation: format!(
+                                    "Correct corrupt quantity or extended amount on '{part}' in {} OPOR '{doc_num}' / {} VBAK '{}'",
+                                    b1.company_code, s4_so.company, s4_so.header.vbeln
+                                ),
+                                rescue_plan: None,
+                            });
+                            continue;
                         };
 
                         let comparable_b1_unit = match (b1_ccy, s4_ccy) {
@@ -2029,7 +2386,10 @@ fn audit_intercompany_rekey_breaks(
                         };
 
                         if let Some(b1_in_s4_ccy) = comparable_b1_unit
-                            && (b1_in_s4_ccy - s4_unit_price).abs() > snapshot.config.price_tolerance
+                            && b1_in_s4_ccy
+                                .checked_sub(s4_unit_price)
+                                .map(|d| d.abs() > snapshot.config.price_tolerance)
+                                .unwrap_or(true)
                         {
                             anomalies.push(ShadowAnomaly {
                                 code: "IC-PRICE-MISMATCH".into(),
@@ -2103,31 +2463,100 @@ fn audit_grir_and_inventory_gl_breaks(
         let mut acdoca_grir_debits_by_co: BTreeMap<CompanyCode, Decimal> = BTreeMap::new();
         let mut companies_with_acdoca: BTreeSet<CompanyCode> = BTreeSet::new();
 
+        let mut acdoca_doc_overflows: BTreeSet<(CompanyCode, String)> = BTreeSet::new();
+        let mut acdoca_co_overflows: BTreeSet<CompanyCode> = BTreeSet::new();
+
         for row in &s4.acdoca {
             let co = normalize_company_code(&row.rbukrs);
+            let belnr = row.belnr.trim().to_string();
             companies_with_acdoca.insert(co.clone());
-            *acdoca_by_doc
-                .entry((co.clone(), row.belnr.trim().to_string()))
-                .or_insert(Decimal::ZERO) += row.hsl;
+            let doc_entry = acdoca_by_doc
+                .entry((co.clone(), belnr.clone()))
+                .or_insert(Decimal::ZERO);
+            match doc_entry.checked_add(row.hsl) {
+                Some(sum) => *doc_entry = sum,
+                None => {
+                    *doc_entry = doc_entry.saturating_add(row.hsl);
+                    acdoca_doc_overflows.insert((co.clone(), belnr));
+                }
+            }
 
             let mapped_acct = s4.map_account(&row.racct);
             if cfg.inventory_accounts.contains(&mapped_acct) {
-                *acdoca_inv_by_co.entry(co.clone()).or_insert(Decimal::ZERO) += row.hsl;
+                let inv_entry = acdoca_inv_by_co.entry(co.clone()).or_insert(Decimal::ZERO);
+                match inv_entry.checked_add(row.hsl) {
+                    Some(sum) => *inv_entry = sum,
+                    None => {
+                        *inv_entry = inv_entry.saturating_add(row.hsl);
+                        acdoca_co_overflows.insert(co.clone());
+                    }
+                }
             }
             if cfg.gr_ir_accounts.contains(&mapped_acct) {
                 if row.hsl < Decimal::ZERO {
-                    *acdoca_grir_credits_by_co
+                    let abs_hsl = row.hsl.abs();
+                    let cr_entry = acdoca_grir_credits_by_co
                         .entry(co.clone())
-                        .or_insert(Decimal::ZERO) += -row.hsl;
+                        .or_insert(Decimal::ZERO);
+                    match cr_entry.checked_add(abs_hsl) {
+                        Some(sum) => *cr_entry = sum,
+                        None => {
+                            *cr_entry = cr_entry.saturating_add(abs_hsl);
+                            acdoca_co_overflows.insert(co.clone());
+                        }
+                    }
                 } else if row.hsl > Decimal::ZERO {
-                    *acdoca_grir_debits_by_co
+                    let dr_entry = acdoca_grir_debits_by_co
                         .entry(co.clone())
-                        .or_insert(Decimal::ZERO) += row.hsl;
+                        .or_insert(Decimal::ZERO);
+                    match dr_entry.checked_add(row.hsl) {
+                        Some(sum) => *dr_entry = sum,
+                        None => {
+                            *dr_entry = dr_entry.saturating_add(row.hsl);
+                            acdoca_co_overflows.insert(co.clone());
+                        }
+                    }
                 }
             }
         }
 
+        for (co, belnr) in &acdoca_doc_overflows {
+            anomalies.push(ShadowAnomaly {
+                code: "GL-AMOUNT-OVERFLOW".into(),
+                severity: AnomalySeverity::Critical,
+                category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                entities: vec![co.clone()],
+                record_id: format!("ACDOCA-OVF:{co}:{belnr}"),
+                description: format!(
+                    "S/4 ACDOCA journal document '{belnr}' in {co} overflowed Decimal arithmetic during balance summation"
+                ),
+                remediation: format!(
+                    "Audit corrupt HSL line amounts in ACDOCA document '{belnr}' for {co}"
+                ),
+                rescue_plan: None,
+            });
+        }
+        for co in &acdoca_co_overflows {
+            anomalies.push(ShadowAnomaly {
+                code: "GL-AMOUNT-OVERFLOW".into(),
+                severity: AnomalySeverity::Critical,
+                category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                entities: vec![co.clone()],
+                record_id: format!("ACDOCA-CO-OVF:{co}"),
+                description: format!(
+                    "S/4 ACDOCA inventory or GR/IR account summation overflowed Decimal arithmetic in {co}"
+                ),
+                remediation: format!(
+                    "Audit extreme HSL amounts on inventory/GR-IR accounts in {co}"
+                ),
+                rescue_plan: None,
+            });
+        }
+
         for ((co, belnr), net) in &acdoca_by_doc {
+            if acdoca_doc_overflows.contains(&(co.clone(), belnr.clone())) {
+                continue;
+            }
             if net.abs() > cfg.valuation_tolerance {
                 anomalies.push(ShadowAnomaly {
                     code: "GL-UNBALANCED-DOC".into(),
@@ -2154,6 +2583,7 @@ fn audit_grir_and_inventory_gl_breaks(
         let mut mb51_mat_cost_accum: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
         let mut mb51_po_gr_by_co: BTreeMap<CompanyCode, Decimal> = BTreeMap::new();
 
+        let mut mb51_overflow_reported: BTreeSet<String> = BTreeSet::new();
         for m in &s4.mb51 {
             let werks = m.werks.trim().to_string();
             let lgort = m.lgort.trim().to_string();
@@ -2163,9 +2593,33 @@ fn audit_grir_and_inventory_gl_breaks(
             let row_ccy = Currency::new(&m.waers).unwrap_or(func_ccy);
 
             mb51_plants.insert(werks.clone());
-            *mb51_qty
+            let qty_entry = mb51_qty
                 .entry((werks.clone(), lgort, matnr.clone()))
-                .or_insert(Decimal::ZERO) += m.signed_qty();
+                .or_insert(Decimal::ZERO);
+            let signed_q = m.signed_qty();
+            match qty_entry.checked_add(signed_q) {
+                Some(sum) => *qty_entry = sum,
+                None => {
+                    *qty_entry = qty_entry.saturating_add(signed_q);
+                    let ovf_key = format!("MB51-OVF:{werks}:{matnr}");
+                    if mb51_overflow_reported.insert(ovf_key.clone()) {
+                        anomalies.push(ShadowAnomaly {
+                            code: "INV-VALUATION-OVERFLOW".into(),
+                            severity: AnomalySeverity::Critical,
+                            category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                            entities: vec![co.clone()],
+                            record_id: ovf_key,
+                            description: format!(
+                                "S/4 MB51 cumulative quantity/value arithmetic overflow for '{matnr}' in '{werks}'"
+                            ),
+                            remediation: format!(
+                                "Verify MB51 MENGE/DMBTR fields for '{matnr}' in '{werks}'"
+                            ),
+                            rescue_plan: None,
+                        });
+                    }
+                }
+            }
 
             let amt_func = convert_amount_to_currency(
                 m.dmbtr.abs(),
@@ -2180,14 +2634,36 @@ fn audit_grir_and_inventory_gl_breaks(
                 let e = mb51_unit_cost_accum
                     .entry((werks.clone(), matnr.clone()))
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                e.0 += amt_func;
-                e.1 += qty_abs;
+                if let (Some(v_sum), Some(q_sum)) = (e.0.checked_add(amt_func), e.1.checked_add(qty_abs)) {
+                    e.0 = v_sum;
+                    e.1 = q_sum;
+                } else {
+                    e.0 = e.0.saturating_add(amt_func);
+                    e.1 = e.1.saturating_add(qty_abs);
+                    let ovf_key = format!("MB51-OVF:{werks}:{matnr}");
+                    if mb51_overflow_reported.insert(ovf_key.clone()) {
+                        anomalies.push(ShadowAnomaly {
+                            code: "INV-VALUATION-OVERFLOW".into(),
+                            severity: AnomalySeverity::Critical,
+                            category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                            entities: vec![co.clone()],
+                            record_id: ovf_key,
+                            description: format!(
+                                "S/4 MB51 cumulative quantity/value arithmetic overflow for '{matnr}' in '{werks}'"
+                            ),
+                            remediation: format!(
+                                "Verify MB51 MENGE/DMBTR fields for '{matnr}' in '{werks}'"
+                            ),
+                            rescue_plan: None,
+                        });
+                    }
+                }
 
                 let g = mb51_mat_cost_accum
                     .entry(matnr.clone())
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                g.0 += amt_func;
-                g.1 += qty_abs;
+                g.0 = g.0.saturating_add(amt_func);
+                g.1 = g.1.saturating_add(qty_abs);
             }
 
             if m.is_po_gr_movement() {
@@ -2196,7 +2672,8 @@ fn audit_grir_and_inventory_gl_breaks(
                 } else {
                     amt_func
                 };
-                *mb51_po_gr_by_co.entry(co).or_insert(Decimal::ZERO) += signed_func;
+                let po_gr_entry = mb51_po_gr_by_co.entry(co).or_insert(Decimal::ZERO);
+                *po_gr_entry = po_gr_entry.saturating_add(signed_func);
             }
         }
 
@@ -2207,7 +2684,33 @@ fn audit_grir_and_inventory_gl_breaks(
                 m.lgort.trim().to_string(),
                 m.matnr.trim().to_string(),
             );
-            *mard_qty.entry(key).or_insert(Decimal::ZERO) += m.total_stock();
+            let entry = mard_qty.entry(key.clone()).or_insert(Decimal::ZERO);
+            match m.checked_total_stock().ok().and_then(|t| entry.checked_add(t)) {
+                Some(sum) => *entry = sum,
+                None => {
+                    *entry = entry.saturating_add(m.total_stock());
+                    let co = s4.resolve_company_for_plant(&key.0);
+                    let ovf_key = format!("MARD-QTY-OVF:{}:{}", key.0, key.2);
+                    if mb51_overflow_reported.insert(ovf_key.clone()) {
+                        anomalies.push(ShadowAnomaly {
+                            code: "INV-VALUATION-OVERFLOW".into(),
+                            severity: AnomalySeverity::Critical,
+                            category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                            entities: vec![co],
+                            record_id: ovf_key,
+                            description: format!(
+                                "S/4 MARD stock quantity sum overflow for '{}' in '{}'",
+                                key.2, key.0
+                            ),
+                            remediation: format!(
+                                "Verify MARD LABST/INSME/SPEME quantities for '{}' in '{}'",
+                                key.2, key.0
+                            ),
+                            rescue_plan: None,
+                        });
+                    }
+                }
+            }
         }
 
         let mut keys_to_check: BTreeSet<(String, String, String)> =
@@ -2221,7 +2724,7 @@ fn audit_grir_and_inventory_gl_breaks(
         for key in keys_to_check {
             let net_mov = mb51_qty.get(&key).copied().unwrap_or(Decimal::ZERO);
             let bal = mard_qty.get(&key).copied().unwrap_or(Decimal::ZERO);
-            let delta = bal - net_mov;
+            let delta = bal.saturating_sub(net_mov);
             if delta.abs() > cfg.qty_tolerance {
                 let co = s4.resolve_company_for_plant(&key.0);
                 anomalies.push(ShadowAnomaly {
@@ -2265,11 +2768,41 @@ fn audit_grir_and_inventory_gl_breaks(
             let co = s4.resolve_company_for_plant(&mbew.bwkey);
             companies_with_mbew.insert(co.clone());
             let val = if !mbew.salk3.is_zero() {
-                mbew.salk3
+                Some(mbew.salk3)
             } else {
-                mbew.lbkum * mbew.effective_unit_price()
+                mbew.checked_effective_unit_price()
+                    .ok()
+                    .and_then(|unit_p| mbew.lbkum.checked_mul(unit_p))
             };
-            *mbew_by_co.entry(co).or_insert(Decimal::ZERO) += val;
+            match val.and_then(|v| {
+                mbew_by_co
+                    .get(&co)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO)
+                    .checked_add(v)
+            }) {
+                Some(sum) => {
+                    mbew_by_co.insert(co, sum);
+                }
+                None => {
+                    anomalies.push(ShadowAnomaly {
+                        code: "INV-VALUATION-OVERFLOW".into(),
+                        severity: AnomalySeverity::Critical,
+                        category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                        entities: vec![co.clone()],
+                        record_id: format!("MBEW-OVF:{}:{}", mbew.bwkey, mbew.matnr),
+                        description: format!(
+                            "S/4 MBEW valuation arithmetic overflow for '{}' in '{}'",
+                            mbew.matnr, mbew.bwkey
+                        ),
+                        remediation: format!(
+                            "Verify MBEW STPRS/VERPR/PEINH/LBKUM fields for '{}' in '{}' before GL reconciliation",
+                            mbew.matnr, mbew.bwkey
+                        ),
+                        rescue_plan: None,
+                    });
+                }
+            }
         }
 
         let mut subledger_inv_by_co: BTreeMap<CompanyCode, Decimal> = BTreeMap::new();
@@ -2279,23 +2812,59 @@ fn audit_grir_and_inventory_gl_breaks(
                 continue;
             }
             let func_ccy = s4.functional_currency(&co);
-            let unit_cost = if let Some((val, q)) =
+            let unit_cost_opt = if let Some((val, q)) =
                 mb51_unit_cost_accum.get(&(werks.clone(), matnr.clone()))
                 && *q > Decimal::ZERO
             {
-                *val / *q
+                val.checked_div(*q)
             } else if let Some((val, q)) = mb51_mat_cost_accum.get(matnr)
                 && *q > Decimal::ZERO
             {
-                *val / *q
+                val.checked_div(*q)
             } else if let Some((netpr, po_ccy)) = ekpo_price_by_mat.get(matnr) {
-                convert_amount_to_currency(*netpr, *po_ccy, func_ccy, snapshot.as_of_date, &snapshot.fx_table)
-                    .unwrap_or(*netpr)
+                Some(
+                    convert_amount_to_currency(
+                        *netpr,
+                        *po_ccy,
+                        func_ccy,
+                        snapshot.as_of_date,
+                        &snapshot.fx_table,
+                    )
+                    .unwrap_or(*netpr),
+                )
             } else {
-                Decimal::ZERO
+                Some(Decimal::ZERO)
             };
-            let line_val = (*qty * unit_cost).round_dp(func_ccy.minor_units());
-            *subledger_inv_by_co.entry(co).or_insert(Decimal::ZERO) += line_val;
+            let line_val_opt = unit_cost_opt
+                .and_then(|uc| qty.checked_mul(uc))
+                .map(|v| v.round_dp(func_ccy.minor_units()));
+            match line_val_opt.and_then(|v| {
+                subledger_inv_by_co
+                    .get(&co)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO)
+                    .checked_add(v)
+            }) {
+                Some(sum) => {
+                    subledger_inv_by_co.insert(co, sum);
+                }
+                None => {
+                    anomalies.push(ShadowAnomaly {
+                        code: "INV-VALUATION-OVERFLOW".into(),
+                        severity: AnomalySeverity::Critical,
+                        category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                        entities: vec![co.clone()],
+                        record_id: format!("MARD-OVF:{werks}:{matnr}"),
+                        description: format!(
+                            "S/4 MARD/MB51 subledger valuation overflow for '{matnr}' in '{werks}'"
+                        ),
+                        remediation: format!(
+                            "Verify MB51/MARD amounts and quantities for '{matnr}' in '{werks}' before GL reconciliation"
+                        ),
+                        rescue_plan: None,
+                    });
+                }
+            }
         }
         for (co, val) in mbew_by_co {
             subledger_inv_by_co.insert(co, val);
@@ -2308,9 +2877,9 @@ fn audit_grir_and_inventory_gl_breaks(
                 .unwrap_or(Decimal::ZERO);
             let gl_val = acdoca_inv_by_co.get(co).copied().unwrap_or(Decimal::ZERO);
             let has_stock_subledger = subledger_inv_by_co.contains_key(co);
-            if has_stock_subledger && (subledger_val - gl_val).abs() > cfg.valuation_tolerance {
+            let variance = subledger_val.saturating_sub(gl_val);
+            if has_stock_subledger && variance.abs() > cfg.valuation_tolerance {
                 let func_ccy = s4.functional_currency(co);
-                let variance = subledger_val - gl_val;
                 anomalies.push(ShadowAnomaly {
                     code: "INV-SUBLEDGER-GL-BREAK".into(),
                     severity: AnomalySeverity::Critical,
@@ -2336,7 +2905,7 @@ fn audit_grir_and_inventory_gl_breaks(
                 .get(co)
                 .copied()
                 .unwrap_or(Decimal::ZERO);
-            let net_grir_liability = grir_credits - grir_debits;
+            let net_grir_liability = grir_credits.saturating_sub(grir_debits);
             let func_ccy = s4.functional_currency(co);
 
             if net_grir_liability < -cfg.valuation_tolerance {
@@ -2348,7 +2917,7 @@ fn audit_grir_and_inventory_gl_breaks(
                     record_id: format!("GRIR:{co}:2110"),
                     description: format!(
                         "S/4 GR/IR clearing account 2110 in {co} carries an abnormal net DEBIT balance of {} {func_ccy} (IR debits={grir_debits} exceed GR credits={grir_credits})",
-                        -net_grir_liability
+                        net_grir_liability.abs()
                     ),
                     remediation: format!(
                         "Run MR11 GR/IR clearing reconciliation in {co} to locate invoices posted without goods receipts"
@@ -2359,9 +2928,9 @@ fn audit_grir_and_inventory_gl_breaks(
 
             if let Some(&mb51_po_gr) = mb51_po_gr_by_co.get(co)
                 && mb51_po_gr > Decimal::ZERO
-                && (mb51_po_gr - grir_credits).abs() > cfg.valuation_tolerance
+                && mb51_po_gr.saturating_sub(grir_credits).abs() > cfg.valuation_tolerance
             {
-                let diff = mb51_po_gr - grir_credits;
+                let diff = mb51_po_gr.saturating_sub(grir_credits);
                 anomalies.push(ShadowAnomaly {
                     code: "INV-GRIR-BREAK".into(),
                     severity: AnomalySeverity::Error,
@@ -2384,29 +2953,102 @@ fn audit_grir_and_inventory_gl_breaks(
     for b1 in &snapshot.b1_extracts {
         // 5B.1 Unbalanced OJDT/JDT1 transactions
         let mut jdt_balance_by_trans: BTreeMap<u64, (Decimal, Decimal)> = BTreeMap::new();
+        let mut b1_jdt_overflows: BTreeSet<u64> = BTreeSet::new();
         let mut b1_gl_inv = Decimal::ZERO;
         let mut b1_grir_debit = Decimal::ZERO;
         let mut b1_grir_credit = Decimal::ZERO;
+        let mut b1_gl_overflow = false;
 
         for line in &b1.jdt1 {
             let e = jdt_balance_by_trans
                 .entry(line.trans_id)
                 .or_insert((Decimal::ZERO, Decimal::ZERO));
-            e.0 += line.debit;
-            e.1 += line.credit;
+            match (e.0.checked_add(line.debit), e.1.checked_add(line.credit)) {
+                (Some(d), Some(c)) => {
+                    e.0 = d;
+                    e.1 = c;
+                }
+                _ => {
+                    e.0 = e.0.saturating_add(line.debit);
+                    e.1 = e.1.saturating_add(line.credit);
+                    b1_jdt_overflows.insert(line.trans_id);
+                }
+            }
 
             let mapped = b1.map_account(&line.account);
             if cfg.inventory_accounts.contains(&mapped) {
-                b1_gl_inv += line.debit - line.credit;
+                match line
+                    .debit
+                    .checked_sub(line.credit)
+                    .and_then(|net| b1_gl_inv.checked_add(net))
+                {
+                    Some(v) => b1_gl_inv = v,
+                    None => {
+                        b1_gl_inv = b1_gl_inv.saturating_add(line.debit.saturating_sub(line.credit));
+                        b1_gl_overflow = true;
+                    }
+                }
             }
             if cfg.gr_ir_accounts.contains(&mapped) {
-                b1_grir_debit += line.debit;
-                b1_grir_credit += line.credit;
+                match (
+                    b1_grir_debit.checked_add(line.debit),
+                    b1_grir_credit.checked_add(line.credit),
+                ) {
+                    (Some(d), Some(c)) => {
+                        b1_grir_debit = d;
+                        b1_grir_credit = c;
+                    }
+                    _ => {
+                        b1_grir_debit = b1_grir_debit.saturating_add(line.debit);
+                        b1_grir_credit = b1_grir_credit.saturating_add(line.credit);
+                        b1_gl_overflow = true;
+                    }
+                }
             }
         }
 
+        for trans_id in &b1_jdt_overflows {
+            anomalies.push(ShadowAnomaly {
+                code: "GL-AMOUNT-OVERFLOW".into(),
+                severity: AnomalySeverity::Critical,
+                category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                entities: vec![b1.company_code.clone()],
+                record_id: format!("OJDT-OVF:{}:{trans_id}", b1.company_code),
+                description: format!(
+                    "B1 journal entry TransId={trans_id} in {} overflowed Decimal arithmetic during balance summation",
+                    b1.company_code
+                ),
+                remediation: format!(
+                    "Audit corrupt Debit/Credit line amounts on B1 JDT1 TransId={trans_id} in {}",
+                    b1.company_code
+                ),
+                rescue_plan: None,
+            });
+        }
+        if b1_gl_overflow {
+            anomalies.push(ShadowAnomaly {
+                code: "GL-AMOUNT-OVERFLOW".into(),
+                severity: AnomalySeverity::Critical,
+                category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                entities: vec![b1.company_code.clone()],
+                record_id: format!("OJDT-CO-OVF:{}", b1.company_code),
+                description: format!(
+                    "B1 OJDT/JDT1 inventory or GR/IR summation overflowed Decimal arithmetic in {}",
+                    b1.company_code
+                ),
+                remediation: format!(
+                    "Audit extreme Debit/Credit amounts on inventory/GR-IR accounts in {}",
+                    b1.company_code
+                ),
+                rescue_plan: None,
+            });
+        }
+
         for (trans_id, (d, c)) in &jdt_balance_by_trans {
-            if (*d - *c).abs() > cfg.valuation_tolerance {
+            if b1_jdt_overflows.contains(trans_id) {
+                continue;
+            }
+            if d.saturating_sub(*c).abs() > cfg.valuation_tolerance {
                 anomalies.push(ShadowAnomaly {
                     code: "GL-UNBALANCED-DOC".into(),
                     severity: AnomalySeverity::Critical,
@@ -2430,14 +3072,16 @@ fn audit_grir_and_inventory_gl_breaks(
         let has_b1_movements = !b1.oign.is_empty() || !b1.oige.is_empty();
         let mut b1_mov_qty: BTreeMap<(String, String), Decimal> = BTreeMap::new();
         for gr in &b1.oign {
-            *b1_mov_qty
+            let entry = b1_mov_qty
                 .entry((gr.whs_code.trim().to_string(), gr.item_code.trim().to_string()))
-                .or_insert(Decimal::ZERO) += gr.quantity;
+                .or_insert(Decimal::ZERO);
+            *entry = entry.saturating_add(gr.quantity);
         }
         for gi in &b1.oige {
-            *b1_mov_qty
+            let entry = b1_mov_qty
                 .entry((gi.whs_code.trim().to_string(), gi.item_code.trim().to_string()))
-                .or_insert(Decimal::ZERO) -= gi.quantity;
+                .or_insert(Decimal::ZERO);
+            *entry = entry.saturating_sub(gi.quantity);
         }
 
         let mut oitw_qty: BTreeMap<(String, String), Decimal> = BTreeMap::new();
@@ -2452,17 +3096,43 @@ fn audit_grir_and_inventory_gl_breaks(
         for w in &b1.oitw {
             let whs = w.whs_code.trim().to_string();
             let item = w.item_code.trim().to_string();
-            *oitw_qty.entry((whs, item.clone())).or_insert(Decimal::ZERO) += w.on_hand;
-            *oitw_qty_by_item
+            let q_wh = oitw_qty.entry((whs, item.clone())).or_insert(Decimal::ZERO);
+            *q_wh = q_wh.saturating_add(w.on_hand);
+            let q_it = oitw_qty_by_item
                 .entry(item.clone())
-                .or_insert(Decimal::ZERO) += w.on_hand;
+                .or_insert(Decimal::ZERO);
+            *q_it = q_it.saturating_add(w.on_hand);
 
             let unit_price = if w.avg_price > Decimal::ZERO {
                 w.avg_price
             } else {
                 oitm_avg_price.get(&item).copied().unwrap_or(Decimal::ZERO)
             };
-            b1_subledger_val += (w.on_hand * unit_price).round_dp(b1.functional_currency.minor_units());
+            if let Some(val) = w
+                .on_hand
+                .checked_mul(unit_price)
+                .map(|v| v.round_dp(b1.functional_currency.minor_units()))
+                .and_then(|v| b1_subledger_val.checked_add(v))
+            {
+                b1_subledger_val = val;
+            } else {
+                anomalies.push(ShadowAnomaly {
+                    code: "INV-VALUATION-OVERFLOW".into(),
+                    severity: AnomalySeverity::Critical,
+                    category: AnomalyCategory::GrIrAndInventoryGlBreak,
+                    entities: vec![b1.company_code.clone()],
+                    record_id: format!("OITW-OVF:{}:{item}", b1.company_code),
+                    description: format!(
+                        "B1 OITW inventory valuation overflow for '{item}' in {}",
+                        b1.company_code
+                    ),
+                    remediation: format!(
+                        "Verify OITW OnHand/AvgPrice for '{item}' in {}",
+                        b1.company_code
+                    ),
+                    rescue_plan: None,
+                });
+            }
         }
 
         if has_b1_movements {
@@ -2474,7 +3144,7 @@ fn audit_grir_and_inventory_gl_breaks(
             for key in all_wh_items {
                 let net_mov = b1_mov_qty.get(&key).copied().unwrap_or(Decimal::ZERO);
                 let bal = oitw_qty.get(&key).copied().unwrap_or(Decimal::ZERO);
-                let delta = bal - net_mov;
+                let delta = bal.saturating_sub(net_mov);
                 if delta.abs() > cfg.qty_tolerance {
                     anomalies.push(ShadowAnomaly {
                         code: "INV-MOVEMENT-BALANCE-BREAK".into(),
@@ -2504,7 +3174,7 @@ fn audit_grir_and_inventory_gl_breaks(
                     .get(&code)
                     .copied()
                     .unwrap_or(Decimal::ZERO);
-                if (item.on_hand - sum_wh).abs() > cfg.qty_tolerance {
+                if item.on_hand.saturating_sub(sum_wh).abs() > cfg.qty_tolerance {
                     anomalies.push(ShadowAnomaly {
                         code: "INV-OITM-OITW-BREAK".into(),
                         severity: AnomalySeverity::Error,
@@ -2526,11 +3196,12 @@ fn audit_grir_and_inventory_gl_breaks(
         }
 
         // 5B.4 B1 Subledger Inventory Valuation vs OJDT/JDT1 Inventory GL
+        let b1_inv_variance = b1_subledger_val.saturating_sub(b1_gl_inv);
         if !b1.jdt1.is_empty()
             && !b1.oitw.is_empty()
-            && (b1_subledger_val - b1_gl_inv).abs() > cfg.valuation_tolerance
+            && b1_inv_variance.abs() > cfg.valuation_tolerance
         {
-            let variance = b1_subledger_val - b1_gl_inv;
+            let variance = b1_inv_variance;
             anomalies.push(ShadowAnomaly {
                 code: "INV-SUBLEDGER-GL-BREAK".into(),
                 severity: AnomalySeverity::Critical,
@@ -2550,8 +3221,9 @@ fn audit_grir_and_inventory_gl_breaks(
         }
 
         // 5B.5 B1 GR/IR Clearing abnormal debit balance
-        if b1_grir_debit - b1_grir_credit > cfg.valuation_tolerance {
-            let over_debited = b1_grir_debit - b1_grir_credit;
+        let b1_over_debited = b1_grir_debit.saturating_sub(b1_grir_credit);
+        if b1_over_debited > cfg.valuation_tolerance {
+            let over_debited = b1_over_debited;
             anomalies.push(ShadowAnomaly {
                 code: "INV-GRIR-BREAK".into(),
                 severity: AnomalySeverity::Critical,
@@ -2603,9 +3275,34 @@ fn audit_blind_regional_atp_gaps(
     let mut marc_info: BTreeMap<(String, String), (Decimal, u32)> = BTreeMap::new();
     for s4 in &snapshot.s4_extracts {
         for marc in &s4.marc {
+            let eisbe = if marc.eisbe < Decimal::ZERO {
+                let co = s4.resolve_company_for_plant(marc.werks.trim());
+                anomalies.push(ShadowAnomaly {
+                    code: "MD-NEGATIVE-SAFETY-STOCK".into(),
+                    severity: AnomalySeverity::Error,
+                    category: AnomalyCategory::DirtyMasterData,
+                    entities: vec![co],
+                    record_id: format!("MARC:{}:{}", marc.werks.trim(), marc.matnr.trim()),
+                    description: format!(
+                        "S/4 MARC safety stock EISBE is negative ({}) for '{}' in plant '{}'; clamped to 0",
+                        marc.eisbe,
+                        marc.matnr.trim(),
+                        marc.werks.trim()
+                    ),
+                    remediation: format!(
+                        "Correct MARC.EISBE for '{}' in plant '{}' to a non-negative value",
+                        marc.matnr.trim(),
+                        marc.werks.trim()
+                    ),
+                    rescue_plan: None,
+                });
+                Decimal::ZERO
+            } else {
+                marc.eisbe
+            };
             marc_info.insert(
                 (marc.werks.trim().to_string(), marc.matnr.trim().to_string()),
-                (marc.eisbe, marc.plifz),
+                (eisbe, marc.plifz),
             );
         }
     }
@@ -2617,13 +3314,14 @@ fn audit_blind_regional_atp_gaps(
         let mut mard_unrestricted: BTreeMap<(String, String, String), Decimal> = BTreeMap::new();
         for m in &s4.mard {
             if m.labst > Decimal::ZERO {
-                *mard_unrestricted
+                let entry = mard_unrestricted
                     .entry((
                         m.werks.trim().to_string(),
                         m.lgort.trim().to_string(),
                         m.matnr.trim().to_string(),
                     ))
-                    .or_insert(Decimal::ZERO) += m.labst;
+                    .or_insert(Decimal::ZERO);
+                *entry = entry.saturating_add(m.labst);
             }
         }
 
@@ -2662,8 +3360,8 @@ fn audit_blind_regional_atp_gaps(
     // Sort donors deterministically: highest excess above safety stock first, then shortest lead time.
     for slots in donors_by_part.values_mut() {
         slots.sort_by(|a, b| {
-            let ex_a = (a.remaining_qty - a.safety_stock).max(Decimal::ZERO);
-            let ex_b = (b.remaining_qty - b.safety_stock).max(Decimal::ZERO);
+            let ex_a = a.remaining_qty.saturating_sub(a.safety_stock).max(Decimal::ZERO);
+            let ex_b = b.remaining_qty.saturating_sub(b.safety_stock).max(Decimal::ZERO);
             ex_b.cmp(&ex_a)
                 .then_with(|| a.lead_days.cmp(&b.lead_days))
                 .then_with(|| a.company.cmp(&b.company))
@@ -2690,8 +3388,10 @@ fn audit_blind_regional_atp_gaps(
         let mut local_committed: BTreeMap<String, Decimal> = BTreeMap::new();
         for w in &b1.oitw {
             let item = w.item_code.trim().to_string();
-            *local_on_hand.entry(item.clone()).or_insert(Decimal::ZERO) += w.on_hand;
-            *local_committed.entry(item).or_insert(Decimal::ZERO) += w.is_commited;
+            let oh = local_on_hand.entry(item.clone()).or_insert(Decimal::ZERO);
+            *oh = oh.saturating_add(w.on_hand);
+            let comm = local_committed.entry(item).or_insert(Decimal::ZERO);
+            *comm = comm.saturating_add(w.is_commited);
         }
 
         // Gather all open ORDR + RDR1 demand lines.
@@ -2708,9 +3408,10 @@ fn audit_blind_regional_atp_gaps(
             if let Some(&hdr) = open_orders.get(&line.doc_entry) {
                 let open_qty = line.effective_open_qty();
                 if open_qty > Decimal::ZERO {
-                    *total_extracted_open_demand
+                    let dem = total_extracted_open_demand
                         .entry(line.item_code.trim().to_string())
-                        .or_insert(Decimal::ZERO) += open_qty;
+                        .or_insert(Decimal::ZERO);
+                    *dem = dem.saturating_add(open_qty);
                     demand_lines.push((hdr, line));
                 }
             }
@@ -2721,8 +3422,8 @@ fn audit_blind_regional_atp_gaps(
         for (item, &extracted_dem) in &total_extracted_open_demand {
             let oh = local_on_hand.get(item).copied().unwrap_or(Decimal::ZERO);
             let comm = local_committed.get(item).copied().unwrap_or(Decimal::ZERO);
-            let other_committed = (comm - extracted_dem).max(Decimal::ZERO);
-            local_pool.insert(item.clone(), (oh - other_committed).max(Decimal::ZERO));
+            let other_committed = comm.saturating_sub(extracted_dem).max(Decimal::ZERO);
+            local_pool.insert(item.clone(), oh.saturating_sub(other_committed).max(Decimal::ZERO));
         }
 
         // Serve earliest due/ship dates first.
@@ -2739,8 +3440,8 @@ fn audit_blind_regional_atp_gaps(
             let demanded = line.effective_open_qty();
             let avail_entry = local_pool.entry(item_code.clone()).or_insert(Decimal::ZERO);
             let local_alloc = (*avail_entry).min(demanded);
-            *avail_entry -= local_alloc;
-            let shortfall = demanded - local_alloc;
+            *avail_entry = avail_entry.saturating_sub(local_alloc);
+            let shortfall = demanded.saturating_sub(local_alloc);
 
             if shortfall <= snapshot.config.qty_tolerance {
                 continue;
@@ -2777,11 +3478,12 @@ fn audit_blind_regional_atp_gaps(
                         break;
                     }
                     let floor = if respect_safety {
-                        slot.safety_stock
+                        slot.safety_stock.max(Decimal::ZERO)
                     } else {
                         Decimal::ZERO
                     };
-                    let transferable_in_donor_unit = (slot.remaining_qty - floor).max(Decimal::ZERO);
+                    let transferable_in_donor_unit =
+                        slot.remaining_qty.saturating_sub(floor).max(Decimal::ZERO);
                     if transferable_in_donor_unit <= snapshot.config.qty_tolerance {
                         continue;
                     }
@@ -2801,9 +3503,13 @@ fn audit_blind_regional_atp_gaps(
                         continue;
                     };
 
-                    slot.remaining_qty = (slot.remaining_qty - take_in_donor_unit.value)
+                    slot.remaining_qty = slot
+                        .remaining_qty
+                        .saturating_sub(take_in_donor_unit.value)
                         .max(Decimal::ZERO);
-                    still_needed = (still_needed - take_in_demand_unit).max(Decimal::ZERO);
+                    still_needed = still_needed
+                        .saturating_sub(take_in_demand_unit)
+                        .max(Decimal::ZERO);
                     donor_entities.insert(slot.company.clone());
 
                     legs.push(RescueTransferLeg {
@@ -2828,7 +3534,7 @@ fn audit_blind_regional_atp_gaps(
                 continue;
             }
 
-            let rescued_qty = shortfall - still_needed;
+            let rescued_qty = shortfall.saturating_sub(still_needed).max(Decimal::ZERO);
             let plan = RescueTransferPlan {
                 b1_entity: b1.company_code.clone(),
                 b1_plant: b1.plant_id.clone(),

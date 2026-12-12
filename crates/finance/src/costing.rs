@@ -553,6 +553,27 @@ impl FinanceEngine {
             posted_by: actor.id.clone(),
         };
 
+        // Run standard entry validation first (e.g. currency mismatch / COA / duplicate ID checks).
+        self.validate_entry_for_posting(store, &entry, false)?;
+
+        // Refuse posting directly to LedgerService-owned inventory control accounts (1300/1310/1320/1330/1340/1390)
+        // from FinanceEngine without updating the paired MATDOC stock cost layers, which would break
+        // MATDOC-to-ACDOCA reconciliation. Standard-cost inventory revaluation must run via LedgerService.
+        if matches!(
+            req.inventory_account.as_str(),
+            accounts::INVENTORY_RAW
+                | accounts::INVENTORY_WIP
+                | accounts::INVENTORY_FG
+                | accounts::INVENTORY_Q_STOCK
+                | accounts::INVENTORY_QUARANTINE
+                | accounts::INTERCOMPANY_IN_TRANSIT
+        ) {
+            return Err(ErpError::Validation(format!(
+                "cannot post standard-cost revaluation directly to LedgerService-owned inventory account '{}' via FinanceEngine without updating MATDOC cost layers; use LedgerService::revalue_standard_cost to update stock layers and GL atomically",
+                req.inventory_account.as_str()
+            )));
+        }
+
         let journal = self.post_journal(store, actor, entry)?;
         Ok(StandardCostRevaluationResult {
             part_id: req.part_id.clone(),

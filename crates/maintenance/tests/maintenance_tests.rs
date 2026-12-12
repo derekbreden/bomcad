@@ -652,9 +652,13 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
         .unwrap();
     assert!(base_impact.applied_outages.is_empty());
     assert!(base_impact.delayed_orders.is_empty());
-    assert_eq!(base_impact.baseline_schedule.order_ctps["WO-CNC-101"].ctp_date, d(2026, 6, 8));
-    assert_eq!(base_impact.baseline_schedule.order_ctps["PLO-HOUSING-201"].ctp_date, d(2026, 6, 9));
-    assert_eq!(base_impact.baseline_schedule.order_ctps["PLO-DRIVE-200"].ctp_date, d(2026, 6, 9));
+    // With physically accurate intra-day operation precedence:
+    // WO-CNC-101 runs 480m CNC on Mon 06-08 then 120m Assy on Tue 06-09 (on time <= 06-09);
+    // PLO-HOUSING-201 runs 480m CNC on Tue 06-09 then 120m Assy on Wed 06-10 (on time <= 06-11);
+    // PLO-DRIVE-200 runs 180m Assy on Wed 06-10 after child finishes (on time <= 06-11).
+    assert_eq!(base_impact.baseline_schedule.order_ctps["WO-CNC-101"].ctp_date, d(2026, 6, 9));
+    assert_eq!(base_impact.baseline_schedule.order_ctps["PLO-HOUSING-201"].ctp_date, d(2026, 6, 10));
+    assert_eq!(base_impact.baseline_schedule.order_ctps["PLO-DRIVE-200"].ctp_date, d(2026, 6, 10));
     assert!(base_impact.baseline_schedule.order_ctps.values().all(|c| c.on_time));
 
     // 3. Report unplanned CNC spindle bearing seizure: Mon 2026-06-08 through Wed 2026-06-10 (3 working days down!)
@@ -735,9 +739,11 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
         Some(&0)
     );
 
-    // All 3 orders (firm WO-CNC-101, child PLO-HOUSING-201, AND parent PLO-DRIVE-200) slip by 3 days!
+    // All 3 orders (firm WO-CNC-101, child PLO-HOUSING-201, AND parent PLO-DRIVE-200) slip!
+    // WO-CNC-101 slips 3 days (Tue 06-09 -> Fri 06-12); PLO-HOUSING-201 & PLO-DRIVE-200 cross the
+    // weekend and slip 5 calendar days (Wed 06-10 -> Mon 06-15).
     assert_eq!(impact.delayed_orders.len(), 3);
-    assert_eq!(impact.max_slip_days, 3);
+    assert_eq!(impact.max_slip_days, 5);
     assert_eq!(impact.newly_late_orders, 3);
 
     let wo_delay = impact
@@ -745,11 +751,11 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
         .iter()
         .find(|o| o.order_id == "WO-CNC-101")
         .unwrap();
-    assert_eq!(wo_delay.baseline_ctp_date, d(2026, 6, 8));
-    assert_eq!(wo_delay.revised_ctp_date, d(2026, 6, 11)); // Thu
+    assert_eq!(wo_delay.baseline_ctp_date, d(2026, 6, 9));
+    assert_eq!(wo_delay.revised_ctp_date, d(2026, 6, 12)); // Fri
     assert_eq!(wo_delay.slip_days, 3);
     assert!(wo_delay.was_on_time && !wo_delay.still_on_time);
-    assert_eq!(wo_delay.revised_delay_days, 2); // 2 days past Tue 06-09 due
+    assert_eq!(wo_delay.revised_delay_days, 3); // 3 days past Tue 06-09 due
     assert_eq!(wo_delay.causing_maintenance_orders, vec![brk.order.order_id.clone()]);
 
     let housing_delay = impact
@@ -757,9 +763,9 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
         .iter()
         .find(|o| o.order_id == "PLO-HOUSING-201")
         .unwrap();
-    assert_eq!(housing_delay.baseline_ctp_date, d(2026, 6, 9));
-    assert_eq!(housing_delay.revised_ctp_date, d(2026, 6, 12)); // Fri
-    assert_eq!(housing_delay.slip_days, 3);
+    assert_eq!(housing_delay.baseline_ctp_date, d(2026, 6, 10));
+    assert_eq!(housing_delay.revised_ctp_date, d(2026, 6, 15)); // Mon
+    assert_eq!(housing_delay.slip_days, 5);
     assert_eq!(housing_delay.causing_maintenance_orders, vec![brk.order.order_id.clone()]);
 
     // Parent assembly PLO-DRIVE-200 runs on WC-ASSY-01 only, yet still slips via multi-level pegging
@@ -769,9 +775,9 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
         .iter()
         .find(|o| o.order_id == "PLO-DRIVE-200")
         .unwrap();
-    assert_eq!(drive_delay.baseline_ctp_date, d(2026, 6, 9));
-    assert_eq!(drive_delay.revised_ctp_date, d(2026, 6, 12)); // Fri
-    assert_eq!(drive_delay.slip_days, 3);
+    assert_eq!(drive_delay.baseline_ctp_date, d(2026, 6, 10));
+    assert_eq!(drive_delay.revised_ctp_date, d(2026, 6, 15)); // Mon
+    assert_eq!(drive_delay.slip_days, 5);
     assert_eq!(drive_delay.causing_maintenance_orders, vec![brk.order.order_id.clone()]);
 
     // Real bomcad-mrp OutageImpact and LateCompletion exceptions must be present!
@@ -896,11 +902,11 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
     assert!(post_repair_impact.delayed_orders.is_empty());
     assert_eq!(
         post_repair_impact.impacted_schedule.order_ctps["WO-CNC-101"].ctp_date,
-        d(2026, 6, 8)
+        d(2026, 6, 9)
     );
     assert_eq!(
         post_repair_impact.impacted_schedule.order_ctps["PLO-DRIVE-200"].ctp_date,
-        d(2026, 6, 9)
+        d(2026, 6, 10)
     );
 
     // 8. Cold reopen JsonlSqliteStore from disk & verify deterministic MaintenanceRegistry::replay!
@@ -1451,4 +1457,331 @@ fn what_if_scenario_direct_integration_with_exported_outages() {
     assert_eq!(res.diff.delayed_root_orders.len(), 1);
     assert_eq!(res.diff.delayed_root_orders[0].root_demand_id, "SO-WI-1");
     assert_eq!(res.diff.delayed_root_orders[0].scenario_feasible_date, d(2026, 6, 12)); // Fri!
+}
+
+#[test]
+fn rt3_p2_008_concurrent_meter_readings_and_breakdowns_preserve_all_updates() {
+    use bomcad_erp_core::SqliteWalServerStore;
+    use std::sync::{Arc, Barrier};
+
+    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let tech = shop_operator();
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let eq_id = EquipmentId::new("EQ-CONC-01");
+
+    let mut setup = MaintenanceRegistry::new(plant.clone(), "pm-setup");
+    let mut eq = Equipment::new(
+        eq_id.as_str(),
+        company,
+        plant.clone(),
+        "WC-CNC-01",
+        "Concurrent Mill",
+        EquipmentCategory::CncMill,
+        "CNC-CONC-01",
+        "DMG Mori",
+        d(2026, 1, 1),
+        EquipmentCriticality::Critical,
+    );
+    eq.runtime_hours = dec("100");
+    eq.cycle_count = 500;
+    setup.register_equipment(store.as_ref(), &tech, eq).unwrap();
+
+    // 1. Two concurrent `record_meter_reading` calls (+10h and +20h on 100h base) MUST replay to 130h!
+    let barrier_meter = Arc::new(Barrier::new(2));
+    let mut meter_handles = Vec::new();
+    for (idx, (dh, dc)) in [(dec("10"), 50u64), (dec("20"), 100u64)]
+        .into_iter()
+        .enumerate()
+    {
+        let st = store.clone();
+        let bar = barrier_meter.clone();
+        let pl = plant.clone();
+        let eq_c = eq_id.clone();
+        let actor = tech.clone();
+        meter_handles.push(std::thread::spawn(move || {
+            let mut reg = MaintenanceRegistry::replay(st.as_ref(), &pl)
+                .unwrap()
+                .with_writer_id(format!("pm-meter-{idx}"));
+            bar.wait();
+            reg.record_meter_reading(st.as_ref(), &actor, &eq_c, dh, dc, d(2026, 6, 10))
+        }));
+    }
+    for h in meter_handles {
+        h.join().unwrap().expect("concurrent meter reading must succeed via OCC retry");
+    }
+
+    let after_meters = MaintenanceRegistry::replay(store.as_ref(), &plant).unwrap();
+    let eq_after = after_meters.equipment(&eq_id).unwrap();
+    assert_eq!(
+        eq_after.runtime_hours,
+        dec("130"),
+        "concurrent +10h and +20h on 100h base must sum to 130h with no lost update"
+    );
+    assert_eq!(eq_after.cycle_count, 650);
+    assert_eq!(after_meters.meter_readings(&eq_id).len(), 2);
+
+    // 2. Two concurrent `report_breakdown` calls MUST generate distinct IDs and preserve BOTH orders!
+    let barrier_brk = Arc::new(Barrier::new(2));
+    let mut brk_handles = Vec::new();
+    for (idx, desc) in ["Spindle bearing seizure", "Coolant pump pressure drop"]
+        .into_iter()
+        .enumerate()
+    {
+        let st = store.clone();
+        let bar = barrier_brk.clone();
+        let pl = plant.clone();
+        let eq_c = eq_id.clone();
+        let actor = tech.clone();
+        brk_handles.push(std::thread::spawn(move || {
+            let mut reg = MaintenanceRegistry::replay(st.as_ref(), &pl)
+                .unwrap()
+                .with_writer_id(format!("pm-brk-{idx}"));
+            bar.wait();
+            reg.report_breakdown(
+                st.as_ref(),
+                &actor,
+                ReportBreakdownInput {
+                    order_id: None,
+                    equipment_id: eq_c,
+                    reported_date: d(2026, 6, 11),
+                    estimated_repair_end: d(2026, 6, 12),
+                    estimated_downtime_minutes: 240,
+                    failure_mode: format!("Failure mode {idx}"),
+                    description: desc.into(),
+                    technician_cost_center: CostCenter::new("CC-MAINT-US01"),
+                    currency: Currency::USD,
+                    spare_reservations: vec![],
+                    waiting_for_parts: false,
+                },
+            )
+        }));
+    }
+    let mut created_ids = Vec::new();
+    for h in brk_handles {
+        let out = h
+            .join()
+            .unwrap()
+            .expect("concurrent breakdown report must succeed via OCC retry");
+        created_ids.push(out.order.order_id);
+    }
+    assert_ne!(
+        created_ids[0], created_ids[1],
+        "concurrent report_breakdown calls must never generate duplicate order IDs"
+    );
+
+    let after_brks = MaintenanceRegistry::replay(store.as_ref(), &plant).unwrap();
+    assert_eq!(
+        after_brks.orders().len(),
+        2,
+        "both concurrent breakdown orders must survive replay without overwriting each other"
+    );
+}
+
+#[test]
+fn rt3_p2_004_pm_plan_and_aps_bridge_handle_naive_date_max_without_panic() {
+    use bomcad_maintenance::{MaintenanceOrderId, WorkCenterOutage};
+    use chrono::Duration;
+
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let eq = Equipment::new(
+        "EQ-DATE-MAX",
+        company,
+        plant.clone(),
+        "WC-MAX",
+        "Max Date Mill",
+        EquipmentCategory::CncMill,
+        "SN-MAX",
+        "Haas",
+        d(2026, 1, 1),
+        EquipmentCriticality::Standard,
+    );
+    let plan = PmPlan {
+        plan_id: PmPlanId::new("PM-MAX-1"),
+        equipment_id: EquipmentId::new("EQ-DATE-MAX"),
+        name: "Calendar PM".into(),
+        order_kind: MaintenanceOrderKind::Preventive,
+        trigger: PmTrigger::CalendarIntervalDays(30),
+        call_horizon_days: 7,
+        last_completed_date: NaiveDate::MAX,
+        last_completed_hours: Decimal::ZERO,
+        last_completed_cycles: 0,
+        estimated_downtime_minutes: 120,
+        checklist_tasks: vec![],
+        required_spares: vec![],
+        technician_cost_center: CostCenter::new("CC-MAINT"),
+        active: true,
+    };
+    assert_eq!(plan.next_calendar_due_date(), None);
+    assert!(plan.evaluate_due(&eq, NaiveDate::MAX).is_none());
+
+    let cal = BusinessCalendar::standard_mon_fri("US-01-STD");
+    let wc = WorkCenter::new(
+        "WC-MAX",
+        plant,
+        "Max Mill",
+        WorkCenterKind::Cnc,
+        480,
+        dec("50"),
+        dec("60"),
+        cal,
+    );
+    let outage = WorkCenterOutage {
+        order_id: MaintenanceOrderId::new("MO-MAX-1"),
+        equipment_id: EquipmentId::new("EQ-DATE-MAX"),
+        work_center_id: WorkCenterId::new("WC-MAX"),
+        kind: MaintenanceOrderKind::Breakdown,
+        start_date: NaiveDate::MAX - Duration::days(2),
+        end_date: NaiveDate::MAX,
+        downtime_minutes: 960,
+        capacity_share: Decimal::ONE,
+        reduced_capacity_minutes: 0,
+        reason: "breakdown".into(),
+    };
+    let lost = outage.daily_lost_minutes_for_work_center(&wc);
+    assert!(lost.len() <= 3);
+}
+
+#[test]
+fn regression_rt3_p3_p0_01_meter_decimal_max_overflow_rejected_without_panic() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("pm-admin");
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let mut reg = MaintenanceRegistry::new(plant.clone(), "pm-overflow-test");
+
+    let mut eq = Equipment::new(
+        "EQ-OVF-1",
+        company.clone(),
+        plant.clone(),
+        "WC-OVF-1",
+        "CNC Overflow Mill",
+        EquipmentCategory::CncMill,
+        "SN-OVF-1",
+        "Haas",
+        d(2025, 1, 1),
+        EquipmentCriticality::Critical,
+    );
+    eq.runtime_hours = dec("10");
+    reg.register_equipment(&store, &admin, eq).unwrap();
+
+    let err = reg
+        .record_meter_reading(
+            &store,
+            &admin,
+            &EquipmentId::new("EQ-OVF-1"),
+            Decimal::MAX,
+            0,
+            d(2026, 4, 15),
+        )
+        .expect_err("Decimal::MAX meter reading on equipment with 10h must return Validation error, never panic");
+    assert!(
+        matches!(err, ErpError::Validation(_)),
+        "expected ErpError::Validation on meter overflow, got {err:?}"
+    );
+    assert_eq!(
+        reg.equipment(&EquipmentId::new("EQ-OVF-1"))
+            .unwrap()
+            .runtime_hours,
+        dec("10")
+    );
+}
+
+#[test]
+fn regression_rt3_p4_p0_05_agent_and_auditor_cannot_mutate_equipment_or_pm_plans() {
+    let store = InMemoryEventStore::new();
+    let tech = shop_operator();
+    let auditor = auditor_actor();
+    let agent = Actor {
+        id: "copilot-agent".into(),
+        display_name: "Autonomous Agent".into(),
+        roles: vec![Role::Agent],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let mut reg = MaintenanceRegistry::new(plant.clone(), "pm-rbac-rt3-p4");
+
+    let spindle = Equipment::new(
+        "EQ-CNC-SPINDLE-01",
+        company.clone(),
+        plant.clone(),
+        "WC-CNC-01",
+        "5-Axis CNC Spindle",
+        EquipmentCategory::CncMill,
+        "SN-SPINDLE-01",
+        "Haas",
+        d(2025, 1, 1),
+        EquipmentCriticality::Critical,
+    );
+
+    // Neither Role::Agent nor Role::Auditor may register equipment.
+    assert!(matches!(
+        reg.register_equipment(&store, &agent, spindle.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        reg.register_equipment(&store, &auditor, spindle.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert_eq!(store.query(&EventFilter::default()).unwrap().len(), 0);
+
+    // Authorized shop floor operator registers the equipment.
+    reg.register_equipment(&store, &tech, spindle).unwrap();
+    let events_after_eq = store.query(&EventFilter::default()).unwrap().len();
+
+    let safety_plan = PmPlan::new(
+        PmPlanId::new("PM-SPINDLE-SAFETY"),
+        EquipmentId::new("EQ-CNC-SPINDLE-01"),
+        "Spindle Bearing Safety Inspection",
+        PmTrigger::RuntimeHoursInterval(dec("250")),
+        vec![ChecklistTask::new(1, "Check spindle runout <= 0.005 mm", true)],
+        90,
+        Vec::new(),
+        "CC-US-MAINT",
+        d(2026, 1, 1),
+    );
+
+    // Neither Role::Agent nor Role::Auditor may register a PM plan.
+    assert!(matches!(
+        reg.register_pm_plan(&store, &agent, safety_plan.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        reg.register_pm_plan(&store, &auditor, safety_plan.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert_eq!(
+        store.query(&EventFilter::default()).unwrap().len(),
+        events_after_eq
+    );
+
+    // Authorized shop floor operator registers the active safety plan.
+    reg.register_pm_plan(&store, &tech, safety_plan.clone())
+        .unwrap();
+    let events_after_plan = store.query(&EventFilter::default()).unwrap().len();
+
+    // Neither Role::Agent nor Role::Auditor may update or deactivate a safety PM plan.
+    let mut deactivated = safety_plan.clone();
+    deactivated.active = false;
+    assert!(matches!(
+        reg.update_pm_plan(&store, &agent, deactivated.clone()),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        reg.update_pm_plan(&store, &auditor, deactivated),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert_eq!(
+        store.query(&EventFilter::default()).unwrap().len(),
+        events_after_plan
+    );
+    assert!(
+        reg.pm_plan(&PmPlanId::new("PM-SPINDLE-SAFETY"))
+            .unwrap()
+            .active,
+        "safety PM plan must remain active after unauthorized update attempts"
+    );
 }

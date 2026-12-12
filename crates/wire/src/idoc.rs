@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use chrono::{Duration, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{Days, NaiveDate, NaiveTime, TimeZone, Utc};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -1276,7 +1276,16 @@ impl Orders05Idoc {
             } else {
                 Decimal::ONE
             };
-            let unit_price = (it.vprei / peinh).normalize();
+            let unit_price = it
+                .vprei
+                .checked_div(peinh)
+                .ok_or_else(|| {
+                    WireError::IdocParse(format!(
+                        "ORDERS05 item '{}' unit price division overflow (VPREI {} / PEINH {})",
+                        it.posex, it.vprei, peinh
+                    ))
+                })?
+                .normalize();
             lines.push(PoLine {
                 line_no,
                 part_id: PartId::new(obj.idtnr.clone()),
@@ -1361,12 +1370,16 @@ impl Orders05Idoc {
             .find(|d| matches!(d.iddat.as_str(), "012" | "022"))
             .map(|d| d.datum)
             .unwrap_or(self.control.credat);
-        let req_deliv = self
-            .dates
-            .iter()
-            .find(|d| d.iddat == "002")
-            .map(|d| d.datum)
-            .unwrap_or(order_date + Duration::days(14));
+        let req_deliv = match self.dates.iter().find(|d| d.iddat == "002").map(|d| d.datum) {
+            Some(d) => d,
+            None => order_date
+                .checked_add_days(Days::new(14))
+                .ok_or_else(|| {
+                    WireError::IdocParse(format!(
+                        "ORDERS05 requested delivery date overflow from {order_date}"
+                    ))
+                })?,
+        };
 
         let dp = self.header.curcy.minor_units();
         let mut lines = Vec::with_capacity(self.items.len());
@@ -1389,11 +1402,27 @@ impl Orders05Idoc {
             } else {
                 Decimal::ONE
             };
-            let unit_price = (it.vprei / peinh).normalize();
+            let unit_price = it
+                .vprei
+                .checked_div(peinh)
+                .ok_or_else(|| {
+                    WireError::IdocParse(format!(
+                        "ORDERS05 item '{}' unit price division overflow (VPREI {} / PEINH {})",
+                        it.posex, it.vprei, peinh
+                    ))
+                })?
+                .normalize();
             let line_total = if !it.netwr.is_zero() {
                 it.netwr
             } else {
-                (it.menge * unit_price)
+                it.menge
+                    .checked_mul(unit_price)
+                    .ok_or_else(|| {
+                        WireError::IdocParse(format!(
+                            "ORDERS05 item '{}' line amount overflow (MENGE * VPREI)",
+                            it.posex
+                        ))
+                    })?
                     .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)
             };
             lines.push(SalesOrderLine {
@@ -1813,6 +1842,7 @@ impl Invoic02Idoc {
             }
         }
 
+        let is_credit_note = self.header.bsart.trim().eq_ignore_ascii_case("CRME");
         let mut subtotal = Decimal::ZERO;
         let mut line_tax_sum = Decimal::ZERO;
         let mut line_wh_sum = Decimal::ZERO;
@@ -1839,32 +1869,129 @@ impl Invoic02Idoc {
                 Decimal::ONE
             };
             let unit_price = if !it.vprei.is_zero() {
-                (it.vprei / peinh).normalize()
+                it.vprei
+                    .checked_div(peinh)
+                    .ok_or_else(|| {
+                        WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' unit price division overflow (VPREI {} / PEINH {})",
+                            it.posex, it.vprei, peinh
+                        ))
+                    })?
+                    .normalize()
             } else if let Some(p) = it.amounts.iter().find(|a| a.qualf == "001") {
                 p.betrg
             } else {
                 Decimal::ZERO
             };
-            let line_total = it
+            if !is_credit_note {
+                if it.menge <= Decimal::ZERO {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 item '{}' quantity must be positive on standard invoice, got {}",
+                        it.posex, it.menge
+                    )));
+                }
+                if unit_price < Decimal::ZERO {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 item '{}' unit price cannot be negative on standard invoice, got {}",
+                        it.posex, unit_price
+                    )));
+                }
+            }
+            let computed_line_total = it
+                .menge
+                .checked_mul(unit_price)
+                .ok_or_else(|| {
+                    WireError::IdocParse(format!(
+                        "INVOIC02 item '{}' line amount overflow (MENGE * VPREI)",
+                        it.posex
+                    ))
+                })?
+                .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+            let line_total = match it
                 .amounts
                 .iter()
                 .find(|a| a.qualf == "003")
                 .map(|a| a.betrg)
                 .filter(|v| !v.is_zero())
                 .or_else(|| (!it.netwr.is_zero()).then_some(it.netwr))
-                .unwrap_or_else(|| {
-                    (it.menge * unit_price)
-                        .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)
-                });
-            subtotal += line_total;
+            {
+                Some(explicit) => {
+                    if !is_credit_note && explicit < Decimal::ZERO {
+                        return Err(WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' line net amount cannot be negative on standard invoice, got {}",
+                            it.posex, explicit
+                        )));
+                    }
+                    let rounded_explicit =
+                        explicit.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+                    if !is_credit_note {
+                        let diff = rounded_explicit
+                            .checked_sub(computed_line_total)
+                            .ok_or_else(|| {
+                                WireError::IdocParse(format!(
+                                    "INVOIC02 item '{}' line net amount comparison overflow",
+                                    it.posex
+                                ))
+                            })?;
+                        if diff.abs() > Decimal::new(1, dp) {
+                            return Err(WireError::IdocParse(format!(
+                                "INVOIC02 item '{}' explicit net amount ({rounded_explicit}) does not reconcile with MENGE * unit_price ({computed_line_total})",
+                                it.posex
+                            )));
+                        }
+                    }
+                    rounded_explicit
+                }
+                None => computed_line_total,
+            };
+            subtotal = subtotal.checked_add(line_total).ok_or_else(|| {
+                WireError::IdocParse("INVOIC02 subtotal overflow".into())
+            })?;
 
+            if !is_credit_note {
+                for t in &it.taxes {
+                    if t.mwsbt < Decimal::ZERO {
+                        return Err(WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' E1EDP04 tax amount cannot be negative on standard invoice, got {}",
+                            it.posex, t.mwsbt
+                        )));
+                    }
+                    if t.msatz < Decimal::ZERO {
+                        return Err(WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' E1EDP04 tax rate cannot be negative on standard invoice, got {}",
+                            it.posex, t.msatz
+                        )));
+                    }
+                }
+            }
+            let taxes_sum = if it.taxes.is_empty() {
+                None
+            } else {
+                Some(
+                    it.taxes
+                        .iter()
+                        .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.mwsbt))
+                        .ok_or_else(|| {
+                            WireError::IdocParse(format!(
+                                "INVOIC02 item '{}' E1EDP04 tax amount sum overflow",
+                                it.posex
+                            ))
+                        })?,
+                )
+            };
             let line_tax_amt = it
                 .amounts
                 .iter()
                 .find(|a| a.qualf == "004")
                 .map(|a| a.betrg)
-                .or_else(|| it.taxes.first().map(|t| t.mwsbt))
+                .or(taxes_sum)
                 .unwrap_or(Decimal::ZERO);
+            if !is_credit_note && line_tax_amt < Decimal::ZERO {
+                return Err(WireError::IdocParse(format!(
+                    "INVOIC02 item '{}' tax amount cannot be negative on standard invoice, got {}",
+                    it.posex, line_tax_amt
+                )));
+            }
             let line_wh_amt = it
                 .amounts
                 .iter()
@@ -1872,15 +1999,42 @@ impl Invoic02Idoc {
                 .map(|a| a.betrg)
                 .unwrap_or(Decimal::ZERO);
 
-            let (tax_cat, tax_rate) = if let Some(lt) = it.taxes.first() {
+            let (tax_cat, tax_rate) = if !it.taxes.is_empty() {
                 has_line_tax = true;
-                (lt.mwskz.clone(), (lt.msatz / Decimal::from(100)).normalize())
+                let pct_sum = it
+                    .taxes
+                    .iter()
+                    .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.msatz))
+                    .ok_or_else(|| {
+                        WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' E1EDP04 tax percent sum overflow",
+                            it.posex
+                        ))
+                    })?;
+                let rate = pct_sum
+                    .checked_div(Decimal::from(100))
+                    .ok_or_else(|| {
+                        WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' tax percent division overflow",
+                            it.posex
+                        ))
+                    })?
+                    .normalize();
+                (it.taxes[0].mwskz.clone(), rate)
             } else if !line_tax_amt.is_zero() {
                 has_line_tax = true;
                 let rate = if line_total.is_zero() {
                     Decimal::ZERO
                 } else {
-                    (line_tax_amt / line_total).round_dp(6)
+                    line_tax_amt
+                        .checked_div(line_total)
+                        .ok_or_else(|| {
+                            WireError::IdocParse(format!(
+                                "INVOIC02 item '{}' tax rate division overflow ({line_tax_amt} / {line_total})",
+                                it.posex
+                            ))
+                        })?
+                        .round_dp(6)
                 };
                 ("S".to_string(), rate)
             } else {
@@ -1888,13 +2042,25 @@ impl Invoic02Idoc {
             };
 
             let wh_rate = if !line_wh_amt.is_zero() && !line_total.is_zero() {
-                (line_wh_amt / line_total).round_dp(6)
+                line_wh_amt
+                    .checked_div(line_total)
+                    .ok_or_else(|| {
+                        WireError::IdocParse(format!(
+                            "INVOIC02 item '{}' withholding rate division overflow ({line_wh_amt} / {line_total})",
+                            it.posex
+                        ))
+                    })?
+                    .round_dp(6)
             } else {
                 Decimal::ZERO
             };
 
-            line_tax_sum += line_tax_amt;
-            line_wh_sum += line_wh_amt;
+            line_tax_sum = line_tax_sum.checked_add(line_tax_amt).ok_or_else(|| {
+                WireError::IdocParse("INVOIC02 line tax sum overflow".into())
+            })?;
+            line_wh_sum = line_wh_sum.checked_add(line_wh_amt).ok_or_else(|| {
+                WireError::IdocParse("INVOIC02 line withholding sum overflow".into())
+            })?;
 
             lines.push(TaxInvoiceLine {
                 line_no,
@@ -1913,26 +2079,130 @@ impl Invoic02Idoc {
             });
         }
 
-        let header_tax_total: Decimal = self.taxes.iter().map(|t| t.mwsbt).sum();
+        let recon_tol = Decimal::new(2, 2);
+        if let Some(s10) = self.totals.iter().find(|t| t.sumid == "010") {
+            let declared_sub = s10
+                .summe
+                .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+            let diff = declared_sub
+                .checked_sub(subtotal)
+                .ok_or_else(|| WireError::IdocParse("INVOIC02 subtotal comparison overflow".into()))?;
+            if diff.abs() > recon_tol {
+                return Err(WireError::IdocParse(format!(
+                    "INVOIC02 E1EDS01(010) net subtotal ({declared_sub}) does not match summed line totals ({subtotal})"
+                )));
+            }
+        }
+
+        if !is_credit_note {
+            for t in &self.taxes {
+                if t.mwsbt < Decimal::ZERO {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 header E1EDK04 tax amount cannot be negative on standard invoice, got {}",
+                        t.mwsbt
+                    )));
+                }
+                if t.msatz < Decimal::ZERO {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 header E1EDK04 tax rate cannot be negative on standard invoice, got {}",
+                        t.msatz
+                    )));
+                }
+            }
+        }
+
+        let header_tax_total = self
+            .taxes
+            .iter()
+            .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.mwsbt))
+            .ok_or_else(|| WireError::IdocParse("INVOIC02 header tax sum overflow".into()))?;
         let summary_tax = self.totals.iter().find(|t| t.sumid == "005").map(|t| t.summe);
         let summary_wh = self.totals.iter().find(|t| t.sumid == "012").map(|t| t.summe);
 
+        if !is_credit_note
+            && let Some(st) = summary_tax
+            && st < Decimal::ZERO
+        {
+            return Err(WireError::IdocParse(format!(
+                "INVOIC02 E1EDS01(005) tax total cannot be negative on standard invoice, got {st}"
+            )));
+        }
+
+        let has_header_tax = !self.taxes.is_empty();
+        if has_line_tax && has_header_tax {
+            let diff = header_tax_total
+                .checked_sub(line_tax_sum)
+                .ok_or_else(|| {
+                    WireError::IdocParse("INVOIC02 header/line tax comparison overflow".into())
+                })?;
+            if diff.abs() > recon_tol {
+                return Err(WireError::IdocParse(format!(
+                    "INVOIC02 header E1EDK04 tax total ({header_tax_total}) does not match summed line taxes ({line_tax_sum})"
+                )));
+            }
+        }
+        if let Some(st) = summary_tax {
+            if has_line_tax {
+                let diff = st.checked_sub(line_tax_sum).ok_or_else(|| {
+                    WireError::IdocParse("INVOIC02 summary/line tax comparison overflow".into())
+                })?;
+                if diff.abs() > recon_tol {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 E1EDS01(005) tax total ({st}) does not match summed line taxes ({line_tax_sum})"
+                    )));
+                }
+            } else if has_header_tax {
+                let diff = st.checked_sub(header_tax_total).ok_or_else(|| {
+                    WireError::IdocParse("INVOIC02 summary/header tax comparison overflow".into())
+                })?;
+                if diff.abs() > recon_tol {
+                    return Err(WireError::IdocParse(format!(
+                        "INVOIC02 E1EDS01(005) tax total ({st}) does not match header E1EDK04 tax total ({header_tax_total})"
+                    )));
+                }
+            }
+        }
+
         let tax_total = if has_line_tax {
             line_tax_sum
-        } else if !header_tax_total.is_zero() {
+        } else if has_header_tax {
             header_tax_total
         } else {
             summary_tax.unwrap_or(Decimal::ZERO)
         };
+        if !is_credit_note && tax_total < Decimal::ZERO {
+            return Err(WireError::IdocParse(format!(
+                "INVOIC02 tax total cannot be negative on standard invoice, got {tax_total}"
+            )));
+        }
         let withholding_total = summary_wh.unwrap_or(line_wh_sum);
 
         // If tax existed only at header/summary level, allocate across lines.
         if !has_line_tax && !tax_total.is_zero() && !subtotal.is_zero() && !lines.is_empty() {
-            let hdr_rate = self
-                .taxes
-                .first()
-                .map(|t| (t.msatz / Decimal::from(100)).normalize())
-                .unwrap_or_else(|| (tax_total / subtotal).round_dp(6));
+            let hdr_rate = if !self.taxes.is_empty() {
+                let pct_sum = self
+                    .taxes
+                    .iter()
+                    .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.msatz))
+                    .ok_or_else(|| {
+                        WireError::IdocParse("INVOIC02 header E1EDK04 tax percent sum overflow".into())
+                    })?;
+                pct_sum
+                    .checked_div(Decimal::from(100))
+                    .ok_or_else(|| {
+                        WireError::IdocParse("INVOIC02 header tax percent division overflow".into())
+                    })?
+                    .normalize()
+            } else {
+                tax_total
+                    .checked_div(subtotal)
+                    .ok_or_else(|| {
+                        WireError::IdocParse(format!(
+                            "INVOIC02 header tax rate division overflow ({tax_total} / {subtotal})"
+                        ))
+                    })?
+                    .round_dp(6)
+            };
             let hdr_cat = self
                 .taxes
                 .first()
@@ -1946,21 +2216,34 @@ impl Invoic02Idoc {
                 if i == last_idx {
                     l.tax_amount = rem;
                 } else {
-                    let alloc = (l.line_total * hdr_rate)
+                    let alloc = l
+                        .line_total
+                        .checked_mul(hdr_rate)
+                        .ok_or_else(|| {
+                            WireError::IdocParse("INVOIC02 header tax allocation overflow".into())
+                        })?
                         .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
                     l.tax_amount = alloc;
-                    rem -= alloc;
+                    rem = rem.checked_sub(alloc).ok_or_else(|| {
+                        WireError::IdocParse("INVOIC02 header tax remainder overflow".into())
+                    })?;
                 }
             }
         }
 
-        let computed_grand = (subtotal + tax_total - withholding_total)
+        let computed_grand = subtotal
+            .checked_add(tax_total)
+            .and_then(|v| v.checked_sub(withholding_total))
+            .ok_or_else(|| WireError::IdocParse("INVOIC02 grand total overflow".into()))?
             .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
         let grand_total = if let Some(s11) = self.totals.iter().find(|t| t.sumid == "011") {
             let declared = s11
                 .summe
                 .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
-            if (declared - computed_grand).abs() > Decimal::new(1, dp) {
+            let diff = declared
+                .checked_sub(computed_grand)
+                .ok_or_else(|| WireError::IdocParse("INVOIC02 grand total comparison overflow".into()))?;
+            if diff.abs() > Decimal::new(1, dp) {
                 return Err(WireError::IdocParse(format!(
                     "INVOIC02 E1EDS01(011) grand total ({declared}) does not match computed ({computed_grand})"
                 )));
@@ -1969,6 +2252,11 @@ impl Invoic02Idoc {
         } else {
             computed_grand
         };
+        if !is_credit_note && grand_total < Decimal::ZERO {
+            return Err(WireError::IdocParse(format!(
+                "INVOIC02 grand total cannot be negative on standard invoice, got {grand_total}"
+            )));
+        }
 
         let invoice_date = self
             .dates
@@ -1976,17 +2264,21 @@ impl Invoic02Idoc {
             .find(|d| d.iddat == "012")
             .map(|d| d.datum)
             .unwrap_or(self.control.credat);
-        let due_date = self
-            .dates
-            .iter()
-            .find(|d| d.iddat == "015")
-            .map(|d| d.datum)
-            .unwrap_or(invoice_date + Duration::days(30));
+        let due_date = match self.dates.iter().find(|d| d.iddat == "015").map(|d| d.datum) {
+            Some(d) => d,
+            None => invoice_date
+                .checked_add_days(Days::new(30))
+                .ok_or_else(|| {
+                    WireError::IdocParse(format!(
+                        "INVOIC02 due_date overflow adding 30 days to {invoice_date}"
+                    ))
+                })?,
+        };
 
         let issue_datetime = Utc.from_utc_datetime(
             &invoice_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("valid midnight")),
         );
-        let kind = if self.header.bsart.eq_ignore_ascii_case("CRME") {
+        let kind = if is_credit_note {
             InvoiceKind::CreditNote
         } else {
             InvoiceKind::Standard
@@ -2140,6 +2432,19 @@ struct RawSegment {
     children: Vec<RawSegment>,
 }
 
+impl Drop for RawSegment {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut seg) = stack.pop() {
+            stack.append(&mut seg.children);
+        }
+    }
+}
+
+const MAX_IDOC_XML_SEGMENT_DEPTH: usize = 16;
+const MAX_IDOC_XML_TAG_DEPTH: usize = 64;
+const MAX_IDOC_SEGMENTS: usize = 50_000;
+
 impl RawSegment {
     fn new(name: impl Into<String>) -> Self {
         Self {
@@ -2161,12 +2466,15 @@ impl RawSegment {
     }
 
     fn req(&self, key: &str) -> WireResult<&str> {
-        self.get(key).filter(|s| !s.is_empty()).ok_or_else(|| {
-            WireError::IdocParse(format!(
-                "IDoc segment '{}' missing required field '{}'",
-                self.name, key
-            ))
-        })
+        self.get(key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WireError::IdocParse(format!(
+                    "IDoc segment '{}' missing required field '{}'",
+                    self.name, key
+                ))
+            })
     }
 }
 
@@ -2207,33 +2515,83 @@ fn flat_parent_of(seg_name: &str) -> Option<&'static str> {
 fn parse_idoc_xml_tree(xml: &str) -> WireResult<(RawSegment, Vec<RawSegment>)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
+    reader.config_mut().check_end_names = true;
 
+    let mut tag_stack: Vec<String> = Vec::new();
     let mut seg_stack: Vec<RawSegment> = Vec::new();
     let mut top_segments: Vec<RawSegment> = Vec::new();
     let mut current_field: Option<(String, String)> = None;
     let mut in_idoc = false;
+    let mut total_segments: usize = 0;
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if tag_stack.len() >= MAX_IDOC_XML_TAG_DEPTH {
+                    return Err(WireError::IdocParse(format!(
+                        "IDoc XML element nesting depth exceeds maximum of {MAX_IDOC_XML_TAG_DEPTH}"
+                    )));
+                }
+                tag_stack.push(tag.clone());
                 let has_seg_attr = e.attributes().flatten().any(|a| {
                     a.key.as_ref().eq_ignore_ascii_case(b"SEGMENT") && a.value.as_ref() == b"1"
                 });
                 if tag == "IDOC" {
+                    if in_idoc {
+                        return Err(WireError::IdocParse(
+                            "unexpected nested <IDOC> element inside <IDOC>".into(),
+                        ));
+                    }
                     in_idoc = true;
                 } else if in_idoc && (has_seg_attr || is_known_segment_tag(&tag)) {
+                    if seg_stack.len() >= MAX_IDOC_XML_SEGMENT_DEPTH {
+                        return Err(WireError::IdocParse(format!(
+                            "IDoc XML segment nesting depth exceeds maximum of {MAX_IDOC_XML_SEGMENT_DEPTH}"
+                        )));
+                    }
+                    total_segments += 1;
+                    if total_segments > MAX_IDOC_SEGMENTS {
+                        return Err(WireError::IdocParse(format!(
+                            "IDoc XML segment count exceeds maximum of {MAX_IDOC_SEGMENTS}"
+                        )));
+                    }
                     seg_stack.push(RawSegment::new(tag));
                 } else if !seg_stack.is_empty() {
+                    if current_field.is_some() {
+                        return Err(WireError::IdocParse(format!(
+                            "unexpected nested tag '<{tag}>' inside IDoc field element"
+                        )));
+                    }
                     current_field = Some((tag, String::new()));
                 }
             }
             Event::Empty(e) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if let Some(top) = seg_stack.last_mut()
-                    && !is_known_segment_tag(&tag)
-                {
+                let has_seg_attr = e.attributes().flatten().any(|a| {
+                    a.key.as_ref().eq_ignore_ascii_case(b"SEGMENT") && a.value.as_ref() == b"1"
+                });
+                if tag == "IDOC" {
+                    if in_idoc {
+                        return Err(WireError::IdocParse(
+                            "unexpected nested empty <IDOC/> element inside <IDOC>".into(),
+                        ));
+                    }
+                } else if in_idoc && (has_seg_attr || is_known_segment_tag(&tag)) {
+                    total_segments += 1;
+                    if total_segments > MAX_IDOC_SEGMENTS {
+                        return Err(WireError::IdocParse(format!(
+                            "IDoc XML segment count exceeds maximum of {MAX_IDOC_SEGMENTS}"
+                        )));
+                    }
+                    let empty_seg = RawSegment::new(tag);
+                    if let Some(parent) = seg_stack.last_mut() {
+                        parent.children.push(empty_seg);
+                    } else {
+                        top_segments.push(empty_seg);
+                    }
+                } else if let Some(top) = seg_stack.last_mut() {
                     top.push(tag, String::new());
                 }
             }
@@ -2250,6 +2608,19 @@ fn parse_idoc_xml_tree(xml: &str) -> WireResult<(RawSegment, Vec<RawSegment>)> {
             }
             Event::End(e) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                match tag_stack.pop() {
+                    Some(open) if open == tag => {}
+                    Some(open) => {
+                        return Err(WireError::IdocParse(format!(
+                            "mismatched closing tag '</{tag}>' (expected '</{open}>')"
+                        )));
+                    }
+                    None => {
+                        return Err(WireError::IdocParse(format!(
+                            "unexpected closing tag '</{tag}>' with no matching open tag"
+                        )));
+                    }
+                }
                 if current_field.as_ref().is_some_and(|(f, _)| f == &tag) {
                     if let (Some((field, val)), Some(top)) =
                         (current_field.take(), seg_stack.last_mut())
@@ -2271,6 +2642,12 @@ fn parse_idoc_xml_tree(xml: &str) -> WireResult<(RawSegment, Vec<RawSegment>)> {
             _ => {}
         }
         buf.clear();
+    }
+
+    if current_field.is_some() || !seg_stack.is_empty() || in_idoc || !tag_stack.is_empty() {
+        return Err(WireError::IdocParse(format!(
+            "truncated or unclosed IDoc XML document (unclosed tags: {tag_stack:?})"
+        )));
     }
 
     let mut control: Option<RawSegment> = None;
@@ -2360,11 +2737,18 @@ fn emit_flat_segment(seg: &RawSegment, out: &mut Vec<String>) {
 fn parse_idoc_flat_tree(flat: &str) -> WireResult<(RawSegment, Vec<RawSegment>)> {
     let mut control: Option<RawSegment> = None;
     let mut data: Vec<RawSegment> = Vec::new();
+    let mut total_segments: usize = 0;
 
     for (line_idx, raw_line) in flat.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
+        }
+        total_segments += 1;
+        if total_segments > MAX_IDOC_SEGMENTS {
+            return Err(WireError::IdocParse(format!(
+                "IDoc flat-file segment count exceeds maximum of {MAX_IDOC_SEGMENTS}"
+            )));
         }
         let tokens = split_flat_escaped(line);
         let seg_name = tokens

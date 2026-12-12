@@ -4,6 +4,7 @@
 //! test A1 X.509 certificate, offline `xmllint --nonet --schema nfe_v4.00.xsd` / `procNFe_v4.00.xsd`
 //! validation, and [`MockSefazTransport`] authorization into `<nfeProc>`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -699,12 +700,34 @@ fn compute_br_taxes(
     let mut total_ipi = Decimal::ZERO;
     let mut total_pis = Decimal::ZERO;
     let mut total_cofins = Decimal::ZERO;
-    let mut icms_base_total = Decimal::ZERO;
+    let mut icms_slabs: BTreeMap<Decimal, (Decimal, Decimal)> = BTreeMap::new();
     let mut computed_lines = Vec::with_capacity(invoice.lines.len());
 
-    let mut last_icms_rate = Decimal::ZERO;
-
     for line in &mut invoice.lines {
+        if line.quantity.is_zero() {
+            return Err(ErpError::Validation(format!(
+                "BR NF-e det line {} quantity must be non-zero",
+                line.line_no
+            )));
+        }
+        if line.quantity.is_sign_negative() {
+            if invoice.kind == InvoiceKind::CreditNote {
+                // SEFAZ NF-e 4.00 `TDec_1104v` / `TDec_1302` facets forbid negative values even
+                // on finNFe=4 return/credit notes; normalize credit-note quantities via `.abs()`.
+                line.quantity = line.quantity.abs();
+            } else {
+                return Err(ErpError::Validation(format!(
+                    "BR NF-e det line {} has negative quantity '{}', which violates SEFAZ non-negative schema facets",
+                    line.line_no, line.quantity
+                )));
+            }
+        }
+        if line.unit_price.is_sign_negative() {
+            return Err(ErpError::Validation(format!(
+                "BR NF-e det line {} has negative unit_price '{}', which violates SEFAZ non-negative schema facets",
+                line.line_no, line.unit_price
+            )));
+        }
         let ncm = match line.commodity_code.as_deref() {
             Some(c) if !c.trim().is_empty() => validate_ncm(c)?,
             _ => DEFAULT_NCM.to_string(),
@@ -714,7 +737,6 @@ fn compute_br_taxes(
         subtotal += v_prod;
 
         let icms_rate = resolve_icms_rate(op, seller_st.uf, &invoice.buyer.state, line.tax_rate)?;
-        last_icms_rate = icms_rate;
         let ipi_rate = if op == BrOperationKind::Export {
             Decimal::ZERO
         } else {
@@ -737,9 +759,13 @@ fn compute_br_taxes(
         let v_cofins = round_tax(v_prod * cofins_rate, 2);
         let v_tot_trib = round_tax(v_icms + v_ipi + v_pis + v_cofins, 2);
 
+        let slab_entry = icms_slabs
+            .entry(icms_rate.normalize())
+            .or_insert((Decimal::ZERO, Decimal::ZERO));
         if icms_rate > Decimal::ZERO {
-            icms_base_total += v_prod;
+            slab_entry.0 += v_prod;
         }
+        slab_entry.1 += v_icms;
         total_icms += v_icms;
         total_ipi += v_ipi;
         total_pis += v_pis;
@@ -796,24 +822,39 @@ fn compute_br_taxes(
         ),
     };
 
-    let breakdown = vec![
-        TaxBreakdownLine {
+    let mut breakdown = Vec::new();
+    if op == BrOperationKind::Export {
+        breakdown.push(TaxBreakdownLine {
             jurisdiction: jurisdiction_label.clone(),
             tax_type: "ICMS".into(),
-            category: if op == BrOperationKind::Export {
-                "41".into()
-            } else {
-                "00".into()
-            },
-            taxable_base: if op == BrOperationKind::Export {
-                Decimal::ZERO
-            } else {
-                round_tax(icms_base_total, 2)
-            },
-            rate: last_icms_rate,
-            amount: total_icms,
+            category: "41".into(),
+            taxable_base: Decimal::ZERO,
+            rate: Decimal::ZERO,
+            amount: Decimal::ZERO,
             reverse_charge: false,
-        },
+        });
+    } else {
+        for (rate, (base, amt)) in icms_slabs {
+            breakdown.push(TaxBreakdownLine {
+                jurisdiction: jurisdiction_label.clone(),
+                tax_type: "ICMS".into(),
+                category: if rate > Decimal::ZERO {
+                    "00".into()
+                } else {
+                    "40".into()
+                },
+                taxable_base: if rate > Decimal::ZERO {
+                    round_tax(base, 2)
+                } else {
+                    Decimal::ZERO
+                },
+                rate,
+                amount: round_tax(amt, 2),
+                reverse_charge: false,
+            });
+        }
+    }
+    breakdown.extend([
         TaxBreakdownLine {
             jurisdiction: "BR-FED".into(),
             tax_type: "IPI".into(),
@@ -879,7 +920,7 @@ fn compute_br_taxes(
             amount: total_cofins,
             reverse_charge: false,
         },
-    ];
+    ]);
 
     let result = TaxCalculationResult {
         jurisdiction: jurisdiction_label,
@@ -1007,11 +1048,11 @@ impl CompliancePack for BrNfePack {
 <CRT>3</CRT>\
 </emit>",
             cnpj = seller_cnpj,
-            xnome = escape_xml(&truncate_str(&calculated.seller.legal_name, 60)),
-            xlgr = escape_xml(&truncate_str(&seller_street, 60)),
-            nro = escape_xml(&truncate_str(&seller_nro, 60)),
+            xnome = escape_xml(&sanitize_sefaz_tstring(&calculated.seller.legal_name, 2, 60, "EMITENTE")),
+            xlgr = escape_xml(&sanitize_sefaz_tstring(&seller_street, 2, 60, "RUA PRINCIPAL")),
+            nro = escape_xml(&sanitize_sefaz_tstring(&seller_nro, 1, 60, "S/N")),
             cmun = seller_cmun,
-            xmun = escape_xml(&truncate_str(&seller_xmun, 60)),
+            xmun = escape_xml(&sanitize_sefaz_tstring(&seller_xmun, 2, 60, "SAO PAULO")),
             uf = seller_st.uf,
             cep = seller_cep,
             ie = escape_xml(&seller_ie),
@@ -1019,7 +1060,7 @@ impl CompliancePack for BrNfePack {
 
         // <dest>
         let (buyer_street, buyer_nro) = split_street_and_number(&calculated.buyer.street);
-        let buyer_xnome = truncate_str(&calculated.buyer.legal_name, 60);
+        let buyer_xnome = sanitize_sefaz_tstring(&calculated.buyer.legal_name, 2, 60, "DESTINATARIO");
         if op == BrOperationKind::Export {
             let id_estrangeiro: String = calculated
                 .buyer
@@ -1052,13 +1093,16 @@ impl CompliancePack for BrNfePack {
 <indIEDest>9</indIEDest>",
                 id_est = escape_xml(&id_estrangeiro),
                 xnome = escape_xml(&buyer_xnome),
-                xlgr = escape_xml(&truncate_str(&buyer_street, 60)),
-                nro = escape_xml(&truncate_str(&buyer_nro, 60)),
+                xlgr = escape_xml(&sanitize_sefaz_tstring(&buyer_street, 2, 60, "RUA PRINCIPAL")),
+                nro = escape_xml(&sanitize_sefaz_tstring(&buyer_nro, 1, 60, "S/N")),
                 cpais = cpais,
                 xpais = xpais,
             );
-            if let Some(em) = calculated.buyer.email.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = write!(inf, "<email>{}</email>", escape_xml(&truncate_str(em, 60)));
+            if let Some(em) = calculated.buyer.email.as_deref() {
+                let clean_em = sanitize_sefaz_tstring(em, 0, 60, "");
+                if !clean_em.is_empty() {
+                    let _ = write!(inf, "<email>{}</email>", escape_xml(&clean_em));
+                }
             }
             inf.push_str("</dest>");
         } else {
@@ -1093,10 +1137,10 @@ impl CompliancePack for BrNfePack {
 </enderDest>",
                 cnpj = buyer_cnpj,
                 xnome = escape_xml(&buyer_xnome),
-                xlgr = escape_xml(&truncate_str(&buyer_street, 60)),
-                nro = escape_xml(&truncate_str(&buyer_nro, 60)),
+                xlgr = escape_xml(&sanitize_sefaz_tstring(&buyer_street, 2, 60, "RUA PRINCIPAL")),
+                nro = escape_xml(&sanitize_sefaz_tstring(&buyer_nro, 1, 60, "S/N")),
                 cmun = buyer_cmun,
-                xmun = escape_xml(&truncate_str(&buyer_xmun, 60)),
+                xmun = escape_xml(&sanitize_sefaz_tstring(&buyer_xmun, 2, 60, "SAO PAULO")),
                 uf = buyer_st.uf,
                 cep = buyer_cep,
             );
@@ -1105,8 +1149,11 @@ impl CompliancePack for BrNfePack {
             } else {
                 inf.push_str("<indIEDest>9</indIEDest>");
             }
-            if let Some(em) = calculated.buyer.email.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = write!(inf, "<email>{}</email>", escape_xml(&truncate_str(em, 60)));
+            if let Some(em) = calculated.buyer.email.as_deref() {
+                let clean_em = sanitize_sefaz_tstring(em, 0, 60, "");
+                if !clean_em.is_empty() {
+                    let _ = write!(inf, "<email>{}</email>", escape_xml(&clean_em));
+                }
             }
             inf.push_str("</dest>");
         }
@@ -1158,8 +1205,8 @@ impl CompliancePack for BrNfePack {
 </prod>\
 <imposto>\
 <vTotTrib>{vtrib}</vTotTrib>",
-                cprod = escape_xml(&truncate_str(line.part_id.as_str(), 60)),
-                xprod = escape_xml(&truncate_str(&line.description, 120)),
+                cprod = escape_xml(&sanitize_sefaz_tstring(line.part_id.as_str(), 1, 60, "ITEM")),
+                xprod = escape_xml(&sanitize_sefaz_tstring(&line.description, 1, 120, "PRODUTO")),
                 ncm = tax.ncm,
                 cfop = tax.cfop,
                 ucom = u_com,
@@ -1291,7 +1338,7 @@ impl CompliancePack for BrNfePack {
         let _ = write!(
             inf,
             "<infAdic><infCpl>{}</infCpl></infAdic>",
-            escape_xml(&truncate_str(&inf_cpl, 5000)),
+            escape_xml(&sanitize_sefaz_tstring(&inf_cpl, 1, 5000, "NF-e")),
         );
 
         // <exporta> (required by SEFAZ business rules for export operations)
@@ -1300,7 +1347,7 @@ impl CompliancePack for BrNfePack {
                 inf,
                 "<exporta><UFSaidaPais>{uf}</UFSaidaPais><xLocExporta>{loc}</xLocExporta></exporta>",
                 uf = seller_st.uf,
-                loc = escape_xml(&truncate_str(&self.export_location, 60)),
+                loc = escape_xml(&sanitize_sefaz_tstring(&self.export_location, 1, 60, "SANTOS")),
             );
         }
 
@@ -1334,7 +1381,8 @@ impl CompliancePack for BrNfePack {
         let xml_str = std::str::from_utf8(&artifact.content)
             .map_err(|e| ErpError::Validation(format!("BR NF-e XML is not valid UTF-8: {e}")))?;
 
-        let is_proc = xml_str.contains("<nfeProc");
+        let is_proc = inspect_root_span(xml_str)
+            .is_ok_and(|(root_local, _, _)| root_local == "nfeProc");
         let primary_xsd = if is_proc {
             br_dir.join("procNFe_v4.00.xsd")
         } else {
@@ -1352,120 +1400,46 @@ impl CompliancePack for BrNfePack {
             }
         }
 
-        // If wrapped in `<nfeProc>`, also validate the inner `<NFe>` directly against `nfe_v4.00.xsd`.
-        if is_proc {
-            if let Some(inner_nfe) = extract_element_slice(xml_str, "NFe") {
-                let standalone_nfe = ensure_root_xmlns(inner_nfe, "NFe", NFE_NAMESPACE);
-                let nfe_check = validate_xsd(
-                    standalone_nfe.as_bytes(),
-                    &br_dir.join("nfe_v4.00.xsd"),
-                    &catalog,
-                )?;
-                if !nfe_check.valid {
-                    for e in nfe_check.errors {
-                        errors.push(format!("[SEFAZ-NFe-XSD] {e}"));
-                    }
-                }
-            } else {
-                errors.push("[SEFAZ-Proc] <nfeProc> missing <NFe> child element".into());
+        // 2. Structural quick_xml extraction skipping comments/CDATA/PI and enforcing single direct children.
+        match extract_nfe_structure(xml_str) {
+            Err(e) => {
+                errors.push(format!("[XMLDSig] {e}"));
             }
-        }
-
-        // 2. Parse NF-e structural fields, Chave de Acesso mod-11 check digit, and arithmetic.
-        match parse_nfe_summary(xml_str) {
-            Err(e) => errors.push(format!("[NFe-Parse] {e}")),
-            Ok(summary) => {
-                // Verify 44-digit Chave de Acesso mod-11 check digit & header consistency.
-                if let Some(chave) = summary.inf_nfe_id.strip_prefix("NFe") {
-                    match verify_chave_acesso(chave) {
-                        Err(e) => errors.push(format!("[ChaveAcesso] {e}")),
-                        Ok(parts) => {
-                            if summary.c_dv != parts.cdv.to_string() {
-                                errors.push(format!(
-                                    "[ChaveAcesso] <ide><cDV> ({}) != Chave cDV ({})",
-                                    summary.c_dv, parts.cdv
-                                ));
-                            }
-                            if summary.c_uf != parts.cuf {
-                                errors.push(format!(
-                                    "[ChaveAcesso] <ide><cUF> ({}) != Chave cUF ({})",
-                                    summary.c_uf, parts.cuf
-                                ));
-                            }
-                            if summary.emit_cnpj != parts.cnpj {
-                                errors.push(format!(
-                                    "[ChaveAcesso] <emit><CNPJ> ({}) != Chave CNPJ ({})",
-                                    summary.emit_cnpj, parts.cnpj
-                                ));
-                            }
-                            if let Ok(nnf_u) = summary.n_nf.parse::<u32>()
-                                && format!("{nnf_u:09}") != parts.nnf
-                            {
-                                errors.push(format!(
-                                    "[ChaveAcesso] <ide><nNF> ({}) != Chave nNF ({})",
-                                    summary.n_nf, parts.nnf
-                                ));
-                            }
-                            if is_proc {
-                                if summary.prot_ch_nfe.as_deref() != Some(chave) {
-                                    errors.push(format!(
-                                        "[SEFAZ-Prot] protNFe/chNFe ({:?}) != infNFe Id ({chave})",
-                                        summary.prot_ch_nfe
-                                    ));
-                                }
-                                if summary.prot_c_stat.as_deref() != Some("100") {
-                                    errors.push(format!(
-                                        "[SEFAZ-Prot] unexpected protNFe cStat ({:?}), expected 100",
-                                        summary.prot_c_stat
-                                    ));
-                                }
-                                if summary.prot_dig_val.as_deref() != Some(summary.digest_value.as_str()) {
-                                    errors.push(
-                                        "[SEFAZ-Prot] protNFe/digVal does not match NFe Signature DigestValue"
-                                            .into(),
-                                    );
-                                }
-                            }
+            Ok(structure) => {
+                // If wrapped in `<nfeProc>`, also validate the inner `<NFe>` directly against `nfe_v4.00.xsd`.
+                if structure.is_proc {
+                    let standalone_nfe =
+                        ensure_root_xmlns(structure.nfe_slice, "NFe", NFE_NAMESPACE);
+                    let nfe_check = validate_xsd(
+                        standalone_nfe.as_bytes(),
+                        &br_dir.join("nfe_v4.00.xsd"),
+                        &catalog,
+                    )?;
+                    if !nfe_check.valid {
+                        for e in nfe_check.errors {
+                            errors.push(format!("[SEFAZ-NFe-XSD] {e}"));
                         }
                     }
-                } else {
-                    errors.push(format!(
-                        "[ChaveAcesso] infNFe Id '{}' must start with 'NFe'",
-                        summary.inf_nfe_id
-                    ));
                 }
 
-                // Arithmetic check: sum(det/prod/vProd) == ICMSTot/vProd and vNF == vProd + vIPI - vDesc + vFrete + vSeg + vOutro + vST + vII
-                let sum_vprod: Decimal = summary.det_vprods.iter().copied().sum();
-                if round_tax(sum_vprod, 2) != round_tax(summary.tot_vprod, 2) {
-                    errors.push(format!(
-                        "[NFe-Math] ICMSTot/vProd ({}) != sum(det/prod/vProd) ({})",
-                        summary.tot_vprod, sum_vprod
-                    ));
+                // 3. Parse NF-e summary STRICTLY from the exact `<infNFe>` slice that XMLDSig verifies.
+                match parse_nfe_summary_from_structure(&structure) {
+                    Err(e) => errors.push(format!("[NFe-Parse] {e}")),
+                    Ok(summary) => {
+                        validate_nfe_semantics_and_math(&summary, structure.is_proc, &mut errors);
+                    }
                 }
-                let expected_vnf = round_tax(
-                    summary.tot_vprod + summary.tot_vipi + summary.tot_vfrete + summary.tot_vseg
-                        + summary.tot_voutro + summary.tot_vst + summary.tot_vii
-                        - summary.tot_vdesc,
-                    2,
-                );
-                if round_tax(summary.tot_vnf, 2) != expected_vnf {
-                    errors.push(format!(
-                        "[NFe-Math] ICMSTot/vNF ({}) != expected ({expected_vnf})",
-                        summary.tot_vnf
-                    ));
+
+                // 4. Real XMLDSig cryptographic verification over the exact extracted `<infNFe>` and `<SignedInfo>`.
+                match verify_nfe_structure_signature(&structure) {
+                    Ok(true) => {}
+                    Ok(false) => errors.push(
+                        "[XMLDSig] NF-e digital signature or infNFe digest failed cryptographic verification"
+                            .into(),
+                    ),
+                    Err(e) => errors.push(format!("[XMLDSig] verification error: {e}")),
                 }
             }
-        }
-
-        // 3. Real XMLDSig cryptographic verification over `<infNFe>` and `<SignedInfo>`.
-        match verify_nfe_signature(xml_str) {
-            Ok(true) => {}
-            Ok(false) => errors.push(
-                "[XMLDSig] NF-e digital signature or infNFe digest failed cryptographic verification"
-                    .into(),
-            ),
-            Err(e) => errors.push(format!("[XMLDSig] verification error: {e}")),
         }
 
         let validator_name = if is_proc {
@@ -1539,38 +1513,67 @@ fn sign_inf_nfe_xmldsig(
 /// 3. Canonicalizes `<SignedInfo>` via W3C C14N 1.0 and cryptographically verifies `<SignatureValue>`
 ///    against the embedded X.509 `<X509Certificate>` public key via OpenSSL.
 pub fn verify_nfe_signature(xml: &str) -> ErpResult<bool> {
-    let nfe_slice = match extract_element_slice(xml, "NFe") {
-        Some(s) => s,
-        None => return Ok(false),
+    let Ok(structure) = extract_nfe_structure(xml) else {
+        return Ok(false);
     };
-    let inf_nfe = match extract_element_slice(nfe_slice, "infNFe") {
-        Some(s) => s,
-        None => return Ok(false),
+    verify_nfe_structure_signature(&structure)
+}
+
+fn verify_nfe_structure_signature(structure: &NfeStructure<'_>) -> ErpResult<bool> {
+    let inf_nfe = structure.inf_nfe_slice;
+    let sig_block = structure.sig_slice;
+    let signed_info = structure.signed_info_slice;
+
+    let Ok(reference_slice) = extract_single_direct_child(signed_info, "Reference", "SignedInfo")
+    else {
+        return Ok(false);
     };
-    let sig_block = match extract_element_slice(nfe_slice, "Signature") {
-        Some(s) => s,
-        None => return Ok(false),
+    let Ok(sig_method_slice) =
+        extract_single_direct_child(signed_info, "SignatureMethod", "SignedInfo")
+    else {
+        return Ok(false);
     };
-    let signed_info = match extract_element_slice(sig_block, "SignedInfo") {
-        Some(s) => s,
-        None => return Ok(false),
+    let Ok(digest_method_slice) =
+        extract_single_direct_child(reference_slice, "DigestMethod", "Reference")
+    else {
+        return Ok(false);
+    };
+    let Ok(digest_value_slice) =
+        extract_single_direct_child(reference_slice, "DigestValue", "Reference")
+    else {
+        return Ok(false);
+    };
+    let Ok(sig_value_slice) =
+        extract_single_direct_child(sig_block, "SignatureValue", "Signature")
+    else {
+        return Ok(false);
+    };
+    let Ok(key_info_slice) = extract_single_direct_child(sig_block, "KeyInfo", "Signature") else {
+        return Ok(false);
+    };
+    let Ok(x509_data_slice) = extract_single_direct_child(key_info_slice, "X509Data", "KeyInfo")
+    else {
+        return Ok(false);
+    };
+    let Ok(cert_slice) =
+        extract_single_direct_child(x509_data_slice, "X509Certificate", "X509Data")
+    else {
+        return Ok(false);
     };
 
-    let inf_id = match extract_attr_value(inf_nfe, "infNFe", "Id") {
-        Some(id) => id,
-        None => return Ok(false),
+    let Some(inf_id) = extract_root_attr(inf_nfe, "Id") else {
+        return Ok(false);
     };
-    let ref_uri = match extract_attr_value(signed_info, "Reference", "URI") {
-        Some(u) => u,
-        None => return Ok(false),
+    let Some(ref_uri) = extract_root_attr(reference_slice, "URI") else {
+        return Ok(false);
     };
     if ref_uri != format!("#{inf_id}") {
         return Ok(false);
     }
 
-    let digest_alg_uri = extract_attr_value(signed_info, "DigestMethod", "Algorithm")
+    let digest_alg_uri = extract_root_attr(digest_method_slice, "Algorithm")
         .unwrap_or_else(|| SHA1_ALG.to_string());
-    let sig_alg_uri = extract_attr_value(signed_info, "SignatureMethod", "Algorithm")
+    let sig_alg_uri = extract_root_attr(sig_method_slice, "Algorithm")
         .unwrap_or_else(|| RSA_SHA1_ALG.to_string());
 
     let digest_alg = if digest_alg_uri.ends_with("#sha256") {
@@ -1588,17 +1591,14 @@ pub fn verify_nfe_signature(xml: &str) -> ErpResult<bool> {
         return Ok(false);
     };
 
-    let expected_digest = match extract_text_content(signed_info, "DigestValue") {
-        Some(d) => d.trim().to_string(),
-        None => return Ok(false),
+    let Some(expected_digest) = extract_root_text(digest_value_slice) else {
+        return Ok(false);
     };
-    let sig_value = match extract_text_content(sig_block, "SignatureValue") {
-        Some(s) => s.trim().to_string(),
-        None => return Ok(false),
+    let Some(sig_value) = extract_root_text(sig_value_slice) else {
+        return Ok(false);
     };
-    let cert_b64 = match extract_text_content(sig_block, "X509Certificate") {
-        Some(c) => c.trim().to_string(),
-        None => return Ok(false),
+    let Some(cert_b64) = extract_root_text(cert_slice) else {
+        return Ok(false);
     };
 
     // 1. Verify `<infNFe>` C14N digest matches `<DigestValue>`.
@@ -1676,7 +1676,8 @@ impl EInvoiceTransport for MockSefazTransport {
         let xml_str = std::str::from_utf8(&artifact.content)
             .map_err(|e| ErpError::Validation(format!("BR NF-e XML is not valid UTF-8: {e}")))?;
 
-        if xml_str.contains("<nfeProc") {
+        let (root_local, _, _) = inspect_root_span(xml_str)?;
+        if root_local == "nfeProc" {
             return Err(ErpError::Validation(
                 "NF-e artifact is already wrapped in an authorized <nfeProc>".into(),
             ));
@@ -1693,20 +1694,30 @@ impl EInvoiceTransport for MockSefazTransport {
             )));
         }
 
-        // 2. Verify Chave de Acesso & XMLDSig signature.
-        let summary = parse_nfe_summary(xml_str)?;
-        let chave = summary
-            .inf_nfe_id
-            .strip_prefix("NFe")
-            .ok_or_else(|| ErpError::Validation("NF-e infNFe Id missing 'NFe' prefix".into()))?;
-        let parts = verify_chave_acesso(chave)?;
-
-        if !verify_nfe_signature(xml_str)? {
+        // 2. Extract exact XML structure (skipping comments/CDATA/PI), verify XMLDSig first,
+        //    and bind summary parsing strictly to the cryptographically verified `<infNFe>`.
+        let structure = extract_nfe_structure(xml_str)?;
+        if !verify_nfe_structure_signature(&structure)? {
             return Err(ErpError::Validation(
                 "SEFAZ rejected NF-e 4.00: XMLDSig cryptographic signature verification failed"
                     .into(),
             ));
         }
+
+        let summary = parse_nfe_summary_from_structure(&structure)?;
+        let mut sem_errors = Vec::new();
+        validate_nfe_semantics_and_math(&summary, false, &mut sem_errors);
+        if !sem_errors.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "SEFAZ rejected NF-e 4.00 semantic/math failure: {}",
+                sem_errors.join("; ")
+            )));
+        }
+        let chave = summary
+            .inf_nfe_id
+            .strip_prefix("NFe")
+            .ok_or_else(|| ErpError::Validation("NF-e infNFe Id missing 'NFe' prefix".into()))?;
+        let parts = verify_chave_acesso(chave)?;
 
         // 3. Mint SEFAZ authorization protocol (`cStat = 100`, 15-digit `nProt`).
         let brt = FixedOffset::west_opt(3 * 3600).expect("valid -03:00 offset");
@@ -1716,11 +1727,8 @@ impl EInvoiceTransport for MockSefazTransport {
         let seq_val = self.seq.fetch_add(1, Ordering::Relaxed) % 10_000_000_000;
         let n_prot = format!("1{}{}{:010}", parts.cuf, yy, seq_val);
 
-        let nfe_body = extract_element_slice(xml_str, "NFe").ok_or_else(|| {
-            ErpError::Validation("malformed NF-e XML: missing <NFe> root element".into())
-        })?;
-        // Remove redundant inner xmlns on <NFe> or keep it valid under <nfeProc>.
-        let nfe_clean = nfe_body.replacen(&format!(" xmlns=\"{NFE_NAMESPACE}\""), "", 1);
+        // Remove redundant inner xmlns on <NFe> opening tag so it embeds cleanly under <nfeProc>.
+        let nfe_clean = strip_root_xmlns(structure.nfe_slice, NFE_NAMESPACE);
 
         let proc_xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -1744,26 +1752,19 @@ impl EInvoiceTransport for MockSefazTransport {
             dig_val = escape_xml(&summary.digest_value),
         );
 
-        let proc_bytes = proc_xml.into_bytes();
-        let proc_xsd = validate_xsd(&proc_bytes, &br_dir.join("procNFe_v4.00.xsd"), &catalog)?;
-        if !proc_xsd.valid {
-            return Err(ErpError::Validation(format!(
-                "SEFAZ authorized <nfeProc> failed procNFe_v4.00.xsd validation: {}",
-                proc_xsd.errors.join("; ")
-            )));
-        }
-
         artifact.format = "br-nfe-4.00-proc-xml".into();
         artifact.filename = format!("{chave}-procNFe.xml");
-        artifact.content = proc_bytes;
+        artifact.content = proc_xml.into_bytes();
         artifact.fiscal_uuid = Some(chave.to_string());
-        artifact.validation = Some(ValidationReport {
-            valid: true,
-            validator: "xmllint-xsd:procNFe_v4.00.xsd+nfe_v4.00.xsd+chave-mod11+xmldsig-openssl"
-                .into(),
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        });
+
+        let report = BrNfePack::new().validate_artifact(&artifact)?;
+        if !report.valid {
+            return Err(ErpError::Validation(format!(
+                "SEFAZ authorized <nfeProc> failed full validation: {}",
+                report.errors.join("; ")
+            )));
+        }
+        artifact.validation = Some(report);
 
         Ok(artifact)
     }
@@ -1774,15 +1775,58 @@ impl EInvoiceTransport for MockSefazTransport {
 // ============================================================================
 
 #[derive(Debug, Default)]
+struct ParsedNfeDet {
+    n_item: String,
+    q_com: Option<Decimal>,
+    v_un_com: Option<Decimal>,
+    v_prod: Option<Decimal>,
+    ind_tot: Option<String>,
+    icms_vbc: Option<Decimal>,
+    icms_picms: Option<Decimal>,
+    icms_vicms: Option<Decimal>,
+    ipi_vbc: Option<Decimal>,
+    ipi_pipi: Option<Decimal>,
+    ipi_vipi: Option<Decimal>,
+    pis_vbc: Option<Decimal>,
+    pis_ppis: Option<Decimal>,
+    pis_vpis: Option<Decimal>,
+    cofins_vbc: Option<Decimal>,
+    cofins_pcofins: Option<Decimal>,
+    cofins_vcofins: Option<Decimal>,
+    v_tot_trib: Option<Decimal>,
+}
+
+#[derive(Debug, Default)]
+struct ParsedNfeDetPag {
+    t_pag: String,
+    v_pag: Option<Decimal>,
+}
+
+#[derive(Debug, Default)]
 struct ParsedNfeSummary {
     inf_nfe_id: String,
     c_uf: String,
     n_nf: String,
     c_dv: String,
+    fin_nfe: String,
     emit_cnpj: String,
+    dets: Vec<ParsedNfeDet>,
     det_vprods: Vec<Decimal>,
+    det_vbcs: Vec<Decimal>,
+    det_vicms: Vec<Decimal>,
+    det_vipis: Vec<Decimal>,
+    det_vpis: Vec<Decimal>,
+    det_vcofins: Vec<Decimal>,
+    det_vtribs: Vec<Decimal>,
+    det_pags: Vec<ParsedNfeDetPag>,
+    v_troco: Decimal,
+    tot_vbc: Decimal,
+    tot_vicms: Decimal,
     tot_vprod: Decimal,
     tot_vipi: Decimal,
+    tot_vpis: Decimal,
+    tot_vcofins: Decimal,
+    tot_vtrib: Option<Decimal>,
     tot_vfrete: Decimal,
     tot_vseg: Decimal,
     tot_vdesc: Decimal,
@@ -1796,88 +1840,746 @@ struct ParsedNfeSummary {
     prot_dig_val: Option<String>,
 }
 
-fn parse_nfe_summary(xml: &str) -> ErpResult<ParsedNfeSummary> {
-    let mut reader = Reader::from_str(xml);
-    let mut summary = ParsedNfeSummary::default();
-    let mut path: Vec<String> = Vec::new();
-    let mut buf = Vec::new();
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let local = local_tag_name(e.name().as_ref());
-                if local == "infNFe" {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Id" {
-                            summary.inf_nfe_id =
-                                String::from_utf8_lossy(&attr.value).into_owned();
-                        }
+fn validate_nfe_semantics_and_math(
+    summary: &ParsedNfeSummary,
+    is_proc: bool,
+    errors: &mut Vec<String>,
+) {
+    // Verify 44-digit Chave de Acesso mod-11 check digit & header consistency.
+    if let Some(chave) = summary.inf_nfe_id.strip_prefix("NFe") {
+        match verify_chave_acesso(chave) {
+            Err(e) => errors.push(format!("[ChaveAcesso] {e}")),
+            Ok(parts) => {
+                if summary.c_dv != parts.cdv.to_string() {
+                    errors.push(format!(
+                        "[ChaveAcesso] <ide><cDV> ({}) != Chave cDV ({})",
+                        summary.c_dv, parts.cdv
+                    ));
+                }
+                if summary.c_uf != parts.cuf {
+                    errors.push(format!(
+                        "[ChaveAcesso] <ide><cUF> ({}) != Chave cUF ({})",
+                        summary.c_uf, parts.cuf
+                    ));
+                }
+                if summary.emit_cnpj != parts.cnpj {
+                    errors.push(format!(
+                        "[ChaveAcesso] <emit><CNPJ> ({}) != Chave CNPJ ({})",
+                        summary.emit_cnpj, parts.cnpj
+                    ));
+                }
+                if let Ok(nnf_u) = summary.n_nf.parse::<u32>()
+                    && format!("{nnf_u:09}") != parts.nnf
+                {
+                    errors.push(format!(
+                        "[ChaveAcesso] <ide><nNF> ({}) != Chave nNF ({})",
+                        summary.n_nf, parts.nnf
+                    ));
+                }
+                if is_proc {
+                    if summary.prot_ch_nfe.as_deref() != Some(chave) {
+                        errors.push(format!(
+                            "[SEFAZ-Prot] protNFe/chNFe ({:?}) != infNFe Id ({chave})",
+                            summary.prot_ch_nfe
+                        ));
+                    }
+                    if summary.prot_c_stat.as_deref() != Some("100") {
+                        errors.push(format!(
+                            "[SEFAZ-Prot] unexpected protNFe cStat ({:?}), expected 100",
+                            summary.prot_c_stat
+                        ));
+                    }
+                    if summary.prot_dig_val.as_deref() != Some(summary.digest_value.as_str()) {
+                        errors.push(
+                            "[SEFAZ-Prot] protNFe/digVal does not match NFe Signature DigestValue"
+                                .into(),
+                        );
                     }
                 }
-                path.push(local);
+            }
+        }
+    } else {
+        errors.push(format!(
+            "[ChaveAcesso] infNFe Id '{}' must start with 'NFe'",
+            summary.inf_nfe_id
+        ));
+    }
+
+    // Per-<det> product and ICMS/IPI/PIS/COFINS tax-rate arithmetic checks.
+    for (idx, det) in summary.dets.iter().enumerate() {
+        let item_lbl = if det.n_item.is_empty() {
+            (idx + 1).to_string()
+        } else {
+            det.n_item.clone()
+        };
+        if let (Some(q), Some(vu), Some(vp)) = (det.q_com, det.v_un_com, det.v_prod) {
+            let expected_vp = round_tax(q * vu, 2);
+            if round_tax(vp, 2) != expected_vp {
+                errors.push(format!(
+                    "[NFe-Math] det[nItem={item_lbl}] prod/vProd ({vp}) != round(qCom ({q}) * vUnCom ({vu}), 2) = {expected_vp}"
+                ));
+            }
+        }
+        if let (Some(vbc), Some(picms), Some(vicms)) =
+            (det.icms_vbc, det.icms_picms, det.icms_vicms)
+        {
+            let expected = round_tax(vbc * picms / Decimal::from(100), 2);
+            if round_tax(vicms, 2) != expected {
+                errors.push(format!(
+                    "[NFe-Math] det[nItem={item_lbl}] ICMS vICMS ({vicms}) != round(vBC ({vbc}) * pICMS ({picms}%) / 100, 2) = {expected}"
+                ));
+            }
+        }
+        if let (Some(vbc), Some(pipi), Some(vipi)) = (det.ipi_vbc, det.ipi_pipi, det.ipi_vipi) {
+            let expected = round_tax(vbc * pipi / Decimal::from(100), 2);
+            if round_tax(vipi, 2) != expected {
+                errors.push(format!(
+                    "[NFe-Math] det[nItem={item_lbl}] IPI vIPI ({vipi}) != round(vBC ({vbc}) * pIPI ({pipi}%) / 100, 2) = {expected}"
+                ));
+            }
+        }
+        if let (Some(vbc), Some(ppis), Some(vpis)) = (det.pis_vbc, det.pis_ppis, det.pis_vpis) {
+            let expected = round_tax(vbc * ppis / Decimal::from(100), 2);
+            if round_tax(vpis, 2) != expected {
+                errors.push(format!(
+                    "[NFe-Math] det[nItem={item_lbl}] PIS vPIS ({vpis}) != round(vBC ({vbc}) * pPIS ({ppis}%) / 100, 2) = {expected}"
+                ));
+            }
+        }
+        if let (Some(vbc), Some(pcof), Some(vcof)) =
+            (det.cofins_vbc, det.cofins_pcofins, det.cofins_vcofins)
+        {
+            let expected = round_tax(vbc * pcof / Decimal::from(100), 2);
+            if round_tax(vcof, 2) != expected {
+                errors.push(format!(
+                    "[NFe-Math] det[nItem={item_lbl}] COFINS vCOFINS ({vcof}) != round(vBC ({vbc}) * pCOFINS ({pcof}%) / 100, 2) = {expected}"
+                ));
+            }
+        }
+        let _ = (&det.ind_tot, &det.v_tot_trib);
+    }
+
+    // Arithmetic check: reconcile ICMSTot product/tax totals against <det> items
+    // and verify vNF == vProd + vIPI - vDesc + vFrete + vSeg + vOutro + vST + vII.
+    let sum_vprod: Decimal = summary.det_vprods.iter().copied().sum();
+    if round_tax(sum_vprod, 2) != round_tax(summary.tot_vprod, 2) {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vProd ({}) != sum(det/prod/vProd) ({})",
+            summary.tot_vprod, sum_vprod
+        ));
+    }
+    let sum_vbc: Decimal = summary.det_vbcs.iter().copied().sum();
+    if round_tax(sum_vbc, 2) != round_tax(summary.tot_vbc, 2) {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vBC ({}) != sum(det/imposto/ICMS/*/vBC) ({})",
+            summary.tot_vbc, sum_vbc
+        ));
+    }
+    let sum_vicms: Decimal = summary.det_vicms.iter().copied().sum();
+    if round_tax(sum_vicms, 2) != round_tax(summary.tot_vicms, 2) {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vICMS ({}) != sum(det/imposto/ICMS/*/vICMS) ({})",
+            summary.tot_vicms, sum_vicms
+        ));
+    }
+    let sum_vipi: Decimal = summary.det_vipis.iter().copied().sum();
+    if round_tax(sum_vipi, 2) != round_tax(summary.tot_vipi, 2) {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vIPI ({}) != sum(det/imposto/IPI/*/vIPI) ({})",
+            summary.tot_vipi, sum_vipi
+        ));
+    }
+    let sum_vpis: Decimal = summary.det_vpis.iter().copied().sum();
+    if round_tax(sum_vpis, 2) != round_tax(summary.tot_vpis, 2) {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vPIS ({}) != sum(det/imposto/PIS/*/vPIS) ({})",
+            summary.tot_vpis, sum_vpis
+        ));
+    }
+    let sum_vcofins: Decimal = summary.det_vcofins.iter().copied().sum();
+    if round_tax(sum_vcofins, 2) != round_tax(summary.tot_vcofins, 2) {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vCOFINS ({}) != sum(det/imposto/COFINS/*/vCOFINS) ({})",
+            summary.tot_vcofins, sum_vcofins
+        ));
+    }
+    if summary.tot_vtrib.is_some() || !summary.det_vtribs.is_empty() {
+        let sum_vtrib: Decimal = summary.det_vtribs.iter().copied().sum();
+        let tot_vtrib = summary.tot_vtrib.unwrap_or(Decimal::ZERO);
+        if round_tax(sum_vtrib, 2) != round_tax(tot_vtrib, 2) {
+            errors.push(format!(
+                "[NFe-Math] ICMSTot/vTotTrib ({tot_vtrib}) != sum(det/imposto/vTotTrib) ({sum_vtrib})"
+            ));
+        }
+    }
+    let expected_vnf = round_tax(
+        summary.tot_vprod + summary.tot_vipi + summary.tot_vfrete + summary.tot_vseg
+            + summary.tot_voutro + summary.tot_vst + summary.tot_vii
+            - summary.tot_vdesc,
+        2,
+    );
+    if round_tax(summary.tot_vnf, 2) != expected_vnf {
+        errors.push(format!(
+            "[NFe-Math] ICMSTot/vNF ({}) != expected ({expected_vnf})",
+            summary.tot_vnf
+        ));
+    }
+
+    // Payment reconciliation: sum(<pag><detPag><vPag>) - vTroco == ICMSTot/vNF
+    // (exempt only when finNFe is adjustment "3" or return/credit note "4" with tPag="90").
+    let is_adj_or_return = matches!(summary.fin_nfe.as_str(), "3" | "4");
+    let all_sem_pagamento = !summary.det_pags.is_empty()
+        && summary.det_pags.iter().all(|p| p.t_pag.trim() == "90");
+    let sum_vpag: Decimal = summary.det_pags.iter().filter_map(|p| p.v_pag).sum();
+    if is_adj_or_return && all_sem_pagamento {
+        if !round_tax(sum_vpag, 2).is_zero() || !round_tax(summary.v_troco, 2).is_zero() {
+            errors.push(format!(
+                "[NFe-Math] tPag='90' (Sem Pagamento) requires vPag=0.00 and vTroco=0.00 (got vPag={sum_vpag}, vTroco={})",
+                summary.v_troco
+            ));
+        }
+    } else if !summary.det_pags.is_empty() {
+        let net_pag = round_tax(sum_vpag - summary.v_troco, 2);
+        if net_pag != round_tax(summary.tot_vnf, 2) {
+            errors.push(format!(
+                "[NFe-Math] sum(pag/detPag/vPag) ({sum_vpag}) - vTroco ({}) = {net_pag} != ICMSTot/vNF ({})",
+                summary.v_troco, summary.tot_vnf
+            ));
+        }
+    } else if !is_adj_or_return && !round_tax(summary.tot_vnf, 2).is_zero() {
+        errors.push(format!(
+            "[NFe-Math] missing <pag><detPag> payment breakdown for ICMSTot/vNF ({})",
+            summary.tot_vnf
+        ));
+    }
+}
+
+struct NfeStructure<'a> {
+    is_proc: bool,
+    nfe_slice: &'a str,
+    inf_nfe_slice: &'a str,
+    sig_slice: &'a str,
+    signed_info_slice: &'a str,
+    prot_nfe_slice: Option<&'a str>,
+}
+
+/// Inspects an XML document via `quick_xml` (skipping comments, CDATA, PIs, declarations)
+/// and returns `(root_local_name, start_byte, end_byte)`, rejecting missing or duplicate roots.
+fn inspect_root_span(xml: &str) -> ErpResult<(String, usize, usize)> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth: usize = 0;
+    let mut root_name: Option<String> = None;
+    let mut root_start: Option<usize> = None;
+    let mut root_span: Option<(String, usize, usize)> = None;
+
+    loop {
+        let start_pos = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_tag_name(e.name().as_ref());
+                if depth == 0 {
+                    if root_span.is_some() {
+                        return Err(ErpError::Validation(
+                            "malformed XML: multiple root elements".into(),
+                        ));
+                    }
+                    root_name = Some(local);
+                    root_start = Some(start_pos);
+                }
+                depth += 1;
             }
             Ok(Event::Empty(e)) => {
                 let local = local_tag_name(e.name().as_ref());
-                if local == "infNFe" {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Id" {
-                            summary.inf_nfe_id =
-                                String::from_utf8_lossy(&attr.value).into_owned();
-                        }
+                if depth == 0 {
+                    if root_span.is_some() {
+                        return Err(ErpError::Validation(
+                            "malformed XML: multiple root elements".into(),
+                        ));
                     }
+                    let end_pos = reader.buffer_position() as usize;
+                    root_span = Some((local, start_pos, end_pos));
                 }
             }
-            Ok(Event::End(_)) => {
-                path.pop();
-            }
-            Ok(Event::Text(t)) => {
-                let val = t.unescape().unwrap_or_default().trim().to_string();
-                if val.is_empty() {
-                    continue;
+            Ok(Event::End(e)) => {
+                if depth == 0 {
+                    return Err(ErpError::Validation("unbalanced XML closing tag".into()));
                 }
-                let tail2 = if path.len() >= 2 {
-                    (path[path.len() - 2].as_str(), path[path.len() - 1].as_str())
-                } else if path.len() == 1 {
-                    ("", path[0].as_str())
-                } else {
-                    ("", "")
-                };
-                match tail2 {
-                    ("ide", "cUF") => summary.c_uf = val,
-                    ("ide", "nNF") => summary.n_nf = val,
-                    ("ide", "cDV") => summary.c_dv = val,
-                    ("emit", "CNPJ") => summary.emit_cnpj = val,
-                    ("prod", "vProd") => {
-                        if let Ok(d) = val.parse::<Decimal>() {
-                            summary.det_vprods.push(d);
-                        }
+                depth -= 1;
+                if depth == 0 {
+                    let expected = root_name.take().unwrap_or_default();
+                    let actual = local_tag_name(e.name().as_ref());
+                    if actual != expected {
+                        return Err(ErpError::Validation(format!(
+                            "mismatched root closing tag </{actual}> for <{expected}>"
+                        )));
                     }
-                    ("ICMSTot", "vProd") => summary.tot_vprod = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vIPI") => summary.tot_vipi = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vFrete") => summary.tot_vfrete = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vSeg") => summary.tot_vseg = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vDesc") => summary.tot_vdesc = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vOutro") => summary.tot_voutro = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vST") => summary.tot_vst = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vII") => summary.tot_vii = val.parse().unwrap_or(Decimal::ZERO),
-                    ("ICMSTot", "vNF") => summary.tot_vnf = val.parse().unwrap_or(Decimal::ZERO),
-                    ("Reference", "DigestValue") => summary.digest_value = val,
-                    ("infProt", "chNFe") => summary.prot_ch_nfe = Some(val),
-                    ("infProt", "cStat") => summary.prot_c_stat = Some(val),
-                    ("infProt", "digVal") => summary.prot_dig_val = Some(val),
-                    _ => {}
+                    let s = root_start.take().unwrap_or(0);
+                    let end_pos = reader.buffer_position() as usize;
+                    root_span = Some((expected, s, end_pos));
                 }
             }
             Ok(Event::Eof) => break,
+            Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
             Err(e) => {
                 return Err(ErpError::Validation(format!(
-                    "malformed NF-e XML at byte {}: {e}",
+                    "malformed XML at byte {}: {e}",
                     reader.error_position()
                 )));
             }
-            _ => {}
         }
-        buf.clear();
+    }
+
+    if depth != 0 || root_start.is_some() {
+        return Err(ErpError::Validation("unclosed XML root element".into()));
+    }
+    root_span.ok_or_else(|| ErpError::Validation("XML document has no root element".into()))
+}
+
+/// Finds byte spans of all direct children (`depth == 1`) with `local_name == target_local`
+/// inside an XML element fragment, plus the total occurrence count at any nested depth (`>= 1`).
+/// Skips XML comments, CDATA sections, and processing instructions.
+fn find_child_spans(fragment: &str, target_local: &str) -> ErpResult<(Vec<(usize, usize)>, usize)> {
+    let mut reader = Reader::from_str(fragment);
+    let mut depth: usize = 0;
+    let mut open_start: Option<usize> = None;
+    let mut direct_spans = Vec::new();
+    let mut total_count = 0usize;
+
+    loop {
+        let start_pos = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_tag_name(e.name().as_ref());
+                if depth >= 1 && local == target_local {
+                    total_count += 1;
+                    if depth == 1 {
+                        open_start = Some(start_pos);
+                    }
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let local = local_tag_name(e.name().as_ref());
+                if depth >= 1 && local == target_local {
+                    total_count += 1;
+                    if depth == 1 {
+                        let end_pos = reader.buffer_position() as usize;
+                        direct_spans.push((start_pos, end_pos));
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if depth == 0 {
+                    return Err(ErpError::Validation("unbalanced XML closing tag".into()));
+                }
+                depth -= 1;
+                if depth == 1
+                    && let Some(s) = open_start.take()
+                {
+                    let local = local_tag_name(e.name().as_ref());
+                    if local != target_local {
+                        return Err(ErpError::Validation(format!(
+                            "mismatched closing tag </{local}> for <{target_local}>"
+                        )));
+                    }
+                    let end_pos = reader.buffer_position() as usize;
+                    direct_spans.push((s, end_pos));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(Event::Comment(_))
+            | Ok(Event::CData(_))
+            | Ok(Event::PI(_))
+            | Ok(Event::Decl(_))
+            | Ok(Event::DocType(_))
+            | Ok(Event::Text(_)) => {}
+            Err(e) => {
+                return Err(ErpError::Validation(format!(
+                    "malformed XML at byte {}: {e}",
+                    reader.error_position()
+                )));
+            }
+        }
+    }
+
+    if depth != 0 || open_start.is_some() {
+        return Err(ErpError::Validation("unclosed XML element".into()));
+    }
+    Ok((direct_spans, total_count))
+}
+
+fn extract_single_direct_child<'a>(
+    fragment: &'a str,
+    target_local: &str,
+    parent_label: &str,
+) -> ErpResult<&'a str> {
+    let (direct_spans, total_count) = find_child_spans(fragment, target_local)?;
+    if direct_spans.len() != 1 || total_count != 1 {
+        return Err(ErpError::Validation(format!(
+            "<{parent_label}> must contain exactly one direct child <{target_local}> (found {} direct, {} total)",
+            direct_spans.len(),
+            total_count
+        )));
+    }
+    let (start, end) = direct_spans[0];
+    Ok(&fragment[start..end])
+}
+
+/// Extracts exact byte-slice components of an `<NFe>` or `<nfeProc>` via `quick_xml`,
+/// skipping comments/CDATA/PI and rejecting missing or duplicate elements.
+fn extract_nfe_structure(xml: &str) -> ErpResult<NfeStructure<'_>> {
+    let (root_local, root_start, root_end) = inspect_root_span(xml)?;
+    let root_slice = &xml[root_start..root_end];
+
+    let (is_proc, nfe_slice, prot_nfe_slice) = match root_local.as_str() {
+        "NFe" => (false, root_slice, None),
+        "nfeProc" => {
+            let nfe = extract_single_direct_child(root_slice, "NFe", "nfeProc")?;
+            let prot = extract_single_direct_child(root_slice, "protNFe", "nfeProc")?;
+            (true, nfe, Some(prot))
+        }
+        other => {
+            return Err(ErpError::Validation(format!(
+                "unexpected NF-e root element <{other}>, expected <NFe> or <nfeProc>"
+            )));
+        }
+    };
+
+    let inf_nfe_slice = extract_single_direct_child(nfe_slice, "infNFe", "NFe")?;
+    let sig_slice = extract_single_direct_child(nfe_slice, "Signature", "NFe")?;
+    let signed_info_slice = extract_single_direct_child(sig_slice, "SignedInfo", "Signature")?;
+
+    Ok(NfeStructure {
+        is_proc,
+        nfe_slice,
+        inf_nfe_slice,
+        sig_slice,
+        signed_info_slice,
+        prot_nfe_slice,
+    })
+}
+
+fn parse_nfe_summary_from_structure(structure: &NfeStructure<'_>) -> ErpResult<ParsedNfeSummary> {
+    let mut summary = ParsedNfeSummary::default();
+
+    // Parse NF-e fiscal fields strictly from the exact `<infNFe>` slice that XMLDSig verifies.
+    {
+        let mut reader = Reader::from_str(structure.inf_nfe_slice);
+        let mut path: Vec<String> = Vec::new();
+        let mut buf = Vec::new();
+        let mut current_det: Option<ParsedNfeDet> = None;
+        let mut current_det_pag: Option<ParsedNfeDetPag> = None;
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    let local = local_tag_name(e.name().as_ref());
+                    if path.is_empty() && local == "infNFe" {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"Id" {
+                                summary.inf_nfe_id =
+                                    String::from_utf8_lossy(&attr.value).into_owned();
+                            }
+                        }
+                    } else if path.len() == 1 && path[0] == "infNFe" && local == "det" {
+                        let mut det = ParsedNfeDet::default();
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"nItem" {
+                                det.n_item = String::from_utf8_lossy(&attr.value).into_owned();
+                            }
+                        }
+                        current_det = Some(det);
+                    } else if path.len() == 2
+                        && path[0] == "infNFe"
+                        && path[1] == "pag"
+                        && local == "detPag"
+                    {
+                        current_det_pag = Some(ParsedNfeDetPag::default());
+                    }
+                    path.push(local);
+                }
+                Ok(Event::Empty(e)) => {
+                    let local = local_tag_name(e.name().as_ref());
+                    if path.is_empty() && local == "infNFe" {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"Id" {
+                                summary.inf_nfe_id =
+                                    String::from_utf8_lossy(&attr.value).into_owned();
+                            }
+                        }
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    if path.len() == 2 && path[0] == "infNFe" && path[1] == "det" {
+                        if let Some(det) = current_det.take() {
+                            summary.dets.push(det);
+                        }
+                    } else if path.len() == 3
+                        && path[0] == "infNFe"
+                        && path[1] == "pag"
+                        && path[2] == "detPag"
+                    {
+                        if let Some(dp) = current_det_pag.take() {
+                            summary.det_pags.push(dp);
+                        }
+                    }
+                    path.pop();
+                }
+                Ok(Event::Text(t)) => {
+                    let val = t.unescape().unwrap_or_default().trim().to_string();
+                    if val.is_empty() {
+                        buf.clear();
+                        continue;
+                    }
+                    if path.len() == 4
+                        && path[0] == "infNFe"
+                        && path[1] == "det"
+                        && path[2] == "prod"
+                    {
+                        if let Some(det) = current_det.as_mut() {
+                            match path[3].as_str() {
+                                "qCom" => det.q_com = val.parse::<Decimal>().ok(),
+                                "vUnCom" => det.v_un_com = val.parse::<Decimal>().ok(),
+                                "vProd" => det.v_prod = val.parse::<Decimal>().ok(),
+                                "indTot" => det.ind_tot = Some(val.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if path.len() >= 4
+                        && path[0] == "infNFe"
+                        && path[1] == "det"
+                        && path[2] == "imposto"
+                    {
+                        if let Ok(d) = val.parse::<Decimal>() {
+                            let leaf = path[path.len() - 1].as_str();
+                            if path.len() == 4 && leaf == "vTotTrib" {
+                                summary.det_vtribs.push(d);
+                                if let Some(det) = current_det.as_mut() {
+                                    det.v_tot_trib = Some(d);
+                                }
+                            } else {
+                                match (path[3].as_str(), leaf) {
+                                    ("ICMS", "vBC") => {
+                                        summary.det_vbcs.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.icms_vbc = Some(d);
+                                        }
+                                    }
+                                    ("ICMS", "pICMS") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.icms_picms = Some(d);
+                                        }
+                                    }
+                                    ("ICMS", "vICMS") => {
+                                        summary.det_vicms.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.icms_vicms = Some(d);
+                                        }
+                                    }
+                                    ("IPI", "vBC") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.ipi_vbc = Some(d);
+                                        }
+                                    }
+                                    ("IPI", "pIPI") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.ipi_pipi = Some(d);
+                                        }
+                                    }
+                                    ("IPI", "vIPI") => {
+                                        summary.det_vipis.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.ipi_vipi = Some(d);
+                                        }
+                                    }
+                                    ("PIS", "vBC") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.pis_vbc = Some(d);
+                                        }
+                                    }
+                                    ("PIS", "pPIS") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.pis_ppis = Some(d);
+                                        }
+                                    }
+                                    ("PIS", "vPIS") => {
+                                        summary.det_vpis.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.pis_vpis = Some(d);
+                                        }
+                                    }
+                                    ("COFINS", "vBC") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.cofins_vbc = Some(d);
+                                        }
+                                    }
+                                    ("COFINS", "pCOFINS") => {
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.cofins_pcofins = Some(d);
+                                        }
+                                    }
+                                    ("COFINS", "vCOFINS") => {
+                                        summary.det_vcofins.push(d);
+                                        if let Some(det) = current_det.as_mut() {
+                                            det.cofins_vcofins = Some(d);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+
+                    if path.len() == 4
+                        && path[0] == "infNFe"
+                        && path[1] == "pag"
+                        && path[2] == "detPag"
+                    {
+                        if let Some(dp) = current_det_pag.as_mut() {
+                            match path[3].as_str() {
+                                "tPag" => dp.t_pag = val.clone(),
+                                "vPag" => dp.v_pag = val.parse::<Decimal>().ok(),
+                                _ => {}
+                            }
+                        }
+                    } else if path.len() == 3
+                        && path[0] == "infNFe"
+                        && path[1] == "pag"
+                        && path[2] == "vTroco"
+                    {
+                        summary.v_troco = val.parse().unwrap_or(Decimal::ZERO);
+                    }
+
+                    let tail2 = if path.len() >= 2 {
+                        (path[path.len() - 2].as_str(), path[path.len() - 1].as_str())
+                    } else if path.len() == 1 {
+                        ("", path[0].as_str())
+                    } else {
+                        ("", "")
+                    };
+                    match tail2 {
+                        ("ide", "cUF") => summary.c_uf = val,
+                        ("ide", "nNF") => summary.n_nf = val,
+                        ("ide", "cDV") => summary.c_dv = val,
+                        ("ide", "finNFe") => summary.fin_nfe = val,
+                        ("emit", "CNPJ") => summary.emit_cnpj = val,
+                        ("prod", "vProd") => {
+                            if let Ok(d) = val.parse::<Decimal>() {
+                                summary.det_vprods.push(d);
+                            }
+                        }
+                        ("ICMSTot", "vBC") => {
+                            summary.tot_vbc = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vICMS") => {
+                            summary.tot_vicms = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vProd") => {
+                            summary.tot_vprod = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vIPI") => {
+                            summary.tot_vipi = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vPIS") => {
+                            summary.tot_vpis = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vCOFINS") => {
+                            summary.tot_vcofins = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vTotTrib") => {
+                            summary.tot_vtrib = val.parse().ok();
+                        }
+                        ("ICMSTot", "vFrete") => {
+                            summary.tot_vfrete = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vSeg") => {
+                            summary.tot_vseg = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vDesc") => {
+                            summary.tot_vdesc = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vOutro") => {
+                            summary.tot_voutro = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vST") => {
+                            summary.tot_vst = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vII") => {
+                            summary.tot_vii = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        ("ICMSTot", "vNF") => {
+                            summary.tot_vnf = val.parse().unwrap_or(Decimal::ZERO)
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => {
+                    return Err(ErpError::Validation(format!(
+                        "malformed <infNFe> XML at byte {}: {e}",
+                        reader.error_position()
+                    )));
+                }
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // Bind DigestValue strictly from the verified `<SignedInfo>/<Reference>/<DigestValue>`.
+    if let Ok(ref_slice) =
+        extract_single_direct_child(structure.signed_info_slice, "Reference", "SignedInfo")
+        && let Ok(dv_slice) = extract_single_direct_child(ref_slice, "DigestValue", "Reference")
+        && let Some(dv) = extract_root_text(dv_slice)
+    {
+        summary.digest_value = dv;
+    }
+
+    // Parse authorization protocol fields strictly from `<protNFe>` when present.
+    if let Some(prot_slice) = structure.prot_nfe_slice {
+        let mut reader = Reader::from_str(prot_slice);
+        let mut path: Vec<String> = Vec::new();
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    path.push(local_tag_name(e.name().as_ref()));
+                }
+                Ok(Event::End(_)) => {
+                    path.pop();
+                }
+                Ok(Event::Text(t)) => {
+                    let val = t.unescape().unwrap_or_default().trim().to_string();
+                    if val.is_empty() {
+                        buf.clear();
+                        continue;
+                    }
+                    if path.len() >= 2 && path[path.len() - 2] == "infProt" {
+                        match path[path.len() - 1].as_str() {
+                            "chNFe" => summary.prot_ch_nfe = Some(val),
+                            "cStat" => summary.prot_c_stat = Some(val),
+                            "digVal" => summary.prot_dig_val = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => {
+                    return Err(ErpError::Validation(format!(
+                        "malformed <protNFe> XML at byte {}: {e}",
+                        reader.error_position()
+                    )));
+                }
+                _ => {}
+            }
+            buf.clear();
+        }
     }
 
     if summary.inf_nfe_id.is_empty() {
@@ -1894,22 +2596,20 @@ fn local_tag_name(raw: &[u8]) -> String {
     }
 }
 
-fn extract_element_slice<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open_prefix = format!("<{tag}");
-    let mut search_from = 0usize;
-    let start = loop {
-        let rel = xml[search_from..].find(&open_prefix)?;
-        let pos = search_from + rel;
-        let next_byte = xml.as_bytes().get(pos + open_prefix.len()).copied();
-        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
-            break pos;
-        }
-        search_from = pos + open_prefix.len();
+fn strip_root_xmlns(fragment: &str, xmlns: &str) -> String {
+    let Some(open_end) = fragment.find('>') else {
+        return fragment.to_string();
     };
-    let close_tag = format!("</{tag}>");
-    let end_rel = xml[start..].find(&close_tag)?;
-    let end = start + end_rel + close_tag.len();
-    Some(&xml[start..end])
+    let attr = format!(" xmlns=\"{xmlns}\"");
+    let opening = &fragment[..open_end];
+    if opening.contains(&attr) {
+        let mut out = String::with_capacity(fragment.len());
+        out.push_str(&opening.replacen(&attr, "", 1));
+        out.push_str(&fragment[open_end..]);
+        out
+    } else {
+        fragment.to_string()
+    }
 }
 
 fn ensure_root_xmlns(fragment: &str, tag: &str, xmlns: &str) -> String {
@@ -1917,61 +2617,76 @@ fn ensure_root_xmlns(fragment: &str, tag: &str, xmlns: &str) -> String {
         Some(i) => i,
         None => return fragment.to_string(),
     };
-    if fragment[..open_end].contains("xmlns=") {
+    let opening = &fragment[..open_end];
+    if opening.contains("xmlns=") {
         return fragment.to_string();
     }
     let prefix = format!("<{tag}");
-    fragment.replacen(&prefix, &format!("<{tag} xmlns=\"{xmlns}\""), 1)
+    if opening.starts_with(&prefix) {
+        let mut out = String::with_capacity(fragment.len() + xmlns.len() + 16);
+        out.push_str(&opening.replacen(&prefix, &format!("<{tag} xmlns=\"{xmlns}\""), 1));
+        out.push_str(&fragment[open_end..]);
+        out
+    } else {
+        fragment.to_string()
+    }
 }
 
-fn extract_attr_value(xml: &str, target_tag: &str, attr_name: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
+fn extract_root_attr(fragment: &str, attr_name: &str) -> Option<String> {
+    let mut reader = Reader::from_str(fragment);
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                if local_tag_name(e.name().as_ref()) == target_tag {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == attr_name.as_bytes() {
-                            return Some(String::from_utf8_lossy(&attr.value).into_owned());
-                        }
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == attr_name.as_bytes() {
+                        return Some(String::from_utf8_lossy(&attr.value).into_owned());
                     }
                 }
+                return None;
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
         buf.clear();
     }
-    None
 }
 
-fn extract_text_content(xml: &str, target_tag: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
+fn extract_root_text(fragment: &str) -> Option<String> {
+    let mut reader = Reader::from_str(fragment);
     let mut buf = Vec::new();
-    let mut in_target = false;
+    let mut depth = 0usize;
     let mut collected = String::new();
+    let mut saw_root = false;
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                if local_tag_name(e.name().as_ref()) == target_tag {
-                    in_target = true;
+            Ok(Event::Start(_)) => {
+                saw_root = true;
+                depth += 1;
+            }
+            Ok(Event::Empty(_)) => {
+                if depth == 0 {
+                    return None;
                 }
             }
-            Ok(Event::Text(t)) if in_target => {
+            Ok(Event::Text(t)) if depth == 1 => {
                 collected.push_str(&t.unescape().unwrap_or_default());
             }
-            Ok(Event::End(e)) if in_target => {
-                if local_tag_name(e.name().as_ref()) == target_tag {
-                    return Some(collected);
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 && saw_root {
+                    let trimmed = collected.trim().to_string();
+                    return (!trimmed.is_empty()).then_some(trimmed);
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
         buf.clear();
     }
-    None
 }
 
 fn parse_u32_digits(raw: &str, default_val: u32) -> u32 {
@@ -1998,11 +2713,11 @@ fn split_street_and_number(street: &str) -> (String, String) {
     if let Some((left, right)) = trimmed.rsplit_once(',') {
         let l = left.trim();
         let r = right.trim();
-        if l.len() >= 2 && !r.is_empty() {
+        if l.chars().count() >= 2 && !r.is_empty() {
             return (l.to_string(), r.to_string());
         }
     }
-    let l = if trimmed.len() >= 2 {
+    let l = if trimmed.chars().count() >= 2 {
         trimmed.to_string()
     } else {
         "RUA PRINCIPAL".to_string()
@@ -2033,7 +2748,45 @@ fn resolve_br_tpag(payment_form: &str) -> &'static str {
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    trimmed.chars().take(max_chars).collect()
+/// Sanitizes text to obey SEFAZ NF-e 4.00 `TString` (`[!-ÿ]{1}[ -ÿ]*[!-ÿ]{1}|[!-ÿ]{1}`),
+/// transliterating common non-Latin-1 punctuation, collapsing control chars/whitespace, trimming
+/// AFTER truncating to `max_chars`, and applying `fallback` if shorter than `min_chars`.
+fn sanitize_sefaz_tstring(s: &str, min_chars: usize, max_chars: usize, fallback: &str) -> String {
+    let mut mapped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '—' | '–' | '―' | '−' | '•' => mapped.push('-'),
+            '‘' | '’' | '‚' => mapped.push('\''),
+            '“' | '”' | '„' => mapped.push('"'),
+            '…' => mapped.push_str("..."),
+            '€' => mapped.push_str("EUR"),
+            '≥' => mapped.push_str(">="),
+            '≤' => mapped.push_str("<="),
+            '→' => mapped.push_str("->"),
+            '\u{00A0}' => mapped.push(' '),
+            c if c.is_control() => mapped.push(' '),
+            '\u{0020}'..='\u{007E}' | '\u{00A1}'..='\u{00FF}' => mapped.push(ch),
+            _ => mapped.push(' '),
+        }
+    }
+    let collapsed = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(max_chars).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.chars().count() < min_chars {
+        let mut fb: String = fallback
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(max_chars)
+            .collect();
+        while fb.ends_with(' ') {
+            fb.pop();
+        }
+        fb
+    } else {
+        out
+    }
 }

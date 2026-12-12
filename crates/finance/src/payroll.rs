@@ -118,7 +118,16 @@ impl PayrollBatch {
                     self.batch_id, line.cost_center
                 )));
             }
-            if line.gross_wages != line.employee_withholdings + line.net_pay {
+            let line_sum = line
+                .employee_withholdings
+                .checked_add(line.net_pay)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "payroll batch '{}' cost center '{}' withholdings + net_pay numeric overflow",
+                        self.batch_id, line.cost_center
+                    ))
+                })?;
+            if line.gross_wages != line_sum {
                 return Err(ErpError::Validation(format!(
                     "unbalanced payroll line for cost center '{}': gross_wages ({}) != withholdings ({}) + net_pay ({})",
                     line.cost_center,
@@ -127,13 +136,45 @@ impl PayrollBatch {
                     line.net_pay
                 )));
             }
-            total_gross_wages += line.gross_wages;
-            total_employer_taxes += line.employer_taxes;
-            total_employee_withholdings += line.employee_withholdings;
-            total_net_pay += line.net_pay;
+            total_gross_wages = total_gross_wages.checked_add(line.gross_wages).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "payroll batch '{}' total gross_wages numeric overflow",
+                    self.batch_id
+                ))
+            })?;
+            total_employer_taxes =
+                total_employer_taxes
+                    .checked_add(line.employer_taxes)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "payroll batch '{}' total employer_taxes numeric overflow",
+                            self.batch_id
+                        ))
+                    })?;
+            total_employee_withholdings = total_employee_withholdings
+                .checked_add(line.employee_withholdings)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "payroll batch '{}' total employee_withholdings numeric overflow",
+                        self.batch_id
+                    ))
+                })?;
+            total_net_pay = total_net_pay.checked_add(line.net_pay).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "payroll batch '{}' total net_pay numeric overflow",
+                    self.batch_id
+                ))
+            })?;
         }
 
-        let total_payroll_expense = total_gross_wages + total_employer_taxes;
+        let total_payroll_expense = total_gross_wages
+            .checked_add(total_employer_taxes)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "payroll batch '{}' total payroll expense numeric overflow",
+                    self.batch_id
+                ))
+            })?;
         if total_payroll_expense <= Decimal::ZERO {
             return Err(ErpError::Validation(format!(
                 "payroll batch '{}' total payroll expense must be positive",

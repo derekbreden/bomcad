@@ -98,6 +98,15 @@ struct CapaOpenedPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CapaActionCompletedPayload {
+    capa_id: CapaId,
+    action_id: String,
+    completed_at: NaiveDate,
+    linked_eco_id: Option<String>,
+    completed_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CapaClosedPayload {
     capa: Capa,
     closed_ncrs: Vec<NcrId>,
@@ -266,7 +275,7 @@ impl QualityEngine {
             wbs_id: input.wbs_id,
         };
 
-        let q_val = ncr.total_quarantined_value();
+        let q_val = ncr.checked_total_quarantined_value()?;
         let mut journal_entry = if q_val.is_positive() {
             let je_id = self.next_journal_id("QRN", ncr.id.as_str());
             let je = JournalEntry {
@@ -401,7 +410,7 @@ impl QualityEngine {
             Disposition::Scrap => {}
         }
 
-        let q_val = ncr.total_quarantined_value();
+        let q_val = ncr.checked_total_quarantined_value()?;
         if decision.financial_impact.is_none() && matches!(decision.disposition, Disposition::Scrap) {
             decision.financial_impact = Some(q_val);
         }
@@ -509,10 +518,22 @@ impl QualityEngine {
             ));
         }
         for ncr_id in &input.ncr_ids {
-            if !self.ncrs.contains_key(ncr_id) {
-                return Err(ErpError::NotFound(format!(
-                    "linked NCR '{ncr_id}' not found"
-                )));
+            let ncr = self
+                .ncrs
+                .get(ncr_id)
+                .ok_or_else(|| ErpError::NotFound(format!("linked NCR '{ncr_id}' not found")))?;
+            if ncr.company != input.company {
+                return Err(ErpError::Unauthorized {
+                    actor: actor.id.clone(),
+                    permission: format!(
+                        "link CAPA '{}' (company '{}') to cross-company NCR '{}' (company '{}')",
+                        input.id, input.company, ncr.id, ncr.company
+                    ),
+                    company: ncr.company.as_str().to_string(),
+                });
+            }
+            if ncr.plant != input.plant {
+                Authorizer::check(actor, Permission::PostStock, &ncr.company, Some(&ncr.plant))?;
             }
         }
 
@@ -557,23 +578,62 @@ impl QualityEngine {
         })
     }
 
-    /// Marks an individual corrective action completed on an open [`Capa`].
+    /// Marks an individual corrective action completed on an open [`Capa`],
+    /// enforcing RBAC and persisting a `capa.action_completed` event.
     pub fn complete_corrective_action(
         &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
         capa_id: &CapaId,
         action_id: &str,
         completed_at: NaiveDate,
         linked_eco_id: Option<String>,
     ) -> ErpResult<&Capa> {
+        let (company, plant) = {
+            let capa = self
+                .capas
+                .get(capa_id)
+                .ok_or_else(|| ErpError::NotFound(format!("CAPA '{capa_id}' not found")))?;
+            Authorizer::check(actor, Permission::PostStock, &capa.company, Some(&capa.plant))?;
+            if capa.status != CapaStatus::Open {
+                return Err(ErpError::Validation(format!(
+                    "CAPA '{capa_id}' is already closed"
+                )));
+            }
+            if !capa
+                .corrective_actions
+                .iter()
+                .any(|a| a.action_id == action_id)
+            {
+                return Err(ErpError::NotFound(format!(
+                    "corrective action '{action_id}' not found on CAPA '{capa_id}'"
+                )));
+            }
+            (capa.company.clone(), capa.plant.clone())
+        };
+
+        let ev = EventEnvelope::new(
+            company,
+            Some(plant),
+            actor.id.clone(),
+            self.writer_id.clone(),
+            "capa",
+            capa_id.as_str(),
+            "capa.action_completed",
+            serde_json::to_value(CapaActionCompletedPayload {
+                capa_id: capa_id.clone(),
+                action_id: action_id.to_string(),
+                completed_at,
+                linked_eco_id: linked_eco_id.clone(),
+                completed_by: actor.id.clone(),
+            })?,
+        );
+        store.append(&[ev])?;
+
         let capa = self
             .capas
             .get_mut(capa_id)
             .ok_or_else(|| ErpError::NotFound(format!("CAPA '{capa_id}' not found")))?;
-        if capa.status != CapaStatus::Open {
-            return Err(ErpError::Validation(format!(
-                "CAPA '{capa_id}' is already closed"
-            )));
-        }
         let action = capa
             .corrective_actions
             .iter_mut()
@@ -631,9 +691,19 @@ impl QualityEngine {
 
         let mut closed_ncrs = Vec::new();
         for ncr_id in &updated.ncr_ids {
-            if let Some(ncr) = self.ncrs.get_mut(ncr_id) {
+            if let Some(ncr) = self.ncrs.get(ncr_id) {
+                if ncr.company != updated.company {
+                    return Err(ErpError::Unauthorized {
+                        actor: actor.id.clone(),
+                        permission: format!(
+                            "close cross-company NCR '{}' (company '{}') via CAPA '{}' (company '{}')",
+                            ncr.id, ncr.company, updated.id, updated.company
+                        ),
+                        company: ncr.company.as_str().to_string(),
+                    });
+                }
+                Authorizer::check(actor, Permission::PostStock, &ncr.company, Some(&ncr.plant))?;
                 if ncr.status == NcrStatus::Dispositioned {
-                    ncr.status = NcrStatus::Closed;
                     closed_ncrs.push(ncr_id.clone());
                 }
             }
@@ -653,6 +723,12 @@ impl QualityEngine {
             })?,
         );
         let appended = store.append(&[ev])?;
+
+        for ncr_id in &closed_ncrs {
+            if let Some(ncr) = self.ncrs.get_mut(ncr_id) {
+                ncr.status = NcrStatus::Closed;
+            }
+        }
         self.capas.insert(updated.id.clone(), updated.clone());
 
         Ok(CapaOutcome {
@@ -701,6 +777,21 @@ impl QualityEngine {
                         }
                     }
                     self.capas.insert(p.capa.id.clone(), p.capa);
+                }
+                "capa.action_completed" => {
+                    let p: CapaActionCompletedPayload = serde_json::from_value(ev.payload.clone())?;
+                    if let Some(capa) = self.capas.get_mut(&p.capa_id) {
+                        if let Some(action) = capa
+                            .corrective_actions
+                            .iter_mut()
+                            .find(|a| a.action_id == p.action_id)
+                        {
+                            action.completed_at = Some(p.completed_at);
+                            if p.linked_eco_id.is_some() {
+                                action.linked_eco_id = p.linked_eco_id;
+                            }
+                        }
+                    }
                 }
                 "capa.closed" => {
                     let p: CapaClosedPayload = serde_json::from_value(ev.payload.clone())?;

@@ -354,7 +354,7 @@ impl PmPlan {
     pub fn next_calendar_due_date(&self) -> Option<NaiveDate> {
         self.trigger
             .calendar_days()
-            .map(|days| self.last_completed_date + Duration::days(i64::from(days)))
+            .and_then(|days| self.last_completed_date.checked_add_signed(Duration::days(i64::from(days))))
     }
 
     pub fn remaining_hours_until_due(&self, equipment: &Equipment) -> Option<Decimal> {
@@ -385,9 +385,14 @@ impl PmPlan {
         let mut reasons = Vec::new();
         let mut recommended_start = as_of;
 
-        if let Some(days) = self.trigger.calendar_days() {
-            let next_due = self.last_completed_date + Duration::days(i64::from(days));
-            let horizon_as_of = as_of + Duration::days(i64::from(self.call_horizon_days));
+        if let Some(days) = self.trigger.calendar_days()
+            && let Some(next_due) = self
+                .last_completed_date
+                .checked_add_signed(Duration::days(i64::from(days)))
+        {
+            let horizon_as_of = as_of
+                .checked_add_signed(Duration::days(i64::from(self.call_horizon_days)))
+                .unwrap_or(NaiveDate::MAX);
             if horizon_as_of >= next_due {
                 reasons.push(PmTriggerReason::CalendarDue {
                     last_service_date: self.last_completed_date,

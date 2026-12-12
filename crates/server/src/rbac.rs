@@ -64,7 +64,10 @@ pub fn extract_actor(
         None => default_cfg.actor_id.clone(),
     };
 
-    let roles = match headers.get(HEADER_ROLE) {
+    let roles = match headers
+        .get(HEADER_ROLE)
+        .or_else(|| headers.get("x-bomcad-roles"))
+    {
         Some(val) => {
             let s = val
                 .to_str()
@@ -75,10 +78,12 @@ pub fn extract_actor(
                 parsed.push(role);
             }
             if parsed.is_empty() {
-                vec![default_cfg.role]
-            } else {
-                parsed
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "X-Bomcad-Role header must specify at least one valid role".into(),
+                ));
             }
+            parsed
         }
         None => vec![default_cfg.role],
     };
@@ -91,11 +96,19 @@ pub fn extract_actor(
                     "invalid UTF-8 in X-Bomcad-Companies".into(),
                 )
             })?;
-            s.split(',')
+            let parsed: Vec<CompanyCode> = s
+                .split(',')
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(CompanyCode::new)
-                .collect()
+                .collect();
+            if parsed.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "X-Bomcad-Companies header must specify at least one company code".into(),
+                ));
+            }
+            parsed
         }
         None => Vec::new(),
     };
@@ -108,11 +121,19 @@ pub fn extract_actor(
                     "invalid UTF-8 in X-Bomcad-Plants".into(),
                 )
             })?;
-            s.split(',')
+            let parsed: Vec<PlantId> = s
+                .split(',')
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(PlantId::new)
-                .collect()
+                .collect();
+            if parsed.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "X-Bomcad-Plants header must specify at least one plant code".into(),
+                ));
+            }
+            parsed
         }
         None => Vec::new(),
     };
@@ -137,6 +158,59 @@ pub fn authorize(
         ErpError::Unauthorized { .. } => (StatusCode::FORBIDDEN, e.to_string()),
         other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     })
+}
+
+/// Checks that `actor` holds `perm` and can access at least one company in `known_companies`
+/// (or `fallback_company` when `known_companies` is empty), returning the authorized subset.
+pub fn authorize_any_company(
+    actor: &Actor,
+    perm: Permission,
+    known_companies: &[CompanyCode],
+    fallback_company: &CompanyCode,
+) -> Result<Vec<CompanyCode>, (StatusCode, String)> {
+    if !actor.has_permission(perm) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: perm.to_string(),
+                company: fallback_company.to_string(),
+            }
+            .to_string(),
+        ));
+    }
+    if known_companies.is_empty() {
+        authorize(actor, perm, fallback_company, None)?;
+        return Ok(vec![fallback_company.clone()]);
+    }
+    let allowed: Vec<CompanyCode> = known_companies
+        .iter()
+        .filter(|co| actor.can_access_scope(co, None))
+        .cloned()
+        .collect();
+    if allowed.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: perm.to_string(),
+                company: known_companies
+                    .first()
+                    .unwrap_or(fallback_company)
+                    .to_string(),
+            }
+            .to_string(),
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Returns `true` when `actor` has no non-Agent/non-Auditor roles (cannot directly commit OData writes).
+pub fn is_agent_or_auditor_only(actor: &Actor) -> bool {
+    !actor
+        .roles
+        .iter()
+        .any(|r| !matches!(r, Role::Agent | Role::Auditor))
 }
 
 /// Maps an event aggregate domain to the canonical write permission required to post it.

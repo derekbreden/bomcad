@@ -1,6 +1,7 @@
 //! RFQ, Purchase Order lifecycle, partial Goods Receipts, and balanced GR/IR journal entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{OnceLock, RwLock};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -9,8 +10,64 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{
     accounts, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope,
     EventFilter, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine, LotId, Money,
-    PartId, Permission, PlantId, Unit, VendorId, WbsId,
+    PartId, PeriodStatus, Permission, PlantId, Unit, VendorId, WbsId,
 };
+
+fn check_single_period_writable(
+    store: &dyn EventStore,
+    actor: &Actor,
+    company: &CompanyCode,
+    period: FiscalPeriod,
+) -> ErpResult<()> {
+    let events = store.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("period".to_string()),
+        aggregate_id: Some(period.key()),
+        ..Default::default()
+    })?;
+    let mut status = PeriodStatus::Open;
+    for ev in events {
+        match ev.event_type.as_str() {
+            "period.opened" => status = PeriodStatus::Open,
+            "period.soft_closed" => status = PeriodStatus::SoftClosed,
+            "period.closed" => status = PeriodStatus::Closed,
+            _ => {
+                if let Some(s) = ev
+                    .payload
+                    .get("status")
+                    .and_then(|v| serde_json::from_value::<PeriodStatus>(v.clone()).ok())
+                {
+                    status = s;
+                }
+            }
+        }
+    }
+    match status {
+        PeriodStatus::Open => Ok(()),
+        PeriodStatus::SoftClosed if actor.has_permission(Permission::ClosePeriod) => Ok(()),
+        PeriodStatus::SoftClosed | PeriodStatus::Closed => Err(ErpError::ClosedPeriod {
+            company: company.to_string(),
+            period: period.key(),
+        }),
+    }
+}
+
+/// Enforces Closed and SoftClosed fiscal period locks recorded under `aggregate_type = "period"`,
+/// including blocking December postings once year-end Period 13 is Closed/SoftClosed.
+pub(crate) fn ensure_period_writable_for_procure(
+    store: &dyn EventStore,
+    actor: &Actor,
+    company: &CompanyCode,
+    posting_date: NaiveDate,
+) -> ErpResult<()> {
+    let period = FiscalPeriod::from_date(posting_date);
+    check_single_period_writable(store, actor, company, period)?;
+    if period.period == 12 {
+        let p13 = FiscalPeriod::new(period.year, 13)?;
+        check_single_period_writable(store, actor, company, p13)?;
+    }
+    Ok(())
+}
 
 // ============================================================================
 // RFQ & Multi-Vendor Quote Comparison
@@ -248,10 +305,20 @@ impl Rfq {
 
             for rl in &self.lines {
                 let ql = qline_map[&rl.line_no];
-                let floor = rl.quantity.max(ql.moq);
-                let order_qty = ((floor / ql.pack_size).ceil() * ql.pack_size).normalize();
+                let order_qty = checked_pack_order_qty(
+                    rl.quantity,
+                    ql.moq,
+                    ql.pack_size,
+                    &format!("RFQ '{}' quote '{}' line {}", self.id, quote.quote_id, rl.line_no),
+                )?;
                 let unit_price = Money::new(ql.unit_price, quote.currency);
-                let extended = Money::new(order_qty * ql.unit_price, quote.currency).rounded();
+                let raw_ext = order_qty.checked_mul(ql.unit_price).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "RFQ '{}' quote '{}' line {}: extended cost numeric overflow ({} * {})",
+                        self.id, quote.quote_id, rl.line_no, order_qty, ql.unit_price
+                    ))
+                })?;
+                let extended = Money::new(raw_ext, quote.currency).rounded();
                 let comp = if quote.currency == comparison_currency {
                     extended
                 } else {
@@ -357,9 +424,24 @@ pub fn convert_rfq_to_po(
                 quote.quote_id, rl.line_no
             ))
         })?;
-        let floor = rl.quantity.max(ql.moq);
-        let order_qty = ((floor / ql.pack_size).ceil() * ql.pack_size).normalize();
-        let expected_delivery = Some(as_of + chrono::Duration::days(i64::from(ql.lead_days)));
+        let order_qty = checked_pack_order_qty(
+            rl.quantity,
+            ql.moq,
+            ql.pack_size,
+            &format!("RFQ '{}' quote '{}' line {}", rfq.id, quote.quote_id, rl.line_no),
+        )?;
+        let lead_delta = chrono::TimeDelta::try_days(i64::from(ql.lead_days)).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "RFQ '{}' quote '{}' line {}: lead_days ({}) out of valid date range",
+                rfq.id, quote.quote_id, rl.line_no, ql.lead_days
+            ))
+        })?;
+        let expected_delivery = Some(as_of.checked_add_signed(lead_delta).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "RFQ '{}' quote '{}' line {}: expected_delivery overflow adding {} days to {}",
+                rfq.id, quote.quote_id, rl.line_no, ql.lead_days, as_of
+            ))
+        })?);
         po_lines.push(PoLine {
             line_no: rl.line_no,
             part_id: rl.part_id.clone(),
@@ -393,6 +475,34 @@ pub fn convert_rfq_to_po(
     rfq.status = RfqStatus::Awarded;
     rfq.awarded_quote_id = Some(quote.quote_id);
     Ok(po)
+}
+
+fn checked_pack_order_qty(
+    qty: Decimal,
+    moq: Decimal,
+    pack_size: Decimal,
+    ctx: &str,
+) -> ErpResult<Decimal> {
+    if pack_size <= Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "{ctx}: pack_size ({pack_size}) must be positive"
+        )));
+    }
+    let floor = qty.max(moq);
+    let packs = floor
+        .checked_div(pack_size)
+        .ok_or_else(|| {
+            ErpError::Validation(format!(
+                "{ctx}: numeric overflow dividing qty ({floor}) by pack_size ({pack_size})"
+            ))
+        })?
+        .ceil();
+    let order_qty = packs.checked_mul(pack_size).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "{ctx}: numeric overflow multiplying packs ({packs}) by pack_size ({pack_size})"
+        ))
+    })?;
+    Ok(order_qty.normalize())
 }
 
 // ============================================================================
@@ -554,14 +664,88 @@ struct PoApprovedPayload {
 struct PoReceivedPayload {
     receipt: GoodsReceipt,
     new_status: PoStatus,
+    /// Exact FX rate applied when booking this GR into 2110 GR/IR Clearing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fx_rate_to_functional: Option<Decimal>,
+    /// Exact per-line functional amounts credited to 2110 GR/IR Clearing on this GR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    line_functional_amounts: Vec<(u32, Decimal)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PoInvoiceMatchedPayload {
     pub invoice_id: String,
     pub line_invoiced_qtys: Vec<(u32, Decimal)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_cleared_gr_qtys: Vec<(u32, Decimal)>,
     pub new_status: PoStatus,
     pub journal_entry_id: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PoGrIrMetadata {
+    /// Per `gr_id` -> `(fx_rate, Vec<(po_line_no, functional_amount)>)`.
+    pub gr_fx_and_fn: BTreeMap<String, (Decimal, Vec<(u32, Decimal)>)>,
+    /// Set of invoice IDs already matched to this PO instance.
+    pub matched_invoice_ids: BTreeSet<String>,
+    /// Cumulative actual GR quantity cleared per PO line (distinct from cumulative invoiced_qty
+    /// when a prior partial invoice overbilled within qty tolerance before subsequent GRs arrived).
+    pub cleared_gr_qty_by_line: BTreeMap<u32, Decimal>,
+}
+
+type PoMetaKey = (CompanyCode, String, DateTime<Utc>);
+
+fn po_gr_ir_meta_cache() -> &'static RwLock<BTreeMap<PoMetaKey, PoGrIrMetadata>> {
+    static CACHE: OnceLock<RwLock<BTreeMap<PoMetaKey, PoGrIrMetadata>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+pub(crate) fn record_po_gr_meta(
+    po: &PurchaseOrder,
+    gr_id: &str,
+    fx_rate: Decimal,
+    line_fn_amounts: Vec<(u32, Decimal)>,
+) {
+    if let Ok(mut g) = po_gr_ir_meta_cache().write() {
+        let entry = g
+            .entry((po.company.clone(), po.id.clone(), po.created_at))
+            .or_default();
+        entry
+            .gr_fx_and_fn
+            .insert(gr_id.to_string(), (fx_rate, line_fn_amounts));
+    }
+}
+
+pub(crate) fn record_po_matched_invoice_meta(
+    po: &PurchaseOrder,
+    invoice_id: &str,
+    cleared_gr_qtys: &[(u32, Decimal)],
+) {
+    if let Ok(mut g) = po_gr_ir_meta_cache().write() {
+        let entry = g
+            .entry((po.company.clone(), po.id.clone(), po.created_at))
+            .or_default();
+        // Strictly idempotent per invoice_id so repeated replays never double-count cleared GR qty.
+        if entry.matched_invoice_ids.insert(invoice_id.to_string()) {
+            for (line_no, q) in cleared_gr_qtys {
+                *entry.cleared_gr_qty_by_line.entry(*line_no).or_insert(Decimal::ZERO) += *q;
+            }
+        }
+    }
+}
+
+pub(crate) fn replace_po_gr_ir_meta(po: &PurchaseOrder, meta: PoGrIrMetadata) {
+    if let Ok(mut g) = po_gr_ir_meta_cache().write() {
+        g.insert((po.company.clone(), po.id.clone(), po.created_at), meta);
+    }
+}
+
+pub(crate) fn snapshot_po_gr_ir_meta(po: &PurchaseOrder) -> PoGrIrMetadata {
+    po_gr_ir_meta_cache()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(po.company.clone(), po.id.clone(), po.created_at)).cloned())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -768,6 +952,7 @@ impl PurchaseOrder {
         writer_id: &str,
     ) -> ErpResult<(GoodsReceipt, JournalEntry)> {
         Authorizer::check(actor, Permission::PostStock, &self.company, Some(&self.plant))?;
+        ensure_period_writable_for_procure(store, actor, &self.company, req.receipt_date)?;
         if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
             return Err(ErpError::Validation(format!(
                 "PO '{}' cannot receive goods in status {:?}",
@@ -795,6 +980,12 @@ impl PurchaseOrder {
             return Err(ErpError::Validation(format!(
                 "goods receipt '{}' fx_rate must be positive",
                 req.gr_id
+            )));
+        }
+        if self.currency == self.functional_currency && fx_rate != Decimal::ONE {
+            return Err(ErpError::Validation(format!(
+                "goods receipt '{}' fx_rate_to_functional must be 1 when currency == functional_currency ({})",
+                req.gr_id, self.functional_currency
             )));
         }
 
@@ -833,6 +1024,7 @@ impl PurchaseOrder {
         let journal_id = format!("JE-GR-{}", req.gr_id);
         let mut gr_lines = Vec::with_capacity(req.lines.len());
         let mut j_lines = Vec::with_capacity(req.lines.len() * 2);
+        let mut line_functional_amounts: Vec<(u32, Decimal)> = Vec::with_capacity(req.lines.len());
 
         for inp in &req.lines {
             let po_line = self
@@ -853,7 +1045,7 @@ impl PurchaseOrder {
             );
 
             // Emit balanced DR/CR pair per receipt line so both tx & functional currencies balance exactly.
-            if ext.is_positive() {
+            let line_fn = if ext.is_positive() {
                 let dr = JournalLine::debit(inv_account, ext.amount, self.currency, memo.clone())
                     .with_functional(self.functional_currency, fx_rate)
                     .with_wbs(po_line.wbs_id.clone())
@@ -867,9 +1059,14 @@ impl PurchaseOrder {
                 .with_functional(self.functional_currency, fx_rate)
                 .with_wbs(po_line.wbs_id.clone())
                 .with_part(Some(po_line.part_id.clone()), inp.lot_id.clone());
+                let fn_amt = cr.functional_credit;
                 j_lines.push(dr);
                 j_lines.push(cr);
-            }
+                fn_amt
+            } else {
+                Decimal::ZERO
+            };
+            line_functional_amounts.push((po_line.line_no, line_fn));
 
             gr_lines.push(GoodsReceiptLine {
                 po_line_no: po_line.line_no,
@@ -938,6 +1135,8 @@ impl PurchaseOrder {
         let payload = PoReceivedPayload {
             receipt: receipt.clone(),
             new_status,
+            fx_rate_to_functional: Some(fx_rate),
+            line_functional_amounts: line_functional_amounts.clone(),
         };
         let env = EventEnvelope::new(
             self.company.clone(),
@@ -969,15 +1168,18 @@ impl PurchaseOrder {
         self.lines = next_lines;
         self.status = new_status;
         self.receipts.push(receipt.clone());
+        record_po_gr_meta(self, &receipt.gr_id, fx_rate, line_functional_amounts);
 
         Ok((receipt, journal))
     }
 
     /// Applies an invoice match update and persists `po.invoice_matched`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_invoice_match(
         &mut self,
         invoice_id: &str,
         line_qtys: &[(u32, Decimal)],
+        line_cleared_gr_qtys: &[(u32, Decimal)],
         journal_entry_id: &str,
         actor: &Actor,
         store: &dyn EventStore,
@@ -1000,6 +1202,7 @@ impl PurchaseOrder {
         let payload = PoInvoiceMatchedPayload {
             invoice_id: invoice_id.to_string(),
             line_invoiced_qtys: line_qtys.to_vec(),
+            line_cleared_gr_qtys: line_cleared_gr_qtys.to_vec(),
             new_status,
             journal_entry_id: journal_entry_id.to_string(),
         };
@@ -1016,10 +1219,67 @@ impl PurchaseOrder {
         let appended = store.append(&[env])?;
         self.lines = next_lines;
         self.status = new_status;
+        record_po_matched_invoice_meta(self, invoice_id, line_cleared_gr_qtys);
         Ok(appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("po.invoice_matched event was not appended".into()))?)
+    }
+
+    /// Loads durable GR/IR metadata, cleared GR quantities, and matched invoice IDs for this PO
+    /// strictly from `store` (never leaking process-global state across forked stores).
+    pub(crate) fn load_gr_ir_meta_from_store(&self, store: &dyn EventStore) -> ErpResult<PoGrIrMetadata> {
+        let events = store.query(&EventFilter {
+            company: Some(self.company.clone()),
+            aggregate_type: Some("po".to_string()),
+            aggregate_id: Some(self.id.clone()),
+            ..Default::default()
+        })?;
+        let mut meta = PoGrIrMetadata::default();
+        let mut cum_received_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+        for ev in events {
+            match ev.event_type.as_str() {
+                "po.received" => {
+                    let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;
+                    for rl in &p.receipt.lines {
+                        *cum_received_by_line
+                            .entry(rl.po_line_no)
+                            .or_insert(Decimal::ZERO) += rl.quantity_received;
+                    }
+                    if let Some(fx) = p.fx_rate_to_functional {
+                        meta.gr_fx_and_fn
+                            .insert(p.receipt.gr_id.clone(), (fx, p.line_functional_amounts));
+                    }
+                }
+                "po.invoice_matched" => {
+                    let p: PoInvoiceMatchedPayload = serde_json::from_value(ev.payload)?;
+                    meta.matched_invoice_ids.insert(p.invoice_id);
+                    if !p.line_cleared_gr_qtys.is_empty() {
+                        for (line_no, cleared_q) in p.line_cleared_gr_qtys {
+                            *meta
+                                .cleared_gr_qty_by_line
+                                .entry(line_no)
+                                .or_insert(Decimal::ZERO) += cleared_q;
+                        }
+                    } else {
+                        for (line_no, inv_q) in p.line_invoiced_qtys {
+                            let rec = cum_received_by_line
+                                .get(&line_no)
+                                .copied()
+                                .unwrap_or(Decimal::ZERO);
+                            let entry = meta
+                                .cleared_gr_qty_by_line
+                                .entry(line_no)
+                                .or_insert(Decimal::ZERO);
+                            let add = (rec - *entry).max(Decimal::ZERO).min(inv_q);
+                            *entry += add;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(meta)
     }
 
     /// Closes an `Invoiced` Purchase Order and emits `po.closed`.
@@ -1074,6 +1334,21 @@ impl PurchaseOrder {
         Ok(total.rounded())
     }
 
+    /// Reconstructs a [`PurchaseOrder`] deterministically from `EventStore` history for `company`.
+    pub fn replay_from_store_for_company(
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        po_id: &str,
+    ) -> ErpResult<Self> {
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("po".to_string()),
+            aggregate_id: Some(po_id.to_string()),
+            ..Default::default()
+        })?;
+        Self::replay_events(events, po_id)
+    }
+
     /// Reconstructs a [`PurchaseOrder`] deterministically from `EventStore` history.
     pub fn replay_from_store(store: &dyn EventStore, po_id: &str) -> ErpResult<Self> {
         let events = store.query(&EventFilter {
@@ -1081,12 +1356,26 @@ impl PurchaseOrder {
             aggregate_id: Some(po_id.to_string()),
             ..Default::default()
         })?;
+        let companies: BTreeSet<CompanyCode> = events.iter().map(|e| e.company.clone()).collect();
+        if companies.len() > 1 {
+            let names: Vec<String> = companies.into_iter().map(|c| c.to_string()).collect();
+            return Err(ErpError::Validation(format!(
+                "ambiguous PO '{po_id}' exists in multiple companies ({}); call replay_from_store_for_company",
+                names.join(", ")
+            )));
+        }
+        Self::replay_events(events, po_id)
+    }
+
+    fn replay_events(events: Vec<EventEnvelope>, po_id: &str) -> ErpResult<Self> {
         let mut po_opt: Option<Self> = None;
+        let mut replayed_meta = PoGrIrMetadata::default();
         for ev in events {
             match ev.event_type.as_str() {
                 "po.drafted" => {
                     let drafted: Self = serde_json::from_value(ev.payload)?;
                     po_opt = Some(drafted);
+                    replayed_meta = PoGrIrMetadata::default();
                 }
                 "po.approved" => {
                     let p: PoApprovedPayload = serde_json::from_value(ev.payload)?;
@@ -1106,8 +1395,12 @@ impl PurchaseOrder {
                                 l.received_qty += gl.quantity_received;
                             }
                         }
+                        let gr_id = p.receipt.gr_id.clone();
+                        let fx = p.fx_rate_to_functional.unwrap_or(po.fx_rate_to_functional);
+                        let line_fns = p.line_functional_amounts;
                         po.status = p.new_status;
                         po.receipts.push(p.receipt);
+                        replayed_meta.gr_fx_and_fn.insert(gr_id, (fx, line_fns));
                     }
                 }
                 "po.invoice_matched" => {
@@ -1119,6 +1412,14 @@ impl PurchaseOrder {
                             }
                         }
                         po.status = p.new_status;
+                        if replayed_meta.matched_invoice_ids.insert(p.invoice_id) {
+                            for (line_no, q) in &p.line_cleared_gr_qtys {
+                                *replayed_meta
+                                    .cleared_gr_qty_by_line
+                                    .entry(*line_no)
+                                    .or_insert(Decimal::ZERO) += *q;
+                            }
+                        }
                     }
                 }
                 "po.closed" => {
@@ -1137,6 +1438,8 @@ impl PurchaseOrder {
                 _ => {}
             }
         }
-        po_opt.ok_or_else(|| ErpError::NotFound(format!("PO '{po_id}' not found in event store")))
+        let po = po_opt.ok_or_else(|| ErpError::NotFound(format!("PO '{po_id}' not found in event store")))?;
+        replace_po_gr_ir_meta(&po, replayed_meta);
+        Ok(po)
     }
 }

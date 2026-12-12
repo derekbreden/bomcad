@@ -32,8 +32,25 @@ impl BomEdge {
     }
 
     /// Effective component quantity per 1 parent unit including scrap allowance.
+    /// Returns an error on Decimal overflow.
+    pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        let factor = Decimal::ONE.checked_add(self.scrap_rate).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow computing scrap factor for BOM edge {} -> {}",
+                self.parent, self.child
+            ))
+        })?;
+        self.qty_per.checked_mul(factor).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow computing effective_qty_per for BOM edge {} -> {}",
+                self.parent, self.child
+            ))
+        })
+    }
+
+    /// Effective component quantity per 1 parent unit including scrap allowance.
     pub fn effective_qty_per(&self) -> Decimal {
-        self.qty_per * (Decimal::ONE + self.scrap_rate)
+        self.checked_effective_qty_per().unwrap_or(Decimal::MAX)
     }
 }
 
@@ -109,7 +126,7 @@ impl CompactBom {
                 )));
             }
             counts[p_idx as usize] += 1;
-            resolved_edges.push((p_idx, c_idx, e.effective_qty_per()));
+            resolved_edges.push((p_idx, c_idx, e.checked_effective_qty_per()?));
         }
 
         let mut parent_offsets = vec![0u32; n + 1];

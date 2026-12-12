@@ -20,3 +20,8 @@ bomcad-erp-core.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+flate2.workspace = true
+bomcad-mrp.workspace = true
+bomcad-ops.workspace = true
+bomcad-quality.workspace = true
+bomcad-docs-pdf.workspace = true

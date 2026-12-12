@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, NaiveDate, NaiveTime};
+use chrono::{Days, NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{
     AccountCode, Actor, Authorizer, CompanyCode, Currency, CustomerId, ErpError, ErpResult,
     EventEnvelope, EventStore, FiscalPeriod, FxTable, InvoiceKind, JournalEntry, JournalLine,
-    Money, PartId, PartyTaxInfo, Permission, SerialNo, TaxInvoice, TaxInvoiceLine, Unit, accounts,
+    Money, PartId, PartyTaxInfo, Permission, Role, SerialNo, TaxInvoice, TaxInvoiceLine, Unit,
+    accounts,
 };
 
 use crate::asset::{AsBuiltComponent, InstalledAsset, ServiceAction, ServiceRecord};
@@ -65,11 +66,18 @@ impl SpareCatalogPrice {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpareCatalog {
     pub prices: BTreeMap<PartId, SpareCatalogPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_table: Option<FxTable>,
 }
 
 impl SpareCatalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_fx_table(mut self, fx_table: FxTable) -> Self {
+        self.fx_table = Some(fx_table);
+        self
     }
 
     pub fn insert(&mut self, entry: SpareCatalogPrice) {
@@ -231,25 +239,25 @@ impl SparePartsQuote {
         if tax_amount < Decimal::ZERO {
             return Err(ErpError::Validation("tax_amount cannot be negative".into()));
         }
+        if fx_rate_to_functional <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "fx_rate_to_functional must be positive".into(),
+            ));
+        }
         let grand = self.subtotal.amount + tax_amount;
-        let mut lines = vec![
-            JournalLine::debit(
-                accounts::ACCOUNTS_RECEIVABLE,
-                grand,
-                self.currency,
-                format!("Spare parts AR for asset {} ({})", self.asset_serial_no, self.quote_id),
-            )
-            .with_functional(functional_currency, fx_rate_to_functional),
-            JournalLine::credit(
-                accounts::SPARE_PARTS_REVENUE,
-                self.subtotal.amount,
-                self.currency,
-                format!("Spare parts revenue 4200 for asset {} ({})", self.asset_serial_no, self.quote_id),
-            )
-            .with_functional(functional_currency, fx_rate_to_functional),
-        ];
-        if tax_amount > Decimal::ZERO {
-            lines.push(
+        let rev_line = JournalLine::credit(
+            accounts::SPARE_PARTS_REVENUE,
+            self.subtotal.amount,
+            self.currency,
+            format!(
+                "Spare parts revenue 4200 for asset {} ({})",
+                self.asset_serial_no, self.quote_id
+            ),
+        )
+        .with_functional(functional_currency, fx_rate_to_functional);
+
+        let tax_line = if tax_amount > Decimal::ZERO {
+            Some(
                 JournalLine::credit(
                     accounts::TAX_PAYABLE,
                     tax_amount,
@@ -257,7 +265,33 @@ impl SparePartsQuote {
                     format!("Output tax on spare parts quote {}", self.quote_id),
                 )
                 .with_functional(functional_currency, fx_rate_to_functional),
-            );
+            )
+        } else {
+            None
+        };
+
+        // Derive functional AR debit from the exact sum of rounded functional credit lines so
+        // multi-currency FX rounding always satisfies `validate_balanced()`.
+        let fn_ar_debit = rev_line.functional_credit
+            + tax_line
+                .as_ref()
+                .map_or(Decimal::ZERO, |t| t.functional_credit);
+        let mut ar_line = JournalLine::debit(
+            accounts::ACCOUNTS_RECEIVABLE,
+            grand,
+            self.currency,
+            format!(
+                "Spare parts AR for asset {} ({})",
+                self.asset_serial_no, self.quote_id
+            ),
+        );
+        ar_line.functional_currency = functional_currency;
+        ar_line.functional_debit = fn_ar_debit;
+        ar_line.functional_credit = Decimal::ZERO;
+
+        let mut lines = vec![ar_line, rev_line];
+        if let Some(tl) = tax_line {
+            lines.push(tl);
         }
         let entry = JournalEntry {
             id: entry_id.into(),
@@ -343,7 +377,15 @@ pub fn preview_spare_from_3d_pick(
 
     let quote_ccy = main_entry.unit_price.currency;
     let rep_qty = comp.qty.value;
-    let rep_ext = Money::new(rep_qty * main_entry.unit_price.amount, quote_ccy).rounded();
+    let rep_ext_amt = rep_qty
+        .checked_mul(main_entry.unit_price.amount)
+        .ok_or_else(|| {
+            ErpError::Validation(format!(
+                "extended price overflow for part '{}' (qty={} * unit_price={})",
+                resolved_part, rep_qty, main_entry.unit_price.amount
+            ))
+        })?;
+    let rep_ext = Money::new(rep_ext_amt, quote_ccy).rounded();
 
     let mut lines = vec![SpareQuoteLine {
         line_no: 1,
@@ -379,14 +421,24 @@ pub fn preview_spare_from_3d_pick(
         let kit_unit_price = if kit_entry.unit_price.currency == quote_ccy {
             kit_entry.unit_price.rounded()
         } else {
-            let fx = fx_table.ok_or_else(|| ErpError::MissingFxRate {
-                from: kit_entry.unit_price.currency,
-                to: quote_ccy,
-                as_of: as_of.to_string(),
-            })?;
+            let fx = fx_table
+                .or(catalog_prices.fx_table.as_ref())
+                .ok_or_else(|| ErpError::MissingFxRate {
+                    from: kit_entry.unit_price.currency,
+                    to: quote_ccy,
+                    as_of: as_of.to_string(),
+                })?;
             fx.convert(kit_entry.unit_price, quote_ccy, as_of)?
         };
-        let kit_ext = Money::new(rep_qty * kit_unit_price.amount, quote_ccy).rounded();
+        let kit_ext_amt = rep_qty
+            .checked_mul(kit_unit_price.amount)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "extended price overflow for adapter kit '{}' (qty={} * unit_price={})",
+                    kit.resolved_kit_part, rep_qty, kit_unit_price.amount
+                ))
+            })?;
+        let kit_ext = Money::new(kit_ext_amt, quote_ccy).rounded();
         subtotal = subtotal.checked_add(kit_ext)?;
         max_lead_days = max_lead_days.max(kit_entry.lead_days);
 
@@ -470,6 +522,13 @@ pub fn preview_spare_from_3d_pick(
         asset.service_history.len() + 1
     );
 
+    let valid_until = as_of.checked_add_days(Days::new(30)).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "quote validity date overflow: as_of {} + 30 days exceeds NaiveDate range",
+            as_of
+        ))
+    })?;
+
     let quote = SparePartsQuote {
         quote_id,
         asset_id: asset.asset_id.clone(),
@@ -477,7 +536,7 @@ pub fn preview_spare_from_3d_pick(
         customer_id: asset.customer_id.clone(),
         company: asset.company.clone(),
         quote_date: as_of,
-        valid_until: as_of + Duration::days(30),
+        valid_until,
         currency: quote_ccy,
         under_warranty,
         revenue_account: AccountCode::from(accounts::SPARE_PARTS_REVENUE),
@@ -508,6 +567,9 @@ pub fn preview_spare_from_3d_pick(
 /// current buyable replacement (including any required adapter kit), builds a priced spare-parts
 /// quote tagged with `SPARE_PARTS_REVENUE` (`4200`), and appends a `field.spare_resolved`
 /// service history event to `EventStore`.
+///
+/// Uses `catalog_prices.fx_table` when present for cross-currency kit conversion; see
+/// [`resolve_spare_from_3d_pick_with_fx`] to pass an explicit [`FxTable`].
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_spare_from_3d_pick(
     asset: &mut InstalledAsset,
@@ -519,6 +581,45 @@ pub fn resolve_spare_from_3d_pick(
     store: &dyn EventStore,
     writer_id: &str,
 ) -> ErpResult<SparePickResolution> {
+    resolve_spare_from_3d_pick_with_fx(
+        asset,
+        picked_solid_or_part,
+        supersessions,
+        catalog_prices,
+        as_of,
+        catalog_prices.fx_table.as_ref(),
+        actor,
+        store,
+        writer_id,
+    )
+}
+
+/// FX-aware variant of [`resolve_spare_from_3d_pick`] accepting an explicit [`FxTable`] for
+/// multi-currency replacement + adapter-kit pricing before persisting `field.spare_resolved`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_spare_from_3d_pick_with_fx(
+    asset: &mut InstalledAsset,
+    picked_solid_or_part: &str,
+    supersessions: &SupersessionMap,
+    catalog_prices: &SpareCatalog,
+    as_of: NaiveDate,
+    fx_table: Option<&FxTable>,
+    actor: &Actor,
+    store: &dyn EventStore,
+    writer_id: &str,
+) -> ErpResult<SparePickResolution> {
+    if !actor
+        .roles
+        .iter()
+        .any(|r| !matches!(r, Role::Agent | Role::Auditor))
+    {
+        return Err(ErpError::Unauthorized {
+            actor: actor.id.clone(),
+            permission: "configure_quote (human approval required to persist field.spare_resolved)"
+                .into(),
+            company: asset.company.to_string(),
+        });
+    }
     Authorizer::check(
         actor,
         Permission::ConfigureQuote,
@@ -532,7 +633,7 @@ pub fn resolve_spare_from_3d_pick(
         supersessions,
         catalog_prices,
         as_of,
-        None,
+        fx_table,
     )?;
 
     let service_record = ServiceRecord {

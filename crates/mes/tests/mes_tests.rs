@@ -2140,3 +2140,2118 @@ fn quarantine_322_intent_posts_to_ledger_and_use_as_is_mrb_unlocks_unit() {
         .unwrap();
     assert_eq!(handoff.handoff.resolved_ncr_ids, vec![ncr.id]);
 }
+
+#[test]
+fn rt3_p0_09_blocked_ncr_and_mrb_scrap_gates_cannot_be_overwritten_by_passing_qa_or_replay() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let operator = shop_operator("op-rt3", "US-01");
+    let inspector = qa_inspector("qa-rt3");
+    let (mut ops, mut quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
+    let mut mes = MesEngine::new("mes-rt3-p0-09");
+
+    let stn_test = StationId::new("STN-RT3-TEST");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(stn_test.clone(), "US01", "US-01", "WC-TEST-01", "Test Bay", true),
+    )
+    .unwrap();
+    mes.station_login(&store, &operator, &stn_test, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+
+    let wo_id = WorkOrderId::new("WO-RT3-P0-09");
+    let wo = ops
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    mes.register_work_order(&store, &admin, wo, Some(main_rtg))
+        .unwrap();
+
+    let bad_sn = SerialNo::new("SN-DEFECTIVE-01");
+
+    // 1. Fail in-process QA on step 20 -> gate becomes BlockedByNcr.
+    let fail = mes
+        .record_station_measurement(
+            &store,
+            &mut quality,
+            &inspector,
+            StationMeasurementInput {
+                inspection_id: "INSP-RT3-FAIL-1".into(),
+                station_id: stn_test.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 20,
+                next_step_seq: None,
+                plan_id: InspectionPlanId::new("IP-REEL-OP20-HIPOT"),
+                parent_serial: Some(bad_sn.clone()),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 10, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![hipot_measurement_volts(
+                    "HIPOT-WITHSTAND",
+                    1,
+                    Decimal::from(400),
+                    "HP-1",
+                )],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+        .unwrap();
+    let ncr = fail.ncr.expect("NCR opened on QA failure");
+    assert_eq!(fail.gate, OperationGate::BlockedByNcr(ncr.id.clone()));
+
+    // 2. Re-submitting a passing measurement while BlockedByNcr MUST fail!
+    let bypass_while_ncr = mes.record_station_measurement(
+        &store,
+        &mut quality,
+        &inspector,
+        StationMeasurementInput {
+            inspection_id: "INSP-RT3-PASS-ATTEMPT-1".into(),
+            station_id: stn_test.clone(),
+            work_order_id: wo_id.clone(),
+            routing_step_seq: 20,
+            next_step_seq: None,
+            plan_id: InspectionPlanId::new("IP-REEL-OP20-HIPOT"),
+            parent_serial: Some(bad_sn.clone()),
+            lot_id: None,
+            measured_at: ts(2026, 4, 2, 8, 15, 0),
+            storage_location: StorageLocation::new("WIP"),
+            affected_qty: Qty::each(1),
+            git_commit: None,
+            measurements: vec![hipot_measurement_volts(
+                "HIPOT-WITHSTAND",
+                1,
+                Decimal::from(2600),
+                "HP-1",
+            )],
+            digital_checks: vec![],
+            fail_severity: Some(NcrSeverity::Critical),
+            ncr_id_override: None,
+            unit_cost_override: Some(Decimal::from(350)),
+            source_inventory_account: None,
+        },
+    );
+    assert!(
+        matches!(bypass_while_ncr, Err(ErpError::Validation(_))),
+        "BlockedByNcr gate must reject passing QA re-submission, got {bypass_while_ncr:?}"
+    );
+
+    // 3. Apply permanent QA MRB Disposition::Scrap -> gate becomes RejectedByMrb.
+    quality
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &ncr.id,
+            DispositionDecision {
+                disposition: Disposition::Scrap,
+                decided_by: inspector.id.clone(),
+                decided_at: d(2026, 4, 2),
+                rationale: "Scrap non-recoverable defective unit".into(),
+                concession_approver: None,
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    let mrb = mes
+        .unlock_after_mrb_disposition(
+            &store,
+            &quality,
+            &inspector,
+            &wo_id,
+            20,
+            Some(&bad_sn),
+            &ncr.id,
+            ts(2026, 4, 2, 8, 20, 0),
+        )
+        .unwrap();
+    assert_eq!(
+        mrb.gate,
+        OperationGate::RejectedByMrb {
+            ncr_id: ncr.id.clone(),
+            disposition: Disposition::Scrap,
+        }
+    );
+
+    // 4. Re-submitting a passing measurement after MRB Scrap MUST fail!
+    let bypass_after_scrap = mes.record_station_measurement(
+        &store,
+        &mut quality,
+        &inspector,
+        StationMeasurementInput {
+            inspection_id: "INSP-RT3-PASS-ATTEMPT-2".into(),
+            station_id: stn_test.clone(),
+            work_order_id: wo_id.clone(),
+            routing_step_seq: 20,
+            next_step_seq: None,
+            plan_id: InspectionPlanId::new("IP-REEL-OP20-HIPOT"),
+            parent_serial: Some(bad_sn.clone()),
+            lot_id: None,
+            measured_at: ts(2026, 4, 2, 8, 25, 0),
+            storage_location: StorageLocation::new("WIP"),
+            affected_qty: Qty::each(1),
+            git_commit: None,
+            measurements: vec![hipot_measurement_volts(
+                "HIPOT-WITHSTAND",
+                1,
+                Decimal::from(2650),
+                "HP-1",
+            )],
+            digital_checks: vec![],
+            fail_severity: Some(NcrSeverity::Critical),
+            ncr_id_override: None,
+            unit_cost_override: Some(Decimal::from(350)),
+            source_inventory_account: None,
+        },
+    );
+    assert!(
+        matches!(bypass_after_scrap, Err(ErpError::Validation(_))),
+        "RejectedByMrb(Scrap) gate must permanently reject passing QA re-submission, got {bypass_after_scrap:?}"
+    );
+
+    // 5. Even if a forged `mes.qa_passed` event exists in store, replay MUST NOT overwrite RejectedByMrb!
+    let key = ExecutionKey::new(wo_id.clone(), Some(bad_sn.clone()), 20);
+    let forged = bomcad_erp_core::EventEnvelope::new(
+        "US01",
+        Some(PlantId::new("US-01")),
+        "attacker",
+        "forged",
+        "mes",
+        wo_id.as_str(),
+        "mes.qa_passed",
+        serde_json::json!({
+            "key": key.clone(),
+            "station_id": stn_test.clone(),
+            "inspection_record_id": "INSP-FORGED",
+            "gate": OperationGate::Unlocked {
+                inspection_record_id: "INSP-FORGED".into(),
+                unlocked_next_step_seq: Some(30),
+            },
+            "measured_at": ts(2026, 4, 2, 8, 30, 0),
+        }),
+    );
+    store.append(&[forged]).unwrap();
+
+    let mut replayed = MesEngine::new("mes-replayed");
+    replayed.replay_from_store(&store, None).unwrap();
+    let gate_after = replayed
+        .operation_gate(&key)
+        .expect("gate preserved after replay");
+    assert_eq!(
+        gate_after,
+        &OperationGate::RejectedByMrb {
+            ncr_id: ncr.id,
+            disposition: Disposition::Scrap,
+        },
+        "replay must never overwrite RejectedByMrb with forged mes.qa_passed"
+    );
+    assert!(
+        replayed
+            .start_operation(
+                &store,
+                &operator,
+                StartOperationInput {
+                    station_id: stn_test,
+                    work_order_id: wo_id,
+                    routing_step_seq: 30,
+                    parent_serial: Some(bad_sn),
+                    started_at: ts(2026, 4, 2, 8, 35, 0),
+                    machine_ratio: None,
+                },
+            )
+            .is_err(),
+        "step 30 must remain permanently blocked for scrapped serial after replay"
+    );
+}
+
+#[test]
+fn rt3_p2_008_concurrent_qa_fail_vs_complete_and_replay_guards() {
+    use bomcad_erp_core::SqliteWalServerStore;
+    use std::sync::{Arc, Barrier};
+
+    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let admin = Actor::system_admin("admin");
+    let operator = shop_operator("op-race", "US-01");
+    let inspector = qa_inspector("qa-race");
+    let (mut ops, mut quality_setup, _sub_rtg, main_rtg) = setup_ops_and_quality();
+    let mut setup_mes = MesEngine::new("mes-setup");
+
+    let stn_test = StationId::new("STN-RACE-TEST");
+    setup_mes
+        .register_station(
+            store.as_ref(),
+            &admin,
+            MesStation::new(stn_test.clone(), "US01", "US-01", "WC-TEST-01", "Test Bay", true),
+        )
+        .unwrap();
+    setup_mes
+        .station_login(store.as_ref(), &operator, &stn_test, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+
+    let wo_id = WorkOrderId::new("WO-RT3-RACE-1");
+    let wo = ops
+        .create_work_order(
+            store.as_ref(),
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    setup_mes
+        .register_work_order(store.as_ref(), &admin, wo, Some(main_rtg))
+        .unwrap();
+
+    let sn = SerialNo::new("SN-RACE-01");
+    setup_mes
+        .start_operation(
+            store.as_ref(),
+            &operator,
+            StartOperationInput {
+                station_id: stn_test.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 20,
+                parent_serial: Some(sn.clone()),
+                started_at: ts(2026, 4, 2, 8, 5, 0),
+                machine_ratio: None,
+            },
+        )
+        .unwrap();
+
+    // 1. Two concurrently replayed MES instances race: QA Fail vs Complete Operation!
+    let mut mes_a = MesEngine::new("mes-http-a");
+    mes_a.replay_from_store(store.as_ref(), None).unwrap();
+    let mut mes_b = MesEngine::new("mes-http-b");
+    mes_b.replay_from_store(store.as_ref(), None).unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let store_a = store.clone();
+    let bar_a = barrier.clone();
+    let stn_a = stn_test.clone();
+    let wo_a = wo_id.clone();
+    let sn_a = sn.clone();
+    let insp_a = inspector.clone();
+
+    let t_qa = std::thread::spawn(move || {
+        bar_a.wait();
+        mes_a.record_station_measurement(
+            store_a.as_ref(),
+            &mut quality_setup,
+            &insp_a,
+            StationMeasurementInput {
+                inspection_id: "INSP-RACE-FAIL-1".into(),
+                station_id: stn_a,
+                work_order_id: wo_a,
+                routing_step_seq: 20,
+                next_step_seq: None,
+                plan_id: InspectionPlanId::new("IP-REEL-OP20-HIPOT"),
+                parent_serial: Some(sn_a),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 10, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![hipot_measurement_volts(
+                    "HIPOT-WITHSTAND",
+                    1,
+                    Decimal::from(400),
+                    "HP-1",
+                )],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+    });
+
+    let store_b = store.clone();
+    let bar_b = barrier.clone();
+    let wo_b = wo_id.clone();
+    let sn_b = sn.clone();
+    let op_b = operator.clone();
+
+    let t_complete = std::thread::spawn(move || {
+        bar_b.wait();
+        mes_b.complete_operation(
+            store_b.as_ref(),
+            &op_b,
+            CompleteOperationInput {
+                work_order_id: wo_b,
+                routing_step_seq: 20,
+                parent_serial: Some(sn_b),
+                completed_at: ts(2026, 4, 2, 8, 15, 0),
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                actual_setup_minutes_override: None,
+                actual_machine_minutes_override: None,
+            },
+        )
+    });
+
+    let qa_res = t_qa.join().unwrap();
+    let comp_res = t_complete.join().unwrap();
+    assert_eq!(
+        usize::from(qa_res.is_ok()) + usize::from(comp_res.is_ok()),
+        1,
+        "exactly one of concurrent QA-fail or complete_operation may commit; qa={qa_res:?}, complete={comp_res:?}"
+    );
+    assert!(
+        matches!(qa_res, Err(ErpError::ConcurrencyConflict { .. }))
+            || matches!(comp_res, Err(ErpError::ConcurrencyConflict { .. })),
+        "losing concurrent writer must receive ConcurrencyConflict"
+    );
+
+    let key = ExecutionKey::new(wo_id.clone(), Some(sn.clone()), 20);
+    let mut replayed = MesEngine::new("mes-verify");
+    replayed.replay_from_store(store.as_ref(), None).unwrap();
+    let exec = replayed.execution(&key).expect("execution exists");
+    let gate = replayed.operation_gate(&key).cloned().unwrap_or_default();
+    assert!(
+        !(exec.status == OperationExecutionStatus::Completed
+            && matches!(gate, OperationGate::BlockedByNcr(_))),
+        "replayed execution must NEVER be Completed while gate is BlockedByNcr"
+    );
+
+    // 2. Deterministic replay guard: even if forged `mes.operation_resumed` and
+    //    `mes.operation_completed` events appear after `mes.qa_failed_ncr_locked`,
+    //    replay MUST keep the execution in `BlockedByNcr`!
+    let store2 = InMemoryEventStore::new();
+    let (mut ops2, mut quality2, _sub_rtg2, main_rtg2) = setup_ops_and_quality();
+    let mut mes2 = MesEngine::new("mes-guard-replay");
+    mes2.register_station(
+        &store2,
+        &admin,
+        MesStation::new(stn_test.clone(), "US01", "US-01", "WC-TEST-01", "Test Bay", true),
+    )
+    .unwrap();
+    mes2.station_login(&store2, &operator, &stn_test, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+    let wo2_id = WorkOrderId::new("WO-RT3-GUARD-2");
+    let wo2 = ops2
+        .create_work_order(
+            &store2,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo2_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg2.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    mes2.register_work_order(&store2, &admin, wo2, Some(main_rtg2))
+        .unwrap();
+    let sn2 = SerialNo::new("SN-GUARD-02");
+    let started = mes2
+        .start_operation(
+            &store2,
+            &operator,
+            StartOperationInput {
+                station_id: stn_test.clone(),
+                work_order_id: wo2_id.clone(),
+                routing_step_seq: 20,
+                parent_serial: Some(sn2.clone()),
+                started_at: ts(2026, 4, 2, 8, 5, 0),
+                machine_ratio: None,
+            },
+        )
+        .unwrap();
+
+    // Clone a stale instance before QA fail to prove stale complete_operation gets ConcurrencyConflict.
+    let mut stale_mes = MesEngine::new("mes-stale");
+    stale_mes.replay_from_store(&store2, None).unwrap();
+
+    let qa_fail = mes2
+        .record_station_measurement(
+            &store2,
+            &mut quality2,
+            &inspector,
+            StationMeasurementInput {
+                inspection_id: "INSP-GUARD-FAIL".into(),
+                station_id: stn_test.clone(),
+                work_order_id: wo2_id.clone(),
+                routing_step_seq: 20,
+                next_step_seq: None,
+                plan_id: InspectionPlanId::new("IP-REEL-OP20-HIPOT"),
+                parent_serial: Some(sn2.clone()),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 10, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![hipot_measurement_volts(
+                    "HIPOT-WITHSTAND",
+                    1,
+                    Decimal::from(400),
+                    "HP-1",
+                )],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(qa_fail.gate, OperationGate::BlockedByNcr(_)));
+
+    let stale_err = stale_mes
+        .complete_operation(
+            &store2,
+            &operator,
+            CompleteOperationInput {
+                work_order_id: wo2_id.clone(),
+                routing_step_seq: 20,
+                parent_serial: Some(sn2.clone()),
+                completed_at: ts(2026, 4, 2, 8, 15, 0),
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                actual_setup_minutes_override: None,
+                actual_machine_minutes_override: None,
+            },
+        )
+        .expect_err("stale complete_operation after QA fail must fail with ConcurrencyConflict");
+    assert!(matches!(stale_err, ErpError::ConcurrencyConflict { .. }));
+
+    // Inject raw forged `mes.operation_resumed` & `mes.operation_completed` directly into store2.
+    let key2 = ExecutionKey::new(wo2_id.clone(), Some(sn2.clone()), 20);
+    let mut forged_completed_exec = started.execution;
+    forged_completed_exec.status = OperationExecutionStatus::Completed;
+    let forged_resume = bomcad_erp_core::EventEnvelope::new(
+        "US01",
+        Some(PlantId::new("US-01")),
+        "attacker",
+        "forged",
+        "mes",
+        wo2_id.as_str(),
+        "mes.operation_resumed",
+        serde_json::json!({
+            "key": key2.clone(),
+            "station_id": stn_test.clone(),
+            "operator_id": "attacker",
+            "resumed_at": ts(2026, 4, 2, 8, 20, 0),
+        }),
+    )
+    .with_occurred_at(ts(2026, 4, 2, 8, 20, 0));
+    let forged_complete = bomcad_erp_core::EventEnvelope::new(
+        "US01",
+        Some(PlantId::new("US-01")),
+        "attacker",
+        "forged",
+        "mes",
+        wo2_id.as_str(),
+        "mes.operation_completed",
+        serde_json::json!({ "execution": forged_completed_exec }),
+    )
+    .with_occurred_at(ts(2026, 4, 2, 8, 25, 0));
+    store2.append(&[forged_resume, forged_complete]).unwrap();
+
+    let mut replayed2 = MesEngine::new("mes-verify-2");
+    replayed2.replay_from_store(&store2, None).unwrap();
+    assert_eq!(
+        replayed2.execution(&key2).unwrap().status,
+        OperationExecutionStatus::BlockedByNcr,
+        "replay must never overwrite BlockedByNcr to Running or Completed"
+    );
+    assert_eq!(replayed2.operation_gate(&key2), Some(&qa_fail.gate));
+}
+
+#[test]
+fn rt3_p2_008_concurrent_bind_component_scan_prevents_duplicate_serial() {
+    use bomcad_erp_core::SqliteWalServerStore;
+    use std::sync::{Arc, Barrier};
+
+    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let admin = Actor::system_admin("admin");
+    let operator = shop_operator("op-genealogy", "US-01");
+    let (mut ops, _quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
+    let mut setup_mes = MesEngine::new("mes-gen-setup");
+
+    let wo_id = WorkOrderId::new("WO-RT3-GEN-RACE");
+    let child_part = PartId::new("MOTOR-DRIVE-01");
+    let wo = ops
+        .create_work_order(
+            store.as_ref(),
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(2),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: child_part.clone(),
+                    required_qty: Qty::each(2),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: Decimal::from(50),
+                    storage_location: StorageLocation::new("MAIN"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap()
+        .order;
+    setup_mes
+        .register_work_order(store.as_ref(), &admin, wo, Some(main_rtg))
+        .unwrap();
+
+    // Two concurrent replayed MesEngine instances attempt to bind CHILD-DUP-001 to SN-A and SN-B!
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for parent_name in ["SN-A", "SN-B"] {
+        let st = store.clone();
+        let bar = barrier.clone();
+        let wo_clone = wo_id.clone();
+        let part_clone = child_part.clone();
+        let op_clone = operator.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut mes = MesEngine::new(format!("mes-bind-{parent_name}"));
+            mes.replay_from_store(st.as_ref(), None).unwrap();
+            bar.wait();
+            mes.bind_component_scan(
+                st.as_ref(),
+                &op_clone,
+                &wo_clone,
+                &SerialNo::new(parent_name),
+                &part_clone,
+                ChildLotOrSerial::serial("CHILD-DUP-001"),
+                Qty::each(1),
+                "MOTOR_SOLID",
+            )
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "only 1 concurrent bind_component_scan may claim unique serial CHILD-DUP-001: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, Err(ErpError::ConcurrencyConflict { .. }))),
+        "losing duplicate-serial bind must fail with ConcurrencyConflict"
+    );
+
+    let mut replayed = MesEngine::new("mes-gen-verify");
+    replayed.replay_from_store(store.as_ref(), None).unwrap();
+    let sn_a_links = replayed.genealogy_links_for_parent(&SerialNo::new("SN-A"));
+    let sn_b_links = replayed.genealogy_links_for_parent(&SerialNo::new("SN-B"));
+    assert_eq!(
+        sn_a_links.len() + sn_b_links.len(),
+        1,
+        "CHILD-DUP-001 must appear on exactly one parent after replay"
+    );
+    assert!(
+        replayed
+            .genealogy()
+            .is_serial_bound(&SerialNo::new("CHILD-DUP-001"))
+    );
+}
+
+#[test]
+fn rt3_p2_007_mes_engine_blocks_cross_company_station_and_work_order_mismatch() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let (mut ops, mut quality, _sub, main_rtg) = setup_ops_and_quality();
+    let mut mes = MesEngine::new("mes-scope-guard");
+
+    let stn_us = StationId::new("STN-US-SCOPE");
+    let stn_de = StationId::new("STN-DE-SCOPE");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(stn_us.clone(), "US01", "US-01", "WC-ASSY-01", "US Cell", false),
+    )
+    .unwrap();
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(stn_de.clone(), "DE01", "DE-01", "WC-ASSY-01", "DE Cell", false),
+    )
+    .unwrap();
+
+    let wo_us_id = WorkOrderId::new("WO-US-SCOPE-1");
+    let wo_de_id = WorkOrderId::new("WO-DE-SCOPE-1");
+    let wo_us = ops
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_us_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    let wo_de = ops
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_de_id.clone(),
+                company: CompanyCode::new("DE01"),
+                plant: PlantId::new("DE-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::EUR,
+                functional_currency: Currency::EUR,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    mes.register_work_order(&store, &admin, wo_us, Some(main_rtg.clone()))
+        .unwrap();
+    mes.register_work_order(&store, &admin, wo_de, Some(main_rtg))
+        .unwrap();
+
+    let us_op = shop_operator("op-us", "US-01");
+    mes.station_login(&store, &us_op, &stn_us, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+
+    // 1. US01/US-01 operator attempting to start DE01 work order on US-01 station -> Unauthorized!
+    let start_err = mes
+        .start_operation(
+            &store,
+            &us_op,
+            StartOperationInput {
+                station_id: stn_us.clone(),
+                work_order_id: wo_de_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 4, 2, 8, 5, 0),
+                machine_ratio: None,
+            },
+        )
+        .expect_err("US operator must not start DE work order on US station");
+    assert!(matches!(start_err, ErpError::Unauthorized { .. }), "{start_err:?}");
+
+    // Even global admin cannot start DE01 WO on US01 station (cross-plant/company mismatch -> Validation).
+    let mismatch_err = mes
+        .start_operation(
+            &store,
+            &admin,
+            StartOperationInput {
+                station_id: stn_us.clone(),
+                work_order_id: wo_de_id,
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 4, 2, 8, 6, 0),
+                machine_ratio: None,
+            },
+        )
+        .expect_err("cross-company WO/station mismatch must fail");
+    assert!(matches!(mismatch_err, ErpError::Validation(_)), "{mismatch_err:?}");
+
+    // 2. US01/US-01 quality inspector attempting to record QA on US01 WO using DE01 station -> Unauthorized!
+    let us_qa = Actor {
+        id: "qa-us".into(),
+        display_name: "US QA".into(),
+        roles: vec![Role::QualityInspector],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let qa_err = mes
+        .record_station_measurement(
+            &store,
+            &mut quality,
+            &us_qa,
+            StationMeasurementInput {
+                inspection_id: "INSP-CROSS-1".into(),
+                station_id: stn_de.clone(),
+                work_order_id: wo_us_id.clone(),
+                routing_step_seq: 10,
+                next_step_seq: None,
+                plan_id: InspectionPlanId::new("QP-REEL-FINAL"),
+                parent_serial: None,
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 9, 0, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                digital_checks: vec![],
+                measurements: vec![caliper_measurement_mm(
+                    "CH-BORE-DIA",
+                    1,
+                    Decimal::new(5000, 2),
+                    "CAL-01",
+                )],
+                fail_severity: None,
+                unit_cost_override: None,
+                ncr_id_override: None,
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("US QA must not record measurement on DE station");
+    assert!(matches!(qa_err, ErpError::Unauthorized { .. }), "{qa_err:?}");
+
+    // Even an unrestricted admin gets Validation error when station/WO company/plant disagree.
+    let qa_mismatch = mes
+        .record_station_measurement(
+            &store,
+            &mut quality,
+            &admin,
+            StationMeasurementInput {
+                inspection_id: "INSP-CROSS-2".into(),
+                station_id: stn_de,
+                work_order_id: wo_us_id,
+                routing_step_seq: 10,
+                next_step_seq: None,
+                plan_id: InspectionPlanId::new("QP-REEL-FINAL"),
+                parent_serial: None,
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 9, 1, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                digital_checks: vec![],
+                measurements: vec![caliper_measurement_mm(
+                    "CH-BORE-DIA",
+                    1,
+                    Decimal::new(5000, 2),
+                    "CAL-01",
+                )],
+                fail_severity: None,
+                unit_cost_override: None,
+                ncr_id_override: None,
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("cross-company station/WO QA mismatch must fail");
+    assert!(matches!(qa_mismatch, ErpError::Validation(_)), "{qa_mismatch:?}");
+}
+
+#[test]
+fn regression_rt3_p3_p0_07_post_completion_qa_fail_mrb_unlock_blocks_double_completion() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let operator = shop_operator("op-double", "US-01");
+    let inspector = Actor {
+        id: "qa-double".into(),
+        display_name: "QA Double".into(),
+        roles: vec![Role::QualityInspector],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let (mut ops, mut quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
+    let mut mes = MesEngine::new("mes-rt3-p0-07a");
+
+    let stn_test = StationId::new("STN-TEST-P07");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(stn_test.clone(), "US01", "US-01", "WC-TEST-01", "Test Bay", true),
+    )
+    .unwrap();
+    mes.station_login(&store, &operator, &stn_test, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+
+    let wo_id = WorkOrderId::new("WO-RT3-P07-DOUBLE");
+    let wo = ops
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    mes.register_work_order(&store, &admin, wo, Some(main_rtg))
+        .unwrap();
+
+    let sn = SerialNo::new("SN-P07-001");
+    mes.start_operation(
+        &store,
+        &operator,
+        StartOperationInput {
+            station_id: stn_test.clone(),
+            work_order_id: wo_id.clone(),
+            routing_step_seq: 20,
+            parent_serial: Some(sn.clone()),
+            started_at: ts(2026, 4, 2, 8, 5, 0),
+            machine_ratio: None,
+        },
+    )
+    .unwrap();
+
+    let completed = mes
+        .complete_operation(
+            &store,
+            &operator,
+            CompleteOperationInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 20,
+                parent_serial: Some(sn.clone()),
+                completed_at: ts(2026, 4, 2, 8, 20, 0),
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                actual_setup_minutes_override: None,
+                actual_machine_minutes_override: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(completed.execution.status, OperationExecutionStatus::Completed);
+    assert!(completed.execution.completed_at.is_some());
+
+    // Record a post-completion failing QA measurement on step 20.
+    let qa_fail = mes
+        .record_station_measurement(
+            &store,
+            &mut quality,
+            &inspector,
+            StationMeasurementInput {
+                inspection_id: "INSP-P07-POST-FAIL".into(),
+                station_id: stn_test.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 20,
+                next_step_seq: None,
+                plan_id: InspectionPlanId::new("IP-REEL-OP20-HIPOT"),
+                parent_serial: Some(sn.clone()),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 25, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![hipot_measurement_volts(
+                    "HIPOT-WITHSTAND",
+                    1,
+                    Decimal::from(400),
+                    "HP-1",
+                )],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Major),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+        .unwrap();
+    let ncr = qa_fail.ncr.expect("NCR created");
+    let key = ExecutionKey::new(wo_id.clone(), Some(sn.clone()), 20);
+    assert_eq!(mes.execution(&key).unwrap().status, OperationExecutionStatus::BlockedByNcr);
+
+    // Apply MRB UseAsIs and unlock the gate -> MUST restore Completed, never Paused!
+    quality
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &ncr.id,
+            DispositionDecision {
+                disposition: Disposition::UseAsIs,
+                decided_by: inspector.id.clone(),
+                decided_at: d(2026, 4, 2),
+                rationale: "Verified dielectric recovery within acceptable margin".into(),
+                concession_approver: Some("mrb-chair".into()),
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    let unlocked = mes
+        .unlock_after_mrb_disposition(
+            &store,
+            &quality,
+            &inspector,
+            &wo_id,
+            20,
+            Some(&sn),
+            &ncr.id,
+            ts(2026, 4, 2, 8, 40, 0),
+        )
+        .unwrap();
+    assert!(matches!(unlocked.gate, OperationGate::UnlockedByMrb { .. }));
+    assert_eq!(
+        mes.execution(&key).unwrap().status,
+        OperationExecutionStatus::Completed,
+        "post-completion MRB unlock must restore Completed status, not Paused"
+    );
+
+    // Calling complete_operation a SECOND time MUST fail!
+    let double_err = mes
+        .complete_operation(
+            &store,
+            &operator,
+            CompleteOperationInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 20,
+                parent_serial: Some(sn.clone()),
+                completed_at: ts(2026, 4, 2, 8, 45, 0),
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                actual_setup_minutes_override: None,
+                actual_machine_minutes_override: None,
+            },
+        )
+        .expect_err("double completion after post-completion QA fail + MRB unlock must be rejected");
+    assert!(matches!(double_err, ErpError::Validation(_)));
+
+    // Cold replay MUST preserve Completed status and keep rejecting double completion.
+    let mut replayed = MesEngine::new("mes-rt3-p0-07a-replay");
+    replayed.replay_from_store(&store, None).unwrap();
+    let replayed_exec = replayed.execution(&key).expect("execution exists on replay");
+    assert_eq!(replayed_exec.status, OperationExecutionStatus::Completed);
+    assert_eq!(replayed_exec.good_qty, Decimal::ONE);
+    assert!(replayed_exec.completed_at.is_some());
+    assert!(
+        replayed
+            .complete_operation(
+                &store,
+                &operator,
+                CompleteOperationInput {
+                    work_order_id: wo_id,
+                    routing_step_seq: 20,
+                    parent_serial: Some(sn),
+                    completed_at: ts(2026, 4, 2, 8, 50, 0),
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: None,
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn regression_rt3_p3_p0_07_concurrent_start_and_resume_station_occ_prevents_dual_running() {
+    use bomcad_erp_core::SqliteWalServerStore;
+    use std::sync::{Arc, Barrier};
+
+    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let admin = Actor::system_admin("admin");
+    let operator = shop_operator("op-stn-race", "US-01");
+    let (mut ops, _quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
+    let mut setup_mes = MesEngine::new("mes-stn-race-setup");
+
+    let stn_id = StationId::new("STN-1");
+    setup_mes
+        .register_station(
+            store.as_ref(),
+            &admin,
+            MesStation::new(stn_id.clone(), "US01", "US-01", "WC-ASSY-01", "Assembly 1", true),
+        )
+        .unwrap();
+    setup_mes
+        .station_login(store.as_ref(), &operator, &stn_id, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+
+    let wo1_id = WorkOrderId::new("WO-1");
+    let wo2_id = WorkOrderId::new("WO-2");
+    for wid in [&wo1_id, &wo2_id] {
+        let wo = ops
+            .create_work_order(
+                store.as_ref(),
+                &admin,
+                CreateWorkOrderInput {
+                    id: wid.clone(),
+                    company: CompanyCode::new("US01"),
+                    plant: PlantId::new("US-01"),
+                    part_id: PartId::new("REEL-ASSY-500"),
+                    revision: Revision::new("B"),
+                    planned_qty: Qty::each(1),
+                    routing_id: main_rtg.id.clone(),
+                    wbs_id: None,
+                    currency: Currency::USD,
+                    functional_currency: Currency::USD,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: Some(Decimal::from(350)),
+                    planned_start: d(2026, 4, 2),
+                    planned_due: d(2026, 4, 5),
+                    git_commit: None,
+                    reservations: vec![],
+                },
+            )
+            .unwrap()
+            .order;
+        setup_mes
+            .register_work_order(store.as_ref(), &admin, wo, Some(main_rtg.clone()))
+            .unwrap();
+    }
+
+    // 1) Two threads replay MesEngine from shared SqliteWalServerStore and concurrently call start_operation on STN-1.
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for (idx, wid) in [wo1_id.clone(), wo2_id.clone()].into_iter().enumerate() {
+        let st = store.clone();
+        let bar = barrier.clone();
+        let op = operator.clone();
+        let stn = stn_id.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut mes = MesEngine::new(format!("mes-race-{idx}"));
+            mes.replay_from_store(st.as_ref(), None).unwrap();
+            bar.wait();
+            let res = mes.start_operation(
+                st.as_ref(),
+                &op,
+                StartOperationInput {
+                    station_id: stn,
+                    work_order_id: wid.clone(),
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    started_at: ts(2026, 4, 2, 8, 5, 0),
+                    machine_ratio: None,
+                },
+            );
+            (wid, res)
+        }));
+    }
+
+    let results: Vec<(WorkOrderId, Result<_, ErpError>)> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+    let conflict_count = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Err(ErpError::ConcurrencyConflict { .. })))
+        .count();
+    assert_eq!(ok_count, 1, "exactly 1 concurrent start_operation may claim STN-1: {results:?}");
+    assert_eq!(conflict_count, 1, "losing thread must get ConcurrencyConflict: {results:?}");
+
+    let mut replayed = MesEngine::new("mes-stn-race-verify");
+    replayed.replay_from_store(store.as_ref(), None).unwrap();
+    let running: Vec<&WorkOrderId> = replayed
+        .executions()
+        .values()
+        .filter(|ex| ex.station_id == stn_id && ex.status == OperationExecutionStatus::Running)
+        .map(|ex| &ex.work_order_id)
+        .collect();
+    assert_eq!(
+        running.len(),
+        1,
+        "STN-1 must have strictly 1 Running operation after concurrent starts, got {running:?}"
+    );
+    let winner = running[0].clone();
+    let loser = if winner == wo1_id { wo2_id.clone() } else { wo1_id.clone() };
+
+    // 2) Pause the winner, then race resume_operation(winner) vs start_operation(loser) on STN-1!
+    replayed
+        .pause_operation(
+            store.as_ref(),
+            &operator,
+            PauseOperationInput {
+                work_order_id: winner.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                paused_at: ts(2026, 4, 2, 8, 10, 0),
+                reason: "Tool check".into(),
+            },
+        )
+        .unwrap();
+
+    let bar2 = Arc::new(Barrier::new(2));
+    let st_a = store.clone();
+    let bar_a = bar2.clone();
+    let op_a = operator.clone();
+    let win_a = winner.clone();
+    let t_resume = std::thread::spawn(move || {
+        let mut mes = MesEngine::new("mes-race-resume");
+        mes.replay_from_store(st_a.as_ref(), None).unwrap();
+        bar_a.wait();
+        mes.resume_operation(
+            st_a.as_ref(),
+            &op_a,
+            ResumeOperationInput {
+                work_order_id: win_a,
+                routing_step_seq: 10,
+                parent_serial: None,
+                resumed_at: ts(2026, 4, 2, 8, 15, 0),
+            },
+        )
+    });
+
+    let st_b = store.clone();
+    let bar_b = bar2.clone();
+    let op_b = operator.clone();
+    let stn_b = stn_id.clone();
+    let lose_b = loser.clone();
+    let t_start = std::thread::spawn(move || {
+        let mut mes = MesEngine::new("mes-race-start-2");
+        mes.replay_from_store(st_b.as_ref(), None).unwrap();
+        bar_b.wait();
+        mes.start_operation(
+            st_b.as_ref(),
+            &op_b,
+            StartOperationInput {
+                station_id: stn_b,
+                work_order_id: lose_b,
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 4, 2, 8, 15, 0),
+                machine_ratio: None,
+            },
+        )
+    });
+
+    let r_res = t_resume.join().unwrap();
+    let s_res = t_start.join().unwrap();
+    assert_eq!(
+        usize::from(r_res.is_ok()) + usize::from(s_res.is_ok()),
+        1,
+        "exactly 1 of concurrent resume_operation and start_operation may claim STN-1"
+    );
+    assert!(
+        matches!(r_res, Err(ErpError::ConcurrencyConflict { .. }))
+            || matches!(s_res, Err(ErpError::ConcurrencyConflict { .. }))
+    );
+
+    let mut replayed2 = MesEngine::new("mes-stn-race-verify-2");
+    replayed2.replay_from_store(store.as_ref(), None).unwrap();
+    let running2: Vec<&WorkOrderId> = replayed2
+        .executions()
+        .values()
+        .filter(|ex| ex.station_id == stn_id && ex.status == OperationExecutionStatus::Running)
+        .map(|ex| &ex.work_order_id)
+        .collect();
+    assert_eq!(
+        running2.len(),
+        1,
+        "STN-1 must have strictly 1 Running operation after concurrent resume vs start, got {running2:?}"
+    );
+}
+
+#[test]
+fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards() {
+    use bomcad_ops::{WorkOrder, WorkOrderStatus};
+    use bomcad_quality::PhysicalMeasurement;
+    let dec = |s: &str| s.parse::<Decimal>().unwrap();
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("mes-admin");
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let mut mes = MesEngine::new("mes-p3-guard");
+    let mut qe = QualityEngine::new("qm-p3-guard");
+
+    let wc = WorkCenterId::new("WC-ASSY-1");
+    let stn_id = StationId::new("STN-P3-1");
+    mes.register_station(
+        &store,
+        &admin,
+        MesStation::new(
+            stn_id.clone(),
+            company.clone(),
+            plant.clone(),
+            wc.clone(),
+            "Assy 1",
+            true,
+        ),
+    )
+    .unwrap();
+    mes.station_login(&store, &admin, &stn_id, ts(2026, 6, 1, 8, 0, 0))
+        .unwrap();
+
+    let rtg = Routing {
+        id: RoutingId::new("RTG-P3-CRIT"),
+        part_id: PartId::new("PART-CRITICAL"),
+        revision: Revision::new("A"),
+        plant: plant.clone(),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: wc.clone(),
+                description: "Step 10".into(),
+                setup_minutes: dec("5"),
+                run_minutes_per_unit: dec("10"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: wc.clone(),
+                description: "Step 20".into(),
+                setup_minutes: dec("5"),
+                run_minutes_per_unit: dec("10"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let wo = WorkOrder {
+        id: WorkOrderId::new("WO-P3-1"),
+        company: company.clone(),
+        plant: plant.clone(),
+        part_id: PartId::new("PART-CRITICAL"),
+        revision: Revision::new("A"),
+        planned_qty: Qty::new(dec("2"), Unit::Ea),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: Decimal::ZERO,
+        status: WorkOrderStatus::Released,
+        routing_id: rtg.id.clone(),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: dec("100.00"),
+        planned_start: d(2026, 6, 1),
+        planned_due: d(2026, 6, 10),
+        actual_start: None,
+        actual_finish: None,
+        git_commit: None,
+        reservations: vec![],
+        confirmations: vec![],
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: Decimal::ZERO,
+        wip_machine_cost: Decimal::ZERO,
+        wip_scrapped_cost: Decimal::ZERO,
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: Decimal::ZERO,
+    };
+    mes.register_work_order(&store, &admin, wo, Some(rtg)).unwrap();
+
+    // 1. RT3-P3-P0-01: machine_ratio = Decimal::MAX rejected cleanly on start_operation!
+    let ratio_err = mes
+        .start_operation(
+            &store,
+            &admin,
+            StartOperationInput {
+                station_id: stn_id.clone(),
+                work_order_id: WorkOrderId::new("WO-P3-1"),
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 6, 1, 8, 5, 0),
+                machine_ratio: Some(Decimal::MAX),
+            },
+        )
+        .expect_err("Decimal::MAX machine_ratio must be rejected without panic");
+    assert!(matches!(ratio_err, ErpError::Validation(_)));
+
+    // Start cleanly with valid ratio, then attempt complete with good_qty=Decimal::MAX, scrap_qty=1.
+    mes.start_operation(
+        &store,
+        &admin,
+        StartOperationInput {
+            station_id: stn_id.clone(),
+            work_order_id: WorkOrderId::new("WO-P3-1"),
+            routing_step_seq: 10,
+            parent_serial: None,
+            started_at: ts(2026, 6, 1, 8, 5, 0),
+            machine_ratio: Some(Decimal::ONE),
+        },
+    )
+    .unwrap();
+    let complete_err = mes
+        .complete_operation(
+            &store,
+            &admin,
+            CompleteOperationInput {
+                work_order_id: WorkOrderId::new("WO-P3-1"),
+                routing_step_seq: 10,
+                parent_serial: None,
+                completed_at: ts(2026, 6, 1, 8, 10, 0),
+                good_qty: Decimal::MAX,
+                scrap_qty: Decimal::ONE,
+                actual_setup_minutes_override: None,
+                actual_machine_minutes_override: None,
+            },
+        )
+        .expect_err("good_qty=Decimal::MAX + scrap_qty=1 must return Validation error, never panic");
+    assert!(matches!(complete_err, ErpError::Validation(_)));
+
+    // 2. RT3-P3-P0-06: Register strict plan for PART-CRITICAL and loose plan for OTHER-BRACKET.
+    let crit_plan = InspectionPlan {
+        id: InspectionPlanId::new("QP-MES-PART-CRITICAL"),
+        part_id: PartId::new("PART-CRITICAL"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::InProcess,
+        title: "Critical Bore Plan".into(),
+        characteristics: vec![Characteristic::bilateral(
+            "CH-BORE",
+            "Critical Bore (mm)",
+            dec("50.00"),
+            dec("-0.05"),
+            dec("0.05"),
+            Unit::Mm,
+        )],
+        required_digital_checks: vec![],
+        atex_certificate_ref: None,
+    };
+    let loose_other_plan = InspectionPlan {
+        id: InspectionPlanId::new("QP-MES-LOOSE-OTHER"),
+        part_id: PartId::new("OTHER-BRACKET"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::InProcess,
+        title: "Loose Other Bracket Plan".into(),
+        characteristics: vec![Characteristic::bilateral(
+            "CH-LOOSE",
+            "Loose Bracket Dim (mm)",
+            dec("500.0"),
+            dec("-500.0"),
+            dec("500.0"),
+            Unit::Mm,
+        )],
+        required_digital_checks: vec![],
+        atex_certificate_ref: None,
+    };
+    qe.register_plan(crit_plan).unwrap();
+    qe.register_plan(loose_other_plan).unwrap();
+
+    // (b) Submitting another part's InspectionPlan MUST be rejected with Validation error!
+    let wrong_plan_err = mes
+        .record_station_measurement(
+            &store,
+            &mut qe,
+            &admin,
+            StationMeasurementInput {
+                inspection_id: "INSP-WRONG-PLAN".into(),
+                station_id: stn_id.clone(),
+                work_order_id: WorkOrderId::new("WO-P3-1"),
+                routing_step_seq: 10,
+                parent_serial: None,
+                plan_id: InspectionPlanId::new("QP-MES-LOOSE-OTHER"),
+                lot_id: None,
+                storage_location: StorageLocation::new("WIP1"),
+                affected_qty: Qty::new(Decimal::ONE, Unit::Ea),
+                measured_at: ts(2026, 6, 1, 8, 12, 0),
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "CH-LOOSE".into(),
+                    sample_no: 1,
+                    measured: Qty::new(dec("999.0"), Unit::Mm),
+                    is_coupon: false,
+                    gauge_id: None,
+                    notes: None,
+                }],
+                digital_checks: vec![],
+                next_step_seq: Some(20),
+                git_commit: None,
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: None,
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("another part's InspectionPlan must be rejected");
+    assert!(matches!(wrong_plan_err, ErpError::Validation(_)));
+
+    // (a) Fail QA on step 10 (parent_serial=None) -> BlockedByNcr active!
+    let fail_out = mes
+        .record_station_measurement(
+            &store,
+            &mut qe,
+            &admin,
+            StationMeasurementInput {
+                inspection_id: "INSP-FAIL-10".into(),
+                station_id: stn_id.clone(),
+                work_order_id: WorkOrderId::new("WO-P3-1"),
+                routing_step_seq: 10,
+                parent_serial: None,
+                plan_id: InspectionPlanId::new("QP-MES-PART-CRITICAL"),
+                lot_id: None,
+                storage_location: StorageLocation::new("WIP1"),
+                affected_qty: Qty::new(Decimal::ONE, Unit::Ea),
+                measured_at: ts(2026, 6, 1, 8, 15, 0),
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "CH-BORE".into(),
+                    sample_no: 1,
+                    measured: Qty::new(dec("55.00"), Unit::Mm),
+                    is_coupon: false,
+                    gauge_id: None,
+                    notes: None,
+                }],
+                digital_checks: vec![],
+                next_step_seq: Some(20),
+                git_commit: None,
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: None,
+                source_inventory_account: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(fail_out.verdict, InspectionVerdict::Fail);
+    assert!(matches!(fail_out.gate, OperationGate::BlockedByNcr(_)));
+
+    // Passing QA on downstream step 20 (parent_serial=None) MUST be rejected by step 10 NCR gate!
+    let step20_err = mes
+        .record_station_measurement(
+            &store,
+            &mut qe,
+            &admin,
+            StationMeasurementInput {
+                inspection_id: "INSP-BYPASS-20".into(),
+                station_id: stn_id.clone(),
+                work_order_id: WorkOrderId::new("WO-P3-1"),
+                routing_step_seq: 20,
+                parent_serial: None,
+                plan_id: InspectionPlanId::new("QP-MES-PART-CRITICAL"),
+                lot_id: None,
+                storage_location: StorageLocation::new("WIP1"),
+                affected_qty: Qty::new(Decimal::ONE, Unit::Ea),
+                measured_at: ts(2026, 6, 1, 8, 20, 0),
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "CH-BORE".into(),
+                    sample_no: 1,
+                    measured: Qty::new(dec("50.00"), Unit::Mm),
+                    is_coupon: false,
+                    gauge_id: None,
+                    notes: None,
+                }],
+                digital_checks: vec![],
+                next_step_seq: None,
+                git_commit: None,
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: None,
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("downstream step 20 must be blocked by step 10 NCR lock");
+    assert!(matches!(step20_err, ErpError::Validation(_)));
+
+    // Passing QA on step 10 with parent_serial=Some("SN-1") MUST ALSO be blocked by WO-level NCR gate!
+    let serial_err = mes
+        .record_station_measurement(
+            &store,
+            &mut qe,
+            &admin,
+            StationMeasurementInput {
+                inspection_id: "INSP-BYPASS-SN".into(),
+                station_id: stn_id,
+                work_order_id: WorkOrderId::new("WO-P3-1"),
+                routing_step_seq: 10,
+                parent_serial: Some(SerialNo::new("SN-1")),
+                plan_id: InspectionPlanId::new("QP-MES-PART-CRITICAL"),
+                lot_id: None,
+                storage_location: StorageLocation::new("WIP1"),
+                affected_qty: Qty::new(Decimal::ONE, Unit::Ea),
+                measured_at: ts(2026, 6, 1, 8, 21, 0),
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "CH-BORE".into(),
+                    sample_no: 1,
+                    measured: Qty::new(dec("50.00"), Unit::Mm),
+                    is_coupon: false,
+                    gauge_id: None,
+                    notes: None,
+                }],
+                digital_checks: vec![],
+                next_step_seq: Some(20),
+                git_commit: None,
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: None,
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("serialized step 10 must be blocked by WO-level NCR lock");
+    assert!(matches!(serial_err, ErpError::Validation(_)));
+}
+
+#[test]
+fn regression_rt3_p4_p0_04_cross_station_occ_and_atomic_qa_failure_commit() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let operator = shop_operator("op-rt3-p4", "US-01");
+    let inspector = qa_inspector("qa-rt3-p4");
+    let (mut ops, mut quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
+
+    let stn_asm_1 = StationId::new("STN-ASM-1");
+    let stn_asm_2 = StationId::new("STN-ASM-2");
+    let stn_test_1 = StationId::new("STN-TEST-1");
+    let wo_id = WorkOrderId::new("WO-RT3-P4-04");
+    let sn = SerialNo::new("SN-RT3-P4-01");
+
+    let mut setup = MesEngine::new("mes-setup");
+    setup
+        .register_station(
+            &store,
+            &admin,
+            MesStation::new(stn_asm_1.clone(), "US01", "US-01", "WC-ASSY-01", "Asm 1", true),
+        )
+        .unwrap();
+    setup
+        .register_station(
+            &store,
+            &admin,
+            MesStation::new(stn_asm_2.clone(), "US01", "US-01", "WC-ASSY-01", "Asm 2", true),
+        )
+        .unwrap();
+    setup
+        .register_station(
+            &store,
+            &admin,
+            MesStation::new(stn_test_1.clone(), "US01", "US-01", "WC-TEST-01", "Test 1", true),
+        )
+        .unwrap();
+    for stn in [&stn_asm_1, &stn_asm_2, &stn_test_1] {
+        setup
+            .station_login(&store, &operator, stn, ts(2026, 4, 2, 8, 0, 0))
+            .unwrap();
+    }
+
+    let wo = ops
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    setup
+        .register_work_order(&store, &admin, wo, Some(main_rtg))
+        .unwrap();
+
+    // (1) Cross-station OCC split-brain: two replayed instances starting the SAME (WO, SN, step 10)
+    //     on sibling stations STN-ASM-1 and STN-ASM-2 -> second MUST fail with ConcurrencyConflict
+    //     and only 1 mes.operation_started may be persisted!
+    let mut eng_1 = MesEngine::new("mes-asm-1");
+    eng_1.replay_from_store(&store, None).unwrap();
+    let mut eng_2 = MesEngine::new("mes-asm-2");
+    eng_2.replay_from_store(&store, None).unwrap();
+
+    eng_1
+        .start_operation(
+            &store,
+            &operator,
+            StartOperationInput {
+                station_id: stn_asm_1.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: Some(sn.clone()),
+                started_at: ts(2026, 4, 2, 8, 5, 0),
+                machine_ratio: None,
+            },
+        )
+        .expect("first station start_operation succeeds");
+
+    let dup_err = eng_2
+        .start_operation(
+            &store,
+            &operator,
+            StartOperationInput {
+                station_id: stn_asm_2,
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: Some(sn.clone()),
+                started_at: ts(2026, 4, 2, 8, 5, 1),
+                machine_ratio: None,
+            },
+        )
+        .expect_err("sibling station duplicate start_operation must fail with ConcurrencyConflict");
+    assert!(
+        matches!(dup_err, ErpError::ConcurrencyConflict { .. }),
+        "expected ConcurrencyConflict, got {dup_err:?}"
+    );
+    let started_step10 = store
+        .query(&EventFilter {
+            event_type: Some("mes.operation_started".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        started_step10.len(),
+        1,
+        "must persist strictly 1 mes.operation_started for step 10"
+    );
+
+    // (2) Post-NCR cross-station step start: replay eng_qa and eng_step20 BEFORE QA fail.
+    //     eng_qa fails step 10 at STN-ASM-1 -> BlockedByNcr; eng_step20 trying to start step 20
+    //     at STN-TEST-1 MUST fail with ConcurrencyConflict (and 0 step-20 events persisted).
+    let mut eng_qa = MesEngine::new("mes-qa");
+    eng_qa.replay_from_store(&store, None).unwrap();
+    let mut eng_step20 = MesEngine::new("mes-step20");
+    eng_step20.replay_from_store(&store, None).unwrap();
+
+    let qa_fail = eng_qa
+        .record_station_measurement(
+            &store,
+            &mut quality,
+            &inspector,
+            StationMeasurementInput {
+                inspection_id: "INSP-RT3-P4-FAIL-1".into(),
+                station_id: stn_asm_1.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                next_step_seq: Some(20),
+                plan_id: InspectionPlanId::new("IP-REEL-OP10"),
+                parent_serial: Some(sn.clone()),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 10, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![
+                    // BORE-DEPTH nominal 25.00 +/- 0.15 -> 30.00 fails!
+                    caliper_measurement_mm("BORE-DEPTH", 1, Decimal::from(30), "CAL-1"),
+                    torque_measurement_nm("COVER-TORQUE", 1, Decimal::new(125, 1), "TRQ-1"),
+                ],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+        .expect("QA failure on step 10 succeeds and locks WO");
+    assert_eq!(qa_fail.verdict, InspectionVerdict::Fail);
+    assert!(matches!(qa_fail.gate, OperationGate::BlockedByNcr(_)));
+
+    let post_ncr_err = eng_step20
+        .start_operation(
+            &store,
+            &operator,
+            StartOperationInput {
+                station_id: stn_test_1,
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 20,
+                parent_serial: Some(sn.clone()),
+                started_at: ts(2026, 4, 2, 8, 11, 0),
+                machine_ratio: None,
+            },
+        )
+        .expect_err("stale start_operation for step 20 after step 10 NCR lock must fail with ConcurrencyConflict");
+    assert!(
+        matches!(post_ncr_err, ErpError::ConcurrencyConflict { .. }),
+        "expected ConcurrencyConflict, got {post_ncr_err:?}"
+    );
+    let all_started = store
+        .query(&EventFilter {
+            event_type: Some("mes.operation_started".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        all_started.len(),
+        1,
+        "no step 20 mes.operation_started may be persisted after step 10 NCR lock"
+    );
+
+    // (3) Atomic QA failure commit: when a concurrent mes.operation_paused commits before
+    //     record_station_measurement's atomic append_expected, record_station_measurement MUST
+    //     fail with ConcurrencyConflict while leaving ZERO orphaned qm.inspection_recorded and
+    //     ZERO orphaned ncr.opened events in EventStore (and leaving `quality` unmutated)!
+    let store3 = InMemoryEventStore::new();
+    let (mut ops3, mut quality3, _, main_rtg3) = setup_ops_and_quality();
+    let mut setup3 = MesEngine::new("mes-atomic-setup");
+    setup3
+        .register_station(
+            &store3,
+            &admin,
+            MesStation::new(stn_asm_1.clone(), "US01", "US-01", "WC-ASSY-01", "Asm 1", true),
+        )
+        .unwrap();
+    setup3
+        .station_login(&store3, &operator, &stn_asm_1, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+    let wo3_id = WorkOrderId::new("WO-RT3-P4-ATOMIC");
+    let wo3 = ops3
+        .create_work_order(
+            &store3,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo3_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg3.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    setup3
+        .register_work_order(&store3, &admin, wo3, Some(main_rtg3))
+        .unwrap();
+    setup3
+        .start_operation(
+            &store3,
+            &operator,
+            StartOperationInput {
+                station_id: stn_asm_1.clone(),
+                work_order_id: wo3_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: Some(sn.clone()),
+                started_at: ts(2026, 4, 2, 8, 5, 0),
+                machine_ratio: None,
+            },
+        )
+        .unwrap();
+
+    // Two concurrently replayed engines: eng_pause pauses WO-3 before eng_qa commits QA fail.
+    let mut eng_pause = MesEngine::new("mes-pause");
+    eng_pause.replay_from_store(&store3, None).unwrap();
+    let mut eng_qa3 = MesEngine::new("mes-qa-stale");
+    eng_qa3.replay_from_store(&store3, None).unwrap();
+
+    // Inject concurrent pause between replay and QA fail (even if injected right before append_expected,
+    // StagingEventStore ensures 0 QM/NCR events touch store3 before append_expected).
+    eng_pause
+        .pause_operation(
+            &store3,
+            &operator,
+            PauseOperationInput {
+                work_order_id: wo3_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: Some(sn.clone()),
+                paused_at: ts(2026, 4, 2, 8, 8, 0),
+                reason: "Concurrent operator pause".into(),
+            },
+        )
+        .unwrap();
+
+    let qa_conflict = eng_qa3
+        .record_station_measurement(
+            &store3,
+            &mut quality3,
+            &inspector,
+            StationMeasurementInput {
+                inspection_id: "INSP-ATOMIC-ORPHAN-CHECK".into(),
+                station_id: stn_asm_1,
+                work_order_id: wo3_id.clone(),
+                routing_step_seq: 10,
+                next_step_seq: Some(20),
+                plan_id: InspectionPlanId::new("IP-REEL-OP10"),
+                parent_serial: Some(sn),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 10, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![
+                    caliper_measurement_mm("BORE-DEPTH", 1, Decimal::from(30), "CAL-1"),
+                    torque_measurement_nm("COVER-TORQUE", 1, Decimal::new(125, 1), "TRQ-1"),
+                ],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("stale QA fail after concurrent pause must fail with ConcurrencyConflict");
+    assert!(
+        matches!(qa_conflict, ErpError::ConcurrencyConflict { .. }),
+        "expected ConcurrencyConflict, got {qa_conflict:?}"
+    );
+
+    let qm_events = store3
+        .query(&EventFilter {
+            event_type: Some("qm.inspection_recorded".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let ncr_events = store3
+        .query(&EventFilter {
+            event_type: Some("ncr.opened".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let lock_events = store3
+        .query(&EventFilter {
+            event_type: Some("mes.qa_failed_ncr_locked".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(qm_events.len(), 0, "must leave 0 orphaned qm.inspection_recorded events");
+    assert_eq!(ncr_events.len(), 0, "must leave 0 orphaned ncr.opened events");
+    assert_eq!(lock_events.len(), 0, "must leave 0 mes.qa_failed_ncr_locked events");
+    assert!(
+        quality3.inspections().is_empty() && quality3.ncrs().is_empty(),
+        "in-memory QualityEngine must remain unmutated on ConcurrencyConflict"
+    );
+
+    // (4) Also prove via an intercepting EventStore that `record_station_measurement` NEVER calls
+    //     `store.append` directly and handles a concurrent write injected right at `append_expected`
+    //     atomically with 0 orphaned `qm.inspection_recorded` / `ncr.opened` events!
+    struct MidFlightRejectStore {
+        inner: InMemoryEventStore,
+        direct_append_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl EventStore for MidFlightRejectStore {
+        fn append(&self, events: &[bomcad_erp_core::EventEnvelope]) -> bomcad_erp_core::ErpResult<Vec<bomcad_erp_core::EventEnvelope>> {
+            self.direct_append_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.append(events)
+        }
+        fn append_expected(
+            &self,
+            aggregate_type: &str,
+            aggregate_id: &str,
+            expected_version: u64,
+            events: &[bomcad_erp_core::EventEnvelope],
+        ) -> bomcad_erp_core::ErpResult<Vec<bomcad_erp_core::EventEnvelope>> {
+            // Simulate a concurrent MES event committing right before this atomic batch!
+            let injected = bomcad_erp_core::EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                "op-interloper",
+                "mes-interloper",
+                aggregate_type,
+                aggregate_id,
+                "mes.operation_paused",
+                serde_json::json!({}),
+            );
+            self.inner.append(&[injected])?;
+            self.inner
+                .append_expected(aggregate_type, aggregate_id, expected_version, events)
+        }
+        fn query(&self, filter: &EventFilter) -> bomcad_erp_core::ErpResult<Vec<bomcad_erp_core::EventEnvelope>> {
+            self.inner.query(filter)
+        }
+        fn get(&self, id: bomcad_erp_core::EventId) -> bomcad_erp_core::ErpResult<Option<bomcad_erp_core::EventEnvelope>> {
+            self.inner.get(id)
+        }
+        fn latest_seq(&self) -> bomcad_erp_core::ErpResult<u64> {
+            self.inner.latest_seq()
+        }
+        fn save_checkpoint(&self, cp: &bomcad_erp_core::Checkpoint) -> bomcad_erp_core::ErpResult<()> {
+            self.inner.save_checkpoint(cp)
+        }
+        fn latest_checkpoint(&self, company: &CompanyCode) -> bomcad_erp_core::ErpResult<Option<bomcad_erp_core::Checkpoint>> {
+            self.inner.latest_checkpoint(company)
+        }
+    }
+
+    let intercept = MidFlightRejectStore {
+        inner: InMemoryEventStore::new(),
+        direct_append_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let (mut ops4, mut quality4, _, main_rtg4) = setup_ops_and_quality();
+    let mut mes4 = MesEngine::new("mes-midflight");
+    let stn_mid = StationId::new("STN-MID-1");
+    mes4.register_station(
+        &intercept.inner,
+        &admin,
+        MesStation::new(stn_mid.clone(), "US01", "US-01", "WC-ASSY-01", "Mid 1", true),
+    )
+    .unwrap();
+    mes4.station_login(&intercept.inner, &operator, &stn_mid, ts(2026, 4, 2, 8, 0, 0))
+        .unwrap();
+    let wo4_id = WorkOrderId::new("WO-RT3-P4-MIDFLIGHT");
+    let wo4 = ops4
+        .create_work_order(
+            &intercept.inner,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo4_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("REEL-ASSY-500"),
+                revision: Revision::new("B"),
+                planned_qty: Qty::each(1),
+                routing_id: main_rtg4.id.clone(),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(350)),
+                planned_start: d(2026, 4, 2),
+                planned_due: d(2026, 4, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap()
+        .order;
+    mes4.register_work_order(&intercept.inner, &admin, wo4, Some(main_rtg4))
+        .unwrap();
+    mes4.start_operation(
+        &intercept.inner,
+        &operator,
+        StartOperationInput {
+            station_id: stn_mid.clone(),
+            work_order_id: wo4_id.clone(),
+            routing_step_seq: 10,
+            parent_serial: Some(SerialNo::new("SN-MID-1")),
+            started_at: ts(2026, 4, 2, 8, 5, 0),
+            machine_ratio: None,
+        },
+    )
+    .unwrap();
+
+    let mid_err = mes4
+        .record_station_measurement(
+            &intercept,
+            &mut quality4,
+            &inspector,
+            StationMeasurementInput {
+                inspection_id: "INSP-MIDFLIGHT-FAIL".into(),
+                station_id: stn_mid,
+                work_order_id: wo4_id,
+                routing_step_seq: 10,
+                next_step_seq: Some(20),
+                plan_id: InspectionPlanId::new("IP-REEL-OP10"),
+                parent_serial: Some(SerialNo::new("SN-MID-1")),
+                lot_id: None,
+                measured_at: ts(2026, 4, 2, 8, 10, 0),
+                storage_location: StorageLocation::new("WIP"),
+                affected_qty: Qty::each(1),
+                git_commit: None,
+                measurements: vec![
+                    caliper_measurement_mm("BORE-DEPTH", 1, Decimal::from(30), "CAL-1"),
+                    torque_measurement_nm("COVER-TORQUE", 1, Decimal::new(125, 1), "TRQ-1"),
+                ],
+                digital_checks: vec![],
+                fail_severity: Some(NcrSeverity::Critical),
+                ncr_id_override: None,
+                unit_cost_override: Some(Decimal::from(350)),
+                source_inventory_account: None,
+            },
+        )
+        .expect_err("mid-flight concurrent pause must fail with ConcurrencyConflict");
+    assert!(matches!(mid_err, ErpError::ConcurrencyConflict { .. }));
+    assert_eq!(
+        intercept
+            .direct_append_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "record_station_measurement must NEVER call store.append outside atomic append_expected"
+    );
+    assert_eq!(
+        intercept
+            .inner
+            .query(&EventFilter {
+                event_type: Some("qm.inspection_recorded".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        intercept
+            .inner
+            .query(&EventFilter {
+                event_type: Some("ncr.opened".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(quality4.inspections().is_empty() && quality4.ncrs().is_empty());
+}

@@ -4,12 +4,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bomcad_compliance::{
+    CfdiCancellationFolio, CfdiCancellationMotivo, CfdiCancellationRequest, MockPacTransport,
+    MxCfdiPack,
+};
 use bomcad_erp_core::{
     Actor, CompanyCode, Currency, EventEnvelope, EventStore, FiscalPeriod, JournalEntry,
     JournalLine, JsonlSqliteStore, PlantId, accounts,
 };
 use bomcad_server::{AppState, ServerConfig, build_router};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -55,6 +59,31 @@ fn prepare_volttrack_workspace_copy() -> TempDir {
     );
     let tmp = TempDir::new().expect("create temp workspace copy");
     copy_dir_recursive(live, tmp.path());
+    // Refresh the MX SAT <Acuse> cancellation artifact in the temp copy with the current
+    // W3C C14N 1.0 XMLDSig signer in case the on-disk scratch snapshot predates C14N hardening.
+    let acuse_path = tmp.path().join("compliance/mx-cancel-2026-001.xml");
+    if acuse_path.is_file() {
+        let mx_pack = MxCfdiPack::default();
+        let pac = MockPacTransport::new();
+        let cancel_req = CfdiCancellationRequest {
+            rfc_emisor: "VTM200101AB1".into(),
+            fecha: d(2026, 5, 21)
+                .and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap())
+                .and_utc(),
+            folios: vec![CfdiCancellationFolio {
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                motivo: CfdiCancellationMotivo::ErrorsWithRelation,
+                folio_sustitucion: Some("8565ED55-1294-413D-BC14-0CED227B369C".into()),
+            }],
+        };
+        let req_art = mx_pack
+            .generate_cancellation(&cancel_req)
+            .expect("generate MX cancellation request");
+        let acuse = pac
+            .cancel_cfdi(&req_art)
+            .expect("sign MX SAT AcuseCancelacion");
+        fs::write(&acuse_path, acuse.xml.as_bytes()).expect("write refreshed MX acuse");
+    }
     tmp
 }
 
@@ -314,11 +343,11 @@ const ALL_11_ROLES: [RoleMatrixExpectation; 11] = [
 async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
     let ws = prepare_volttrack_workspace_copy();
 
-    // Prepare a real Tier 1 JSONL source + custom target SQLite so `admin` graduation returns HTTP 200
-    // while every non-admin role is rejected at the RBAC boundary with HTTP 403!
-    let grad_tmp = TempDir::new().expect("temp graduation dirs");
-    let tier1_src = grad_tmp.path().join("tier1-src");
-    let grad_dst_sqlite = grad_tmp.path().join("graduated.sqlite");
+    // Prepare a real Tier 1 JSONL source + custom target SQLite INSIDE the workspace so `admin`
+    // graduation returns HTTP 200 while every non-admin role is rejected at the RBAC boundary (403).
+    let grad_root = ws.path().join("grad-test");
+    let tier1_src = grad_root.join("tier1-src");
+    let grad_dst_sqlite = grad_root.join("graduated.sqlite");
     {
         let jsonl = JsonlSqliteStore::open(&tier1_src).expect("create Tier 1 JSONL source");
         let ev = EventEnvelope::new(
@@ -336,12 +365,27 @@ async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
 
     let (addr, server_task) = spawn_router_server(ws.path()).await;
 
-    // First verify live VoltTrack compliance normalization & 10/10 xmllint+OpenSSL+US validation!
+    // First verify live VoltTrack compliance normalization & 17/17 7-country validation (US/DE/MX/FR/IT/BR/IN)!
     let (st, comp) = http_json(addr, "GET", "/api/compliance/artifacts", &[], None).await;
     assert_eq!(st, 200);
     assert_eq!(comp["ok"], true);
-    assert_eq!(comp["data"]["total"], 10, "expected exact 10 compliance artifacts without duplication: {comp}");
-    assert_eq!(comp["data"]["passed"], 10);
+    assert_eq!(
+        comp["data"]["total"], 17,
+        "expected exact 17 7-country compliance artifacts without duplication: {comp}"
+    );
+    assert_eq!(comp["data"]["passed"], 17);
+    let jurisdictions: std::collections::BTreeSet<String> = comp["data"]["artifacts"]
+        .as_array()
+        .expect("artifacts array")
+        .iter()
+        .filter_map(|a| a["jurisdiction"].as_str().map(ToOwned::to_owned))
+        .collect();
+    for expected_jur in ["US", "DE", "MX", "FR", "IT", "BR", "IN"] {
+        assert!(
+            jurisdictions.contains(expected_jur),
+            "expected jurisdiction {expected_jur} in 7-country compliance set, got {jurisdictions:?}"
+        );
+    }
 
     let (xml_st, xml_ct, xml_bytes) = http_raw(
         addr,
@@ -358,8 +402,11 @@ async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
     let (val_st, val_body) =
         http_json(addr, "POST", "/api/compliance/validate", &[], Some(&json!({}))).await;
     assert_eq!(val_st, 200, "{val_body}");
-    assert_eq!(val_body["data"]["validated_count"], 10);
-    assert_eq!(val_body["data"]["passed_count"], 10, "all 10 real artifacts must pass live validation: {val_body}");
+    assert_eq!(val_body["data"]["validated_count"], 17);
+    assert_eq!(
+        val_body["data"]["passed_count"], 17,
+        "all 17 real 7-country artifacts must pass live validation: {val_body}"
+    );
     assert_eq!(val_body["data"]["failed_count"], 0);
 
     let cpq_body = json!({
@@ -392,6 +439,22 @@ async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
         "source_dir": tier1_src.to_string_lossy(),
         "target_sqlite": grad_dst_sqlite.to_string_lossy()
     });
+
+    let (wms_st, wms_ov) = http_json(addr, "GET", "/api/wms/overview?plant=US-01", &[], None).await;
+    assert_eq!(wms_st, 200, "failed fetching US-01 WMS overview: {wms_ov}");
+    let wms_rec_barcode = wms_ov["data"]["bins"]
+        .as_array()
+        .and_then(|bins| {
+            bins.iter()
+                .find(|b| {
+                    b["zone"] == "receiving"
+                        || b["zone"] == "Receiving"
+                        || b["barcode"].as_str().is_some()
+                })
+                .and_then(|b| b["barcode"].as_str())
+        })
+        .expect("US-01 WMS bin barcode")
+        .to_string();
 
     let mut total_checks = 0usize;
     let mut allowed_200 = 0usize;
@@ -473,20 +536,21 @@ async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
         total_checks += 1;
         if st == 200 { allowed_200 += 1; } else { denied_403 += 1; }
 
-        // 5. Stock write endpoint (POST /api/events aggregate_type="stock" -> Permission::PostStock)
+        // 5. Stock write endpoint (POST /api/wms/scan ConfirmPutaway -> Permission::PostStock)
         let exp_stock = if row.can_post_stock { 200 } else { 403 };
-        let stock_ev_body = json!({
-            "company": "US01",
+        let stock_scan_body = json!({
             "plant": "US-01",
-            "aggregate_type": "stock",
-            "aggregate_id": format!("VT-RBAC-STOCK-{}", row.role),
-            "event_type": "rbac.stock_probe",
-            "payload": { "role": row.role, "probe": true }
+            "command": "ConfirmPutaway",
+            "bin_barcode": wms_rec_barcode,
+            "part_id": "VT-MOTOR-IEC100",
+            "lot_id": format!("LOT-RBAC-{}", row.role),
+            "qty": 1,
+            "weight_kg": 1.0
         });
-        let (st, body) = http_json(addr, "POST", "/api/events", &headers, Some(&stock_ev_body)).await;
+        let (st, body) = http_json(addr, "POST", "/api/wms/scan", &headers, Some(&stock_scan_body)).await;
         assert_eq!(
             st, exp_stock,
-            "role={} POST /api/events (stock) expected {exp_stock}, got {st}: {body}",
+            "role={} POST /api/wms/scan (PostStock) expected {exp_stock}, got {st}: {body}",
             row.role
         );
         assert_eq!(body["ok"], row.can_post_stock);
@@ -594,7 +658,7 @@ async fn strict_11_role_rbac_audit_matrix_and_compliance_validation() {
             "plant": "DE-01",
             "aggregate_type": "stock",
             "aggregate_id": "VT-PLANT-ESCAPE",
-            "event_type": "rbac.stock_probe",
+            "event_type": "stock.received",
             "payload": {}
         })),
     )
@@ -784,8 +848,8 @@ async fn concurrent_32_parallel_http_burst_zero_deadlocks() {
                     assert!(payload["data"]["fulfillment_path"].is_string());
                 }
                 _ => {
-                    assert_eq!(payload["data"]["total"], 10);
-                    assert_eq!(payload["data"]["passed"], 10);
+                    assert_eq!(payload["data"]["total"], 17);
+                    assert_eq!(payload["data"]["passed"], 17);
                 }
             }
 

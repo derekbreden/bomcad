@@ -364,7 +364,7 @@ impl HandlingUnit {
     pub fn total_units(&self) -> Decimal {
         self.items
             .iter()
-            .fold(Decimal::ZERO, |acc, item| acc + item.qty)
+            .fold(Decimal::ZERO, |acc, item| acc.saturating_add(item.qty))
     }
 
     /// Packs `item` into this handling unit, strictly enforcing `max_gross_weight_kg` and status.
@@ -387,7 +387,10 @@ impl HandlingUnit {
                 item.net_weight_kg
             )));
         }
-        let proposed_gross = self.gross_weight_kg + item.net_weight_kg;
+        let proposed_gross = self
+            .gross_weight_kg
+            .checked_add(item.net_weight_kg)
+            .ok_or_else(|| WmsError::Validation("handling unit gross weight overflow".into()))?;
         if proposed_gross > self.max_gross_weight_kg {
             return Err(WmsError::CartonWeightLimitExceeded {
                 lpn: self.lpn.clone(),
@@ -397,9 +400,14 @@ impl HandlingUnit {
             });
         }
 
-        if let Some(wid) = &item.wave_id {
-            self.wave_ids.insert(wid.clone());
-        }
+        let next_net = self
+            .net_weight_kg
+            .checked_add(item.net_weight_kg)
+            .ok_or_else(|| WmsError::Validation("handling unit net weight overflow".into()))?;
+        let next_gross = self
+            .tare_weight_kg
+            .checked_add(next_net)
+            .ok_or_else(|| WmsError::Validation("handling unit gross weight overflow".into()))?;
 
         if let Some(existing) = self.items.iter_mut().find(|x| {
             x.part_id == item.part_id
@@ -409,14 +417,26 @@ impl HandlingUnit {
                 && x.unit == item.unit
                 && x.wave_id == item.wave_id
         }) {
-            existing.qty += item.qty;
-            existing.net_weight_kg += item.net_weight_kg;
+            let next_qty = existing
+                .qty
+                .checked_add(item.qty)
+                .ok_or_else(|| WmsError::Validation("handling unit item qty overflow".into()))?;
+            let next_item_weight = existing
+                .net_weight_kg
+                .checked_add(item.net_weight_kg)
+                .ok_or_else(|| WmsError::Validation("handling unit item weight overflow".into()))?;
+            existing.qty = next_qty;
+            existing.net_weight_kg = next_item_weight;
         } else {
             self.items.push(item.clone());
         }
 
-        self.net_weight_kg += item.net_weight_kg;
-        self.gross_weight_kg = self.tare_weight_kg + self.net_weight_kg;
+        if let Some(wid) = &item.wave_id {
+            self.wave_ids.insert(wid.clone());
+        }
+
+        self.net_weight_kg = next_net;
+        self.gross_weight_kg = next_gross;
         Ok(())
     }
 

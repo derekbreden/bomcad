@@ -154,6 +154,20 @@ impl Ncr {
     pub fn total_quarantined_value(&self) -> Money {
         Money::new(self.affected_qty.value * self.unit_cost, self.currency).rounded()
     }
+
+    pub fn checked_total_quarantined_value(&self) -> bomcad_erp_core::ErpResult<Money> {
+        let total = self
+            .affected_qty
+            .value
+            .checked_mul(self.unit_cost)
+            .ok_or_else(|| {
+                bomcad_erp_core::ErpError::Validation(format!(
+                    "NCR '{}' total quarantined value numeric overflow ({} * {})",
+                    self.id, self.affected_qty.value, self.unit_cost
+                ))
+            })?;
+        Ok(Money::new(total, self.currency).rounded())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

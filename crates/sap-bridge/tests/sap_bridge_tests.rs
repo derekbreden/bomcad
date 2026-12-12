@@ -2823,3 +2823,737 @@ fn test_jsonl_sqlite_disk_persistence_across_three_entities() {
         assert!(!journals.is_empty(), "persisted journals for {co_str}");
     }
 }
+
+#[test]
+fn rt4_p1_06_cross_scope_bom_cycle_between_plant_and_global_detected() {
+    let as_of = d(2026, 5, 1);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("DE01", Currency::EUR)
+        .with_plant("1000", "DE01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "PART-A".into(),
+            mtart: "HALB".into(),
+            meins: "EA".into(),
+            maktx: "Subassembly A".into(),
+            brgew: dec("1.0"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "PART-B".into(),
+            mtart: "HALB".into(),
+            meins: "EA".into(),
+            maktx: "Subassembly B".into(),
+            brgew: dec("1.0"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "PART-C".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Leaf Part C".into(),
+            brgew: dec("0.5"),
+            gewei: "KG".into(),
+        },
+    ];
+    s4.stko = vec![
+        StkoRow {
+            stlnr: "00010001".into(),
+            matnr: "PART-A".into(),
+            werks: "1000".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: dec("1"),
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "00010002".into(),
+            matnr: "PART-B".into(),
+            werks: String::new(), // GLOBAL scope!
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: dec("1"),
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+    ];
+    s4.stpo = vec![
+        StpoRow {
+            stlnr: "00010001".into(),
+            matnr: "PART-A".into(),
+            idnrk: "PART-B".into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "1000".into(),
+        },
+        StpoRow {
+            stlnr: "00010002".into(),
+            matnr: "PART-B".into(),
+            idnrk: "PART-A".into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: String::new(), // GLOBAL scope!
+        },
+    ];
+
+    let snap = SapLandscapeSnapshot::new("CROSS-SCOPE-CYCLE", as_of).with_s4(s4.clone());
+    let report = federate_and_audit(&snap, &InMemoryEventStore::new()).expect("audit runs");
+    let cycles: Vec<_> = report
+        .anomalies
+        .iter()
+        .filter(|a| a.code == "BOM-CYCLE")
+        .collect();
+    assert_eq!(
+        cycles.len(),
+        1,
+        "must detect cross-scope cycle PART-A -> PART-B -> PART-A at plant 1000, got: {:?}",
+        report.anomalies
+    );
+    assert!(cycles[0].description.contains("1000"));
+    assert!(cycles[0].description.contains("PART-A") && cycles[0].description.contains("PART-B"));
+
+    // Plant-specific override of (PART-B, stlan="1", stlal="01") replacing PART-A with leaf PART-C
+    // breaks the cross-scope cycle cleanly without false positives!
+    let mut overridden = s4;
+    overridden.stko.push(StkoRow {
+        stlnr: "00010003".into(),
+        matnr: "PART-B".into(),
+        werks: "1000".into(),
+        stlan: "1".into(),
+        stlal: "01".into(),
+        bmeng: dec("1"),
+        bmein: "EA".into(),
+        datuv: None,
+        datub: None,
+    });
+    overridden.stpo.push(StpoRow {
+        stlnr: "00010003".into(),
+        matnr: "PART-B".into(),
+        idnrk: "PART-C".into(),
+        menge: dec("1"),
+        meins: "EA".into(),
+        dumps: String::new(),
+        datuv: None,
+        datub: None,
+        posnr: "0010".into(),
+        werks: "1000".into(),
+    });
+    let snap2 = SapLandscapeSnapshot::new("CROSS-SCOPE-OVERRIDE", as_of).with_s4(overridden);
+    let report2 = federate_and_audit(&snap2, &InMemoryEventStore::new()).expect("audit runs");
+    assert!(
+        !report2.anomalies.iter().any(|a| a.code == "BOM-CYCLE"),
+        "plant-specific override should shadow global BOM and have zero cycles, got: {:?}",
+        report2.anomalies
+    );
+}
+
+#[test]
+fn rt4_p2_p0_05_s4_mbew_vbap_mb51_division_overflow_handled_without_panic() {
+    use bomcad_sap_bridge::{MbewRow, SapBridgeError, run_shadow_audit};
+
+    let as_of = d(2026, 4, 20);
+    let huge = dec("1000000000000000000000000000");
+    let tiny = dec("0.000001");
+
+    // 1. MBEW STPRS / PEINH overflow -> Err(SapBridgeError::Validation) in federate_and_audit,
+    //    and ShadowAnomaly in standalone run_shadow_audit (never panics!).
+    let mut s4_mbew = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_mbew.mbew.push(MbewRow {
+        matnr: "PART-OVF-MBEW".into(),
+        bwkey: "US-01".into(),
+        vprsv: "S".into(),
+        stprs: huge,
+        verpr: Decimal::ZERO,
+        peinh: tiny,
+        lbkum: dec("10"),
+        salk3: Decimal::ZERO,
+        waers: "USD".into(),
+    });
+    assert!(matches!(
+        s4_mbew.mbew[0].checked_effective_unit_price(),
+        Err(SapBridgeError::Validation(_))
+    ));
+    let snap_mbew = SapLandscapeSnapshot::new("MBEW-DIV-OVF", as_of).with_s4(s4_mbew);
+    let err_mbew = federate_and_audit(&snap_mbew, &InMemoryEventStore::new())
+        .expect_err("MBEW division overflow must fail cleanly with Validation error");
+    assert!(matches!(err_mbew, SapBridgeError::Validation(_)));
+
+    let audit_mbew = run_shadow_audit(&snap_mbew);
+    assert!(
+        audit_mbew
+            .anomalies
+            .iter()
+            .any(|a| a.code == "INV-VALUATION-OVERFLOW"),
+        "standalone run_shadow_audit must record INV-VALUATION-OVERFLOW instead of panicking"
+    );
+
+    // 2. VBAP NETWR / KWMENG overflow -> Err(SapBridgeError::Validation) in federate_and_audit!
+    let mut s4_vbap = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_vbap.vbak.push(VbakRow {
+        vbeln: "SO-OVF-1".into(),
+        vkorg: "US01".into(),
+        kunnr: "CUST-1".into(),
+        waerk: "USD".into(),
+        bstnk: String::new(),
+        audat: Some(as_of),
+        vdatu: None,
+    });
+    s4_vbap.vbap.push(VbapRow {
+        vbeln: "SO-OVF-1".into(),
+        posnr: "000010".into(),
+        matnr: "PART-OVF-VBAP".into(),
+        werks: "US-01".into(),
+        kwmeng: tiny,
+        netwr: huge,
+        bstnk: String::new(),
+        vrkme: "EA".into(),
+    });
+    assert!(matches!(
+        s4_vbap.vbap[0].checked_unit_price(),
+        Err(SapBridgeError::Validation(_))
+    ));
+    let snap_vbap = SapLandscapeSnapshot::new("VBAP-DIV-OVF", as_of).with_s4(s4_vbap);
+    let err_vbap = federate_and_audit(&snap_vbap, &InMemoryEventStore::new())
+        .expect_err("VBAP division overflow must fail cleanly with Validation error");
+    assert!(matches!(err_vbap, SapBridgeError::Validation(_)));
+
+    // 3. MB51 DMBTR / MENGE overflow with MARD -> Err(SapBridgeError::Validation), no panic!
+    let mut s4_mb51 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_mb51.mard.push(MardRow {
+        matnr: "PART-OVF-MB51".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: dec("1"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4_mb51.mb51.push(Mb51Row {
+        mblnr: "5000001".into(),
+        bwart: "101".into(),
+        matnr: "PART-OVF-MB51".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        menge: tiny,
+        dmbtr: huge,
+        waers: "USD".into(),
+        budat: as_of,
+        meins: "EA".into(),
+        shkzg: "S".into(),
+        ebeln: String::new(),
+        aufnr: String::new(),
+    });
+    let snap_mb51 = SapLandscapeSnapshot::new("MB51-DIV-OVF", as_of).with_s4(s4_mb51);
+    let err_mb51 = federate_and_audit(&snap_mb51, &InMemoryEventStore::new())
+        .expect_err("MB51 unit cost division overflow must fail cleanly");
+    assert!(matches!(err_mb51, SapBridgeError::Validation(_)));
+
+    let audit_mb51 = run_shadow_audit(&snap_mb51);
+    assert!(
+        audit_mb51
+            .anomalies
+            .iter()
+            .any(|a| a.code == "INV-VALUATION-OVERFLOW"),
+        "standalone run_shadow_audit must record INV-VALUATION-OVERFLOW on MB51 overflow"
+    );
+}
+
+#[test]
+fn regression_rt4_p3_p0_05_hostile_sap_extract_decimal_overflows_never_panic() {
+    use bomcad_sap_bridge::{SapBridgeError, run_shadow_audit};
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. federate_and_audit: MARD.LABST = Decimal::MAX with MBEW.STPRS = 2 -> Err(Validation), no panic!
+    let mut s4_mard = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_mard.mard.push(MardRow {
+        matnr: "PART-MAX".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: Decimal::MAX,
+        insme: Decimal::ONE,
+        speme: Decimal::ZERO,
+    });
+    s4_mard.mbew.push(MbewRow {
+        matnr: "PART-MAX".into(),
+        bwkey: "US-01".into(),
+        vprsv: "S".into(),
+        stprs: dec("2"),
+        verpr: Decimal::ZERO,
+        peinh: Decimal::ONE,
+        lbkum: Decimal::MAX,
+        salk3: Decimal::ZERO,
+        waers: "USD".into(),
+    });
+    let snap_mard = SapLandscapeSnapshot::new("OVF-MARD-MBEW", as_of).with_s4(s4_mard);
+    let err_mard = federate_and_audit(&snap_mard, &InMemoryEventStore::new())
+        .expect_err("MARD.LABST * MBEW.STPRS overflow must return SapBridgeError::Validation");
+    assert!(matches!(err_mard, SapBridgeError::Validation(_)));
+    let audit_mard = run_shadow_audit(&snap_mard);
+    assert!(
+        audit_mard
+            .anomalies
+            .iter()
+            .any(|a| a.code == "INV-VALUATION-OVERFLOW"),
+        "run_shadow_audit must record INV-VALUATION-OVERFLOW without panicking"
+    );
+
+    // 2. federate_and_audit: B1 RDR1.Quantity = Decimal::MAX, Price = 2 -> Err(Validation), no panic!
+    let mut b1_rdr = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1_rdr.ordr.push(OrdrRow {
+        doc_entry: 1,
+        doc_num: "SO-OVF-1".into(),
+        card_code: "C-1".into(),
+        doc_date: as_of,
+        doc_due_date: as_of,
+        doc_cur: "MXN".into(),
+        doc_status: "O".into(),
+    });
+    b1_rdr.rdr1.push(Rdr1Row {
+        doc_entry: 1,
+        line_num: 1,
+        item_code: "ITEM-OVF".into(),
+        quantity: Decimal::MAX,
+        price: dec("2"),
+        whs_code: "WHS1".into(),
+        ship_date: Some(as_of),
+        open_qty: Some(Decimal::MAX),
+    });
+    let snap_rdr = SapLandscapeSnapshot::new("OVF-RDR1", as_of).with_b1(b1_rdr);
+    let err_rdr = federate_and_audit(&snap_rdr, &InMemoryEventStore::new())
+        .expect_err("RDR1.Quantity * Price overflow must return SapBridgeError::Validation");
+    assert!(matches!(err_rdr, SapBridgeError::Validation(_)));
+
+    // 3. run_shadow_audit + federate_and_audit: ACDOCA.HSL sum overflow (Decimal::MAX + 1) -> no panic!
+    let mut s4_gl = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    for (ln, amt) in [("000001", Decimal::MAX), ("000002", Decimal::ONE)] {
+        s4_gl.acdoca.push(AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-OVF-1".into(),
+            docln: ln.into(),
+            racct: "1300".into(),
+            tsl: amt,
+            rtcur: "USD".into(),
+            hsl: amt,
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "overflow".into(),
+        });
+    }
+    let snap_gl = SapLandscapeSnapshot::new("OVF-ACDOCA", as_of).with_s4(s4_gl);
+    let audit_gl = run_shadow_audit(&snap_gl);
+    assert!(
+        audit_gl
+            .anomalies
+            .iter()
+            .any(|a| a.code == "GL-AMOUNT-OVERFLOW"),
+        "ACDOCA.HSL sum overflow must emit GL-AMOUNT-OVERFLOW without panicking"
+    );
+    let err_gl = federate_and_audit(&snap_gl, &InMemoryEventStore::new())
+        .expect_err("ACDOCA TSL sum overflow must return Validation error");
+    assert!(matches!(err_gl, SapBridgeError::Validation(_)));
+
+    // 4. run_shadow_audit: POR1.Quantity * Price overflow in intercompany comparison -> no panic!
+    let mut s4_ic = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_ic.vbak.push(VbakRow {
+        vbeln: "SO-IC-OVF".into(),
+        vkorg: "US01".into(),
+        kunnr: "CUST-MX01".into(),
+        bstnk: "PO-IC-OVF".into(),
+        audat: Some(as_of),
+        vdatu: Some(as_of),
+        waerk: "USD".into(),
+    });
+    s4_ic.vbap.push(VbapRow {
+        vbeln: "SO-IC-OVF".into(),
+        posnr: "000010".into(),
+        matnr: "PART-IC".into(),
+        werks: "US-01".into(),
+        kwmeng: dec("10"),
+        netwr: dec("1000"),
+        bstnk: "PO-IC-OVF".into(),
+        vrkme: "EA".into(),
+    });
+    let mut b1_ic = B1Extract::new("MX01", "MX-01", Currency::USD);
+    b1_ic.opor.push(OporRow {
+        doc_entry: 10,
+        doc_num: "PO-IC-OVF".into(),
+        card_code: "V-US01".into(),
+        doc_date: as_of,
+        doc_due_date: Some(as_of),
+        doc_cur: "USD".into(),
+        num_at_card: "SO-IC-OVF".into(),
+    });
+    b1_ic.por1.push(Por1Row {
+        doc_entry: 10,
+        line_num: 1,
+        item_code: "PART-IC".into(),
+        quantity: Decimal::MAX,
+        price: dec("2"),
+        whs_code: "WHS1".into(),
+        open_qty: Decimal::MAX,
+    });
+    let snap_ic = SapLandscapeSnapshot::new("OVF-POR1", as_of)
+        .with_s4(s4_ic)
+        .with_b1(b1_ic);
+    let audit_ic = run_shadow_audit(&snap_ic);
+    assert!(
+        audit_ic
+            .anomalies
+            .iter()
+            .any(|a| a.code == "IC-PRICE-OVERFLOW"),
+        "POR1.Quantity * Price overflow must emit IC-PRICE-OVERFLOW without panicking"
+    );
+
+    // 5. run_shadow_audit: STPO BOM sum overflow + B1 JDT1 debit sum overflow -> no panic!
+    let mut s4_bom = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    for pos in ["0010", "0020"] {
+        s4_bom.stpo.push(StpoRow {
+            stlnr: "0001".into(),
+            matnr: "TOP".into(),
+            idnrk: "COMP".into(),
+            menge: Decimal::MAX,
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: pos.into(),
+            werks: "US-01".into(),
+        });
+    }
+    let mut b1_jdt = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    for lid in [0u32, 1u32] {
+        b1_jdt.jdt1.push(Jdt1Row {
+            trans_id: 99,
+            line_id: lid,
+            account: "1300".into(),
+            debit: Decimal::MAX,
+            credit: Decimal::ZERO,
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: "ovf".into(),
+        });
+    }
+    let snap_mix = SapLandscapeSnapshot::new("OVF-BOM-JDT", as_of)
+        .with_s4(s4_bom)
+        .with_b1(b1_jdt);
+    let audit_mix = run_shadow_audit(&snap_mix);
+    assert!(
+        audit_mix.anomalies.iter().any(|a| a.code == "BOM-QTY-OVERFLOW"),
+        "STPO sum overflow must emit BOM-QTY-OVERFLOW"
+    );
+    assert!(
+        audit_mix.anomalies.iter().any(|a| a.code == "GL-AMOUNT-OVERFLOW"),
+        "JDT1 sum overflow must emit GL-AMOUNT-OVERFLOW"
+    );
+}
+
+#[test]
+fn regression_rt4_p0_03_shadow_audit_unchecked_decimal_panics_eliminated() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. MARD.LABST = Decimal::MAX + MARC.EISBE = -1 + open B1 RDR1 demand ->
+    //    must clamp negative EISBE to 0, emit MD-NEGATIVE-SAFETY-STOCK, and never panic at subtraction.
+    let mut s4_1 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_1.mard.push(MardRow {
+        matnr: "PART-RESCUE".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: Decimal::MAX,
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4_1.marc.push(MarcRow {
+        matnr: "PART-RESCUE".into(),
+        werks: "US-01".into(),
+        dismm: "PD".into(),
+        beskz: "F".into(),
+        sobsl: String::new(),
+        plifz: 5,
+        eisbe: dec("-1"),
+    });
+    let mut b1_1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1_1.ordr.push(OrdrRow {
+        doc_entry: 1,
+        doc_num: "SO-1".into(),
+        card_code: "C-1".into(),
+        doc_date: as_of,
+        doc_due_date: as_of,
+        doc_cur: "MXN".into(),
+        doc_status: "O".into(),
+    });
+    b1_1.rdr1.push(Rdr1Row {
+        doc_entry: 1,
+        line_num: 0,
+        item_code: "PART-RESCUE".into(),
+        quantity: dec("10"),
+        open_qty: Some(dec("10")),
+        price: dec("50"),
+        whs_code: "01".into(),
+        ship_date: Some(as_of),
+    });
+    let snap_1 = SapLandscapeSnapshot::new("NEG-EISBE-MAX-LABST", as_of)
+        .with_s4(s4_1)
+        .with_b1(b1_1);
+    let rep_1 = run_shadow_audit(&snap_1);
+    assert!(
+        rep_1
+            .anomalies
+            .iter()
+            .any(|a| a.code == "MD-NEGATIVE-SAFETY-STOCK"),
+        "negative MARC.EISBE must emit MD-NEGATIVE-SAFETY-STOCK"
+    );
+    assert_eq!(rep_1.rescue_plans.len(), 1);
+    assert_eq!(rep_1.rescue_plans[0].rescued_qty, dec("10"));
+
+    // 2. STPO.MENGE = Decimal::MAX + ITT1.Quantity = -1 ->
+    //    must emit BOM-INVALID-QTY, skip inserting non-positive ITT1 into b1_canon_boms, and never panic.
+    let mut s4_2 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_2.stpo.push(StpoRow {
+        stlnr: "0001".into(),
+        matnr: "ASM-1".into(),
+        idnrk: "COMP-1".into(),
+        menge: Decimal::MAX,
+        meins: "EA".into(),
+        dumps: String::new(),
+        datuv: None,
+        datub: None,
+        posnr: "0010".into(),
+        werks: "US-01".into(),
+    });
+    let mut b1_2 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1_2.itt1.push(Itt1Row {
+        father: "ASM-1".into(),
+        code: "COMP-1".into(),
+        quantity: dec("-1"),
+        warehouse: "01".into(),
+        issue_mthd: "B".into(),
+    });
+    let snap_2 = SapLandscapeSnapshot::new("STPO-MAX-ITT1-NEG", as_of)
+        .with_s4(s4_2)
+        .with_b1(b1_2);
+    let rep_2 = run_shadow_audit(&snap_2);
+    assert!(
+        rep_2.anomalies.iter().any(|a| a.code == "BOM-INVALID-QTY"),
+        "negative ITT1 quantity must emit BOM-INVALID-QTY without panicking"
+    );
+
+    // 3. Two open B1 RDR1 lines each rescued for Decimal::MAX against two S/4 MARD storage locations ->
+    //    AuditSummary::from_findings must saturate instead of panicking on addition overflow.
+    let mut s4_3 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    for lgort in ["LOC1", "LOC2"] {
+        s4_3.mard.push(MardRow {
+            matnr: "PART-HUGE".into(),
+            werks: "US-01".into(),
+            lgort: lgort.into(),
+            labst: Decimal::MAX,
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        });
+    }
+    let mut b1_3 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    for (idx, doc_num) in [(1u64, "SO-H1"), (2u64, "SO-H2")] {
+        b1_3.ordr.push(OrdrRow {
+            doc_entry: idx,
+            doc_num: doc_num.into(),
+            card_code: "C-HUGE".into(),
+            doc_date: as_of,
+            doc_due_date: as_of,
+            doc_cur: "MXN".into(),
+            doc_status: "O".into(),
+        });
+        b1_3.rdr1.push(Rdr1Row {
+            doc_entry: idx,
+            line_num: 0,
+            item_code: "PART-HUGE".into(),
+            quantity: Decimal::MAX,
+            open_qty: Some(Decimal::MAX),
+            price: dec("1"),
+            whs_code: "01".into(),
+            ship_date: Some(as_of),
+        });
+    }
+    let snap_3 = SapLandscapeSnapshot::new("DOUBLE-MAX-RESCUE", as_of)
+        .with_s4(s4_3)
+        .with_b1(b1_3);
+    let rep_3 = run_shadow_audit(&snap_3);
+    assert_eq!(rep_3.rescue_plans.len(), 2);
+    assert_eq!(rep_3.summary.total_rescued_qty, Decimal::MAX);
+}
+
+#[test]
+fn regression_rt4_p1_04_canonical_b1_cycle_and_diamond_dag_cad_audit_linear_time() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. Canonical B1 cycle across aliased U_CorpMatnr codes:
+    //    B1-A1 -> CORP-A, B1-A2 -> CORP-A, B1-B -> CORP-B
+    //    ITT1 edges: B1-A1 -> B1-B, B1-B -> B1-A2  ==> canonical cycle CORP-A -> CORP-B -> CORP-A!
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    for (code, corp) in [
+        ("B1-A1", "CORP-A"),
+        ("B1-A2", "CORP-A"),
+        ("B1-B", "CORP-B"),
+    ] {
+        b1.oitm.push(OitmRow {
+            item_code: code.into(),
+            item_name: code.into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: corp.into(),
+            avg_price: dec("10"),
+        });
+    }
+    b1.itt1.push(Itt1Row {
+        father: "B1-A1".into(),
+        code: "B1-B".into(),
+        quantity: dec("1"),
+        warehouse: "01".into(),
+        issue_mthd: "B".into(),
+    });
+    b1.itt1.push(Itt1Row {
+        father: "B1-B".into(),
+        code: "B1-A2".into(),
+        quantity: dec("1"),
+        warehouse: "01".into(),
+        issue_mthd: "B".into(),
+    });
+    let snap_cyc = SapLandscapeSnapshot::new("B1-CANON-CYCLE", as_of).with_b1(b1);
+    let rep_cyc = run_shadow_audit(&snap_cyc);
+    assert!(
+        rep_cyc.anomalies.iter().any(|a| a.code == "BOM-CYCLE"),
+        "aliased canonical B1 cycle CORP-A -> CORP-B -> CORP-A must emit BOM-CYCLE, got: {:?}",
+        rep_cyc.anomalies
+    );
+
+    // 2. Depth-32 acyclic diamond DAG BOM attached to a 1-solid CAD scene:
+    //    With O(2^depth) DFS this would take >4 billion steps (CPU DoS).
+    //    With O(V + E) topological DAG DP this must finish in milliseconds and compute 2^32 accurately!
+    let depth = 32usize;
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    // Level 0 root -> L1_A, L1_B; Level k -> L(k+1)_A, L(k+1)_B; Level depth -> LEAF_SOLID.
+    s4.stpo.push(StpoRow {
+        stlnr: "D0".into(),
+        matnr: "DIAMOND-ROOT".into(),
+        idnrk: "L1-A".into(),
+        menge: dec("1"),
+        meins: "EA".into(),
+        dumps: String::new(),
+        datuv: None,
+        datub: None,
+        posnr: "0010".into(),
+        werks: "US-01".into(),
+    });
+    s4.stpo.push(StpoRow {
+        stlnr: "D0".into(),
+        matnr: "DIAMOND-ROOT".into(),
+        idnrk: "L1-B".into(),
+        menge: dec("1"),
+        meins: "EA".into(),
+        dumps: String::new(),
+        datuv: None,
+        datub: None,
+        posnr: "0020".into(),
+        werks: "US-01".into(),
+    });
+    for lvl in 1..depth {
+        for side in ["A", "B"] {
+            let parent = format!("L{lvl}-{side}");
+            for (pos, next_side) in [("0010", "A"), ("0020", "B")] {
+                s4.stpo.push(StpoRow {
+                    stlnr: format!("D{lvl}{side}"),
+                    matnr: parent.clone(),
+                    idnrk: format!("L{}-{next_side}", lvl + 1),
+                    menge: dec("1"),
+                    meins: "EA".into(),
+                    dumps: String::new(),
+                    datuv: None,
+                    datub: None,
+                    posnr: pos.into(),
+                    werks: "US-01".into(),
+                });
+            }
+        }
+    }
+    for side in ["A", "B"] {
+        s4.stpo.push(StpoRow {
+            stlnr: format!("DL{side}"),
+            matnr: format!("L{depth}-{side}"),
+            idnrk: "LEAF-BOLT".into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        });
+    }
+
+    let scene = make_scene("diamond-dag-32", &["LEAF-BOLT"]);
+    let snap_dag = SapLandscapeSnapshot::new("DIAMOND-DAG-32", as_of)
+        .with_s4(s4)
+        .with_cad_scene(
+            Some(PartId::from("DIAMOND-ROOT")),
+            Some(PlantId::from("US-01")),
+            scene,
+        );
+
+    let t0 = std::time::Instant::now();
+    let rep_dag = run_shadow_audit(&snap_dag);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "depth-32 diamond DAG CAD audit must run in O(V+E), took {elapsed:?}"
+    );
+    // Expected count of LEAF-BOLT across 2^32 paths = 4294967296 vs 1 CAD solid -> CAD-QTY-MISMATCH!
+    let mismatch = rep_dag
+        .anomalies
+        .iter()
+        .find(|a| a.code == "CAD-QTY-MISMATCH")
+        .expect("expected CAD-QTY-MISMATCH for 2^32 ERP leaves vs 1 CAD solid");
+    assert!(
+        mismatch.description.contains("4294967296"),
+        "expected exact 2^32 = 4294967296 accumulated quantity, got: {}",
+        mismatch.description
+    );
+}

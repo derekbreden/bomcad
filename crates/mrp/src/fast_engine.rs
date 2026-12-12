@@ -298,14 +298,14 @@ impl FastMrpEngine {
         horizon_buckets: usize,
     ) -> ErpResult<(Self, Vec<bomcad_erp_core::PartId>)> {
         use std::collections::HashMap;
-        let mut part_to_idx: HashMap<&bomcad_erp_core::PartId, u32> =
+        let mut part_to_idx: HashMap<bomcad_erp_core::PartId, u32> =
             HashMap::with_capacity(input.parts.len());
         let mut idx_to_part = Vec::with_capacity(input.parts.len());
         let mut fast_parts = Vec::with_capacity(input.parts.len());
 
         for p in &input.parts {
             let idx = idx_to_part.len() as u32;
-            part_to_idx.insert(&p.part_id, idx);
+            part_to_idx.insert(p.part_id.clone(), idx);
             idx_to_part.push(p.part_id.clone());
 
             let init_milli = decimal_to_milli(
@@ -333,14 +333,48 @@ impl FastMrpEngine {
             });
         }
 
+        let mut intern = |part_id: &bomcad_erp_core::PartId| -> u32 {
+            if let Some(&idx) = part_to_idx.get(part_id) {
+                idx
+            } else {
+                let idx = idx_to_part.len() as u32;
+                part_to_idx.insert(part_id.clone(), idx);
+                idx_to_part.push(part_id.clone());
+                let init_milli = decimal_to_milli(
+                    input
+                        .initial_stock
+                        .get(part_id)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO),
+                );
+                fast_parts.push(FastPart {
+                    initial_stock_milli: init_milli,
+                    safety_stock_milli: 0,
+                    unit_cost_cents: 0,
+                    lot_sizing: FastLotSizing::LotForLot,
+                    lead_buckets: 0,
+                    is_make: false,
+                });
+                idx
+            }
+        };
+
         let mut fast_edges = Vec::with_capacity(input.bom_edges.len());
         for e in &input.bom_edges {
-            let Some(&p_idx) = part_to_idx.get(&e.parent) else {
-                continue;
-            };
-            let Some(&c_idx) = part_to_idx.get(&e.child) else {
-                continue;
-            };
+            if e.qty_per <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "BOM edge {} -> {} must have qty_per > 0, got {}",
+                    e.parent, e.child, e.qty_per
+                )));
+            }
+            if e.scrap_rate < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "BOM edge {} -> {} must have scrap_rate >= 0, got {}",
+                    e.parent, e.child, e.scrap_rate
+                )));
+            }
+            let p_idx = intern(&e.parent);
+            let c_idx = intern(&e.child);
             let bps = (e.scrap_rate * Decimal::from(10_000))
                 .round()
                 .to_u16()

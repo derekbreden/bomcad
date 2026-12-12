@@ -11,8 +11,9 @@ use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    Actor, Authorizer, Currency, ErpError, ErpResult, EventEnvelope, EventStore, FxTable, LotId,
-    Money, PartId, Permission, Qty, Revision, SerialNo, StorageLocation, Unit, VendorId, WbsId,
+    Actor, Authorizer, Currency, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
+    FxTable, InMemoryEventStore, LotId, Money, PartId, Permission, Qty, Revision, SerialNo,
+    StorageLocation, Unit, VendorId, WbsId,
 };
 use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, PostMovementResult, StockBucket};
 use bomcad_procure::{
@@ -479,8 +480,25 @@ fn release_bom_lines_by_maturity(
             (vid, line.qty.value, line.unit_estimated_cost, line.lead_days)
         };
 
-        let extended = Money::new(order_qty * unit_price, project.currency).rounded();
-        let expected_delivery = as_of + chrono::Duration::days(i64::from(lead_days));
+        let raw_extended = order_qty.checked_mul(unit_price).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "BOM line {} ({}) extended cost numeric overflow",
+                line.line_no, line.part_id
+            ))
+        })?;
+        let extended = Money::new(raw_extended, project.currency).rounded();
+        let lead_delta = chrono::TimeDelta::try_days(i64::from(lead_days)).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "BOM line {} ({}) lead_days ({lead_days}) out of valid date range",
+                line.line_no, line.part_id
+            ))
+        })?;
+        let expected_delivery = as_of.checked_add_signed(lead_delta).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "BOM line {} ({}) expected_delivery date overflow for lead_days={lead_days}",
+                line.line_no, line.part_id
+            ))
+        })?;
 
         by_vendor
             .entry(vendor_id.clone())
@@ -684,15 +702,54 @@ pub fn receive_q_stock_from_po(
         )));
     }
 
+    // Validate/convert PO currency to project currency BEFORE mutating PO or posting stock/GL
+    // so foreign PO amounts are never mixed raw into WBS actual_cost / committed_po_cost.
+    let po_receipt_raw = input.quantity * po_line.unit_price;
+    let receipt_cost_proj_ccy = if po.currency == project.currency {
+        Money::new(po_receipt_raw, project.currency).rounded()
+    } else if let Ok(rate) = policy
+        .fx_table
+        .rate(po.currency, project.currency, input.receipt_date)
+    {
+        Money::new(po_receipt_raw * rate, project.currency).rounded()
+    } else if po.functional_currency == project.currency {
+        Money::new(po_receipt_raw * po.fx_rate_to_functional, project.currency).rounded()
+    } else {
+        return Err(ErpError::CurrencyMismatch {
+            expected: project.currency,
+            actual: po.currency,
+        });
+    };
+
     let storage_loc = input
         .storage_location
         .clone()
         .unwrap_or_else(|| StorageLocation::from("Q-PROJ"));
 
-    // 1. Update PO receipt state & emit `po.received` (note: PurchaseOrder::receive_goods
+    // Execute PO receipt + LedgerService movement against an isolated sandbox snapshot first,
+    // then append `po.received`, `stock.received`, `journal.posted`, and `wbs.q_stock_received`
+    // in one single atomic `store.append(&batch)` call so any ClosedPeriod / stock / serial
+    // rejection never leaves PO permanently marked Received with zero stock/GL!
+    let sandbox = InMemoryEventStore::new();
+    let company_events = store.query(&EventFilter {
+        company: Some(project.company.clone()),
+        ..Default::default()
+    })?;
+    sandbox.append(&company_events)?;
+    if po.company != project.company {
+        let po_events = store.query(&EventFilter {
+            company: Some(po.company.clone()),
+            ..Default::default()
+        })?;
+        sandbox.append(&po_events)?;
+    }
+    let before_seq = sandbox.latest_seq()?;
+
+    // 1. Update staged PO receipt state & emit `po.received` in sandbox (note: PurchaseOrder::receive_goods
     // returns a JournalEntry without appending `journal.posted`, so LedgerService owns the
     // canonical MATDOC + ACDOCA `DR 1330 / CR 2110` posting with zero duplicate GL entries).
-    let (goods_receipt, _po_je) = po.receive_goods(
+    let mut staged_po = po.clone();
+    let (goods_receipt, _po_je) = staged_po.receive_goods(
         GoodsReceiptRequest {
             gr_id: input.gr_id.clone(),
             receipt_date: input.receipt_date,
@@ -706,11 +763,11 @@ pub fn receive_q_stock_from_po(
             }],
         },
         actor,
-        store,
+        &sandbox,
         writer_id,
     )?;
 
-    // 2. Post MATDOC 101 + ACDOCA (`DR 1330 Inventory Q-Stock / CR 2110 GR/IR`) tagged with `wbs_id`.
+    // 2. Post MATDOC 101 + ACDOCA (`DR 1330 Inventory Q-Stock / CR 2110 GR/IR`) tagged with `wbs_id` in sandbox.
     let mut mov = MovementRequest::goods_receipt_po(
         project.company.clone(),
         project.plant.clone(),
@@ -736,12 +793,9 @@ pub fn receive_q_stock_from_po(
         mov = mov.with_git_commit(sha.clone());
     }
 
-    let stock_movement = LedgerService::post_movement(store, actor, policy, mov)?;
+    let stock_movement = LedgerService::post_movement(&sandbox, actor, policy, mov)?;
 
     // 3. Convert PO commitment into incurred WBS actual cost & update BOM receipt progress.
-    let receipt_cost_proj_ccy =
-        Money::new(input.quantity * po_line.unit_price, project.currency).rounded();
-
     let bom_line_no = project
         .progressive_bom
         .lines
@@ -779,11 +833,23 @@ pub fn receive_q_stock_from_po(
         "wbs.q_stock_received",
         serde_json::to_value(&wbs_payload)?,
     );
-    let appended = store.append(&[wbs_env])?;
+    let wbs_env_id = wbs_env.id;
+
+    let mut batch = sandbox.query(&EventFilter {
+        since_seq: Some(before_seq),
+        ..Default::default()
+    })?;
+    for ev in &mut batch {
+        ev.seq = None;
+    }
+    batch.push(wbs_env);
+    let appended = store.append(&batch)?;
     let wbs_event = appended
         .into_iter()
-        .next()
+        .find(|e| e.id == wbs_env_id)
         .ok_or_else(|| ErpError::Storage("wbs.q_stock_received not appended".into()))?;
+
+    *po = staged_po;
 
     if let Some(line_no) = bom_line_no
         && let Some(line) = project.progressive_bom.line_mut(line_no)

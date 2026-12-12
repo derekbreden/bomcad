@@ -20,6 +20,7 @@ serde_json.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+quick-xml.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tower-http.workspace = true
@@ -52,4 +53,5 @@ bomcad-wire.workspace = true
 bomcad-copilots.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 tempfile.workspace = true

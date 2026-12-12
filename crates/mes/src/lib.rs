@@ -23,9 +23,9 @@ pub use engine::{
 };
 pub use execution::{
     ClearanceOverlayItem, ClearanceTrafficLight, CompleteOperationInput, ExecutionKey,
-    FitOverlayState, OperationExecution, OperationExecutionOutcome, OperationExecutionStatus,
-    PauseOperationInput, PauseSegment, ResumeOperationInput, StartOperationInput,
-    StepClearanceOverlay, TimerInterval, compute_step_3d_clearance_overlay,
+    FitOverlayState, MAX_MACHINE_RATIO, OperationExecution, OperationExecutionOutcome,
+    OperationExecutionStatus, PauseOperationInput, PauseSegment, ResumeOperationInput,
+    StartOperationInput, StepClearanceOverlay, TimerInterval, compute_step_3d_clearance_overlay,
     compute_step_3d_clearance_overlay_prepared, require_mes_permission,
 };
 pub use genealogy::{

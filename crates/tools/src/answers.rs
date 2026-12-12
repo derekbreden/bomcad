@@ -232,7 +232,7 @@ const QUESTIONS: [(&str, &[&str], &[&str]); 9] = [
 fn subjects(result: &Value) -> Vec<String> {
     let data = &result["data"];
     let mut names: Vec<String> = Vec::new();
-    for found in [&data["part"]["name"], &data["subject"]["name"], &data["a"]["name"], &data["b"]["name"], &data["hit"]["solid"]] {
+    for found in [&data["part"]["name"], &data["subject"]["name"], &data["a"]["name"], &data["b"]["name"], &data["closest"]["part"]["name"]] {
         if let Some(name) = found.as_str() {
             names.push(name.to_owned());
         }
@@ -240,6 +240,13 @@ fn subjects(result: &Value) -> Vec<String> {
     for key in ["parts", "neighbors", "collisions"] {
         for part in data[key].as_array().into_iter().flatten() {
             if let Some(name) = part["name"].as_str().or(part["part"]["name"].as_str()) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    for pair in data["overlaps"].as_array().into_iter().flatten() {
+        for side in ["a", "b", "part"] {
+            if let Some(name) = pair[side]["name"].as_str() {
                 names.push(name.to_owned());
             }
         }
@@ -435,17 +442,26 @@ const LINKS: &str = include_str!("../../link/LINKS.md");
 const PICKS: &str = include_str!("../../pick/GRAMMAR.md");
 const COMMANDS: &str = include_str!("../../cli/COMMANDS.md");
 
-/// The part of `COMMANDS.md` that describes rules files: its `check` sections.
+/// The part of `COMMANDS.md` that describes rules files: the file's format, then its `check`
+/// sections.
 fn rules() -> &'static str {
-    let start = COMMANDS.find("\n## check\n").map_or(0, |i| i + 1);
+    let start = COMMANDS.find("\n## The rules file\n").map_or(0, |i| i + 1);
     let end = COMMANDS[start..].find("\n## project\n").map_or(COMMANDS.len(), |i| start + i);
     &COMMANDS[start..end]
+}
+
+/// The part of `PROJECT.md` that describes costs, labor and stock.
+fn costs() -> &'static str {
+    let start = PROJECT.find("\n## Costs, labor and stock\n").map_or(0, |i| i + 1);
+    let end = PROJECT[start..].find("\n## Names\n").map_or(PROJECT.len(), |i| start + i);
+    &PROJECT[start..end]
 }
 
 pub(crate) fn reference(arguments: &Map<String, Value>) -> Out<ToolResult> {
     Ok(ToolResult::Text(
         match text(arguments, "topic").unwrap_or_default() {
             "project" => PROJECT,
+            "costs" => costs(),
             "rules" => rules(),
             "links" => LINKS,
             "requests" => REQUESTS,

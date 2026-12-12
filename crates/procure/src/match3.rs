@@ -13,7 +13,10 @@ use bomcad_erp_core::{
     FiscalPeriod, JournalEntry, JournalLine, Money, PartId, Permission, VendorId, WbsId,
 };
 
-use crate::po::{PoStatus, PurchaseOrder};
+use crate::po::{
+    ensure_period_writable_for_procure, snapshot_po_gr_ir_meta, PoGrIrMetadata, PoStatus,
+    PurchaseOrder,
+};
 
 /// Configurable tolerances for 3-way invoice matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,8 +295,112 @@ pub fn three_way_match(
     tolerance: &MatchTolerance,
     posted_by: impl Into<String>,
 ) -> ErpResult<ThreeWayMatchResult> {
+    let meta = snapshot_po_gr_ir_meta(po);
+    three_way_match_with_meta_inner(po, invoice, tolerance, posted_by, &meta).map(|(r, _)| r)
+}
+
+/// Computes the exact historical GR/IR clearing amounts `(tx_amount, fn_amount)` for clearing
+/// quantity `[skip_qty, skip_qty + clear_qty]` across `po.receipts` FIFO slices for `po_line_no`.
+/// Ensures partial-GR penny rounding and historical GR FX rates clear GL `2110` to exact `0.00`.
+fn historical_gr_ir_clear(
+    po: &PurchaseOrder,
+    meta: &PoGrIrMetadata,
+    po_line_no: u32,
+    skip_qty: Decimal,
+    clear_qty: Decimal,
+) -> (Decimal, Decimal) {
+    if clear_qty <= Decimal::ZERO {
+        return (Decimal::ZERO, Decimal::ZERO);
+    }
+
+    let tx_dp = po.currency.minor_units();
+    let fn_dp = po.functional_currency.minor_units();
+    let mut to_skip = skip_qty.max(Decimal::ZERO);
+    let mut to_clear = clear_qty;
+    let mut total_tx = Decimal::ZERO;
+    let mut total_fn = Decimal::ZERO;
+
+    for receipt in &po.receipts {
+        let gr_meta = meta.gr_fx_and_fn.get(&receipt.gr_id);
+        let gr_fx = gr_meta.map(|(fx, _)| *fx).unwrap_or(po.fx_rate_to_functional);
+
+        for (line_idx, rl) in receipt.lines.iter().enumerate() {
+            if rl.po_line_no != po_line_no || rl.quantity_received <= Decimal::ZERO {
+                continue;
+            }
+            if to_clear <= Decimal::ZERO {
+                break;
+            }
+
+            let slice_qty = rl.quantity_received;
+            let slice_tx = rl.extended_value.amount;
+            let slice_fn = gr_meta
+                .and_then(|(_, fns)| fns.get(line_idx).filter(|(ln, _)| *ln == po_line_no).map(|(_, f)| *f))
+                .or_else(|| {
+                    gr_meta.and_then(|(_, fns)| {
+                        fns.iter()
+                            .find(|(ln, _)| *ln == po_line_no)
+                            .map(|(_, f)| *f)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    if po.currency == po.functional_currency {
+                        slice_tx
+                    } else {
+                        (slice_tx * gr_fx).round_dp(fn_dp)
+                    }
+                });
+
+            if to_skip >= slice_qty {
+                to_skip -= slice_qty;
+                continue;
+            }
+
+            // Compute cleared slice amounts via telescoping cumulative rounding:
+            //   cum(q) = round(slice * q / slice_qty), take = cum(skip + take) - cum(skip)
+            // so the sum across ANY partition of partial invoices equals `slice_tx`/`slice_fn` exactly.
+            let skip = to_skip;
+            to_skip = Decimal::ZERO;
+            let rem_qty = slice_qty - skip;
+            let take = to_clear.min(rem_qty);
+            let cum_round = |total: Decimal, q: Decimal, dp: u32| -> Decimal {
+                if q <= Decimal::ZERO {
+                    Decimal::ZERO
+                } else if q >= slice_qty {
+                    total
+                } else {
+                    (total * q / slice_qty)
+                        .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)
+                        .min(total)
+                }
+            };
+            let take_tx = cum_round(slice_tx, skip + take, tx_dp) - cum_round(slice_tx, skip, tx_dp);
+            let take_fn = cum_round(slice_fn, skip + take, fn_dp) - cum_round(slice_fn, skip, fn_dp);
+
+            total_tx += take_tx;
+            total_fn += take_fn;
+            to_clear -= take;
+        }
+    }
+
+    (total_tx, total_fn)
+}
+
+fn three_way_match_with_meta_inner(
+    po: &PurchaseOrder,
+    invoice: &VendorInvoice,
+    tolerance: &MatchTolerance,
+    posted_by: impl Into<String>,
+    meta: &PoGrIrMetadata,
+) -> ErpResult<(ThreeWayMatchResult, Vec<(u32, Decimal)>)> {
     if invoice.invoice_id.trim().is_empty() {
         return Err(ErpError::Validation("invoice_id cannot be empty".into()));
+    }
+    if meta.matched_invoice_ids.contains(&invoice.invoice_id) {
+        return Err(ErpError::Validation(format!(
+            "invoice '{}' has already been matched to PO '{}'",
+            invoice.invoice_id, po.id
+        )));
     }
     if invoice.lines.is_empty() {
         return Err(ErpError::Validation(format!(
@@ -305,6 +412,20 @@ pub fn three_way_match(
         return Err(ErpError::Validation(format!(
             "invoice '{}' fx_rate_to_functional must be positive",
             invoice.invoice_id
+        )));
+    }
+    if invoice.functional_currency != po.functional_currency {
+        return Err(ErpError::CurrencyMismatch {
+            expected: po.functional_currency,
+            actual: invoice.functional_currency,
+        });
+    }
+    if invoice.currency == invoice.functional_currency
+        && invoice.fx_rate_to_functional != Decimal::ONE
+    {
+        return Err(ErpError::Validation(format!(
+            "invoice '{}' fx_rate_to_functional must be 1 when currency == functional_currency ({})",
+            invoice.invoice_id, invoice.functional_currency
         )));
     }
 
@@ -338,10 +459,12 @@ pub fn three_way_match(
         });
     }
 
-    // Track cumulative billed qty per PO line within this invoice as well (in case multiple invoice
-    // lines reference the same PO line).
+    // Track cumulative billed qty AND cumulative cleared GR qty per PO line within this invoice.
     let mut invoice_qty_by_po_line: BTreeMap<u32, Decimal> = BTreeMap::new();
+    let mut cleared_gr_in_this_invoice: BTreeMap<u32, Decimal> = BTreeMap::new();
+    let mut cleared_gr_updates: Vec<(u32, Decimal)> = Vec::with_capacity(invoice.lines.len());
     let mut details = Vec::with_capacity(invoice.lines.len());
+    let mut historical_fn_gr_ir: Vec<Decimal> = Vec::with_capacity(invoice.lines.len());
 
     for inv_line in &invoice.lines {
         if inv_line.invoiced_qty <= Decimal::ZERO {
@@ -385,15 +508,44 @@ pub fn three_way_match(
         let running = invoice_qty_by_po_line
             .entry(po_line.line_no)
             .or_insert(Decimal::ZERO);
-        *running += inv_line.invoiced_qty;
-        let cumulative_billed = po_line.invoiced_qty + *running;
+        *running = running.checked_add(inv_line.invoiced_qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "invoice line {}: numeric overflow summing invoiced_qty for PO line {}",
+                inv_line.line_no, po_line.line_no
+            ))
+        })?;
+        let cumulative_billed = po_line
+            .invoiced_qty
+            .checked_add(*running)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invoice line {}: numeric overflow computing cumulative_billed for PO line {}",
+                    inv_line.line_no, po_line.line_no
+                ))
+            })?;
 
         if effective_received <= Decimal::ZERO {
             reasons.push(MatchBlockReason::NoGoodsReceived {
                 po_line_no: po_line.line_no,
             });
         } else {
-            let allowed_max = (effective_received * (Decimal::ONE + tolerance.qty_pct)).normalize();
+            let tol_factor = Decimal::ONE
+                .checked_add(tolerance.qty_pct)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow computing qty tolerance factor",
+                        inv_line.line_no
+                    ))
+                })?;
+            let allowed_max = effective_received
+                .checked_mul(tol_factor)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow computing allowed_max qty",
+                        inv_line.line_no
+                    ))
+                })?
+                .normalize();
             if cumulative_billed > allowed_max {
                 reasons.push(MatchBlockReason::BilledQtyExceedsReceived {
                     po_line_no: po_line.line_no,
@@ -404,9 +556,16 @@ pub fn three_way_match(
             }
         }
 
-        let computed_inv_amt =
-            Money::new(inv_line.invoiced_qty * inv_line.invoiced_unit_price, invoice.currency)
-                .rounded();
+        let raw_inv_amt = inv_line
+            .invoiced_qty
+            .checked_mul(inv_line.invoiced_unit_price)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invoice line {}: numeric overflow computing invoiced_qty * invoiced_unit_price",
+                    inv_line.line_no
+                ))
+            })?;
+        let computed_inv_amt = Money::new(raw_inv_amt, invoice.currency).rounded();
         let inv_amt = match inv_line.invoiced_amount {
             Some(explicit) => {
                 let exp_money = Money::new(explicit, invoice.currency).rounded();
@@ -422,9 +581,61 @@ pub fn three_way_match(
             None => computed_inv_amt,
         };
 
-        let gr_ir_amt =
-            Money::new(inv_line.invoiced_qty * po_line.unit_price, invoice.currency).rounded();
+        // Clear 2110 GR/IR up to `min(effective_received, cumulative_billed)` starting from actual
+        // previously cleared GR qty (distinct from `invoiced_qty` when prior qty-tolerance
+        // overbilling exceeded GR-1), so subsequent GR-2 + INV-2 clears 100% of 2110 and reverses
+        // temporary overbilling PPV cleanly.
+        let prior_cleared_gr = meta
+            .cleared_gr_qty_by_line
+            .get(&po_line.line_no)
+            .copied()
+            .unwrap_or_else(|| po_line.invoiced_qty.min(effective_received));
+        let cleared_before_line = prior_cleared_gr
+            + cleared_gr_in_this_invoice
+                .get(&po_line.line_no)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+        let target_cum_cleared = effective_received.min(cumulative_billed);
+        let billable_against_gr = (target_cum_cleared - cleared_before_line).max(Decimal::ZERO);
+        *cleared_gr_in_this_invoice
+            .entry(po_line.line_no)
+            .or_insert(Decimal::ZERO) += billable_against_gr;
+        cleared_gr_updates.push((po_line.line_no, billable_against_gr));
+
+        let (hist_gr_tx, hist_gr_fn) = historical_gr_ir_clear(
+            po,
+            meta,
+            po_line.line_no,
+            cleared_before_line,
+            billable_against_gr,
+        );
+        let gr_ir_amt = Money::new(hist_gr_tx, invoice.currency).rounded();
         let variance = inv_amt.checked_sub(gr_ir_amt)?;
+
+        // Evaluate price and total absolute variance (capping BOTH unit-price PPV and quantity
+        // overbilling PPV against `tolerance.abs_amount`, while allowing sub-cent partial-GR
+        // penny rounding on matched quantities).
+        let raw_theoretical_po = inv_line
+            .invoiced_qty
+            .checked_mul(po_line.unit_price)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invoice line {}: numeric overflow computing theoretical PO amount",
+                    inv_line.line_no
+                ))
+            })?;
+        let theoretical_po_amt = Money::new(raw_theoretical_po, invoice.currency).rounded();
+        let tolerance_variance = inv_amt.checked_sub(theoretical_po_amt)?;
+        let raw_theoretical_gr = billable_against_gr
+            .checked_mul(po_line.unit_price)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invoice line {}: numeric overflow computing theoretical GR amount",
+                    inv_line.line_no
+                ))
+            })?;
+        let theoretical_gr_amt = Money::new(raw_theoretical_gr, invoice.currency).rounded();
+        let qty_and_price_variance = inv_amt.checked_sub(theoretical_gr_amt)?;
 
         let pct_diff = if po_line.unit_price.is_zero() {
             if inv_line.invoiced_unit_price.is_zero() {
@@ -433,7 +644,24 @@ pub fn three_way_match(
                 Decimal::MAX
             }
         } else {
-            ((inv_line.invoiced_unit_price - po_line.unit_price).abs() / po_line.unit_price)
+            let price_diff = inv_line
+                .invoiced_unit_price
+                .checked_sub(po_line.unit_price)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow computing price variance difference",
+                        inv_line.line_no
+                    ))
+                })?
+                .abs();
+            price_diff
+                .checked_div(po_line.unit_price)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow computing price variance percentage",
+                        inv_line.line_no
+                    ))
+                })?
                 .normalize()
         };
 
@@ -447,14 +675,22 @@ pub fn three_way_match(
             });
         }
 
-        if variance.amount.abs() > tolerance.abs_amount {
+        let effective_abs_variance = if inv_line.invoiced_qty > billable_against_gr
+            && qty_and_price_variance.amount.abs() > tolerance_variance.amount.abs()
+        {
+            qty_and_price_variance
+        } else {
+            tolerance_variance
+        };
+        if effective_abs_variance.amount.abs() > tolerance.abs_amount {
             reasons.push(MatchBlockReason::AmountVarianceExceedsTolerance {
                 po_line_no: po_line.line_no,
-                variance,
+                variance: effective_abs_variance,
                 max_abs: Money::new(tolerance.abs_amount, invoice.currency).rounded(),
             });
         }
 
+        historical_fn_gr_ir.push(hist_gr_fn);
         details.push(LineMatchDetail {
             invoice_line_no: inv_line.line_no,
             po_line_no: po_line.line_no,
@@ -473,17 +709,20 @@ pub fn three_way_match(
     }
 
     if !reasons.is_empty() {
-        return Ok(ThreeWayMatchResult::Blocked {
-            reasons,
-            lines: details,
-        });
+        return Ok((
+            ThreeWayMatchResult::Blocked {
+                reasons,
+                lines: details,
+            },
+            Vec::new(),
+        ));
     }
 
     // Build balanced journal entry:
-    //   DR GR/IR Clearing (2110) = gr_ir_clearing_amount
-    //   DR PPV (5100)            = price_variance        (if unfavorable > 0)
-    //   CR PPV (5100)            = |price_variance|      (if favorable < 0)
-    //   CR AP (2100)             = invoice_amount
+    //   DR GR/IR Clearing (2110)   = historical GR tx & functional amount
+    //   DR/CR PPV (5100)           = price/rounding/qty-tolerance variance (at invoice FX rate)
+    //   DR/CR FX Realized (6100)   = GR-vs-invoice FX delta on historical GR/IR accrual
+    //   CR AP (2100)               = invoice_amount (at invoice FX rate)
     let ccy = invoice.currency;
     let fn_ccy = invoice.functional_currency;
     let fn_dp = fn_ccy.minor_units();
@@ -493,41 +732,81 @@ pub fn three_way_match(
         invoice.fx_rate_to_functional
     };
 
-    let mut j_lines = Vec::with_capacity(details.len() * 3);
+    let mut j_lines = Vec::with_capacity(details.len() * 4);
     let mut total_ppv = Money::zero(ccy);
     let mut any_line_variance = false;
 
-    for d in &details {
+    for (idx, d) in details.iter().enumerate() {
         total_ppv = total_ppv.checked_add(d.price_variance)?;
         if !d.price_variance.is_zero() {
             any_line_variance = true;
         }
 
-        let fn_gr_ir = (d.gr_ir_clearing_amount.amount * fx)
-            .round_dp_with_strategy(fn_dp, RoundingStrategy::MidpointNearestEven);
-        let fn_ap = (d.invoice_amount.amount * fx)
-            .round_dp_with_strategy(fn_dp, RoundingStrategy::MidpointNearestEven);
-        let fn_ppv = fn_ap - fn_gr_ir;
+        let fn_gr_ir = if ccy == fn_ccy {
+            d.gr_ir_clearing_amount.amount
+        } else {
+            historical_fn_gr_ir[idx]
+        };
+        let fn_ap = if ccy == fn_ccy {
+            d.invoice_amount.amount
+        } else {
+            d.invoice_amount
+                .amount
+                .checked_mul(fx)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow converting AP amount to functional currency",
+                        d.invoice_line_no
+                    ))
+                })?
+                .round_dp_with_strategy(fn_dp, RoundingStrategy::MidpointNearestEven)
+        };
+        let fn_ppv = if ccy == fn_ccy {
+            d.price_variance.amount
+        } else {
+            d.price_variance
+                .amount
+                .checked_mul(fx)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "invoice line {}: numeric overflow converting PPV amount to functional currency",
+                        d.invoice_line_no
+                    ))
+                })?
+                .round_dp_with_strategy(fn_dp, RoundingStrategy::MidpointNearestEven)
+        };
+        // Functional FX delta between historical GR accrual and invoice FX rate.
+        let fn_fx_delta = fn_ap
+            .checked_sub(fn_gr_ir)
+            .and_then(|v| v.checked_sub(fn_ppv))
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "invoice line {}: numeric overflow computing functional FX delta",
+                    d.invoice_line_no
+                ))
+            })?;
 
         let memo_base = format!(
             "3-way match INV {} PO {} line {} ({})",
             invoice.invoice_id, po.id, d.po_line_no, d.part_id
         );
 
-        let mut dr_gr_ir = JournalLine::debit(
-            accounts::GR_IR_CLEARING,
-            d.gr_ir_clearing_amount.amount,
-            ccy,
-            format!("GR/IR clear: {memo_base}"),
-        )
-        .with_wbs(d.wbs_id.clone())
-        .with_part(Some(d.part_id.clone()), None);
-        dr_gr_ir.functional_currency = fn_ccy;
-        dr_gr_ir.functional_debit = fn_gr_ir;
-        dr_gr_ir.functional_credit = Decimal::ZERO;
-        j_lines.push(dr_gr_ir);
+        if !d.gr_ir_clearing_amount.is_zero() || !fn_gr_ir.is_zero() {
+            let mut dr_gr_ir = JournalLine::debit(
+                accounts::GR_IR_CLEARING,
+                d.gr_ir_clearing_amount.amount,
+                ccy,
+                format!("GR/IR clear: {memo_base}"),
+            )
+            .with_wbs(d.wbs_id.clone())
+            .with_part(Some(d.part_id.clone()), None);
+            dr_gr_ir.functional_currency = fn_ccy;
+            dr_gr_ir.functional_debit = fn_gr_ir;
+            dr_gr_ir.functional_credit = Decimal::ZERO;
+            j_lines.push(dr_gr_ir);
+        }
 
-        if d.price_variance.is_positive() || (d.price_variance.is_zero() && fn_ppv > Decimal::ZERO) {
+        if d.price_variance.is_positive() {
             let mut dr_ppv = JournalLine::debit(
                 accounts::PURCHASE_PRICE_VARIANCE,
                 d.price_variance.amount,
@@ -540,9 +819,7 @@ pub fn three_way_match(
             dr_ppv.functional_debit = fn_ppv.max(Decimal::ZERO);
             dr_ppv.functional_credit = (-fn_ppv).max(Decimal::ZERO);
             j_lines.push(dr_ppv);
-        } else if d.price_variance.is_negative()
-            || (d.price_variance.is_zero() && fn_ppv < Decimal::ZERO)
-        {
+        } else if d.price_variance.is_negative() {
             let mut cr_ppv = JournalLine::credit(
                 accounts::PURCHASE_PRICE_VARIANCE,
                 d.price_variance.amount.abs(),
@@ -555,6 +832,36 @@ pub fn three_way_match(
             cr_ppv.functional_debit = fn_ppv.max(Decimal::ZERO);
             cr_ppv.functional_credit = (-fn_ppv).max(Decimal::ZERO);
             j_lines.push(cr_ppv);
+        }
+
+        if fn_fx_delta > Decimal::ZERO {
+            // Invoice payable exceeds historical GR functional accrual -> FX loss (DR 6100).
+            let mut dr_fx = JournalLine::debit(
+                accounts::FX_REALIZED_GAIN_LOSS,
+                Decimal::ZERO,
+                ccy,
+                format!("Realized FX loss on GR/IR clearing: {memo_base}"),
+            )
+            .with_wbs(d.wbs_id.clone())
+            .with_part(Some(d.part_id.clone()), None);
+            dr_fx.functional_currency = fn_ccy;
+            dr_fx.functional_debit = fn_fx_delta;
+            dr_fx.functional_credit = Decimal::ZERO;
+            j_lines.push(dr_fx);
+        } else if fn_fx_delta < Decimal::ZERO {
+            // Invoice payable is below historical GR functional accrual -> FX gain (CR 6100).
+            let mut cr_fx = JournalLine::credit(
+                accounts::FX_REALIZED_GAIN_LOSS,
+                Decimal::ZERO,
+                ccy,
+                format!("Realized FX gain on GR/IR clearing: {memo_base}"),
+            )
+            .with_wbs(d.wbs_id.clone())
+            .with_part(Some(d.part_id.clone()), None);
+            cr_fx.functional_currency = fn_ccy;
+            cr_fx.functional_debit = Decimal::ZERO;
+            cr_fx.functional_credit = -fn_fx_delta;
+            j_lines.push(cr_fx);
         }
 
         let mut cr_ap = JournalLine::credit(
@@ -586,16 +893,22 @@ pub fn three_way_match(
     journal_entry.validate_balanced()?;
 
     if any_line_variance {
-        Ok(ThreeWayMatchResult::MatchedWithVariance {
-            lines: details,
-            total_ppv: total_ppv.rounded(),
-            journal_entry,
-        })
+        Ok((
+            ThreeWayMatchResult::MatchedWithVariance {
+                lines: details,
+                total_ppv: total_ppv.rounded(),
+                journal_entry,
+            },
+            cleared_gr_updates,
+        ))
     } else {
-        Ok(ThreeWayMatchResult::Matched {
-            lines: details,
-            journal_entry,
-        })
+        Ok((
+            ThreeWayMatchResult::Matched {
+                lines: details,
+                journal_entry,
+            },
+            cleared_gr_updates,
+        ))
     }
 }
 
@@ -614,7 +927,10 @@ pub fn match_and_post_vendor_invoice(
         &po.company,
         Some(&po.plant),
     )?;
-    let mut result = three_way_match(po, invoice, tolerance, &actor.id)?;
+    ensure_period_writable_for_procure(store, actor, &po.company, invoice.posting_date)?;
+    let meta = po.load_gr_ir_meta_from_store(store)?;
+    let (mut result, cleared_gr_updates) =
+        three_way_match_with_meta_inner(po, invoice, tolerance, &actor.id, &meta)?;
     match &mut result {
         ThreeWayMatchResult::Matched {
             lines,
@@ -632,6 +948,7 @@ pub fn match_and_post_vendor_invoice(
             let ev = po.record_invoice_match(
                 &invoice.invoice_id,
                 &qty_updates,
+                &cleared_gr_updates,
                 &journal_entry.id,
                 actor,
                 store,

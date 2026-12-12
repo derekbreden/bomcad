@@ -824,3 +824,173 @@ fn parametric_solid_primitives_are_watertight_with_exact_analytic_volumes() {
     assert_eq!(decoded.family_code, "VT-MCR");
     assert_eq!(decoded.rules.len(), vt.rules.len());
 }
+
+#[test]
+fn rt4_p1_05_empty_or_incomplete_fit_checks_blocks_colliding_solids() {
+    struct CollidingEmptyChecksBuilder;
+    impl ParametricGeometryBuilder for CollidingEmptyChecksBuilder {
+        fn build_geometry(
+            &self,
+            _solved: &bomcad_configurator::SolvedConfiguration,
+        ) -> Result<ParametricBuild, ConfiguratorError> {
+            let a = box_solid("box_a", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0], None)?;
+            let b = box_solid("box_b", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0], None)?;
+            let scene = finalize_scene(vec![a, b], serde_json::json!({}))?;
+            Ok(ParametricBuild {
+                scene,
+                fit_checks: vec![],
+            })
+        }
+    }
+
+    struct CollidingOmittedPairBuilder;
+    impl ParametricGeometryBuilder for CollidingOmittedPairBuilder {
+        fn build_geometry(
+            &self,
+            _solved: &bomcad_configurator::SolvedConfiguration,
+        ) -> Result<ParametricBuild, ConfiguratorError> {
+            // box_a and box_b are well separated (checked), but box_c overlaps box_b (omitted!).
+            let a = box_solid("box_a", [0.0, 0.0, 0.0], [50.0, 50.0, 50.0], None)?;
+            let b = box_solid("box_b", [100.0, 0.0, 0.0], [150.0, 50.0, 50.0], None)?;
+            let c = box_solid("box_c", [120.0, 0.0, 0.0], [170.0, 50.0, 50.0], None)?;
+            let scene = finalize_scene(vec![a, b, c], serde_json::json!({}))?;
+            Ok(ParametricBuild {
+                scene,
+                fit_checks: vec![FitCheckSpec::pair(
+                    "a_vs_b",
+                    "A vs B clear",
+                    "box_a",
+                    "box_b",
+                    5.0,
+                    None,
+                    None,
+                )],
+            })
+        }
+    }
+
+    let mut work_centers = BTreeMap::new();
+    let cal = bomcad_erp_core::BusinessCalendar::standard_mon_fri("P1");
+    work_centers.insert(
+        bomcad_ops::WorkCenterId::new("WC-1"),
+        bomcad_ops::WorkCenter::new(
+            "WC-1",
+            PlantId::new("P1"),
+            "Assembly",
+            bomcad_ops::WorkCenterKind::Assembly,
+            480,
+            Decimal::from(60),
+            Decimal::from(20),
+            cal,
+        ),
+    );
+    let model = ProductModel {
+        family_code: "COLLIDE-TEST".into(),
+        name: "Collision Sweep Test".into(),
+        description: "Verifies automatic all-pairs interference sweep".into(),
+        plant: PlantId::new("P1"),
+        revision: Revision::new("A"),
+        characteristics: vec![],
+        rules: vec![],
+        super_bom: vec![],
+        super_routing: vec![bomcad_configurator::SuperRoutingOp {
+            seq: 10,
+            work_center_id: bomcad_ops::WorkCenterId::new("WC-1"),
+            description: "Assemble fixture".into(),
+            selection: Predicate::Always,
+            setup_minutes: bomcad_configurator::QuantityExpr::fixed(5),
+            run_minutes: bomcad_configurator::QuantityExpr::fixed(10),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+        work_centers,
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: Decimal::from(100),
+            rules: Vec::new(),
+        },
+    };
+
+    let engine = ConfiguredQuoteEngine::new();
+
+    // (a) Empty fit_checks with 100% overlapping 100x100x100 boxes (1,000,000 mm³ overlap).
+    let quote_empty = engine
+        .configure_and_verify(&model, &CollidingEmptyChecksBuilder, &ConfigurationInput::new())
+        .expect("configure_and_verify runs");
+    assert_eq!(quote_empty.status, QuoteStatus::BlockedByGeometry);
+    assert!(!quote_empty.is_verified());
+    assert_eq!(quote_empty.violations.len(), 1);
+    assert!(
+        quote_empty.violations[0].interference_mm3 > 900_000.0,
+        "expected ~1,000,000 mm³ interference, got {}",
+        quote_empty.violations[0].interference_mm3
+    );
+
+    // (b) Explicit fit_checks passes (box_a vs box_b), but omits colliding (box_b vs box_c).
+    let quote_omitted = engine
+        .configure_and_verify(&model, &CollidingOmittedPairBuilder, &ConfigurationInput::new())
+        .expect("configure_and_verify runs");
+    assert_eq!(quote_omitted.status, QuoteStatus::BlockedByGeometry);
+    assert!(!quote_omitted.is_verified());
+    assert_eq!(quote_omitted.violations.len(), 1);
+    assert!(quote_omitted.violations[0].interference_mm3 > 50_000.0);
+}
+
+#[test]
+fn regression_rt4_p0_06_int_and_decimal_range_extreme_bounds_never_panic() {
+    // IntRange spanning full i64 domain with step 1: enumerate_values returns None (too large),
+    // validate_value succeeds without i64 subtraction overflow.
+    let full_int = Characteristic::IntRange {
+        min: i64::MIN,
+        max: i64::MAX,
+        step: 1,
+    };
+    assert_eq!(full_int.enumerate_values(), None);
+    assert!(full_int.validate_value(&CharacteristicValue::Int(i64::MAX)).is_ok());
+    assert!(full_int.validate_value(&CharacteristicValue::Int(i64::MIN)).is_ok());
+    assert!(full_int.validate_value(&CharacteristicValue::Int(0)).is_ok());
+
+    // IntRange spanning full i64 domain with large step: step alignment uses i128 safely,
+    // and enumerate_values enumerates the exact 3 points without overflow.
+    let stepped_int = Characteristic::IntRange {
+        min: i64::MIN,
+        max: i64::MAX,
+        step: i64::MAX,
+    };
+    assert_eq!(
+        stepped_int.enumerate_values(),
+        Some(vec![
+            CharacteristicValue::Int(i64::MIN),
+            CharacteristicValue::Int(-1),
+            CharacteristicValue::Int(i64::MAX - 1),
+        ])
+    );
+    assert!(stepped_int.validate_value(&CharacteristicValue::Int(-1)).is_ok());
+    assert!(stepped_int.validate_value(&CharacteristicValue::Int(i64::MAX)).is_err());
+
+    // DecimalRange spanning Decimal::MIN..=Decimal::MAX: no subtraction/division/rem overflow panic.
+    let full_dec = Characteristic::DecimalRange {
+        min: Decimal::MIN,
+        max: Decimal::MAX,
+        step: Decimal::ONE,
+    };
+    assert_eq!(full_dec.enumerate_values(), None);
+    assert!(
+        full_dec
+            .validate_value(&CharacteristicValue::Decimal(Decimal::MAX))
+            .is_err()
+    );
+    assert!(
+        full_dec
+            .validate_value(&CharacteristicValue::Decimal(Decimal::MIN))
+            .is_ok()
+    );
+
+    // DecimalRange with tiny step overflowing division in enumerate_values returns None cleanly.
+    let tiny_step_dec = Characteristic::DecimalRange {
+        min: Decimal::ZERO,
+        max: Decimal::MAX,
+        step: Decimal::new(1, 28),
+    };
+    assert_eq!(tiny_step_dec.enumerate_values(), None);
+}

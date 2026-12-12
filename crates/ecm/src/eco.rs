@@ -289,6 +289,7 @@ struct EcoImplementedPayload {
 pub struct EcmEngine {
     pub writer_id: String,
     ecos: BTreeMap<EcoId, Eco>,
+    eco_versions: BTreeMap<EcoId, u64>,
 }
 
 impl EcmEngine {
@@ -296,6 +297,7 @@ impl EcmEngine {
         Self {
             writer_id: writer_id.into(),
             ecos: BTreeMap::new(),
+            eco_versions: BTreeMap::new(),
         }
     }
 
@@ -342,8 +344,8 @@ impl EcmEngine {
             )));
         }
 
-        validate_bom_snapshot(&input.id, "before_bom", &input.before_bom)?;
-        validate_bom_snapshot(&input.id, "after_bom", &input.after_bom)?;
+        validate_bom_snapshot(&input.id, &input.part_id, "before_bom", &input.before_bom)?;
+        validate_bom_snapshot(&input.id, &input.part_id, "after_bom", &input.after_bom)?;
 
         let before_bom_sum: Decimal = input
             .before_bom
@@ -417,12 +419,13 @@ impl EcmEngine {
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let appended = store.append(&[env])?;
+        let appended = store.append_expected("eco", eco.id.as_str(), 0, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.drafted event was not appended".into()))?;
 
+        self.eco_versions.insert(eco.id.clone(), 1);
         self.ecos.insert(eco.id.clone(), eco.clone());
         Ok(EcoOutcome { eco, event })
     }
@@ -491,12 +494,15 @@ impl EcmEngine {
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let appended = store.append(&[env])?;
+        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.analyzed event was not appended".into()))?;
 
+        self.eco_versions
+            .insert(eco_id.clone(), expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::Analyzed;
         eco_mut.before_scene = before_scene_ref;
@@ -552,12 +558,15 @@ impl EcmEngine {
             "eco.submitted",
             serde_json::to_value(&payload)?,
         );
-        let appended = store.append(&[env])?;
+        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.submitted event was not appended".into()))?;
 
+        self.eco_versions
+            .insert(eco_id.clone(), expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::PendingApproval;
         eco_mut.submitted_by = Some(actor.id.clone());
@@ -613,12 +622,15 @@ impl EcmEngine {
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let appended = store.append(&[env])?;
+        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.approved event was not appended".into()))?;
 
+        self.eco_versions
+            .insert(eco_id.clone(), expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::Approved;
         eco_mut.approved_by = Some(actor.id.clone());
@@ -678,12 +690,15 @@ impl EcmEngine {
             "eco.rejected",
             serde_json::to_value(&payload)?,
         );
-        let appended = store.append(&[env])?;
+        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.rejected event was not appended".into()))?;
 
+        self.eco_versions
+            .insert(eco_id.clone(), expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::Rejected;
         eco_mut.rejected_by = Some(actor.id.clone());
@@ -778,12 +793,15 @@ impl EcmEngine {
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let appended = store.append(&[env])?;
+        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.implemented event was not appended".into()))?;
 
+        self.eco_versions
+            .insert(eco_id.clone(), expected_version + 1);
         *registry = staged_registry;
 
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
@@ -812,14 +830,18 @@ impl EcmEngine {
             aggregate_type: Some("eco".into()),
             ..Default::default()
         })?;
-        events.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.id.cmp(&b.id)));
+        events.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
 
         let mut engine = Self::new(writer_id);
         for ev in events {
+            *engine
+                .eco_versions
+                .entry(EcoId::from(ev.aggregate_id.as_str()))
+                .or_insert(0) += 1;
             match ev.event_type.as_str() {
                 "eco.drafted" => {
                     let p: EcoDraftedPayload = serde_json::from_value(ev.payload)?;
-                    engine.ecos.insert(p.eco.id.clone(), p.eco);
+                    engine.ecos.entry(p.eco.id.clone()).or_insert(p.eco);
                 }
                 "eco.analyzed" => {
                     let p: EcoAnalyzedPayload = serde_json::from_value(ev.payload)?;
@@ -874,11 +896,18 @@ impl EcmEngine {
 
 fn validate_bom_snapshot(
     eco_id: &EcoId,
+    part_id: &PartId,
     label: &str,
     lines: &[RevisionBomLine],
 ) -> ErpResult<()> {
     let mut seen = BTreeSet::new();
     for line in lines {
+        if &line.component_part_id == part_id {
+            return Err(ErpError::Validation(format!(
+                "ECO '{eco_id}' {label} line {} cannot reference parent part '{part_id}' (BOM self-loop)",
+                line.line_no
+            )));
+        }
         if line.qty.value <= Decimal::ZERO {
             return Err(ErpError::Validation(format!(
                 "ECO '{eco_id}' {label} line {} qty must be positive",

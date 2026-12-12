@@ -8,7 +8,7 @@ use bomcad_docs_pdf::{
     render_hybrid_facturx_pdf, render_packing_slip_pdf, render_purchase_order_pdf,
     render_shop_floor_traveler_pdf, AsBuiltComponentLot, CertificateOfConformanceData,
     CommercialInvoiceData, CommercialInvoiceLine, CustomsParty, HandlingUnit, HybridInvoiceOptions,
-    Incoterm, PackingSlipData, PackingSlipLine, PartDimensionsMm, PartyAddress,
+    Incoterm, PackingSlipData, PackingSlipLine, PartDimensionsMm, PartyAddress, PdfError,
     PurchaseOrderDocContext, QaSignOff, SellerBankDetails, TravelerContext,
 };
 use bomcad_erp_core::{
@@ -1637,4 +1637,1180 @@ fn hybrid_credit_note_pdfa3b_renders_credit_note_banner_and_round_trips() {
     let (fname, extracted) = extract_embedded_xml(&pdf).expect("extract credit note XML");
     assert_eq!(fname, "factur-x.xml");
     assert_eq!(extracted, xml.as_bytes());
+}
+
+// ============================================================================
+// Wave 8 Regression Tests (RT2-P0-02, RT2-P0-03, RT2-P0-04, RT5-P0-02, RT2-P1-06)
+// ============================================================================
+
+#[test]
+fn pdf_parser_rejects_self_referential_and_cyclic_indirect_length_without_stack_overflow() {
+    // Regression test for RT2-P0-02: exact 190-byte self-referential indirect /Length PDF.
+    let self_ref_pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Length 1 0 R >>\nstream\nabc\nendstream\nendobj\nxref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n83\n%%EOF\n";
+    let err = extract_embedded_xml(self_ref_pdf)
+        .expect_err("self-referential indirect /Length must return Err without stack overflow");
+    assert!(
+        matches!(err, PdfError::Parse(_) | PdfError::EmbeddedXmlNotFound(_)),
+        "unexpected error variant: {err:?}"
+    );
+
+    // Mutual 2-object cycle where indirect /Length points to another stream object.
+    let mut cyclic = b"%PDF-1.7\n".to_vec();
+    let off1 = cyclic.len();
+    cyclic.extend_from_slice(
+        b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] /Length 2 0 R >>\nstream\nabc\nendstream\nendobj\n",
+    );
+    let off2 = cyclic.len();
+    cyclic.extend_from_slice(
+        b"2 0 obj\n<< /Type /Filespec /Length 1 0 R >>\nstream\ndef\nendstream\nendobj\n",
+    );
+    let xref_off = cyclic.len();
+    cyclic.extend_from_slice(
+        format!(
+            "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    assert!(
+        extract_embedded_xml(&cyclic).is_err(),
+        "cyclic indirect /Length must error cleanly"
+    );
+
+    // Valid PDF with a legitimate non-stream indirect integer /Length still extracts cleanly.
+    let payload = b"<Invoice>ok</Invoice>";
+    let mut valid_indirect = b"%PDF-1.7\n".to_vec();
+    let o1 = valid_indirect.len();
+    valid_indirect.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] >>\nendobj\n");
+    let o2 = valid_indirect.len();
+    valid_indirect.extend_from_slice(
+        b"2 0 obj\n<< /Type /Filespec /F (indirect.xml) /UF (indirect.xml) /EF << /F 3 0 R /UF 3 0 R >> >>\nendobj\n",
+    );
+    let o3 = valid_indirect.len();
+    valid_indirect.extend_from_slice(
+        b"3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length 4 0 R >>\nstream\n",
+    );
+    valid_indirect.extend_from_slice(payload);
+    valid_indirect.extend_from_slice(b"\nendstream\nendobj\n");
+    let o4 = valid_indirect.len();
+    valid_indirect.extend_from_slice(format!("4 0 obj\n{}\nendobj\n", payload.len()).as_bytes());
+    let xref_off2 = valid_indirect.len();
+    valid_indirect.extend_from_slice(
+        format!(
+            "xref\n0 5\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off2}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let (fname, extracted) =
+        extract_embedded_xml(&valid_indirect).expect("valid indirect /Length must extract");
+    assert_eq!(fname, "indirect.xml");
+    assert_eq!(extracted, payload);
+}
+
+#[test]
+fn pdf_parser_rejects_startxref_before_xref_and_xref_obj_overflow_without_panic() {
+    // Regression test for RT2-P0-03: startxref appearing before xref must return PdfError::Parse.
+    let hostile = b"%PDF-1.7\nstartxref\n22\nxref\n0 1\n0000000000 65535 f \ntrailer\n<<>>";
+    let err = extract_embedded_xml(hostile)
+        .expect_err("startxref before xref must return Err without slice panic");
+    assert!(matches!(err, PdfError::Parse(_)));
+
+    // Crafted xref subsection header with start_obj = usize::MAX and count = 2 must not overflow.
+    let overflow_pdf = format!(
+        "%PDF-1.7\nxref\n{} 2\n0000000000 00000 n \n0000000000 00000 n \ntrailer\n<< /Size 2 >>\nstartxref\n9\n%%EOF\n",
+        usize::MAX
+    );
+    let err2 = extract_embedded_xml(overflow_pdf.as_bytes())
+        .expect_err("xref object number overflow must return Err without panic");
+    assert!(matches!(err2, PdfError::Parse(_)));
+}
+
+#[test]
+fn coc_and_traveler_handle_multibyte_utf8_git_commits_without_panic() {
+    // Regression tests for RT2-P0-04 and RT5-P0-02: UTF-8 multi-byte chars crossing byte indices
+    // 8, 10, and 12 in git_commit must truncate on char boundaries without panicking.
+    let mut rec = build_sample_inspection();
+    rec.git_commit = Some("aaaaaaaébbbb".into()); // byte 8 falls inside 'é' (bytes 7..9)
+    if let Some(dc) = rec.digital_checks.first_mut() {
+        dc.git_commit = Some("aaaaaaaébbbb".into());
+    }
+    let coc = CertificateOfConformanceData {
+        certificate_id: "COC-UTF8-001".into(),
+        issue_date: NaiveDate::from_ymd_opt(2026, 6, 18).unwrap(),
+        serial_no: SerialNo::new("SN-UTF8-001"),
+        part_id: PartId::new("ASM-STATOR-400V"),
+        part_description: "Stator Assembly".into(),
+        revision: Revision::new("B"),
+        work_order_id: "WO-UTF8-001".into(),
+        sales_order_id: None,
+        customer_po: None,
+        wbs_id: None,
+        git_commit: Some("aaaaaaaaaaaébbbb".into()), // byte 12 falls inside 'é' (bytes 11..13)
+        manufacturer: sample_party("Mfg", "1 St", "Austin", "TX", "78701", "US"),
+        customer: sample_party("Cust", "2 St", "Austin", "TX", "78701", "US"),
+        as_built_genealogy: vec![],
+        inspections: vec![rec],
+        conformance_statement: "Verified.".into(),
+        qa_sign_off: QaSignOff {
+            qa_engineer_name: "QA Lead".into(),
+            qa_title: "QA".into(),
+            inspector_id: "qa.lead".into(),
+            signed_date: NaiveDate::from_ymd_opt(2026, 6, 18).unwrap(),
+            quality_standard: None,
+            atex_or_cert_ref: None,
+        },
+        qr_uri_override: None,
+        page_size_a4: true,
+    };
+    let coc_pdf = render_coc_pdf(&coc).expect("render CoC with multi-byte git_commit");
+    assert_valid_pdf17_structure(&coc_pdf);
+
+    let routing = Routing {
+        id: RoutingId::new("RTG-UTF8"),
+        part_id: PartId::new("ASM-STATOR-400V"),
+        revision: Revision::new("B"),
+        plant: PlantId::new("DE-01"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-01"),
+            description: "Machine housing".into(),
+            setup_minutes: d("10"),
+            run_minutes_per_unit: d("20"),
+            queue_minutes: d("5"),
+            linked_plate_or_guide: None,
+        }],
+    };
+    let ctx = TravelerContext {
+        facility_name: "BOMCAD Plant".into(),
+        part_description: "Stator Assembly".into(),
+        part_dimensions: None,
+        material_spec: None,
+        mes_base_url: "http://mes.bomcad.local".into(),
+        work_center_names: BTreeMap::new(),
+        safety_and_tooling_notes: vec![],
+        page_size_a4: false,
+    };
+
+    for commit in ["aaaaaaaaaébbbb", "rev-2026—final"] {
+        let wo = WorkOrder {
+            id: WorkOrderId::new("WO-UTF8-002"),
+            company: CompanyCode::new("DE01"),
+            plant: PlantId::new("DE-01"),
+            part_id: PartId::new("ASM-STATOR-400V"),
+            revision: Revision::new("B"),
+            planned_qty: Qty::each(2),
+            completed_qty: Decimal::ZERO,
+            scrapped_qty: Decimal::ZERO,
+            status: WorkOrderStatus::Released,
+            routing_id: routing.id.clone(),
+            wbs_id: None,
+            currency: Currency::EUR,
+            functional_currency: Currency::EUR,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: d("100.00"),
+            planned_start: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+            planned_due: NaiveDate::from_ymd_opt(2026, 6, 20).unwrap(),
+            actual_start: None,
+            actual_finish: None,
+            git_commit: Some(commit.into()),
+            reservations: vec![],
+            confirmations: vec![],
+            wip_material_cost: Decimal::ZERO,
+            wip_labor_cost: Decimal::ZERO,
+            wip_machine_cost: Decimal::ZERO,
+            wip_scrapped_cost: Decimal::ZERO,
+            wip_completed_fg_cost: Decimal::ZERO,
+            variance_posted: Decimal::ZERO,
+            wip_functional_balance: Decimal::ZERO,
+        };
+        let pdf = render_shop_floor_traveler_pdf(&wo, &routing, &ctx)
+            .expect("render Traveler with multi-byte git_commit");
+        assert_valid_pdf17_structure(&pdf);
+    }
+}
+
+#[test]
+fn pdf_extractor_avoids_endobj_bleeding_and_preserves_accented_filenames() {
+    // Regression tests for RT2-P1-06:
+    let inv = build_sample_tax_invoice();
+    let xml = sample_en16931_cii_xml(&inv);
+
+    // 1. Filename containing `/Length 99999999` must not bleed past `endobj` into adjacent sRGB ICC stream.
+    let mut opts_len = HybridInvoiceOptions::default();
+    opts_len.xml_filename = "factur-x /Length 99999999.xml".into();
+    let pdf_len =
+        render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &opts_len).expect("render hybrid PDF");
+    let (fname_len, extracted_len) =
+        extract_embedded_xml(&pdf_len).expect("extract XML despite /Length in filename");
+    assert_eq!(fname_len, "factur-x /Length 99999999.xml");
+    assert_eq!(extracted_len, xml.as_bytes());
+
+    // 2. Non-hybrid commercial invoice whose exporter name contains `/AF [ 7 0 R ]` must not
+    //    bleed `/Info` into `/Catalog`; must return EmbeddedXmlNotFound (not Parse).
+    let ci = CommercialInvoiceData {
+        invoice_number: "CI-BLEED-001".into(),
+        invoice_date: NaiveDate::from_ymd_opt(2026, 6, 18).unwrap(),
+        export_reference: None,
+        awb_or_bl_number: None,
+        incoterm: Incoterm::Fob,
+        incoterm_place: "Houston".into(),
+        currency: Currency::USD,
+        secondary_currency: None,
+        secondary_fx_rate: None,
+        exporter: CustomsParty {
+            legal_name: "ACME /AF [ 7 0 R ] Exports Inc.".into(),
+            tax_id_label: "EIN".into(),
+            tax_id: "12-3456789".into(),
+            eori: None,
+            street: "1 St".into(),
+            city: "Austin".into(),
+            state: "TX".into(),
+            postal_code: "78701".into(),
+            country_iso2: "US".into(),
+            contact: None,
+        },
+        importer: CustomsParty {
+            legal_name: "Buyer Corp".into(),
+            tax_id_label: "RFC".into(),
+            tax_id: "BMM200101AB1".into(),
+            eori: None,
+            street: "2 Av".into(),
+            city: "Monterrey".into(),
+            state: "NL".into(),
+            postal_code: "64000".into(),
+            country_iso2: "MX".into(),
+            contact: None,
+        },
+        reason_for_export: "Commercial Sale".into(),
+        total_packages: 1,
+        lines: vec![CommercialInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("P-1"),
+            description: "Steel Housing".into(),
+            hs_code: "85030099".into(),
+            country_of_origin: "US".into(),
+            quantity: d("1"),
+            unit: Unit::Ea,
+            unit_value: d("100.00"),
+            net_mass_kg: d("1.0"),
+            gross_mass_kg: d("1.2"),
+        }],
+        freight_cost: Decimal::ZERO,
+        insurance_cost: Decimal::ZERO,
+        origin_declaration: "US Origin".into(),
+        signatory_name: "Alice".into(),
+        signatory_title: "Export Mgr".into(),
+        qr_uri_override: None,
+        page_size_a4: true,
+    };
+    let ci_pdf = render_commercial_invoice_pdf(&ci).expect("render commercial invoice");
+    let ci_err = extract_embedded_xml(&ci_pdf).expect_err("non-hybrid PDF has no embedded XML");
+    assert!(
+        matches!(ci_err, PdfError::EmbeddedXmlNotFound(_)),
+        "expected EmbeddedXmlNotFound, got {ci_err:?}"
+    );
+
+    // 3. Accented and Unicode filenames round-trip losslessly (no U+FFFD replacement chars).
+    for expected_name in ["facture-été.xml", "rechnung-€-été.xml"] {
+        let mut opts_uni = HybridInvoiceOptions::default();
+        opts_uni.xml_filename = expected_name.into();
+        let pdf_uni = render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &opts_uni)
+            .expect("render accented hybrid PDF");
+        let (fname_uni, extracted_uni) =
+            extract_embedded_xml(&pdf_uni).expect("extract accented filename");
+        assert_eq!(fname_uni, expected_name);
+        assert_eq!(extracted_uni, xml.as_bytes());
+    }
+
+    // 4. External PDF with WinAnsi octal-escaped literal `/F (facture-\351t\351.xml)` (no `/UF`)
+    //    and a >1024-byte stream dictionary also decodes losslessly.
+    let payload = b"<Invoice>winansi</Invoice>";
+    let long_pad = "X".repeat(1200);
+    let mut ext_pdf = b"%PDF-1.7\n".to_vec();
+    let o1 = ext_pdf.len();
+    ext_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] >>\nendobj\n");
+    let o2 = ext_pdf.len();
+    ext_pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Filespec /F (facture-\\351t\\351.xml) /EF << /F 3 0 R >> >>\nendobj\n",
+    );
+    let o3 = ext_pdf.len();
+    ext_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Note ({long_pad}) /Length {} >>\nstream\n",
+            payload.len()
+        )
+        .as_bytes(),
+    );
+    ext_pdf.extend_from_slice(payload);
+    ext_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let xref_off = ext_pdf.len();
+    ext_pdf.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let (ext_fname, ext_bytes) =
+        extract_embedded_xml(&ext_pdf).expect("extract WinAnsi literal filename & >1024B dict");
+    assert_eq!(ext_fname, "facture-été.xml");
+    assert_eq!(ext_bytes, payload);
+}
+
+#[test]
+fn rt2_p2_p1_02_hybrid_facturx_pdf_vat_summary_matches_subtotal_and_preserves_fractional_rate() {
+    // Regression test for RT2-P2-P1-02:
+    // 45 lines @ 10.02 EUR with French 5.5% reduced TVA:
+    //   Subtotal = 450.90 EUR
+    //   Per-line rounded tax = 0.55 * 45 = 24.75 EUR
+    //   EN 16931 BR-CO-17 subtotal-level VAT = round(450.90 * 0.055, 2) = 24.80 EUR
+    // Both the VAT Summary Breakdown table and Totals Box MUST render 24.80 (never 24.75),
+    // and line VAT percentages MUST render "5.5% (S)" (and "2.1% (S)") rather than "6% (S)".
+    let mut inv = build_sample_tax_invoice();
+    inv.invoice_id = "FA-2026-0055".into();
+    inv.company = CompanyCode::new("FR01");
+    inv.lines = (1..=45)
+        .map(|i| TaxInvoiceLine {
+            line_no: i,
+            part_id: PartId::new(format!("FR-RED-{i:02}")),
+            description: format!("Composant Reduit TVA 5.5% Lot {i}"),
+            quantity: d("1"),
+            unit: Unit::Ea,
+            unit_price: d("10.02"),
+            line_total: d("10.02"),
+            commodity_code: None,
+            tax_category: "S".into(),
+            tax_rate: d("0.055"),
+            tax_amount: d("0.55"),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        })
+        .collect();
+    inv.subtotal = d("450.90");
+    inv.tax_total = d("24.80");
+    inv.grand_total = d("475.70");
+
+    let xml = sample_en16931_cii_xml(&inv);
+    let pdf = render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &HybridInvoiceOptions::default())
+        .expect("render 45-line 5.5% hybrid Factur-X PDF");
+    let stats = assert_valid_pdf17_structure(&pdf);
+    let full_text = stats.decompressed_page_streams.join("\n");
+
+    assert!(
+        stats.decompressed_page_streams[0].contains("(5.5% (S))")
+            || stats.decompressed_page_streams[0].contains("5.5% \\(S\\)"),
+        "page 1 must render exact fractional '5.5% (S)' rate"
+    );
+    assert!(
+        !full_text.contains("6% \\(S\\)") && !full_text.contains("(6% (S))"),
+        "5.5% rate must NEVER be truncated/rounded to '6% (S)'"
+    );
+    assert!(
+        !full_text.contains("(24.75)"),
+        "VAT Summary must NOT render per-line summed 24.75 when subtotal VAT is 24.80"
+    );
+    // 24.80 must appear at least twice: once in VAT Summary Breakdown and once in Totals Box.
+    assert!(
+        full_text.matches("24.80").count() >= 2,
+        "expected '24.80' in both VAT Summary Breakdown and Totals Box, found {} occurrence(s)",
+        full_text.matches("24.80").count()
+    );
+
+    // Also verify French 2.1% super-reduced TVA rate is preserved verbatim on lines.
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("FR-SR-01"),
+        description: "Super-Reduced TVA Item 2.1%".into(),
+        quantity: d("1"),
+        unit: Unit::Ea,
+        unit_price: d("100.00"),
+        line_total: d("100.00"),
+        commodity_code: None,
+        tax_category: "S".into(),
+        tax_rate: d("0.021"),
+        tax_amount: d("2.10"),
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+    inv.subtotal = d("100.00");
+    inv.tax_total = d("2.10");
+    inv.grand_total = d("102.10");
+
+    let pdf_21 = render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &HybridInvoiceOptions::default())
+        .expect("render 2.1% hybrid Factur-X PDF");
+    let stats_21 = assert_valid_pdf17_structure(&pdf_21);
+    let text_21 = stats_21.decompressed_page_streams.join("\n");
+    assert!(
+        text_21.contains("2.1% \\(S\\)") || text_21.contains("(2.1% (S))"),
+        "2.1% super-reduced rate must render as '2.1% (S)'"
+    );
+    assert!(!text_21.contains("2% \\(S\\)") && !text_21.contains("(2% (S))"));
+}
+
+#[test]
+fn rt5_p2_p1_06_purchase_order_pdf_preserves_subcent_unit_prices_and_reconciles_extended() {
+    // Regression test for RT5-P2-P1-06: sub-cent industrial wire/fastener unit prices must use
+    // adaptive decimal precision (min minor_units, up to 6 significant dp) so they never print as
+    // `0.00` or `0.04` and `ordered_qty * displayed_unit_price` reconciles with `Extended`.
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("buyer.derek");
+    let approver = Actor::system_admin("dir.ops");
+
+    let wire_unit_price = d("21.46") / d("600"); // 0.0357666666... -> displays as 0.035767
+    let fastener_unit_price = d("4.00") / d("1000"); // 0.004 -> displays as 0.004
+    let std_unit_price = d("142.50"); // normal 2dp -> displays as 142.50
+
+    let lines = vec![
+        PoLine {
+            line_no: 10,
+            part_id: PartId::new("B07C9ZV4PG"),
+            description: "18 AWG Silicone Hookup Wire Spool (600 in pack)".into(),
+            ordered_qty: d("1800"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::In,
+            unit_price: wire_unit_price,
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(NaiveDate::from_ymd_opt(2026, 8, 1).unwrap()),
+        },
+        PoLine {
+            line_no: 20,
+            part_id: PartId::new("FAST-M3-NUT-1000"),
+            description: "M3 Stainless Hex Nut DIN 934 (1000-pk)".into(),
+            ordered_qty: d("1000"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: fastener_unit_price,
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(NaiveDate::from_ymd_opt(2026, 8, 1).unwrap()),
+        },
+        PoLine {
+            line_no: 30,
+            part_id: PartId::new("CNC-MANIFOLD-01"),
+            description: "Machined Carbonator Manifold".into(),
+            ordered_qty: d("5"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: std_unit_price,
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(NaiveDate::from_ymd_opt(2026, 8, 1).unwrap()),
+        },
+    ];
+
+    let mut po = PurchaseOrder::draft(
+        "PO-HSM-SUBCENT-01",
+        CompanyCode::new("US01"),
+        PlantId::new("US-01"),
+        VendorId::new("VEND-AMAZON"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        lines,
+        &actor,
+        &store,
+        "test-writer",
+    )
+    .expect("draft sub-cent PO");
+    po.approve(&approver, &store, "test-writer")
+        .expect("approve sub-cent PO");
+
+    let ctx = PurchaseOrderDocContext {
+        buyer: sample_party("BOMCAD Inc.", "100 Main St", "Austin", "TX", "78701", "US"),
+        vendor: sample_party("Amazon Business", "410 Terry Ave", "Seattle", "WA", "98109", "US"),
+        ship_to: sample_party("Shop Floor 1", "100 Main St", "Austin", "TX", "78701", "US"),
+        wbs_id: None,
+        payment_terms: "Net 30".into(),
+        delivery_terms: "DAP".into(),
+        shipping_method: None,
+        freight_amount: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        notes: Vec::new(),
+        qr_uri_override: None,
+        page_size_a4: false,
+    };
+
+    let pdf = render_purchase_order_pdf(&po, &ctx).expect("render sub-cent PO PDF");
+    let stats = assert_valid_pdf17_structure(&pdf);
+    let full_text = stats.decompressed_page_streams.join("\n");
+
+    // Line 1: 1800 * 0.035767 = 64.3806 -> rounds to 64.38 (exact match with Extended!)
+    assert!(
+        full_text.contains("(0.035767)"),
+        "wire line must print adaptive 6dp unit price '0.035767'"
+    );
+    assert!(
+        full_text.contains("(64.38)"),
+        "wire line must print extended '64.38'"
+    );
+    assert!(
+        !full_text.contains("(0.04)"),
+        "wire line must NOT round 0.0357666... to '0.04'"
+    );
+    assert_eq!((d("1800") * d("0.035767")).round_dp(2), d("64.38"));
+
+    // Line 2: 1000 * 0.004 = 4.00 (never prints 0.00!)
+    assert!(
+        full_text.contains("(0.004)"),
+        "sub-cent fastener line must print exact '0.004' unit price"
+    );
+    assert!(
+        full_text.contains("(4.00)"),
+        "sub-cent fastener line must print extended '4.00'"
+    );
+    assert!(
+        !full_text.contains("(0.00)"),
+        "sub-cent fastener line must NEVER print '0.00'"
+    );
+    assert_eq!((d("1000") * d("0.004")).round_dp(2), d("4.00"));
+
+    // Line 3: standard 2dp item keeps exact 2dp formatting.
+    assert!(full_text.contains("(142.50)"));
+    assert!(full_text.contains("(712.50)"));
+}
+
+// ============================================================================
+// Wave 8 Pass 3 Regression Tests (RT2-P3-P1-04, 10, 11, 12)
+// ============================================================================
+
+#[test]
+fn rt2_p3_p1_04_hybrid_pdf_xmp_strips_illegal_xml10_control_chars() {
+    // Regression test for RT2-P3-P1-04:
+    // Seller legal_name / invoice description containing XML 1.0 illegal control characters
+    // (0x01, 0x0B, 0x0C, 0x1F, 0xFFFE) must be stripped from the PDF/A-3b XMP metadata packet
+    // so xmllint validates the extracted XMP packet as well-formed XML.
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut inv = build_sample_tax_invoice();
+    inv.invoice_id = "FX-CTRL-01".into();
+    inv.seller.legal_name = "Müller\x0bGmbH\u{FFFE}".into();
+    inv.lines[0].description = "Part\x01\x0b\x0c\x1fTest".into();
+
+    let clean_xml = sample_en16931_cii_xml(&build_sample_tax_invoice());
+    let pdf = render_hybrid_facturx_pdf(&inv, clean_xml.as_bytes(), &HybridInvoiceOptions::default())
+        .expect("render hybrid PDF with control chars in metadata");
+    assert_valid_pdf17_structure(&pdf);
+
+    let pdf_str = String::from_utf8_lossy(&pdf);
+    let xmp_start = pdf_str
+        .find("<x:xmpmeta")
+        .expect("PDF/A-3b must embed <x:xmpmeta> XMP packet");
+    let xmp_end = pdf_str[xmp_start..]
+        .find("</x:xmpmeta>")
+        .expect("unterminated </x:xmpmeta>")
+        + xmp_start
+        + "</x:xmpmeta>".len();
+    let xmp_xml = &pdf_str[xmp_start..xmp_end];
+
+    assert!(!xmp_xml.contains('\x0b') && !xmp_xml.contains('\x01') && !xmp_xml.contains('\x1f'));
+    assert!(xmp_xml.contains("MüllerGmbH"));
+
+    // Verify with real offline xmllint!
+    let mut child = Command::new("xmllint")
+        .args(["--nonet", "--noout", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xmllint");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(xmp_xml.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "XMP packet must be well-formed XML under xmllint, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn rt2_p3_p1_10_hybrid_and_commercial_invoice_pdfs_preserve_subcent_unit_prices() {
+    // Regression test for RT2-P3-P1-10:
+    // qty=1000, unit_price=0.0025 in both render_hybrid_facturx_pdf and
+    // render_commercial_invoice_pdf must print "0.0025" alongside extended "2.50" (never "0.00").
+    let mut inv = build_sample_tax_invoice();
+    inv.invoice_id = "FX-SUBCENT-01".into();
+    inv.lines = vec![TaxInvoiceLine {
+        line_no: 1,
+        part_id: PartId::new("FAST-M2-WSHR"),
+        description: "M2 Stainless Micro Washer".into(),
+        quantity: d("1000"),
+        unit: Unit::Ea,
+        unit_price: d("0.0025"),
+        line_total: d("2.50"),
+        commodity_code: None,
+        tax_category: "S".into(),
+        tax_rate: d("0.20"),
+        tax_amount: d("0.50"),
+        withholding_rate: Decimal::ZERO,
+        withholding_amount: Decimal::ZERO,
+    }];
+    inv.subtotal = d("2.50");
+    inv.tax_total = d("0.50");
+    inv.grand_total = d("3.00");
+
+    let xml = sample_en16931_cii_xml(&inv);
+    let fx_pdf = render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &HybridInvoiceOptions::default())
+        .expect("render sub-cent hybrid Factur-X PDF");
+    let fx_text = assert_valid_pdf17_structure(&fx_pdf)
+        .decompressed_page_streams
+        .join("\n");
+    assert!(
+        fx_text.contains("(0.0025)"),
+        "hybrid invoice PDF must render sub-cent unit price '0.0025'"
+    );
+    assert!(fx_text.contains("(2.50)"));
+    assert!(
+        !fx_text.contains("(0.00)"),
+        "hybrid invoice PDF must NEVER truncate 0.0025 to '0.00'"
+    );
+
+    let ci = CommercialInvoiceData {
+        invoice_number: "CI-SUBCENT-01".into(),
+        invoice_date: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+        export_reference: Some("EXP-9001".into()),
+        awb_or_bl_number: Some("AWB-9001".into()),
+        incoterm: Incoterm::Dap,
+        incoterm_place: "Hamburg".into(),
+        currency: Currency::EUR,
+        secondary_currency: None,
+        secondary_fx_rate: None,
+        exporter: CustomsParty {
+            legal_name: "BOMCAD GmbH".into(),
+            tax_id_label: "USt-IdNr".into(),
+            tax_id: "DE123456789".into(),
+            eori: Some("DE1234567890".into()),
+            street: "Marienplatz 10".into(),
+            city: "Muenchen".into(),
+            state: "BY".into(),
+            postal_code: "80331".into(),
+            country_iso2: "DE".into(),
+            contact: None,
+        },
+        importer: CustomsParty {
+            legal_name: "Heartland Robotics".into(),
+            tax_id_label: "EIN".into(),
+            tax_id: "47-9876543".into(),
+            eori: None,
+            street: "1500 Dodge St".into(),
+            city: "Omaha".into(),
+            state: "NE".into(),
+            postal_code: "68102".into(),
+            country_iso2: "US".into(),
+            contact: None,
+        },
+        reason_for_export: "Commercial Sale".into(),
+        total_packages: 1,
+        lines: vec![CommercialInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("FAST-M2-WSHR"),
+            description: "M2 Stainless Micro Washer".into(),
+            hs_code: "73182200".into(),
+            country_of_origin: "DE".into(),
+            quantity: d("1000"),
+            unit: Unit::Ea,
+            unit_value: d("0.0025"),
+            net_mass_kg: d("0.15"),
+            gross_mass_kg: d("0.20"),
+        }],
+        freight_cost: Decimal::ZERO,
+        insurance_cost: Decimal::ZERO,
+        origin_declaration: "EU Origin".into(),
+        signatory_name: "Export Mgr".into(),
+        signatory_title: "Customs Lead".into(),
+        qr_uri_override: None,
+        page_size_a4: true,
+    };
+    let ci_pdf = render_commercial_invoice_pdf(&ci).expect("render sub-cent commercial invoice PDF");
+    let ci_text = assert_valid_pdf17_structure(&ci_pdf)
+        .decompressed_page_streams
+        .join("\n");
+    assert!(
+        ci_text.contains("(0.0025)"),
+        "commercial invoice PDF must render sub-cent unit value '0.0025'"
+    );
+    assert!(ci_text.contains("(2.50)"));
+    assert!(
+        !ci_text.contains("(0.00)"),
+        "commercial invoice PDF must NEVER truncate 0.0025 to '0.00'"
+    );
+}
+
+#[test]
+fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
+    // Regression test for RT2-P3-P1-11:
+    // Non-ASCII document IDs (e.g., "FAC-É2026-001", "CI-MÜLLER-001") must NOT crash
+    // draw_header_banner via Code128B across all 6 PDF generators; the visible header keeps
+    // the full WinAnsi/UTF-8 document ID while the barcode encodes transliterated ASCII.
+    let mut inv = build_sample_tax_invoice();
+    inv.invoice_id = "FAC-É2026-001".into();
+    let xml = sample_en16931_cii_xml(&inv);
+    let fx_pdf = render_hybrid_facturx_pdf(&inv, xml.as_bytes(), &HybridInvoiceOptions::default())
+        .expect("render hybrid PDF with accented invoice_id");
+    let fx_text = assert_valid_pdf17_structure(&fx_pdf)
+        .decompressed_page_streams
+        .join("\n");
+    assert!(
+        fx_text.contains("FAC-\\3112026-001"),
+        "visible header text must preserve WinAnsi accented 'FAC-É2026-001'"
+    );
+    assert!(
+        fx_text.contains("(FAC-E2026-001)"),
+        "Code128B barcode caption must render transliterated ASCII 'FAC-E2026-001'"
+    );
+
+    let ci = CommercialInvoiceData {
+        invoice_number: "CI-MÜLLER-001".into(),
+        invoice_date: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+        export_reference: None,
+        awb_or_bl_number: Some("AWB-1".into()),
+        incoterm: Incoterm::Fob,
+        incoterm_place: "Hamburg".into(),
+        currency: Currency::EUR,
+        secondary_currency: None,
+        secondary_fx_rate: None,
+        exporter: CustomsParty {
+            legal_name: "Müller GmbH".into(),
+            tax_id_label: "USt-IdNr".into(),
+            tax_id: "DE123456789".into(),
+            eori: None,
+            street: "Hauptstr 1".into(),
+            city: "Muenchen".into(),
+            state: "BY".into(),
+            postal_code: "80331".into(),
+            country_iso2: "DE".into(),
+            contact: None,
+        },
+        importer: CustomsParty {
+            legal_name: "US Buyer".into(),
+            tax_id_label: "EIN".into(),
+            tax_id: "47-9876543".into(),
+            eori: None,
+            street: "1 Main".into(),
+            city: "Omaha".into(),
+            state: "NE".into(),
+            postal_code: "68102".into(),
+            country_iso2: "US".into(),
+            contact: None,
+        },
+        reason_for_export: "Sale".into(),
+        total_packages: 1,
+        lines: vec![CommercialInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("P-1"),
+            description: "Machined Housing".into(),
+            hs_code: "84834000".into(),
+            country_of_origin: "DE".into(),
+            quantity: d("2"),
+            unit: Unit::Ea,
+            unit_value: d("50.00"),
+            net_mass_kg: d("1.00"),
+            gross_mass_kg: d("1.20"),
+        }],
+        freight_cost: Decimal::ZERO,
+        insurance_cost: Decimal::ZERO,
+        origin_declaration: "EU Origin".into(),
+        signatory_name: "H. Müller".into(),
+        signatory_title: "Export Mgr".into(),
+        qr_uri_override: None,
+        page_size_a4: true,
+    };
+    let ci_pdf = render_commercial_invoice_pdf(&ci).expect("render CI PDF with umlaut ID");
+    let ci_text = assert_valid_pdf17_structure(&ci_pdf)
+        .decompressed_page_streams
+        .join("\n");
+    assert!(ci_text.contains("CI-M\\334LLER-001"));
+    assert!(ci_text.contains("(CI-MULLER-001)"));
+
+    // Remaining 4 generators: PO, Packing Slip, CoC, Traveler (including pure non-Latin fallback).
+    let mut po = build_sample_po(1);
+    po.id = "PO-ÅNGSTRÖM-01".into();
+    let po_ctx = PurchaseOrderDocContext {
+        buyer: sample_party("BOMCAD", "1 Main", "Austin", "TX", "78701", "US"),
+        vendor: sample_party("Vendor", "2 Main", "Seattle", "WA", "98109", "US"),
+        ship_to: sample_party("Plant", "1 Main", "Austin", "TX", "78701", "US"),
+        wbs_id: None,
+        payment_terms: "Net 30".into(),
+        delivery_terms: "DAP".into(),
+        shipping_method: None,
+        freight_amount: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        notes: vec![],
+        qr_uri_override: None,
+        page_size_a4: false,
+    };
+    assert_valid_pdf17_structure(&render_purchase_order_pdf(&po, &po_ctx).expect("PO accented ID"));
+
+    let ps = PackingSlipData {
+        shipment_id: "PS-ÇEDILLA-01".into(),
+        sales_order_id: "SO-1".into(),
+        customer_po: None,
+        ship_date: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+        carrier: "UPS".into(),
+        service_level: "Ground".into(),
+        tracking_number: Some("1Z999".into()),
+        incoterms: None,
+        ship_from: sample_party("BOMCAD", "1 Main", "Austin", "TX", "78701", "US"),
+        ship_to: sample_party("Buyer", "2 Main", "Omaha", "NE", "68102", "US"),
+        handling_units: vec![HandlingUnit {
+            unit_id: "HU-1".into(),
+            package_type: "Carton".into(),
+            dimensions_cm: "30x20x15".into(),
+            net_weight_kg: d("2.0"),
+            gross_weight_kg: d("2.5"),
+            tracking_or_sscc: None,
+        }],
+        lines: vec![PackingSlipLine {
+            line_no: 1,
+            part_id: PartId::new("P-1"),
+            description: "Part".into(),
+            quantity_shipped: d("1"),
+            unit: Unit::Ea,
+            lot_id: None,
+            serial_numbers: vec![],
+            handling_unit_id: "HU-1".into(),
+            net_weight_kg: d("2.0"),
+            country_of_origin: Some("US".into()),
+        }],
+        special_instructions: vec![],
+        qr_uri_override: None,
+        page_size_a4: false,
+    };
+    assert_valid_pdf17_structure(&render_packing_slip_pdf(&ps).expect("Packing slip accented ID"));
+
+    let coc = CertificateOfConformanceData {
+        certificate_id: "COC-PRÜF-01".into(),
+        issue_date: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+        serial_no: SerialNo::new("SN-1"),
+        part_id: PartId::new("P-1"),
+        part_description: "Part".into(),
+        revision: Revision::new("A"),
+        work_order_id: "WO-1".into(),
+        sales_order_id: None,
+        customer_po: Some("PO-1".into()),
+        wbs_id: None,
+        git_commit: Some("abc12345".into()),
+        manufacturer: sample_party("BOMCAD", "1 Main", "Austin", "TX", "78701", "US"),
+        customer: sample_party("Buyer", "2 Main", "Omaha", "NE", "68102", "US"),
+        as_built_genealogy: vec![],
+        inspections: vec![build_sample_inspection()],
+        conformance_statement: "Conforms".into(),
+        qa_sign_off: QaSignOff {
+            qa_engineer_name: "QA".into(),
+            qa_title: "Eng".into(),
+            inspector_id: "qa.1".into(),
+            signed_date: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+            quality_standard: None,
+            atex_or_cert_ref: None,
+        },
+        qr_uri_override: None,
+        page_size_a4: false,
+    };
+    assert_valid_pdf17_structure(&render_coc_pdf(&coc).expect("CoC accented ID"));
+
+    let routing = Routing {
+        id: RoutingId::new("RTG-1"),
+        part_id: PartId::new("P-1"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-1"),
+            description: "Machine part".into(),
+            setup_minutes: d("10"),
+            run_minutes_per_unit: d("5"),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+    let wo = WorkOrder {
+        id: WorkOrderId::new("WO-ÑANDÚ-01"),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        part_id: PartId::new("P-1"),
+        revision: Revision::new("A"),
+        planned_qty: Qty::each(1),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: Decimal::ZERO,
+        status: WorkOrderStatus::InProgress,
+        routing_id: routing.id.clone(),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: d("100.00"),
+        planned_start: NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(),
+        planned_due: NaiveDate::from_ymd_opt(2026, 7, 20).unwrap(),
+        actual_start: None,
+        actual_finish: None,
+        git_commit: Some("abc12345".into()),
+        reservations: vec![],
+        confirmations: vec![],
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: Decimal::ZERO,
+        wip_machine_cost: Decimal::ZERO,
+        wip_scrapped_cost: Decimal::ZERO,
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: Decimal::ZERO,
+    };
+    let trav_ctx = TravelerContext {
+        facility_name: "BOMCAD Plant".into(),
+        part_description: "Part".into(),
+        part_dimensions: None,
+        material_spec: None,
+        mes_base_url: "http://mes.bomcad.local".into(),
+        work_center_names: BTreeMap::new(),
+        safety_and_tooling_notes: vec![],
+        page_size_a4: false,
+    };
+    assert_valid_pdf17_structure(
+        &render_shop_floor_traveler_pdf(&wo, &routing, &trav_ctx).expect("Traveler accented ID"),
+    );
+
+    // Pure non-Latin document ID falls back cleanly to a deterministic ASCII barcode token.
+    let mut wo_cjk = wo;
+    wo_cjk.id = WorkOrderId::new("发票编号");
+    assert_valid_pdf17_structure(
+        &render_shop_floor_traveler_pdf(&wo_cjk, &routing, &trav_ctx)
+            .expect("Traveler pure non-Latin ID"),
+    );
+}
+
+#[test]
+fn rt2_p3_p1_12_extract_embedded_xml_caps_flatedecode_bomb_and_handles_indirect_names_with_non_xml_af() {
+    // Regression test for RT2-P3-P1-12:
+    // (1) FlateDecode decompression bomb expanding past MAX_EMBEDDED_XML_BYTES (>16 MiB) must
+    //     fail fast with PdfError::Compression before allocating unbounded RAM.
+    // (2) PDF with /AF [ 5 0 R ] pointing to readme.txt and indirect /Names 4 0 R -> /EmbeddedFiles
+    //     -> factur-x.xml must extract factur-x.xml cleanly.
+    // (3) PDF with /AF [ 5 0 R ] pointing to readme.txt and NO /Names (XML only in xref) must
+    //     still find factur-x.xml via xref /Filespec fallback scan.
+    use bomcad_docs_pdf::MAX_EMBEDDED_XML_BYTES;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    // 1. Decompression bomb: ~16.01 MiB of 'A's inside <root>...</root>, compressed to ~16 KiB!
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(b"<root>").unwrap();
+    let chunk = vec![b'A'; 65_536];
+    let mut written = 6usize;
+    while written <= MAX_EMBEDDED_XML_BYTES + 4096 {
+        enc.write_all(&chunk).unwrap();
+        written += chunk.len();
+    }
+    enc.write_all(b"</root>").unwrap();
+    let compressed_bomb = enc.finish().unwrap();
+    assert!(
+        compressed_bomb.len() < 64 * 1024,
+        "sanity check: bomb payload must be tiny compressed ({} bytes)",
+        compressed_bomb.len()
+    );
+
+    let mut bomb_pdf = Vec::new();
+    bomb_pdf.extend_from_slice(b"%PDF-1.7\n");
+    let b1 = bomb_pdf.len();
+    bomb_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 2 0 R ] >>\nendobj\n");
+    let b2 = bomb_pdf.len();
+    bomb_pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Filespec /UF (bomb.xml) /EF << /UF 3 0 R >> >>\nendobj\n",
+    );
+    let b3 = bomb_pdf.len();
+    bomb_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_bomb.len()
+        )
+        .as_bytes(),
+    );
+    bomb_pdf.extend_from_slice(&compressed_bomb);
+    bomb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let b_xref = bomb_pdf.len();
+    bomb_pdf.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{b1:010} 00000 n \n{b2:010} 00000 n \n{b3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{b_xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+
+    let bomb_err = extract_embedded_xml(&bomb_pdf)
+        .expect_err("FlateDecode bomb > MAX_EMBEDDED_XML_BYTES MUST be rejected");
+    assert!(
+        matches!(bomb_err, PdfError::Compression(_)),
+        "expected PdfError::Compression for decompression bomb, got {bomb_err:?}"
+    );
+
+    // 2. Non-XML /AF [ 5 0 R ] (readme.txt) + indirect /Names 4 0 R -> /EmbeddedFiles -> factur-x.xml
+    let xml_payload = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>ok</CrossIndustryInvoice>";
+    let txt_payload = b"Read me before opening invoice.";
+    let mut ind_pdf = Vec::new();
+    ind_pdf.extend_from_slice(b"%PDF-1.7\n");
+    let o1 = ind_pdf.len();
+    ind_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 5 0 R ] /Names 4 0 R >>\nendobj\n");
+    let o2 = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Filespec /UF (factur-x.xml) /EF << /UF 3 0 R >> >>\nendobj\n",
+    );
+    let o3 = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            xml_payload.len()
+        )
+        .as_bytes(),
+    );
+    ind_pdf.extend_from_slice(xml_payload);
+    ind_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let o4 = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        b"4 0 obj\n<< /EmbeddedFiles 7 0 R >>\nendobj\n",
+    );
+    let o5 = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Filespec /UF (readme.txt) /EF << /UF 6 0 R >> >>\nendobj\n",
+    );
+    let o6 = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} >>\nstream\n",
+            txt_payload.len()
+        )
+        .as_bytes(),
+    );
+    ind_pdf.extend_from_slice(txt_payload);
+    ind_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let o7 = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        b"7 0 obj\n<< /Names [ (factur-x.xml) 2 0 R ] >>\nendobj\n",
+    );
+    let xref_off = ind_pdf.len();
+    ind_pdf.extend_from_slice(
+        format!(
+            "xref\n0 8\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \n{o5:010} 00000 n \n{o6:010} 00000 n \n{o7:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+
+    let (fname, extracted) = extract_embedded_xml(&ind_pdf)
+        .expect("extract factur-x.xml via indirect /Names -> /EmbeddedFiles when /AF is readme.txt");
+    assert_eq!(fname, "factur-x.xml");
+    assert_eq!(extracted, xml_payload);
+
+    // 3. Non-XML /AF [ 5 0 R ] (readme.txt) with NO /Names -> xref /Filespec fallback finds XML!
+    let mut fb_pdf = Vec::new();
+    fb_pdf.extend_from_slice(b"%PDF-1.7\n");
+    let f1 = fb_pdf.len();
+    fb_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /AF [ 4 0 R ] >>\nendobj\n");
+    let f2 = fb_pdf.len();
+    fb_pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Filespec /UF (fallback-factur-x.xml) /EF << /UF 3 0 R >> >>\nendobj\n",
+    );
+    let f3 = fb_pdf.len();
+    fb_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
+            xml_payload.len()
+        )
+        .as_bytes(),
+    );
+    fb_pdf.extend_from_slice(xml_payload);
+    fb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let f4 = fb_pdf.len();
+    fb_pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Filespec /UF (readme.txt) /EF << /UF 5 0 R >> >>\nendobj\n",
+    );
+    let f5 = fb_pdf.len();
+    fb_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length {} >>\nstream\n",
+            txt_payload.len()
+        )
+        .as_bytes(),
+    );
+    fb_pdf.extend_from_slice(txt_payload);
+    fb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    let f_xref = fb_pdf.len();
+    fb_pdf.extend_from_slice(
+        format!(
+            "xref\n0 6\n0000000000 65535 f \n{f1:010} 00000 n \n{f2:010} 00000 n \n{f3:010} 00000 n \n{f4:010} 00000 n \n{f5:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{f_xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+
+    let (fb_name, fb_bytes) = extract_embedded_xml(&fb_pdf)
+        .expect("xref /Filespec fallback must find XML when /AF only lists non-XML readme.txt");
+    assert_eq!(fb_name, "fallback-factur-x.xml");
+    assert_eq!(fb_bytes, xml_payload);
+}
+
+#[test]
+fn rt2_p4_p1_10_extract_embedded_xml_handles_alphabetical_filespec_keys_with_ef_first() {
+    // Regression test for RT2-P4-P1-10:
+    // Standard PDF/A-3b writers sort dictionary keys alphabetically, placing `/EF << /F 5 0 R /UF 5 0 R >>`
+    // BEFORE `/F (factur-x.xml)`, `/Type /Filespec`, and `/UF (factur-x.xml)`.
+    // Depth-aware key lookup + bounded `/EF` dictionary slicing must extract both filename and stream.
+    let xml_payload = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><rsm:CrossIndustryInvoice>alphabetical-ok</rsm:CrossIndustryInvoice>";
+
+    let build_pdf = |filespec_dict: &[u8]| -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let o1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /AF [ 4 0 R ] /Pages 2 0 R /Type /Catalog >>\nendobj\n");
+        let o2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Count 1 /Kids [ 3 0 R ] /Type /Pages >>\nendobj\n");
+        let o3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /MediaBox [ 0 0 595 842 ] /Parent 2 0 R /Type /Page >>\nendobj\n",
+        );
+        let o4 = pdf.len();
+        pdf.extend_from_slice(b"4 0 obj\n");
+        pdf.extend_from_slice(filespec_dict);
+        pdf.extend_from_slice(b"\nendobj\n");
+        let o5 = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Length {} /Params << /Size {} >> /Subtype /text#2Fxml /Type /EmbeddedFile >>\nstream\n",
+                xml_payload.len(),
+                xml_payload.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(xml_payload);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 6\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \n{o5:010} 00000 n \ntrailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        pdf
+    };
+
+    // 1. Exact repro: alphabetical /Filespec keys where /EF << /F 5 0 R /UF 5 0 R >> precedes /F and /UF.
+    let pdf1 = build_pdf(
+        b"<< /AFRelationship /Alternative /Desc (Factur-X) /EF << /F 5 0 R /UF 5 0 R >> /F (factur-x.xml) /Type /Filespec /UF (factur-x.xml) >>",
+    );
+    let (name1, bytes1) = extract_embedded_xml(&pdf1)
+        .expect("extract_embedded_xml must handle alphabetical /Filespec with /EF before /F and /UF");
+    assert_eq!(name1, "factur-x.xml");
+    assert_eq!(bytes1, xml_payload);
+
+    // 2. Bounded /EF slice: /EF has ONLY /F 5 0 R (no /UF inside /EF) while outer /Filespec has /UF (zugferd-invoice.xml) after /EF.
+    let pdf2 = build_pdf(
+        b"<< /AFRelationship /Alternative /EF << /F 5 0 R >> /F (zugferd-invoice.xml) /Type /Filespec /UF (zugferd-invoice.xml) >>",
+    );
+    let (name2, bytes2) = extract_embedded_xml(&pdf2)
+        .expect("extract_embedded_xml must bound /EF slice and fall back to /EF /F without bleeding into outer /UF");
+    assert_eq!(name2, "zugferd-invoice.xml");
+    assert_eq!(bytes2, xml_payload);
 }

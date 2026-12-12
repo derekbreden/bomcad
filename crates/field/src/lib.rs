@@ -24,6 +24,7 @@ pub use asset::{
 pub use spares::{
     SpareCatalog, SpareCatalogPrice, SpareLineRole, SparePartsQuote, SparePickResolution,
     SpareQuoteLine, preview_spare_from_3d_pick, resolve_spare_from_3d_pick,
+    resolve_spare_from_3d_pick_with_fx,
 };
 pub use supersession::{
     Interchangeability, RequiredAdapterKit, SupersessionMap, SupersessionResolution,

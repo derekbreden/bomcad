@@ -1330,7 +1330,7 @@ fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
         .with_company_currency("DE01", Currency::EUR)
         .with_company_currency("MX01", Currency::MXN);
     shock_policy.register_part(PartValuationConfig::new(
-        "VT-MOTOR-IEC132",
+        "VT-MOTOR-IEC132-AIR",
         Unit::Ea,
         ValuationMethod::StandardCost {
             standard_unit_cost: dec(1_150),
@@ -1343,7 +1343,7 @@ fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
         "US01",
         "US-01",
         "RAW",
-        "VT-MOTOR-IEC132",
+        "VT-MOTOR-IEC132-AIR",
         Qty::new(dec(10), Unit::Ea),
         dec(1_450), // emergency air-freight premium -> $3,000 unfavorable PPV
         shock_date,

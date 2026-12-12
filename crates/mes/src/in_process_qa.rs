@@ -287,6 +287,12 @@ pub(crate) fn evaluate_station_measurement(
     let plan = quality.plan(&input.plan_id).cloned().ok_or_else(|| {
         ErpError::NotFound(format!("inspection plan '{}' not found", input.plan_id))
     })?;
+    if plan.part_id != order.part_id {
+        return Err(ErpError::Validation(format!(
+            "inspection plan '{}' is for part '{}', which does not match work order '{}' part '{}'",
+            plan.id, plan.part_id, order.id, order.part_id
+        )));
+    }
 
     let inspected_date = input.measured_at.date_naive();
     let insp_outcome = quality.record_inspection(

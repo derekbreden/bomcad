@@ -19,7 +19,7 @@ use bomcad_ops::WorkOrderId;
 use bomcad_sap_bridge::{B1Extract, S4Extract, SapLandscapeSnapshot};
 use bomcad_wire::{
     MaterialBomEntity, MaterialBomItemEntity, MaterialDocumentHeaderEntity,
-    MaterialDocumentItemEntity, ODataDataset, ProductEntity, ProductPlantEntity,
+    MaterialDocumentItemEntity, ODataDataset, ProductEntity, ProductPlantEntity, SalesOrderEntity,
 };
 use bomcad_wms::{
     BinLocation, BinOccupancy, BinStockSlot, HandlingUnit, PickWave, PutawaySuggestion,
@@ -47,6 +47,10 @@ pub struct GeneratedPdfDoc {
     pub title: String,
     pub bytes: usize,
     pub reference_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<CompanyCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant: Option<PlantId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_xml_name: Option<String>,
     #[serde(default)]
@@ -130,6 +134,10 @@ pub struct GeneratedWireFile {
     pub message_type: String,
     pub filename: String,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<CompanyCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant: Option<PlantId>,
     #[serde(default)]
     pub roundtrip_verified: bool,
     #[serde(default)]
@@ -284,6 +292,8 @@ fn discover_workspace_docs(workspace: &Path, docs: &mut Vec<GeneratedPdfDoc>) {
             title: format!("Document {stem}"),
             bytes,
             reference_id: stem,
+            company: None,
+            plant: None,
             embedded_xml_name: (kind == "hybrid-facturx").then(|| "factur-x.xml".to_string()),
             verified: true,
         });
@@ -351,6 +361,8 @@ fn discover_workspace_wire_files(workspace: &Path, files: &mut Vec<GeneratedWire
             message_type: message_type.to_string(),
             filename: format!("wire/{fname}"),
             bytes,
+            company: None,
+            plant: None,
             roundtrip_verified: false,
             summary: format!("Discovered {protocol} {message_type} sample ({fname})"),
         });
@@ -727,6 +739,22 @@ pub fn build_live_odata_dataset(
     for so in &snapshot.sales_orders {
         if seen_sos.insert(so.id.clone()) {
             ds.insert_bomcad_sales_order(so);
+        }
+    }
+
+    // Replay persisted OData sales orders (`sales_order.odata_created`) so POST A_SalesOrder
+    // survives server restarts cleanly.
+    if let Ok(so_events) = store.query(&EventFilter {
+        aggregate_type: Some("sales_order".into()),
+        event_type: Some("sales_order.odata_created".into()),
+        ..Default::default()
+    }) {
+        for ev in so_events {
+            if let Ok(entity) = serde_json::from_value::<SalesOrderEntity>(ev.payload)
+                && seen_sos.insert(entity.sales_order.clone())
+            {
+                ds.add_sales_order(entity);
+            }
         }
     }
 

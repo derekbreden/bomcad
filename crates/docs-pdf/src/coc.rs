@@ -161,8 +161,8 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
     let git_short = data
         .git_commit
         .as_deref()
-        .map(|s| if s.len() > 12 { &s[..12] } else { s })
-        .unwrap_or("-");
+        .map(|s| s.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| "-".into());
     doc.draw_kv_strip(&[
         ("Shipped Serial No.", data.serial_no.0.clone()),
         ("Part / Revision", format!("{} Rev {}", data.part_id, data.revision)),
@@ -176,7 +176,7 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
             ),
         ),
         ("Issue Date", data.issue_date.to_string()),
-        ("CAD Git Commit", git_short.to_string()),
+        ("CAD Git Commit", git_short),
     ]);
 
     doc.draw_two_column_cards(
@@ -249,8 +249,8 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 .git_commit
                 .as_deref()
                 .or(rec.git_commit.as_deref())
-                .map(|c| if c.len() > 8 { &c[..8] } else { c })
-                .unwrap_or("-");
+                .map(|c| c.chars().take(8).collect::<String>())
+                .unwrap_or_else(|| "-".into());
 
             digital_rows.push(TableRow::new(vec![
                 CellContent::Monospace(dc.check_id.clone()),
@@ -262,7 +262,7 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 }),
                 CellContent::Monospace(measured_str),
                 CellContent::Monospace(limits_str),
-                CellContent::Monospace(commit.to_string()),
+                CellContent::Monospace(commit),
                 CellContent::Badge(badge_txt.into(), badge_style),
             ]));
         }

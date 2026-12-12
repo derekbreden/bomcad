@@ -164,6 +164,12 @@ impl PartRevision {
         }
         let mut seen_lines = BTreeSet::new();
         for line in &self.bom_lines {
+            if line.component_part_id == self.part_id {
+                return Err(ErpError::Validation(format!(
+                    "part '{}' rev '{}' BOM line {} cannot reference itself (BOM self-loop)",
+                    self.part_id, self.rev, line.line_no
+                )));
+            }
             if line.qty.value <= Decimal::ZERO {
                 return Err(ErpError::Validation(format!(
                     "part '{}' rev '{}' BOM line {} qty must be positive",
@@ -183,7 +189,7 @@ impl PartRevision {
                 )));
             }
         }
-        if self.superseded_by_part.is_none()
+        if self.superseded_by_part.as_ref().unwrap_or(&self.part_id) == &self.part_id
             && self.superseded_by.as_ref() == Some(&self.rev)
         {
             return Err(ErpError::Validation(format!(
@@ -335,6 +341,7 @@ impl RevisionRegistry {
                 revision.part_id, revision.rev
             )));
         }
+        self.check_bom_acyclic(&revision)?;
         self.revisions.insert(key, revision);
         Ok(())
     }
@@ -342,8 +349,79 @@ impl RevisionRegistry {
     /// Inserts or updates a [`PartRevision`] after validation.
     pub fn upsert(&mut self, revision: PartRevision) -> ErpResult<()> {
         revision.validate()?;
+        self.check_bom_acyclic(&revision)?;
         self.revisions
             .insert((revision.part_id.clone(), revision.rev.clone()), revision);
+        Ok(())
+    }
+
+    fn check_bom_acyclic(&self, candidate: &PartRevision) -> ErpResult<()> {
+        if candidate.bom_lines.is_empty() {
+            return Ok(());
+        }
+        let target = &candidate.part_id;
+        let candidate_key = (candidate.part_id.clone(), candidate.rev.clone());
+        let mut visited: BTreeSet<(PartId, Option<Revision>)> = BTreeSet::new();
+        let mut stack: Vec<(PartId, Option<Revision>, Vec<PartId>)> = Vec::new();
+
+        for line in &candidate.bom_lines {
+            if &line.component_part_id == target {
+                return Err(ErpError::Validation(format!(
+                    "BOM cycle detected: '{}' -> '{}'",
+                    target, target
+                )));
+            }
+            stack.push((
+                line.component_part_id.clone(),
+                line.component_rev.clone(),
+                vec![target.clone(), line.component_part_id.clone()],
+            ));
+        }
+
+        while let Some((part, rev_opt, path)) = stack.pop() {
+            if !visited.insert((part.clone(), rev_opt.clone())) {
+                continue;
+            }
+            let matching_revs: Vec<&PartRevision> = match rev_opt {
+                Some(ref r) => self
+                    .revisions
+                    .get(&(part.clone(), r.clone()))
+                    .into_iter()
+                    .filter(|pr| (pr.part_id.clone(), pr.rev.clone()) != candidate_key)
+                    .collect(),
+                None => self
+                    .revisions
+                    .values()
+                    .filter(|pr| {
+                        pr.part_id == part
+                            && (pr.part_id.clone(), pr.rev.clone()) != candidate_key
+                    })
+                    .collect(),
+            };
+            for pr in matching_revs {
+                for line in &pr.bom_lines {
+                    if &line.component_part_id == target {
+                        let mut cycle_path = path.clone();
+                        cycle_path.push(target.clone());
+                        let formatted: Vec<&str> = cycle_path.iter().map(|p| p.as_str()).collect();
+                        return Err(ErpError::Validation(format!(
+                            "BOM cycle detected: {}",
+                            formatted.join(" -> ")
+                        )));
+                    }
+                    let next_key = (line.component_part_id.clone(), line.component_rev.clone());
+                    if !visited.contains(&next_key) {
+                        let mut next_path = path.clone();
+                        next_path.push(line.component_part_id.clone());
+                        stack.push((
+                            line.component_part_id.clone(),
+                            line.component_rev.clone(),
+                            next_path,
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -433,6 +511,7 @@ impl RevisionRegistry {
             new_rev.supersedes = Some(from_rev.clone());
         }
         new_rev.validate()?;
+        self.check_bom_acyclic(&new_rev)?;
 
         let new_key = (new_rev.part_id.clone(), new_rev.rev.clone());
         if self.revisions.contains_key(&new_key) {

@@ -383,6 +383,8 @@ pub enum MovementType {
     Reserve,
     /// Release of a prior soft reservation (non-financial).
     Unreserve,
+    /// SAP MR21 / CK40N: Standard-cost inventory revaluation across on-hand `STD:*` layers.
+    StandardCostRevaluation,
     /// Immutable reversal of a previously posted movement.
     Reversal,
 }
@@ -404,6 +406,7 @@ impl MovementType {
             Self::ReleaseFromQuarantine => "321",
             Self::Reserve => "RES",
             Self::Unreserve => "UNRES",
+            Self::StandardCostRevaluation => "MR21",
             Self::Reversal => "REV",
         }
     }
@@ -436,6 +439,7 @@ impl MovementType {
             Self::ReleaseFromQuarantine => "stock.released",
             Self::Reserve => "stock.reserved",
             Self::Unreserve => "stock.unreserved",
+            Self::StandardCostRevaluation => "stock.revalued",
             Self::Reversal => "stock.reversed",
         }
     }
@@ -449,6 +453,24 @@ impl fmt::Display for MovementType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}({})", self.sap_code())
     }
+}
+
+/// Command for [`crate::LedgerService::revalue_standard_cost`] updating all on-hand `STD:*`
+/// cost layers for a part atomically with its GL inventory/variance journal entry (`MR21`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandardCostRevaluationCommand {
+    pub company: CompanyCode,
+    pub part_id: PartId,
+    pub posting_date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub new_standard_cost: Decimal,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_account: Option<AccountCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<CostCenter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wbs_id: Option<WbsId>,
 }
 
 /// Input command for [`crate::LedgerService::post_movement`].

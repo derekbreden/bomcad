@@ -51,7 +51,8 @@ impl Characteristic {
                 if *v < *min || *v > *max {
                     return Err(format!("expected integer in {min}..={max} (step {step})"));
                 }
-                if (*v - *min) % *step != 0 {
+                let offset = (*v as i128) - (*min as i128);
+                if offset % (*step as i128) != 0 {
                     return Err(format!(
                         "value {v} is not aligned to step {step} starting from {min}"
                     ));
@@ -66,7 +67,16 @@ impl Characteristic {
                     return Err(format!("expected decimal in {min}..={max}"));
                 }
                 if *step > Decimal::ZERO {
-                    let rem = (*v - *min) % *step;
+                    let diff = v.checked_sub(*min).ok_or_else(|| {
+                        format!(
+                            "decimal range offset overflow for value {v} starting from {min}"
+                        )
+                    })?;
+                    let rem = diff.checked_rem(*step).ok_or_else(|| {
+                        format!(
+                            "decimal range step alignment overflow for value {v} (step {step})"
+                        )
+                    })?;
                     if !rem.is_zero() {
                         return Err(format!(
                             "value {v} is not aligned to decimal step {step} starting from {min}"
@@ -103,7 +113,8 @@ impl Characteristic {
                 if *step <= 0 || *max < *min {
                     return Some(Vec::new());
                 }
-                let count = ((*max - *min) / *step) + 1;
+                let span = (*max as i128) - (*min as i128);
+                let count = (span / (*step as i128)) + 1;
                 if count > 4096 {
                     return None;
                 }
@@ -122,13 +133,15 @@ impl Characteristic {
                 if *step <= Decimal::ZERO || *max < *min {
                     return None;
                 }
-                let steps = ((*max - *min) / *step).floor().to_i64()?;
+                let span = max.checked_sub(*min)?;
+                let steps = span.checked_div(*step)?.floor().to_i64()?;
                 if !(0..=4096).contains(&steps) {
                     return None;
                 }
                 let mut out = Vec::with_capacity((steps + 1) as usize);
                 for k in 0..=steps {
-                    let val = (*min + *step * Decimal::from(k)).normalize();
+                    let delta = step.checked_mul(Decimal::from(k))?;
+                    let val = min.checked_add(delta)?.normalize();
                     if val <= *max {
                         out.push(CharacteristicValue::Decimal(val));
                     }

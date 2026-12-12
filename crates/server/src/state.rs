@@ -4,10 +4,10 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use bomcad_erp_core::{
-    ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, JsonlSqliteStore, PartId,
-    Revision, SqliteWalServerStore, Unit,
+    CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, JsonlSqliteStore,
+    LotId, PartId, PlantId, Revision, SerialNo, SqliteWalServerStore, Unit,
 };
-use bomcad_field::InstalledAsset;
+use bomcad_field::{AsBuiltComponent, InstalledAsset, ServiceRecord};
 use bomcad_procure::HsmReconciliationReport;
 use bomcad_quality::{
     Characteristic, InspectionPlan, InspectionPlanId, InspectionStage, QualityEngine,
@@ -179,7 +179,7 @@ impl AppState {
             (dir, Some(td))
         };
 
-        let field_assets = snapshot.field_assets.clone();
+        let field_assets = hydrate_field_assets(&*active_store.store, &snapshot);
         let compliance_records = snapshot.compliance_records.clone();
         let (sse_tx, _) = broadcast::channel(512);
 
@@ -254,16 +254,77 @@ impl AppState {
         new_events
     }
 
+    /// Resolves the owning [`CompanyCode`] for `plant` across master profiles, Phase 2 snapshots,
+    /// and the live [`EventStore`].
+    pub fn company_for_plant(&self, plant: &PlantId) -> Option<CompanyCode> {
+        let store = self.store();
+        if let Some(co) = self
+            .inner
+            .snapshot
+            .company_for_plant_with_store(plant, &*store)
+        {
+            return Some(co);
+        }
+        if let Some(eq) = self
+            .inner
+            .phase2_snapshot
+            .maintenance
+            .equipment
+            .iter()
+            .find(|e| &e.plant == plant)
+        {
+            return Some(eq.company.clone());
+        }
+        if let Some(st) = self
+            .inner
+            .phase2_snapshot
+            .mes
+            .stations
+            .iter()
+            .find(|s| &s.plant == plant)
+        {
+            return Some(st.company.clone());
+        }
+        None
+    }
+
     /// Executes one-way solo Tier 1 (`JsonlSqliteStore`) -> server (`SqliteWalServerStore`)
     /// event replay graduation and broadcasts newly replayed events over SSE.
+    ///
+    /// Both `source_dir` and `target_sqlite` are strictly confined inside `self.inner.workspace`
+    /// via canonicalized containment checks (rejecting `..`, paths outside workspace, and symlinks).
     pub fn graduate_tier1_to_server(
         &self,
         source_dir: Option<&Path>,
         target_sqlite: Option<&Path>,
     ) -> ErpResult<GraduationOutcome> {
-        let src_path = source_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.inner.workspace.clone());
+        let canon_ws = fs::canonicalize(&self.inner.workspace)
+            .unwrap_or_else(|_| self.inner.workspace.clone());
+
+        let src_path = match source_dir {
+            Some(p) => confine_workspace_path(&canon_ws, p, true, "source_dir")?,
+            None => canon_ws.clone(),
+        };
+
+        let confined_target = match target_sqlite {
+            Some(p) => {
+                let resolved = confine_workspace_path(&canon_ws, p, false, "target_sqlite")?;
+                let ext_ok = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db")
+                    });
+                if !ext_ok {
+                    return Err(ErpError::Validation(
+                        "target_sqlite must end with .sqlite or .db".into(),
+                    ));
+                }
+                Some(resolved)
+            }
+            None => None,
+        };
+
         let events_dir = src_path.join("ledger").join("events");
         if !events_dir.is_dir() {
             return Err(ErpError::NotFound(format!(
@@ -271,12 +332,18 @@ impl AppState {
                 events_dir.display()
             )));
         }
+        let canon_events = fs::canonicalize(&events_dir).map_err(ErpError::Io)?;
+        if !canon_events.starts_with(&canon_ws) {
+            return Err(ErpError::Validation(
+                "source_dir ledger/events escapes workspace boundary".into(),
+            ));
+        }
 
         let jsonl = JsonlSqliteStore::open(&src_path)?;
         let snapshot_events = jsonl.export_snapshot()?;
 
         let (target_path_str, graduated_count, total_server_events, new_mode) =
-            if let Some(custom_target) = target_sqlite {
+            if let Some(custom_target) = confined_target.as_deref() {
                 let server = SqliteWalServerStore::open(custom_target)?;
                 let n = server.graduate_from_jsonl(&jsonl)?;
                 let total = server.latest_seq()?;
@@ -368,6 +435,154 @@ pub struct GraduationOutcome {
     pub mode: String,
 }
 
+fn confine_workspace_path(
+    canon_ws: &Path,
+    requested: &Path,
+    must_exist: bool,
+    label: &str,
+) -> ErpResult<PathBuf> {
+    let raw_str = requested.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') {
+        return Err(ErpError::Validation(format!(
+            "{label} cannot be empty or contain NUL bytes"
+        )));
+    }
+    for comp in requested.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(ErpError::Validation(format!(
+                "{label} must not contain '..' path traversal components"
+            )));
+        }
+    }
+
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canon_ws.join(requested)
+    };
+
+    if must_exist {
+        let meta = fs::symlink_metadata(&candidate).map_err(|_| {
+            ErpError::Validation(format!(
+                "{label} '{}' does not exist inside workspace",
+                requested.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ErpError::Validation(format!(
+                "{label} must not be a symlink"
+            )));
+        }
+        let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+            ErpError::Validation(format!(
+                "failed resolving {label} '{}': {e}",
+                requested.display()
+            ))
+        })?;
+        if !canon_target.starts_with(canon_ws) {
+            return Err(ErpError::Validation(format!(
+                "{label} '{}' is outside the workspace boundary",
+                requested.display()
+            )));
+        }
+        // Reject any symlink component inside the workspace path.
+        if let Ok(rel) = canon_target.strip_prefix(canon_ws) {
+            let mut cur = canon_ws.to_path_buf();
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Ok(m) = fs::symlink_metadata(&cur)
+                    && m.file_type().is_symlink()
+                {
+                    return Err(ErpError::Validation(format!(
+                        "{label} traverses a symlink inside workspace"
+                    )));
+                }
+            }
+        }
+        return Ok(canon_target);
+    }
+
+    // For output paths that may not yet exist: reject symlinks if target exists,
+    // and verify the deepest existing ancestor resolves strictly inside `canon_ws`.
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(ErpError::Validation(format!(
+                "{label} must not target a symlink"
+            )));
+        }
+        let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+            ErpError::Validation(format!(
+                "failed resolving {label} '{}': {e}",
+                requested.display()
+            ))
+        })?;
+        if !canon_target.starts_with(canon_ws) {
+            return Err(ErpError::Validation(format!(
+                "{label} '{}' is outside the workspace boundary",
+                requested.display()
+            )));
+        }
+        return Ok(canon_target);
+    }
+
+    let mut existing = candidate.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        // Also catch dangling symlinks along the ancestor chain.
+        if fs::symlink_metadata(&existing).is_ok() {
+            return Err(ErpError::Validation(format!(
+                "{label} traverses a dangling symlink"
+            )));
+        }
+        let Some(name) = existing.file_name().map(ToOwned::to_owned) else {
+            return Err(ErpError::Validation(format!(
+                "{label} '{}' is outside the workspace boundary",
+                requested.display()
+            )));
+        };
+        tail.push(name);
+        let Some(parent) = existing.parent() else {
+            return Err(ErpError::Validation(format!(
+                "{label} '{}' is outside the workspace boundary",
+                requested.display()
+            )));
+        };
+        existing = parent.to_path_buf();
+    }
+
+    let canon_anc = fs::canonicalize(&existing).map_err(|e| {
+        ErpError::Validation(format!(
+            "failed resolving ancestor of {label} '{}': {e}",
+            requested.display()
+        ))
+    })?;
+    if !canon_anc.starts_with(canon_ws) {
+        return Err(ErpError::Validation(format!(
+            "{label} '{}' is outside the workspace boundary",
+            requested.display()
+        )));
+    }
+    if let Ok(rel) = canon_anc.strip_prefix(canon_ws) {
+        let mut cur = canon_ws.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(m) = fs::symlink_metadata(&cur)
+                && m.file_type().is_symlink()
+            {
+                return Err(ErpError::Validation(format!(
+                    "{label} traverses a symlink inside workspace"
+                )));
+            }
+        }
+    }
+
+    let mut final_path = canon_anc;
+    for seg in tail.into_iter().rev() {
+        final_path.push(seg);
+    }
+    Ok(final_path)
+}
+
 fn dec_lit(s: &str) -> Decimal {
     s.parse::<Decimal>().expect("valid decimal literal")
 }
@@ -442,17 +657,153 @@ fn hydrate_quality_engine(store: &dyn EventStore, snapshot: &ErpStateSnapshot) -
         );
         ch_bore.critical = true;
 
+        let mut ch_runout = Characteristic::bilateral(
+            "CH-SHAFT-RUNOUT",
+            "Drive Shaft Radial Runout (mm)",
+            dec_lit("0.02"),
+            dec_lit("-0.02"),
+            dec_lit("0.03"),
+            Unit::Mm,
+        );
+        ch_runout.critical = true;
+
         let _ = qe.register_plan(InspectionPlan {
             id: plan_id,
             part_id,
             revision: rev,
             stage: InspectionStage::InProcess,
             title: "In-Process Shop-Floor 3D MES QA Plan".into(),
-            characteristics: vec![ch_gap, ch_clearance, ch_torque, ch_hipot, ch_bore],
+            characteristics: vec![
+                ch_gap,
+                ch_clearance,
+                ch_torque,
+                ch_hipot,
+                ch_bore,
+                ch_runout,
+            ],
             required_digital_checks: Vec::new(),
             atex_certificate_ref: Some("TUV-ATEX-2026-VT600-01".into()),
         });
     }
 
     qe
+}
+
+/// Recursively applies a `field.part_replaced` event onto an [`AsBuiltComponent`] tree node,
+/// preserving `originally_shipped_part_id` on the first field replacement.
+fn apply_field_part_replacement_node(
+    comp: &mut AsBuiltComponent,
+    node_id: &str,
+    new_part_id: &PartId,
+    new_revision: &Revision,
+    new_lot: &Option<LotId>,
+    new_serial: &Option<SerialNo>,
+    new_firmware: &Option<String>,
+) -> bool {
+    if comp.node_id == node_id {
+        if comp.originally_shipped_part_id.is_none() {
+            comp.originally_shipped_part_id = Some(comp.part_id.clone());
+        }
+        comp.part_id = new_part_id.clone();
+        comp.revision = new_revision.clone();
+        if new_lot.is_some() {
+            comp.lot_id = new_lot.clone();
+        }
+        if new_serial.is_some() {
+            comp.serial_no = new_serial.clone();
+        }
+        if new_firmware.is_some() {
+            comp.firmware_version = new_firmware.clone();
+        }
+        return true;
+    }
+    for child in &mut comp.children {
+        if apply_field_part_replacement_node(
+            child,
+            node_id,
+            new_part_id,
+            new_revision,
+            new_lot,
+            new_serial,
+            new_firmware,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hydrates installed field digital-twin assets from `snapshot.field_assets` and deterministically
+/// replays all persisted `field.*` events (`field.asset_registered`, `field.spare_resolved`,
+/// `field.service_recorded`, `field.part_replaced`) from `store` so service history, field
+/// replacements, and sequential quote/service IDs survive server restarts cleanly.
+fn hydrate_field_assets(
+    store: &dyn EventStore,
+    snapshot: &ErpStateSnapshot,
+) -> Vec<InstalledAsset> {
+    let mut assets = snapshot.field_assets.clone();
+    let Ok(events) = store.query(&EventFilter {
+        aggregate_type: Some("field".to_string()),
+        ..Default::default()
+    }) else {
+        return assets;
+    };
+
+    for ev in events {
+        match ev.event_type.as_str() {
+            "field.asset_registered" => {
+                if let Ok(reg) = serde_json::from_value::<InstalledAsset>(ev.payload)
+                    && !assets.iter().any(|a| a.serial_no == reg.serial_no)
+                {
+                    assets.push(reg);
+                }
+            }
+            "field.spare_resolved" | "field.service_recorded" => {
+                if let Ok(rec) = serde_json::from_value::<ServiceRecord>(ev.payload)
+                    && let Some(asset) = assets
+                        .iter_mut()
+                        .find(|a| a.serial_no.as_str() == ev.aggregate_id)
+                    && !asset
+                        .service_history
+                        .iter()
+                        .any(|existing| existing.service_id == rec.service_id)
+                {
+                    asset.service_history.push(rec);
+                }
+            }
+            "field.part_replaced" => {
+                if let Ok(rec) = serde_json::from_value::<ServiceRecord>(ev.payload)
+                    && let Some(asset) = assets
+                        .iter_mut()
+                        .find(|a| a.serial_no.as_str() == ev.aggregate_id)
+                    && !asset
+                        .service_history
+                        .iter()
+                        .any(|existing| existing.service_id == rec.service_id)
+                {
+                    if let (Some(node_id), Some(new_part), Some(new_rev)) =
+                        (&rec.node_id, &rec.new_part_id, &rec.new_revision)
+                    {
+                        for root in &mut asset.as_built_bom {
+                            if apply_field_part_replacement_node(
+                                root,
+                                node_id,
+                                new_part,
+                                new_rev,
+                                &rec.installed_lot_id,
+                                &rec.installed_serial_no,
+                                &rec.firmware_version,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                    asset.service_history.push(rec);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assets
 }

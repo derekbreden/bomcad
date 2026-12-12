@@ -11,10 +11,10 @@ use bomcad_erp_core::{
     WbsId,
 };
 use bomcad_finance::{
-    rollup_standard_cost, rollup_standard_cost_with_fx, AgingBucket, ApPaymentRequest,
+    rollup_standard_cost, rollup_standard_cost_with_fx, AccountDef, AgingBucket, ApPaymentRequest,
     ArReceiptRequest, BomComponent, ChartOfAccounts, CostingCatalog, FinanceEngine,
     IntercompanyCategory, NormalBalance, PartCostInput, PayrollBatch, PayrollCostCenterLine,
-    RoutingStep, StandardCostRevaluationRequest,
+    RoutingStep, StandardCostRevaluationRequest, SubledgerKind,
 };
 
 mod rust_decimal_macros_helper {
@@ -131,6 +131,11 @@ fn coa_covers_all_canonical_erp_core_accounts() {
         (accounts::INVENTORY_Q_STOCK, AccountType::Asset, NormalBalance::Debit),
         (accounts::INVENTORY_QUARANTINE, AccountType::Asset, NormalBalance::Debit),
         (accounts::INTERCOMPANY_IN_TRANSIT, AccountType::Asset, NormalBalance::Debit),
+        (
+            accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
+            AccountType::ContraAsset,
+            NormalBalance::Credit,
+        ),
         (accounts::INPUT_VAT_RECEIVABLE, AccountType::Asset, NormalBalance::Debit),
         (accounts::ACCOUNTS_PAYABLE, AccountType::Liability, NormalBalance::Credit),
         (accounts::GR_IR_CLEARING, AccountType::Clearing, NormalBalance::Credit),
@@ -147,6 +152,7 @@ fn coa_covers_all_canonical_erp_core_accounts() {
         (accounts::SPARE_PARTS_REVENUE, AccountType::Revenue, NormalBalance::Credit),
         (accounts::COGS, AccountType::Expense, NormalBalance::Debit),
         (accounts::INTERCOMPANY_COGS, AccountType::Expense, NormalBalance::Debit),
+        (accounts::INTERCOMPANY_SELLER_COGS, AccountType::Expense, NormalBalance::Debit),
         (accounts::PURCHASE_PRICE_VARIANCE, AccountType::Expense, NormalBalance::Debit),
         (accounts::MFG_USAGE_VARIANCE, AccountType::Expense, NormalBalance::Debit),
         (accounts::SCRAP_CYCLE_VARIANCE, AccountType::Expense, NormalBalance::Debit),
@@ -743,10 +749,38 @@ fn standard_cost_rollup_multilevel_and_revaluation() {
     assert_eq!(fx_rollup.total_unit_cost, dec("220.0000"));
 
     // Standard-cost revaluation variance posting (CK40N / MR21): 25 units on hand, old std $250 -> new std $266.60 => +$415.00 write-up.
+    // Posting directly to LedgerService-owned inventory control accounts (1300/1310/1320/1330/1340/1390)
+    // is rejected to protect MATDOC-to-ACDOCA reconciliation; dedicated non-MATDOC reserve accounts work.
     let store = InMemoryEventStore::new();
-    let engine = FinanceEngine::new("test-cost");
+    let mut engine = FinanceEngine::new("test-cost");
+    engine.coa_mut().register(AccountDef::new(
+        "1350",
+        "Standard Cost Revaluation Reserve",
+        AccountType::Asset,
+    ));
     let admin = Actor::system_admin("admin");
     let us01 = CompanyCode::new("US01");
+
+    assert!(engine
+        .post_standard_cost_revaluation(
+            &store,
+            &admin,
+            &StandardCostRevaluationRequest {
+                revaluation_id: "CK40N-BLOCKED-1320".into(),
+                company: us01.clone(),
+                part_id: PartId::new("ACTUATOR-ASM"),
+                posting_date: d(2026, 1, 15),
+                currency: Currency::USD,
+                on_hand_qty: dec("25"),
+                old_standard_cost: dec("250.00"),
+                new_standard_cost: rollup.total_unit_cost,
+                inventory_account: AccountCode::from(accounts::INVENTORY_FG),
+                variance_account: Some(AccountCode::from(accounts::MFG_USAGE_VARIANCE)),
+                wbs: None,
+                cost_center: Some(CostCenter::new("CC-MFG")),
+            },
+        )
+        .is_err());
 
     let reval = engine
         .post_standard_cost_revaluation(
@@ -761,7 +795,7 @@ fn standard_cost_rollup_multilevel_and_revaluation() {
                 on_hand_qty: dec("25"),
                 old_standard_cost: dec("250.00"),
                 new_standard_cost: rollup.total_unit_cost,
-                inventory_account: AccountCode::from(accounts::INVENTORY_FG),
+                inventory_account: AccountCode::from("1350"),
                 variance_account: Some(AccountCode::from(accounts::MFG_USAGE_VARIANCE)),
                 wbs: None,
                 cost_center: Some(CostCenter::new("CC-MFG")),
@@ -773,7 +807,7 @@ fn standard_cost_rollup_multilevel_and_revaluation() {
 
     let bs = engine.balance_sheet(&store, &us01, d(2026, 1, 31)).unwrap();
     assert!(bs.is_balanced);
-    assert_eq!(bs.asset(accounts::INVENTORY_FG), dec("415.00"));
+    assert_eq!(bs.asset("1350"), dec("415.00"));
 }
 
 #[test]
@@ -1555,7 +1589,7 @@ fn subledger_credit_note_rounding_drift_and_payment_reversal_reopens_item() {
 // Property-Based Accounting Identity Verification (proptest)
 // ============================================================================
 
-const ALL_STANDARD_ACCOUNTS: [&str; 33] = [
+const ALL_STANDARD_ACCOUNTS: [&str; 35] = [
     accounts::CASH,
     accounts::ACCOUNTS_RECEIVABLE,
     accounts::INTERCOMPANY_RECEIVABLE,
@@ -1565,6 +1599,7 @@ const ALL_STANDARD_ACCOUNTS: [&str; 33] = [
     accounts::INVENTORY_Q_STOCK,
     accounts::INVENTORY_QUARANTINE,
     accounts::INTERCOMPANY_IN_TRANSIT,
+    accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
     accounts::INPUT_VAT_RECEIVABLE,
     accounts::ACCOUNTS_PAYABLE,
     accounts::GR_IR_CLEARING,
@@ -1581,6 +1616,7 @@ const ALL_STANDARD_ACCOUNTS: [&str; 33] = [
     accounts::SPARE_PARTS_REVENUE,
     accounts::COGS,
     accounts::INTERCOMPANY_COGS,
+    accounts::INTERCOMPANY_SELLER_COGS,
     accounts::PURCHASE_PRICE_VARIANCE,
     accounts::MFG_USAGE_VARIANCE,
     accounts::SCRAP_CYCLE_VARIANCE,
@@ -1772,5 +1808,3906 @@ proptest! {
             report.balance_sheet.total_assets,
             report.balance_sheet.total_liabilities + report.balance_sheet.total_equity
         );
+    }
+}
+
+// ============================================================================
+// Wave 8 Pass 1 Permanent Regression Tests (RT1-P0-02..07, RT1-P1-01/04/05/10)
+// ============================================================================
+
+#[test]
+fn rt1_p0_02_rejects_mismatched_period_vs_posting_date_closed_bypass() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p0-02");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // Seed Jan 2026 with $100 and hard-close 2026-01.
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-JAN-OPEN".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 10),
+                document_date: d(2026, 1, 10),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "SEED".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("100.00"), Currency::USD, "Seed"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("100.00"), Currency::USD, "Seed"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+    engine
+        .close_period(&store, &admin, &us01, FiscalPeriod::new(2026, 1).unwrap())
+        .unwrap();
+
+    // Attempt bypass: posting_date in closed 2026-01, period spoofed as open 2026-02.
+    let err = engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-BYPASS".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 15),
+                document_date: d(2026, 1, 15),
+                period: FiscalPeriod::new(2026, 2).unwrap(),
+                reference: "BYPASS".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("9999.00"), Currency::USD, "Bypass"),
+                    JournalLine::credit(accounts::PRODUCT_REVENUE, dec("9999.00"), Currency::USD, "Bypass"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+
+    // Closed Jan TB must remain untouched at $100.00.
+    let tb = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(tb.total_debits, dec("100.00"));
+
+    // Period 13 is allowed ONLY in December of matching year when December is open.
+    let p13_non_dec = engine.post_journal(
+        &store,
+        &admin,
+        JournalEntry {
+            id: "JE-P13-BAD".into(),
+            company: us01.clone(),
+            posting_date: d(2026, 11, 30),
+            document_date: d(2026, 11, 30),
+            period: FiscalPeriod::new(2026, 13).unwrap(),
+            reference: "BAD-P13".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(accounts::CASH, dec("10.00"), Currency::USD, "Bad P13"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("10.00"), Currency::USD, "Bad P13"),
+            ],
+            posted_by: "admin".into(),
+        },
+    );
+    assert!(p13_non_dec.is_err());
+
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-P13-OK".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 12, 31),
+                document_date: d(2026, 12, 31),
+                period: FiscalPeriod::new(2026, 13).unwrap(),
+                reference: "YE-ADJ".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("10.00"), Currency::USD, "YE Adj"),
+                    JournalLine::credit(accounts::PRODUCT_REVENUE, dec("10.00"), Currency::USD, "YE Adj"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn rt1_p0_03_rejects_finance_reversal_of_stock_originated_journal() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p0-03");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    let stock_ev_id = bomcad_erp_core::EventId::now();
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-STOCK-01".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 2, 1),
+                document_date: d(2026, 2, 1),
+                period: FiscalPeriod::new(2026, 2).unwrap(),
+                reference: "GR-101".into(),
+                source_event_id: Some(stock_ev_id),
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::INVENTORY_RAW, dec("1000.00"), Currency::USD, "GR"),
+                    JournalLine::credit(accounts::GR_IR_CLEARING, dec("1000.00"), Currency::USD, "GR/IR"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    let err = engine
+        .reverse_journal(&store, &admin, "JE-STOCK-01", d(2026, 2, 2))
+        .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+}
+
+#[test]
+fn rt1_p0_04_ic_5055_sto_elimination_and_bidirectional_no_cross_elimination() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p0-04");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.00"), d(2026, 1, 1), "PAR")
+        .unwrap();
+
+    let part = PartId::from("DRIVE-UNIT");
+
+    // Seed US01 inventory $6,000 funded by equity so US01 has inventory to ship.
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "US-SEED".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 1),
+                document_date: d(2026, 1, 1),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "SEED".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::INTERCOMPANY_IN_TRANSIT, dec("6000.00"), Currency::USD, "Seed")
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("6000.00"), Currency::USD, "Capital"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    // 1) Physical STO US01 -> DE01: cost $6,000, transfer $10,000 (using 5055 seller IC COGS).
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "US-STO-SEND".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 10),
+                document_date: d(2026, 1, 10),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "STO-1".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("6000.00"), Currency::USD, "STO seller COGS")
+                        .with_partner(Some(de01.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INTERCOMPANY_IN_TRANSIT, dec("6000.00"), Currency::USD, "Clear 1390")
+                        .with_partner(Some(de01.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("10000.00"), Currency::USD, "STO AR")
+                        .with_partner(Some(de01.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("10000.00"), Currency::USD, "STO Rev")
+                        .with_partner(Some(de01.clone()))
+                        .with_part(Some(part.clone()), None),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "DE-STO-RECV".into(),
+                company: de01.clone(),
+                posting_date: d(2026, 1, 10),
+                document_date: d(2026, 1, 10),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "STO-1".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::INVENTORY_FG, dec("10000.00"), Currency::EUR, "STO Inv")
+                        .with_partner(Some(us01.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("10000.00"), Currency::EUR, "STO AP")
+                        .with_partner(Some(us01.clone()))
+                        .with_part(Some(part.clone()), None),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    // 2) Opposite-direction UNMATCHED $8,000 invoice from DE01 -> US01 (not booked by US01).
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "DE-UNMATCHED-INV".into(),
+                company: de01.clone(),
+                posting_date: d(2026, 1, 15),
+                document_date: d(2026, 1, 15),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "UNMATCHED-1".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("8000.00"), Currency::EUR, "IC AR")
+                        .with_partner(Some(us01.clone())),
+                    JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("8000.00"), Currency::EUR, "IC Rev")
+                        .with_partner(Some(us01.clone())),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    let rep = engine
+        .consolidate_group(
+            &store,
+            &[us01.clone(), de01.clone()],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+        )
+        .unwrap();
+
+    assert!(rep.balance_sheet.is_balanced);
+    assert_eq!(rep.balance_sheet.balance_difference, Decimal::ZERO);
+    // US01's $10,000 STO revenue and $6,000 seller COGS are eliminated; DE01's $8,000 unmatched invoice is NOT!
+    assert_eq!(rep.income_statement.intercompany_revenue_eliminated, dec("10000.00"));
+    assert_eq!(rep.income_statement.intercompany_cogs_eliminated, dec("6000.00"));
+    assert_eq!(rep.income_statement.statement.intercompany_revenue, dec("8000.00"));
+    assert_eq!(rep.income_statement.statement.intercompany_cogs, Decimal::ZERO);
+
+    // Unrealized profit ($4,000) eliminated via contra-inventory 1395 -> net inventory = $6,000!
+    assert_eq!(
+        rep.balance_sheet.assets.get(&AccountCode::from(accounts::INVENTORY_FG)).copied(),
+        Some(dec("10000.00"))
+    );
+    assert_eq!(
+        rep.balance_sheet
+            .assets
+            .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+            .copied(),
+        Some(dec("-4000.00"))
+    );
+
+    // Unmatched residuals contain ONLY DE01 -> US01 (+$8,000 ArAp and +$8,000 RevenueCogs), ZERO phantom pairs!
+    assert_eq!(rep.unmatched_intercompany.len(), 2);
+    for u in &rep.unmatched_intercompany {
+        assert_eq!(u.creditor_or_seller, de01);
+        assert_eq!(u.debtor_or_buyer, Some(us01.clone()));
+        assert_eq!(u.residual, dec("8000.00"));
+    }
+
+    // Now DE01 resells the STO inventory externally for 15,000 EUR (booking 10,000 EUR COGS)!
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "DE-EXT-SALE".into(),
+                company: de01.clone(),
+                posting_date: d(2026, 1, 20),
+                document_date: d(2026, 1, 20),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "SO-EXT-1".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("15000.00"), Currency::EUR, "Ext cash"),
+                    JournalLine::credit(accounts::PRODUCT_REVENUE, dec("15000.00"), Currency::EUR, "Ext rev"),
+                    JournalLine::debit(accounts::COGS, dec("10000.00"), Currency::EUR, "Ext COGS")
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INVENTORY_FG, dec("10000.00"), Currency::EUR, "Ship FG")
+                        .with_part(Some(part), None),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    let rep2 = engine
+        .consolidate_group(
+            &store,
+            &[us01, de01],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+        )
+        .unwrap();
+    assert!(rep2.balance_sheet.is_balanced);
+    assert_eq!(rep2.balance_sheet.balance_difference, Decimal::ZERO);
+    // Consolidated COGS is reduced from $10,000 to true group historical cost $6,000, and 1395 is 0!
+    assert_eq!(rep2.income_statement.statement.cogs, dec("6000.00"));
+    assert!(!rep2
+        .balance_sheet
+        .assets
+        .contains_key(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM)));
+}
+
+#[test]
+fn rt1_p0_05_backdated_ap_and_ar_settlement_cannot_double_settle() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p0-05");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // AP invoice $1,000 on 2026-01-01 -> paid in full on 2026-01-20 -> backdated 2026-01-10 MUST fail.
+    let ap = make_invoice(
+        "AP-BD-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        Currency::USD,
+        Decimal::ONE,
+        party("Vendor", "V1", "US"),
+        party("US Co", "U1", "US"),
+        dec("1000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+
+    // Payment before invoice date must fail.
+    assert!(engine
+        .post_ap_payment(
+            &store,
+            &admin,
+            &ApPaymentRequest {
+                payment_id: "PAY-EARLY".into(),
+                company: us01.clone(),
+                invoice_id: "AP-BD-1".into(),
+                payment_date: d(2025, 12, 31),
+                amount: dec("100.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "EARLY".into(),
+            },
+        )
+        .is_err());
+
+    engine
+        .post_ap_payment(
+            &store,
+            &admin,
+            &ApPaymentRequest {
+                payment_id: "PAY-FULL".into(),
+                company: us01.clone(),
+                invoice_id: "AP-BD-1".into(),
+                payment_date: d(2026, 1, 20),
+                amount: dec("1000.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "FULL".into(),
+            },
+        )
+        .unwrap();
+
+    assert!(engine
+        .post_ap_payment(
+            &store,
+            &admin,
+            &ApPaymentRequest {
+                payment_id: "PAY-BACKDATED".into(),
+                company: us01.clone(),
+                invoice_id: "AP-BD-1".into(),
+                payment_date: d(2026, 1, 10),
+                amount: dec("1000.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "BACKDATED".into(),
+            },
+        )
+        .is_err());
+
+    // Identical check for AR receipt.
+    let ar = make_invoice(
+        "AR-BD-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        Currency::USD,
+        Decimal::ONE,
+        party("US Co", "U1", "US"),
+        party("Customer", "C1", "US"),
+        dec("1000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &ar, Currency::USD, None).unwrap();
+    engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-FULL".into(),
+                company: us01.clone(),
+                invoice_id: "AR-BD-1".into(),
+                receipt_date: d(2026, 1, 20),
+                amount: dec("1000.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "FULL".into(),
+            },
+        )
+        .unwrap();
+    assert!(engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-BACKDATED".into(),
+                company: us01.clone(),
+                invoice_id: "AR-BD-1".into(),
+                receipt_date: d(2026, 1, 10),
+                amount: dec("1000.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "BACKDATED".into(),
+            },
+        )
+        .is_err());
+
+    let bs = engine.balance_sheet(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(bs.liability(accounts::ACCOUNTS_PAYABLE), Decimal::ZERO);
+    assert_eq!(bs.asset(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+}
+
+#[test]
+fn rt1_p0_06_rejects_mismatched_functional_currency_per_company() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p0-06");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-USD-1".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 5),
+                document_date: d(2026, 1, 5),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "SEED".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("5000.00"), Currency::USD, "Seed"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("5000.00"), Currency::USD, "Seed"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    // Payroll in EUR for USD company must be rejected.
+    let pay_err = engine
+        .import_payroll_batch(
+            &store,
+            &admin,
+            &PayrollBatch {
+                batch_id: "PAY-EUR-BAD".into(),
+                company: us01.clone(),
+                pay_period_start: d(2026, 1, 1),
+                pay_period_end: d(2026, 1, 15),
+                posting_date: d(2026, 1, 15),
+                currency: Currency::EUR,
+                net_clearing_account: None,
+                lines: vec![PayrollCostCenterLine {
+                    cost_center: CostCenter::from("CC-1"),
+                    wbs: None,
+                    gross_wages: dec("1000.00"),
+                    employer_taxes: dec("100.00"),
+                    employee_withholdings: dec("200.00"),
+                    net_pay: dec("800.00"),
+                }],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(pay_err, ErpError::CurrencyMismatch { expected: Currency::USD, actual: Currency::EUR }));
+
+    // Standard cost revaluation in EUR for USD company must also be rejected.
+    let reval_err = engine
+        .post_standard_cost_revaluation(
+            &store,
+            &admin,
+            &StandardCostRevaluationRequest {
+                revaluation_id: "REV-EUR-BAD".into(),
+                company: us01.clone(),
+                part_id: PartId::from("P-1"),
+                posting_date: d(2026, 1, 20),
+                currency: Currency::EUR,
+                on_hand_qty: dec("10"),
+                old_standard_cost: dec("10.00"),
+                new_standard_cost: dec("12.00"),
+                inventory_account: AccountCode::from(accounts::INVENTORY_RAW),
+                variance_account: None,
+                cost_center: None,
+                wbs: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(reval_err, ErpError::CurrencyMismatch { .. }));
+
+    // Statements and period close must remain healthy and un-bricked!
+    let tb = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert!(tb.is_balanced);
+    engine
+        .close_period(&store, &admin, &us01, FiscalPeriod::new(2026, 1).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn rt1_p0_07_period_end_date_and_period_average_fx_boundary_no_panic() {
+    let bad = bomcad_finance::period_end_date(FiscalPeriod {
+        year: 300_000,
+        period: 12,
+    });
+    assert!(bad.is_err());
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.10"), d(2026, 1, 1), "ECB")
+        .unwrap();
+    let avg = bomcad_finance::period_average_fx_rate(
+        &fx,
+        Currency::EUR,
+        Currency::USD,
+        NaiveDate::MAX,
+        NaiveDate::MAX,
+    )
+    .unwrap();
+    assert_eq!(avg, dec("1.10"));
+}
+
+#[test]
+fn rt1_p1_01_settlement_after_non_auto_reversed_fx_reval_clears_control_and_no_double_count() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p1-01");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    let ar = make_invoice(
+        "AR-FX-NR",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 15),
+        d(2026, 2, 15),
+        Currency::EUR,
+        dec("1.10"),
+        party("US Co", "U1", "US"),
+        party("EU Cust", "DE1", "DE"),
+        dec("10000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &ar, Currency::USD, None).unwrap();
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.14"), d(2026, 1, 31), "ECB")
+        .unwrap();
+    engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+        .unwrap();
+
+    // Settle full 10,000 EUR @ 1.15 ($11,500 cash).
+    engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-FX-NR".into(),
+                company: us01.clone(),
+                invoice_id: "AR-FX-NR".into(),
+                receipt_date: d(2026, 2, 10),
+                amount: dec("10000.00"),
+                currency: Currency::EUR,
+                fx_rate_to_functional: dec("1.15"),
+                cash_account: None,
+                reference: "WIRE".into(),
+            },
+        )
+        .unwrap();
+
+    assert!(engine.open_ar_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+    let bs = engine.balance_sheet(&store, &us01, d(2026, 2, 28)).unwrap();
+    assert!(bs.is_balanced);
+    assert_eq!(bs.asset(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+
+    let is = engine
+        .income_statement(&store, &us01, d(2026, 1, 1), d(2026, 2, 28))
+        .unwrap();
+    assert_eq!(is.fx_unrealized_gain_loss, Decimal::ZERO);
+    assert_eq!(is.fx_realized_gain_loss, dec("500.00"));
+    assert_eq!(is.total_fx_gain_loss, dec("500.00"));
+}
+
+#[test]
+fn rt1_p1_04_credit_note_reconciles_aging_and_supports_application() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p1-04");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    let inv = make_invoice(
+        "AR-CN-BASE",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::USD,
+        Decimal::ONE,
+        party("US Co", "U1", "US"),
+        party("Cust", "C1", "US"),
+        dec("1000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    let cn = make_invoice(
+        "AR-CN-MEMO",
+        "US01",
+        InvoiceKind::CreditNote,
+        d(2026, 1, 12),
+        d(2026, 2, 10),
+        Currency::USD,
+        Decimal::ONE,
+        party("US Co", "U1", "US"),
+        party("Cust", "C1", "US"),
+        dec("250.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &inv, Currency::USD, None).unwrap();
+    engine.post_ar_invoice(&store, &admin, &cn, Currency::USD, None).unwrap();
+
+    let bs = engine.balance_sheet(&store, &us01, d(2026, 1, 31)).unwrap();
+    let aging = engine.ar_aging_report(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(bs.asset(accounts::ACCOUNTS_RECEIVABLE), dec("750.00"));
+    assert_eq!(aging.total, dec("750.00"));
+
+    // Apply credit note to target invoice; collecting full $1,000 must now be rejected.
+    engine
+        .apply_credit_note(
+            &store,
+            &admin,
+            bomcad_finance::SubledgerKind::Ar,
+            &us01,
+            "AR-CN-MEMO",
+            "AR-CN-BASE",
+            dec("250.00"),
+            d(2026, 1, 15),
+        )
+        .unwrap();
+    assert!(engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-OVER".into(),
+                company: us01.clone(),
+                invoice_id: "AR-CN-BASE".into(),
+                receipt_date: d(2026, 1, 20),
+                amount: dec("1000.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "OVER".into(),
+            },
+        )
+        .is_err());
+
+    engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-NET".into(),
+                company: us01.clone(),
+                invoice_id: "AR-CN-BASE".into(),
+                receipt_date: d(2026, 1, 20),
+                amount: dec("750.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "NET".into(),
+            },
+        )
+        .unwrap();
+    assert!(engine.open_ar_items(&store, &us01, d(2026, 1, 31)).unwrap().is_empty());
+    let bs_end = engine.balance_sheet(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(bs_end.asset(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+}
+
+#[test]
+fn rt1_p1_05_reverse_journal_company_scoping_prevents_hijack() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p1-05");
+    let admin = Actor::system_admin("admin");
+    let de_acct = accountant("de-acct", vec!["DE01"]);
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+
+    for (co, ccy) in [(&us01, Currency::USD), (&de01, Currency::EUR)] {
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "JE-SHARED-01".into(),
+                    company: co.clone(),
+                    posting_date: d(2026, 1, 10),
+                    document_date: d(2026, 1, 10),
+                    period: FiscalPeriod::new(2026, 1).unwrap(),
+                    reference: "SHARED".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(accounts::CASH, dec("100.00"), ccy, "Shared"),
+                        JournalLine::credit(accounts::COMMON_STOCK, dec("100.00"), ccy, "Shared"),
+                    ],
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+    }
+
+    // Admin calling unscoped reverse_journal must fail on ambiguity (never silently hijack US01).
+    assert!(engine
+        .reverse_journal(&store, &admin, "JE-SHARED-01", d(2026, 1, 12))
+        .is_err());
+
+    // DE01 accountant reversing JE-SHARED-01 reverses DE01 cleanly and leaves US01 untouched!
+    let rev = engine
+        .reverse_journal(&store, &de_acct, "JE-SHARED-01", d(2026, 1, 12))
+        .unwrap();
+    assert_eq!(rev.entry.company, de01);
+
+    let us_bs = engine.balance_sheet(&store, &us01, d(2026, 1, 31)).unwrap();
+    let de_bs = engine.balance_sheet(&store, &de01, d(2026, 1, 31)).unwrap();
+    assert_eq!(us_bs.asset(accounts::CASH), dec("100.00"));
+    assert_eq!(de_bs.asset(accounts::CASH), Decimal::ZERO);
+
+    // Explicit company-scoped reversal works for admin on US01.
+    let us_rev = engine
+        .reverse_journal_for_company(&store, &admin, &us01, "JE-SHARED-01", d(2026, 1, 13))
+        .unwrap();
+    assert_eq!(us_rev.entry.company, us01);
+}
+
+#[test]
+fn rt1_p1_10_consolidate_group_rejects_duplicate_company_codes() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p1-10");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let fx = FxTable::new();
+
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-DUP-CO".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 5),
+                document_date: d(2026, 1, 5),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "SEED".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("1000.00"), Currency::USD, "Seed"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("1000.00"), Currency::USD, "Seed"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    let err = engine
+        .consolidate_group(
+            &store,
+            &[us01.clone(), us01],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+}
+
+// ============================================================================
+// Wave 8 Pass 2 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt1_p2_p0_02_blocks_settled_or_revalued_invoice_reversal_and_reverses_entry_id_spoofing() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p2-p0-02");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // A1: Settled AR invoice cannot be reversed while settlement is unreversed.
+    let ar = make_invoice(
+        "INV-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 5),
+        d(2026, 2, 4),
+        Currency::USD,
+        Decimal::ONE,
+        party("US Co", "U1", "US"),
+        party("Cust", "C1", "US"),
+        dec("1000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &ar, Currency::USD, None).unwrap();
+    let rec = engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-1".into(),
+                company: us01.clone(),
+                invoice_id: "INV-1".into(),
+                receipt_date: d(2026, 1, 10),
+                amount: dec("1000.00"),
+                currency: Currency::USD,
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: None,
+                reference: "ACH".into(),
+            },
+        )
+        .unwrap();
+    assert!(engine
+        .reverse_journal(&store, &admin, "AR-INV-INV-1", d(2026, 1, 20))
+        .is_err());
+
+    // Once the receipt itself is reversed, reversing the invoice succeeds cleanly and GL 1200 == 0.
+    engine
+        .reverse_journal(&store, &admin, &rec.journal.entry.id, d(2026, 1, 15))
+        .unwrap();
+    engine
+        .reverse_journal(&store, &admin, "AR-INV-INV-1", d(2026, 1, 20))
+        .unwrap();
+    let tb = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+    assert_eq!(engine.ar_aging_report(&store, &us01, d(2026, 1, 31)).unwrap().total, Decimal::ZERO);
+
+    // A2: Revalued AP invoice cannot be reversed while non-auto-reversed FX revaluation is active.
+    let ap = make_invoice(
+        "AP-REV-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::EUR,
+        dec("1.10"),
+        party("DE Vend", "DE1", "DE"),
+        party("US Co", "U1", "US"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+        .unwrap();
+    let fx_res = engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+        .unwrap();
+    assert!(engine
+        .reverse_journal(&store, &admin, "AP-INV-AP-REV-1", d(2026, 2, 5))
+        .is_err());
+    // Reversing the FX revaluation first unblocks reversing the AP invoice.
+    engine
+        .reverse_journal(
+            &store,
+            &admin,
+            &fx_res.revaluation_journal.unwrap().entry.id,
+            d(2026, 2, 2),
+        )
+        .unwrap();
+    engine
+        .reverse_journal(&store, &admin, "AP-INV-AP-REV-1", d(2026, 2, 5))
+        .unwrap();
+
+    // B: Manual journal spoofing reverses_entry_id must be rejected.
+    let big = make_invoice(
+        "INV-BIG",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 2, 1),
+        d(2026, 3, 1),
+        Currency::USD,
+        Decimal::ONE,
+        party("US Co", "U1", "US"),
+        party("Big Cust", "C2", "US"),
+        dec("50000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &big, Currency::USD, None).unwrap();
+    let spoof = JournalEntry {
+        id: "JE-SPOOF".into(),
+        company: us01.clone(),
+        posting_date: d(2026, 2, 2),
+        document_date: d(2026, 2, 2),
+        period: FiscalPeriod::new(2026, 2).unwrap(),
+        reference: "SPOOF".into(),
+        source_event_id: None,
+        reverses_entry_id: Some("AR-INV-INV-BIG".into()),
+        lines: vec![
+            JournalLine::debit(accounts::CASH, dec("0.01"), Currency::USD, "spoof"),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("0.01"), Currency::USD, "spoof"),
+        ],
+        posted_by: "admin".into(),
+    };
+    assert!(engine.post_journal(&store, &admin, spoof).is_err());
+    assert_eq!(
+        engine.ar_aging_report(&store, &us01, d(2026, 2, 28)).unwrap().total,
+        dec("50000.00")
+    );
+}
+
+#[test]
+fn rt1_p2_p0_03_multicurrency_credit_note_application_reconciles_gl_and_revalued_ap_payable() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p2-p0-03");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // Case A1: AR Invoice 100 EUR @ 1.10 ($110) + AR Credit Note 100 EUR @ 1.20 ($120).
+    let inv1 = make_invoice(
+        "INV-EUR-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 5),
+        d(2026, 2, 5),
+        Currency::EUR,
+        dec("1.10"),
+        party("US Co", "U1", "US"),
+        party("EU Cust", "DE1", "DE"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    let cn1 = make_invoice(
+        "CN-EUR-1",
+        "US01",
+        InvoiceKind::CreditNote,
+        d(2026, 1, 10),
+        d(2026, 1, 10),
+        Currency::EUR,
+        dec("1.20"),
+        party("US Co", "U1", "US"),
+        party("EU Cust", "DE1", "DE"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &inv1, Currency::USD, None).unwrap();
+    engine.post_ar_invoice(&store, &admin, &cn1, Currency::USD, None).unwrap();
+    engine
+        .apply_credit_note(
+            &store,
+            &admin,
+            SubledgerKind::Ar,
+            &us01,
+            "CN-EUR-1",
+            "INV-EUR-1",
+            dec("100.00"),
+            d(2026, 1, 12),
+        )
+        .unwrap();
+
+    let aging = engine.ar_aging_report(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(aging.total, Decimal::ZERO);
+    assert!(aging.items.is_empty());
+    let tb = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert!(tb.is_balanced);
+    assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+    // Realized FX gain of $10.00 (credit 6100 => debit-minus-credit = -10.00) offsets -$10 rev diff.
+    assert_eq!(
+        tb.account_debit_minus_credit(accounts::FX_REALIZED_GAIN_LOSS),
+        dec("-10.00")
+    );
+
+    // Case A2: Reverse direction (INV @ 1.20, CN @ 1.10) -> $10 FX loss, GL 1200 stays exact 0.00.
+    let inv2 = make_invoice(
+        "INV-EUR-2",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 15),
+        d(2026, 2, 15),
+        Currency::EUR,
+        dec("1.20"),
+        party("US Co", "U1", "US"),
+        party("EU Cust", "DE1", "DE"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    let cn2 = make_invoice(
+        "CN-EUR-2",
+        "US01",
+        InvoiceKind::CreditNote,
+        d(2026, 1, 16),
+        d(2026, 1, 16),
+        Currency::EUR,
+        dec("1.10"),
+        party("US Co", "U1", "US"),
+        party("EU Cust", "DE1", "DE"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &inv2, Currency::USD, None).unwrap();
+    engine.post_ar_invoice(&store, &admin, &cn2, Currency::USD, None).unwrap();
+    engine
+        .apply_credit_note(
+            &store,
+            &admin,
+            SubledgerKind::Ar,
+            &us01,
+            "CN-EUR-2",
+            "INV-EUR-2",
+            dec("100.00"),
+            d(2026, 1, 17),
+        )
+        .unwrap();
+    let tb2 = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+    assert_eq!(tb2.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+    assert_eq!(tb2.account_debit_minus_credit(accounts::FX_REALIZED_GAIN_LOSS), Decimal::ZERO);
+
+    // Case B: AP invoice 100 EUR @ 1.10 ($110), revalued Jan 31 @ 0.50 (auto_reverse=false, delta=-$60),
+    // partial 50 EUR CN applied Feb 2, then remaining 50 EUR paid Feb 5 -> must succeed with GL 2100==0 & 6110==0!
+    let ap = make_invoice(
+        "AP-EUR-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::EUR,
+        dec("1.10"),
+        party("DE Vend", "DE1", "DE"),
+        party("US Co", "U1", "US"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("0.50"), d(2026, 1, 31), "ECB")
+        .unwrap();
+    engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+        .unwrap();
+
+    let ap_cn = make_invoice(
+        "AP-CN-50",
+        "US01",
+        InvoiceKind::CreditNote,
+        d(2026, 2, 1),
+        d(2026, 2, 1),
+        Currency::EUR,
+        dec("1.10"),
+        party("DE Vend", "DE1", "DE"),
+        party("US Co", "U1", "US"),
+        dec("50.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap_cn, Currency::USD, None).unwrap();
+    engine
+        .apply_credit_note(
+            &store,
+            &admin,
+            SubledgerKind::Ap,
+            &us01,
+            "AP-CN-50",
+            "AP-EUR-1",
+            dec("50.00"),
+            d(2026, 2, 2),
+        )
+        .unwrap();
+
+    let pay = engine
+        .post_ap_payment(
+            &store,
+            &admin,
+            &ApPaymentRequest {
+                payment_id: "PAY-UNLOCKED".into(),
+                company: us01.clone(),
+                invoice_id: "AP-EUR-1".into(),
+                payment_date: d(2026, 2, 5),
+                amount: dec("50.00"),
+                currency: Currency::EUR,
+                fx_rate_to_functional: dec("0.50"),
+                cash_account: None,
+                reference: "WIRE".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(pay.remaining_open_amount, Decimal::ZERO);
+    let tb_end = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+    assert!(tb_end.is_balanced);
+    assert_eq!(tb_end.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE), Decimal::ZERO);
+    assert_eq!(tb_end.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    assert_eq!(engine.ap_aging_report(&store, &us01, d(2026, 2, 28)).unwrap().total, Decimal::ZERO);
+}
+
+#[test]
+fn rt1_p2_p1_04_period_13_lifecycle_and_december_lock() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p2-p1-04");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let p12 = FiscalPeriod::new(2026, 12).unwrap();
+    let p13 = FiscalPeriod::new(2026, 13).unwrap();
+
+    // A: Close 2026-12 -> Period 13 adjustment on 2026-12-31 MUST succeed!
+    engine.close_period(&store, &admin, &us01, p12).unwrap();
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-P13-ADJ".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 12, 31),
+                document_date: d(2026, 12, 31),
+                period: p13,
+                reference: "AUDIT-ADJ".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("250.00"), Currency::USD, "P13 adj"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("250.00"), Currency::USD, "P13 adj"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    // B: Close 2026-13 on a second company -> Period 12 December posting MUST be rejected!
+    let de01 = CompanyCode::new("DE01");
+    engine.close_period(&store, &admin, &de01, p13).unwrap();
+    let err = engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-P12-RETRO".into(),
+                company: de01.clone(),
+                posting_date: d(2026, 12, 31),
+                document_date: d(2026, 12, 31),
+                period: p12,
+                reference: "RETRO".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("5000.00"), Currency::EUR, "retro"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("5000.00"), Currency::EUR, "retro"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ErpError::ClosedPeriod { .. }));
+    assert_eq!(
+        engine.trial_balance(&store, &de01, d(2026, 12, 31)).unwrap().total_debits,
+        Decimal::ZERO
+    );
+}
+
+#[test]
+fn rt1_p2_p1_05_backdated_settlement_cannot_pull_future_fx_revaluation() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p2-p1-05");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    let ap = make_invoice(
+        "AP-BACK",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::EUR,
+        dec("1.10"),
+        party("DE Vend", "DE1", "DE"),
+        party("US Co", "U1", "US"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+        .unwrap();
+    engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+        .unwrap();
+
+    // Backdating payment to Jan 20 (before Jan 31 unreversed FX reval) MUST be rejected.
+    let err = engine
+        .post_ap_payment(
+            &store,
+            &admin,
+            &ApPaymentRequest {
+                payment_id: "PAY-BACK".into(),
+                company: us01.clone(),
+                invoice_id: "AP-BACK".into(),
+                payment_date: d(2026, 1, 20),
+                amount: dec("100.00"),
+                currency: Currency::EUR,
+                fx_rate_to_functional: dec("1.10"),
+                cash_account: None,
+                reference: "BACK".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+
+    // Same for AR receipts.
+    let ar = make_invoice(
+        "AR-BACK",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::EUR,
+        dec("1.10"),
+        party("US Co", "U1", "US"),
+        party("DE Cust", "DE2", "DE"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &ar, Currency::USD, None).unwrap();
+    let mut fx2 = FxTable::new();
+    fx2.add_rate(Currency::EUR, Currency::USD, dec("1.25"), d(2026, 2, 28), "ECB")
+        .unwrap();
+    engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 2, 28), &fx2, false)
+        .unwrap();
+    let ar_err = engine
+        .post_ar_receipt(
+            &store,
+            &admin,
+            &ArReceiptRequest {
+                receipt_id: "REC-BACK".into(),
+                company: us01.clone(),
+                invoice_id: "AR-BACK".into(),
+                receipt_date: d(2026, 2, 15),
+                amount: dec("100.00"),
+                currency: Currency::EUR,
+                fx_rate_to_functional: dec("1.10"),
+                cash_account: None,
+                reference: "BACK".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(ar_err, ErpError::Validation(_)));
+}
+
+#[test]
+fn rt1_p2_p1_06_journal_reversal_rejects_backdating_before_original() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p2-p1-06-gl");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    engine
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "JE-ORIG-JAN20".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 1, 20),
+                document_date: d(2026, 1, 20),
+                period: FiscalPeriod::new(2026, 1).unwrap(),
+                reference: "ORIG".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("500.00"), Currency::USD, "in"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("500.00"), Currency::USD, "in"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    let err = engine
+        .reverse_journal(&store, &admin, "JE-ORIG-JAN20", d(2026, 1, 5))
+        .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+}
+
+#[test]
+fn rt1_p2_p1_02_multientity_sto_double_count_chain_cross_period_and_separate_601() {
+    let engine = FinanceEngine::new("rt1-p2-p1-02");
+    let admin = Actor::system_admin("admin");
+    let fx = FxTable::new();
+    let part = PartId::new("PART-X");
+
+    let post_je = |store: &InMemoryEventStore,
+                   id: &str,
+                   co: &CompanyCode,
+                   dt: NaiveDate,
+                   lines: Vec<JournalLine>| {
+        engine
+            .post_journal(
+                store,
+                &admin,
+                JournalEntry {
+                    id: id.into(),
+                    company: co.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: id.into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines,
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+    };
+
+    // 1) 3-entity double-count: US01 & US02 each STO-sell 1 PART-X ($100->$120) to US03;
+    //    US03 sells 1 externally ($200, COGS $120) and holds 1 ($120).
+    {
+        let store = InMemoryEventStore::new();
+        let (us01, us02, us03) = (
+            CompanyCode::new("US01"),
+            CompanyCode::new("US02"),
+            CompanyCode::new("US03"),
+        );
+        for (i, seller) in [&us01, &us02].iter().enumerate() {
+            post_je(
+                &store,
+                &format!("SEED-{i}"),
+                seller,
+                d(2026, 1, 2),
+                vec![
+                    JournalLine::debit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "seed")
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("100.00"), Currency::USD, "seed"),
+                ],
+            );
+            post_je(
+                &store,
+                &format!("STO-S-{i}"),
+                seller,
+                d(2026, 1, 5),
+                vec![
+                    JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("120.00"), Currency::USD, "ar")
+                        .with_partner(Some(us03.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("120.00"), Currency::USD, "rev")
+                        .with_partner(Some(us03.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "5055")
+                        .with_partner(Some(us03.clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "inv")
+                        .with_part(Some(part.clone()), None),
+                ],
+            );
+            post_je(
+                &store,
+                &format!("STO-B-{i}"),
+                &us03,
+                d(2026, 1, 5),
+                vec![
+                    JournalLine::debit(accounts::INVENTORY_FG, dec("120.00"), Currency::USD, "recv")
+                        .with_partner(Some((*seller).clone()))
+                        .with_part(Some(part.clone()), None),
+                    JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("120.00"), Currency::USD, "ap")
+                        .with_partner(Some((*seller).clone())),
+                ],
+            );
+        }
+        post_je(
+            &store,
+            "US03-EXT",
+            &us03,
+            d(2026, 1, 10),
+            vec![
+                JournalLine::debit(accounts::CASH, dec("200.00"), Currency::USD, "cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("200.00"), Currency::USD, "rev"),
+                JournalLine::debit(accounts::COGS, dec("120.00"), Currency::USD, "cogs")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("120.00"), Currency::USD, "ship")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01, us02, us03],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert_eq!(rep.income_statement.statement.cogs, dec("100.00"));
+        assert_eq!(rep.income_statement.statement.net_income, dec("100.00"));
+        assert_eq!(
+            rep.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied(),
+            Some(dec("-20.00"))
+        );
+        let net_inv = rep
+            .balance_sheet
+            .assets
+            .get(&AccountCode::from(accounts::INVENTORY_FG))
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            + rep
+                .balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+        assert_eq!(net_inv, dec("100.00"));
+    }
+
+    // 2) 3-entity chain: US01($100) -> US02($120) -> US03($150) -> External($200), 0 units remain.
+    {
+        let store = InMemoryEventStore::new();
+        let (us01, us02, us03) = (
+            CompanyCode::new("US01"),
+            CompanyCode::new("US02"),
+            CompanyCode::new("US03"),
+        );
+        post_je(
+            &store,
+            "C-SEED",
+            &us01,
+            d(2026, 1, 2),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "seed")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::COMMON_STOCK, dec("100.00"), Currency::USD, "seed"),
+            ],
+        );
+        post_je(
+            &store,
+            "C-12-S",
+            &us01,
+            d(2026, 1, 5),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("120.00"), Currency::USD, "ar")
+                    .with_partner(Some(us02.clone())),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("120.00"), Currency::USD, "rev")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "5055")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        post_je(
+            &store,
+            "C-12-B",
+            &us02,
+            d(2026, 1, 5),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("120.00"), Currency::USD, "recv")
+                    .with_partner(Some(us01.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("120.00"), Currency::USD, "ap")
+                    .with_partner(Some(us01.clone())),
+            ],
+        );
+        post_je(
+            &store,
+            "C-23-S",
+            &us02,
+            d(2026, 1, 8),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("150.00"), Currency::USD, "ar")
+                    .with_partner(Some(us03.clone())),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("150.00"), Currency::USD, "rev")
+                    .with_partner(Some(us03.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("120.00"), Currency::USD, "5055")
+                    .with_partner(Some(us03.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("120.00"), Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        post_je(
+            &store,
+            "C-23-B",
+            &us03,
+            d(2026, 1, 8),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("150.00"), Currency::USD, "recv")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("150.00"), Currency::USD, "ap")
+                    .with_partner(Some(us02.clone())),
+            ],
+        );
+        post_je(
+            &store,
+            "C-EXT",
+            &us03,
+            d(2026, 1, 15),
+            vec![
+                JournalLine::debit(accounts::CASH, dec("200.00"), Currency::USD, "cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("200.00"), Currency::USD, "rev"),
+                JournalLine::debit(accounts::COGS, dec("150.00"), Currency::USD, "cogs")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("150.00"), Currency::USD, "ship")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01, us02, us03],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert_eq!(rep.income_statement.statement.cogs, dec("100.00"));
+        assert_eq!(rep.income_statement.statement.net_income, dec("100.00"));
+        assert_eq!(
+            rep.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INVENTORY_FG))
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            rep.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+            Decimal::ZERO
+        );
+    }
+
+    // 3) Cross-period: Jan STO ($100->$150) unsold in Jan and Feb, then sold externally in Mar.
+    {
+        let store = InMemoryEventStore::new();
+        let (us01, us02) = (CompanyCode::new("US01"), CompanyCode::new("US02"));
+        post_je(
+            &store,
+            "XP-SEED",
+            &us01,
+            d(2026, 1, 2),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "seed")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::COMMON_STOCK, dec("100.00"), Currency::USD, "seed"),
+            ],
+        );
+        post_je(
+            &store,
+            "XP-S",
+            &us01,
+            d(2026, 1, 10),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("150.00"), Currency::USD, "ar")
+                    .with_partner(Some(us02.clone())),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("150.00"), Currency::USD, "rev")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "5055")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        post_je(
+            &store,
+            "XP-B",
+            &us02,
+            d(2026, 1, 10),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("150.00"), Currency::USD, "recv")
+                    .with_partner(Some(us01.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("150.00"), Currency::USD, "ap")
+                    .with_partner(Some(us01.clone())),
+            ],
+        );
+
+        let feb = engine
+            .consolidate_group(
+                &store,
+                &[us01.clone(), us02.clone()],
+                Currency::USD,
+                &fx,
+                d(2026, 2, 1),
+                d(2026, 2, 28),
+            )
+            .unwrap();
+        assert!(feb.balance_sheet.is_balanced);
+        assert_eq!(
+            feb.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+            dec("-50.00")
+        );
+        assert_eq!(
+            feb.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INVENTORY_FG))
+                .copied()
+                .unwrap_or(Decimal::ZERO)
+                + feb
+                    .balance_sheet
+                    .assets
+                    .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO),
+            dec("100.00")
+        );
+        assert_eq!(feb.balance_sheet.prior_unclosed_net_income, Decimal::ZERO);
+
+        // Now sell externally in March for $200 (COGS $150) -> Mar Cons COGS = $100, NI = $100, 1395 = 0.
+        post_je(
+            &store,
+            "XP-MAR-EXT",
+            &us02,
+            d(2026, 3, 5),
+            vec![
+                JournalLine::debit(accounts::CASH, dec("200.00"), Currency::USD, "cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("200.00"), Currency::USD, "rev"),
+                JournalLine::debit(accounts::COGS, dec("150.00"), Currency::USD, "cogs")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("150.00"), Currency::USD, "ship")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        let mar = engine
+            .consolidate_group(
+                &store,
+                &[us01, us02],
+                Currency::USD,
+                &fx,
+                d(2026, 3, 1),
+                d(2026, 3, 31),
+            )
+            .unwrap();
+        assert!(mar.balance_sheet.is_balanced);
+        assert_eq!(mar.income_statement.statement.cogs, dec("100.00"));
+        assert_eq!(mar.income_statement.statement.net_income, dec("100.00"));
+        assert_eq!(
+            mar.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied()
+                .unwrap_or(Decimal::ZERO),
+            Decimal::ZERO
+        );
+    }
+
+    // 4) Separate SalesDelivery 601 (5055=$100) + separate IC AR/AP (4050/5050=$120):
+    //    must pair cleanly with zero unmatched residuals and Cons COGS = $100.
+    {
+        let store = InMemoryEventStore::new();
+        let (us01, us02) = (CompanyCode::new("US01"), CompanyCode::new("US02"));
+        post_je(
+            &store,
+            "S601-SEED",
+            &us01,
+            d(2026, 1, 2),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "seed"),
+                JournalLine::credit(accounts::COMMON_STOCK, dec("100.00"), Currency::USD, "seed"),
+            ],
+        );
+        post_je(
+            &store,
+            "S601-DELIV",
+            &us01,
+            d(2026, 1, 5),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "601")
+                    .with_partner(Some(us02.clone())),
+                JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "ship"),
+            ],
+        );
+        post_je(
+            &store,
+            "S601-AR",
+            &us01,
+            d(2026, 1, 6),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("120.00"), Currency::USD, "ar")
+                    .with_partner(Some(us02.clone())),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("120.00"), Currency::USD, "rev")
+                    .with_partner(Some(us02.clone())),
+            ],
+        );
+        post_je(
+            &store,
+            "S601-AP",
+            &us02,
+            d(2026, 1, 6),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_COGS, dec("120.00"), Currency::USD, "5050")
+                    .with_partner(Some(us01.clone())),
+                JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("120.00"), Currency::USD, "ap")
+                    .with_partner(Some(us01.clone())),
+            ],
+        );
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01, us02],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert!(rep.unmatched_intercompany.is_empty(), "got {:?}", rep.unmatched_intercompany);
+        assert_eq!(rep.income_statement.statement.intercompany_revenue, Decimal::ZERO);
+        assert_eq!(rep.income_statement.statement.intercompany_cogs, Decimal::ZERO);
+        assert_eq!(rep.income_statement.statement.cogs, dec("100.00"));
+    }
+}
+
+#[test]
+fn rt1_p2_p1_03_same_day_fx_ic_pairs_eliminate_cleanly_and_matched_credit_notes_eliminate() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p2-p1-03");
+    let admin = Actor::system_admin("admin");
+    let (us01, de01, mx01) = (
+        CompanyCode::new("US01"),
+        CompanyCode::new("DE01"),
+        CompanyCode::new("MX01"),
+    );
+
+    // Fluctuating FX rates across the year: Jan EUR=1.08, MXN=0.050; Jul EUR=1.18, MXN=0.060; Dec EUR=1.12, MXN=0.055.
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.08"), d(2026, 1, 1), "ECB").unwrap();
+    fx.add_rate(Currency::MXN, Currency::USD, dec("0.050"), d(2026, 1, 1), "BANX").unwrap();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.18"), d(2026, 7, 1), "ECB").unwrap();
+    fx.add_rate(Currency::MXN, Currency::USD, dec("0.060"), d(2026, 7, 1), "BANX").unwrap();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.12"), d(2026, 12, 1), "ECB").unwrap();
+    fx.add_rate(Currency::MXN, Currency::USD, dec("0.055"), d(2026, 12, 1), "BANX").unwrap();
+
+    // DE01 bills US01 10,000 EUR on Feb 15 at exact spot 1.08 ($10,800).
+    let de_ar = make_invoice(
+        "IC-FX-DE-US",
+        "DE01",
+        InvoiceKind::Intercompany,
+        d(2026, 2, 15),
+        d(2026, 3, 15),
+        Currency::EUR,
+        Decimal::ONE,
+        party("DE", "DE1", "DE"),
+        party("US", "US1", "US"),
+        dec("10000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        Some(us01.clone()),
+    );
+    let us_ap = make_invoice(
+        "IC-FX-US-DE",
+        "US01",
+        InvoiceKind::Intercompany,
+        d(2026, 2, 15),
+        d(2026, 3, 15),
+        Currency::EUR,
+        dec("1.08"),
+        party("DE", "DE1", "DE"),
+        party("US", "US1", "US"),
+        dec("10000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        Some(de01.clone()),
+    );
+    engine.post_ar_invoice(&store, &admin, &de_ar, Currency::EUR, None).unwrap();
+    engine.post_ap_invoice(&store, &admin, &us_ap, Currency::USD, None).unwrap();
+    // Revalue US01 open EUR AP at Dec 31 closing rate so 1250 and 2300 also match at closing rate.
+    engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 12, 31), &fx, false)
+        .unwrap();
+
+    // Matched IC credit notes between US01 and MX01 booked on Jul 15 at exact spot ($100 / 1666.67 MXN? Use exact divisible $120 = 2000 MXN @ 0.060).
+    let us_cn = make_invoice(
+        "IC-CN-US-MX",
+        "US01",
+        InvoiceKind::CreditNote,
+        d(2026, 7, 15),
+        d(2026, 7, 15),
+        Currency::USD,
+        Decimal::ONE,
+        party("US", "US1", "US"),
+        party("MX", "MX1", "MX"),
+        dec("120.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        Some(mx01.clone()),
+    );
+    let mx_cn = make_invoice(
+        "IC-CN-MX-US",
+        "MX01",
+        InvoiceKind::CreditNote,
+        d(2026, 7, 15),
+        d(2026, 7, 15),
+        Currency::MXN,
+        Decimal::ONE,
+        party("US", "US1", "US"),
+        party("MX", "MX1", "MX"),
+        dec("2000.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        Some(us01.clone()),
+    );
+    engine.post_ar_invoice(&store, &admin, &us_cn, Currency::USD, None).unwrap();
+    engine.post_ap_invoice(&store, &admin, &mx_cn, Currency::MXN, None).unwrap();
+
+    let rep = engine
+        .consolidate_group(
+            &store,
+            &[us01.clone(), de01.clone(), mx01.clone()],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+        )
+        .unwrap();
+    assert!(rep.balance_sheet.is_balanced);
+    assert_eq!(rep.balance_sheet.balance_difference, Decimal::ZERO);
+    // Zero phantom Intercompany COGS and zero unmatched RevenueCogs!
+    assert_eq!(rep.income_statement.statement.intercompany_revenue, Decimal::ZERO);
+    assert_eq!(rep.income_statement.statement.intercompany_cogs, Decimal::ZERO);
+    assert!(
+        rep.unmatched_intercompany
+            .iter()
+            .all(|u| u.category != IntercompanyCategory::RevenueCogs),
+        "unexpected unmatched RevenueCogs: {:?}",
+        rep.unmatched_intercompany
+    );
+
+    // Same-currency matched IC credit notes (US01 <-> US02) eliminate both ArAp and RevenueCogs with 0 unmatched.
+    let store_cn = InMemoryEventStore::new();
+    let us02 = CompanyCode::new("US02");
+    let ar_cn = make_invoice(
+        "CN-AR-100",
+        "US01",
+        InvoiceKind::CreditNote,
+        d(2026, 3, 10),
+        d(2026, 3, 10),
+        Currency::USD,
+        Decimal::ONE,
+        party("US1", "U1", "US"),
+        party("US2", "U2", "US"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        Some(us02.clone()),
+    );
+    let ap_cn = make_invoice(
+        "CN-AP-100",
+        "US02",
+        InvoiceKind::CreditNote,
+        d(2026, 3, 10),
+        d(2026, 3, 10),
+        Currency::USD,
+        Decimal::ONE,
+        party("US1", "U1", "US"),
+        party("US2", "U2", "US"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        Some(us01.clone()),
+    );
+    engine.post_ar_invoice(&store_cn, &admin, &ar_cn, Currency::USD, None).unwrap();
+    engine.post_ap_invoice(&store_cn, &admin, &ap_cn, Currency::USD, None).unwrap();
+    let cn_rep = engine
+        .consolidate_group(
+            &store_cn,
+            &[us01, us02],
+            Currency::USD,
+            &FxTable::new(),
+            d(2026, 3, 1),
+            d(2026, 3, 31),
+        )
+        .unwrap();
+    assert!(cn_rep.balance_sheet.is_balanced);
+    assert_eq!(cn_rep.eliminations.len(), 2);
+    assert!(
+        cn_rep.unmatched_intercompany.is_empty(),
+        "matched IC credit notes must have 0 unmatched, got {:?}",
+        cn_rep.unmatched_intercompany
+    );
+}
+
+// ============================================================================
+// Wave 8 Pass 3 Permanent Regression Tests (RT1-P3-P0-01/02/04, RT1-P3-P1-02/03/04)
+// ============================================================================
+
+#[test]
+fn rt1_p3_p0_01_auto_reversed_and_out_of_order_fx_reval_clearing_never_corrupts_gl() {
+    let engine = FinanceEngine::new("rt1-p3-p0-01");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // Case A: Auto-reversed FX reval on Jan 31 (auto-reversed Feb 1) MUST reject settling,
+    // applying a CN, or reversing the invoice on Jan 31 (or earlier), while allowing Feb 1+.
+    {
+        let store = InMemoryEventStore::new();
+        let ap = make_invoice(
+            "AP-AUTO-1",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.00"),
+            party("EU Vend", "DE1", "DE"),
+            party("US Co", "U1", "US"),
+            dec("100.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+
+        let ar = make_invoice(
+            "AR-AUTO-1",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.00"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE2", "DE"),
+            dec("100.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &ar, Currency::USD, None).unwrap();
+
+        let cn = make_invoice(
+            "AP-CN-AUTO",
+            "US01",
+            InvoiceKind::CreditNote,
+            d(2026, 1, 15),
+            d(2026, 1, 15),
+            Currency::EUR,
+            dec("1.00"),
+            party("EU Vend", "DE1", "DE"),
+            party("US Co", "U1", "US"),
+            dec("20.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ap_invoice(&store, &admin, &cn, Currency::USD, None).unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.10"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, true)
+            .unwrap();
+
+        // Settling AP on Jan 31 (before Feb 1 auto-reversal) MUST be rejected.
+        assert!(engine
+            .post_ap_payment(
+                &store,
+                &admin,
+                &ApPaymentRequest {
+                    payment_id: "PAY-JAN31".into(),
+                    company: us01.clone(),
+                    invoice_id: "AP-AUTO-1".into(),
+                    payment_date: d(2026, 1, 31),
+                    amount: dec("100.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.10"),
+                    cash_account: None,
+                    reference: "WIRE".into(),
+                },
+            )
+            .is_err());
+
+        // Settling AR on Jan 31 MUST be rejected.
+        assert!(engine
+            .post_ar_receipt(
+                &store,
+                &admin,
+                &ArReceiptRequest {
+                    receipt_id: "REC-JAN31".into(),
+                    company: us01.clone(),
+                    invoice_id: "AR-AUTO-1".into(),
+                    receipt_date: d(2026, 1, 31),
+                    amount: dec("100.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.10"),
+                    cash_account: None,
+                    reference: "WIRE".into(),
+                },
+            )
+            .is_err());
+
+        // Applying CN on Jan 31 MUST be rejected.
+        assert!(engine
+            .apply_credit_note(
+                &store,
+                &admin,
+                SubledgerKind::Ap,
+                &us01,
+                "AP-CN-AUTO",
+                "AP-AUTO-1",
+                dec("20.00"),
+                d(2026, 1, 31),
+            )
+            .is_err());
+
+        // Reversing AP invoice on Jan 31 (before Feb 1 auto-reversal) MUST be rejected.
+        assert!(engine
+            .reverse_journal_for_company(&store, &admin, &us01, "AP-INV-AP-AUTO-1", d(2026, 1, 31))
+            .is_err());
+
+        // Settling on Feb 1 (once auto-reversal has taken effect) succeeds with exact 0.00 GL.
+        engine
+            .apply_credit_note(
+                &store,
+                &admin,
+                SubledgerKind::Ap,
+                &us01,
+                "AP-CN-AUTO",
+                "AP-AUTO-1",
+                dec("20.00"),
+                d(2026, 2, 1),
+            )
+            .unwrap();
+        engine
+            .post_ap_payment(
+                &store,
+                &admin,
+                &ApPaymentRequest {
+                    payment_id: "PAY-FEB01".into(),
+                    company: us01.clone(),
+                    invoice_id: "AP-AUTO-1".into(),
+                    payment_date: d(2026, 2, 1),
+                    amount: dec("80.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.10"),
+                    cash_account: None,
+                    reference: "WIRE".into(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_ar_receipt(
+                &store,
+                &admin,
+                &ArReceiptRequest {
+                    receipt_id: "REC-FEB01".into(),
+                    company: us01.clone(),
+                    invoice_id: "AR-AUTO-1".into(),
+                    receipt_date: d(2026, 2, 1),
+                    amount: dec("100.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.10"),
+                    cash_account: None,
+                    reference: "WIRE".into(),
+                },
+            )
+            .unwrap();
+
+        let tb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+        assert!(tb.is_balanced);
+        assert!(engine.open_ap_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+        assert!(engine.open_ar_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+        assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    }
+
+    // Case B: Out-of-order partial settlement (Feb 15 then backdated Feb 10) after non-reversed
+    // FX reval MUST be rejected, and chronological settlement clears GL 2100/1200 and 6110 to 0.00.
+    {
+        let store = InMemoryEventStore::new();
+        let ap = make_invoice(
+            "AP-OOO-1",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.00"),
+            party("EU Vend", "DE1", "DE"),
+            party("US Co", "U1", "US"),
+            dec("100.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+            .unwrap();
+
+        // First partial payment on Feb 15 for 50 EUR clears +10.00 USD reval.
+        engine
+            .post_ap_payment(
+                &store,
+                &admin,
+                &ApPaymentRequest {
+                    payment_id: "PAY-FEB15".into(),
+                    company: us01.clone(),
+                    invoice_id: "AP-OOO-1".into(),
+                    payment_date: d(2026, 2, 15),
+                    amount: dec("50.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.20"),
+                    cash_account: None,
+                    reference: "WIRE-1".into(),
+                },
+            )
+            .unwrap();
+
+        // Backdated second partial payment on Feb 10 (< Feb 15) MUST be rejected.
+        assert!(engine
+            .post_ap_payment(
+                &store,
+                &admin,
+                &ApPaymentRequest {
+                    payment_id: "PAY-FEB10-BACK".into(),
+                    company: us01.clone(),
+                    invoice_id: "AP-OOO-1".into(),
+                    payment_date: d(2026, 2, 10),
+                    amount: dec("50.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.20"),
+                    cash_account: None,
+                    reference: "WIRE-BACK".into(),
+                },
+            )
+            .is_err());
+
+        // Chronological second partial payment on Feb 20 clears the remaining +10.00 USD cleanly.
+        engine
+            .post_ap_payment(
+                &store,
+                &admin,
+                &ApPaymentRequest {
+                    payment_id: "PAY-FEB20".into(),
+                    company: us01.clone(),
+                    invoice_id: "AP-OOO-1".into(),
+                    payment_date: d(2026, 2, 20),
+                    amount: dec("50.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.20"),
+                    cash_account: None,
+                    reference: "WIRE-2".into(),
+                },
+            )
+            .unwrap();
+
+        let tb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+        assert!(tb.is_balanced);
+        assert!(engine.open_ap_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+        assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    }
+}
+
+#[test]
+fn rt1_p3_p0_02_reversing_fx_revaluation_after_settlement_or_later_reval_is_blocked() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p3-p0-02");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    let ap = make_invoice(
+        "AP-FXREV-1",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::EUR,
+        dec("1.00"),
+        party("EU Vend", "DE1", "DE"),
+        party("US Co", "U1", "US"),
+        dec("100.00"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.10"), d(2026, 1, 31), "ECB")
+        .unwrap();
+    let reval_res = engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+        .unwrap();
+    let reval_je_id = reval_res.revaluation_journal.unwrap().entry.id;
+
+    let pay = engine
+        .post_ap_payment(
+            &store,
+            &admin,
+            &ApPaymentRequest {
+                payment_id: "PAY-FXREV-1".into(),
+                company: us01.clone(),
+                invoice_id: "AP-FXREV-1".into(),
+                payment_date: d(2026, 2, 15),
+                amount: dec("100.00"),
+                currency: Currency::EUR,
+                fx_rate_to_functional: dec("1.15"),
+                cash_account: None,
+                reference: "WIRE".into(),
+            },
+        )
+        .unwrap();
+
+    // Attempting to reverse FX-REVAL after payment already cleared its delta MUST fail.
+    let err = engine
+        .reverse_journal_for_company(&store, &admin, &us01, &reval_je_id, d(2026, 2, 20))
+        .unwrap_err();
+    assert!(matches!(err, ErpError::Validation(_)));
+
+    // GL 2100 and 6110 remain exact 0.00.
+    let tb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+    assert!(tb.is_balanced);
+    assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE), Decimal::ZERO);
+    assert_eq!(tb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+
+    // Reversing the payment first cleanly unblocks reversing the FX revaluation.
+    engine
+        .reverse_journal_for_company(&store, &admin, &us01, &pay.journal.entry.id, d(2026, 2, 20))
+        .unwrap();
+    engine
+        .reverse_journal_for_company(&store, &admin, &us01, &reval_je_id, d(2026, 2, 21))
+        .unwrap();
+    let tb2 = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+    assert!(tb2.is_balanced);
+    assert_eq!(tb2.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    assert_eq!(tb2.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE), dec("-100.00"));
+}
+
+#[test]
+fn rt1_p3_p1_02_small_unit_jpy_partial_settlements_clear_gl_2100_1200_and_6110_to_exact_zero() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p3-p1-02");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+
+    // AP: 3 JPY @ 0.0067 = 0.02 USD; reval Jan 31 @ 0.0020 = 0.01 USD (delta = -0.01 USD).
+    let ap = make_invoice(
+        "AP-JPY-3",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::JPY,
+        dec("0.0067"),
+        party("JP Vend", "JP1", "JP"),
+        party("US Co", "U1", "US"),
+        dec("3"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ap_invoice(&store, &admin, &ap, Currency::USD, None).unwrap();
+
+    // AR: 3 JPY @ 0.0067 = 0.02 USD; reval Jan 31 @ 0.0020 = 0.01 USD (delta = -0.01 USD).
+    let ar = make_invoice(
+        "AR-JPY-3",
+        "US01",
+        InvoiceKind::Standard,
+        d(2026, 1, 10),
+        d(2026, 2, 10),
+        Currency::JPY,
+        dec("0.0067"),
+        party("US Co", "U1", "US"),
+        party("JP Cust", "JP2", "JP"),
+        dec("3"),
+        Decimal::ZERO,
+        Decimal::ZERO,
+        None,
+        None,
+    );
+    engine.post_ar_invoice(&store, &admin, &ar, Currency::USD, None).unwrap();
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::JPY, Currency::USD, dec("0.0020"), d(2026, 1, 31), "BOJ")
+        .unwrap();
+    engine
+        .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+        .unwrap();
+
+    for day in [1u32, 2, 3] {
+        engine
+            .post_ap_payment(
+                &store,
+                &admin,
+                &ApPaymentRequest {
+                    payment_id: format!("PAY-JPY-{day}"),
+                    company: us01.clone(),
+                    invoice_id: "AP-JPY-3".into(),
+                    payment_date: d(2026, 2, day),
+                    amount: dec("1"),
+                    currency: Currency::JPY,
+                    fx_rate_to_functional: dec("0.0020"),
+                    cash_account: None,
+                    reference: format!("JPY-P-{day}"),
+                },
+            )
+            .unwrap();
+        engine
+            .post_ar_receipt(
+                &store,
+                &admin,
+                &ArReceiptRequest {
+                    receipt_id: format!("REC-JPY-{day}"),
+                    company: us01.clone(),
+                    invoice_id: "AR-JPY-3".into(),
+                    receipt_date: d(2026, 2, day),
+                    amount: dec("1"),
+                    currency: Currency::JPY,
+                    fx_rate_to_functional: dec("0.0020"),
+                    cash_account: None,
+                    reference: format!("JPY-R-{day}"),
+                },
+            )
+            .unwrap();
+    }
+
+    assert!(engine.open_ap_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+    assert!(engine.open_ar_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+    let tb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+    assert!(tb.is_balanced);
+    assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_PAYABLE), Decimal::ZERO);
+    assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+    assert_eq!(tb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+}
+
+#[test]
+fn rt1_p3_p0_04_mixed_physical_sto_and_standalone_601_on_same_entity_pair() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p3-p0-04");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+    let fx = FxTable::new();
+    let sto_part = PartId::new("STO-PART");
+    let s601_part = PartId::new("S601-PART");
+
+    let post_je = |id: &str, co: &CompanyCode, dt: NaiveDate, lines: Vec<JournalLine>| {
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: id.into(),
+                    company: co.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: id.into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines,
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+    };
+
+    // Seed US01 inventory ($600 total: $100 STO-PART + $500 S601-PART).
+    post_je(
+        "US-SEED",
+        &us01,
+        d(2026, 1, 1),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_RAW, dec("600.00"), Currency::USD, "seed"),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("600.00"), Currency::USD, "cap"),
+        ],
+    );
+
+    // (1) Same-JE physical STO: 4050=$120, 5055=$100 on US01; 1300=$120, 2300=$120 on DE01 (unsold).
+    post_je(
+        "US-STO-1",
+        &us01,
+        d(2026, 1, 10),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("120.00"), Currency::USD, "ar")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(sto_part.clone()), None),
+            JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("120.00"), Currency::USD, "rev")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(sto_part.clone()), None),
+            JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "5055")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(sto_part.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_RAW, dec("100.00"), Currency::USD, "inv")
+                .with_part(Some(sto_part.clone()), None),
+        ],
+    );
+    post_je(
+        "DE-STO-1",
+        &de01,
+        d(2026, 1, 10),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_RAW, dec("120.00"), Currency::USD, "recv")
+                .with_partner(Some(us01.clone()))
+                .with_part(Some(sto_part), None),
+            JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("120.00"), Currency::USD, "ap")
+                .with_partner(Some(us01.clone())),
+        ],
+    );
+
+    // (2) Standalone SalesDelivery 601 (5055=$500) + separate IC AR (4050=$600) + buyer expensed IC AP (5050=$600).
+    post_je(
+        "US-601",
+        &us01,
+        d(2026, 1, 15),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("500.00"), Currency::USD, "601")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(s601_part.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_RAW, dec("500.00"), Currency::USD, "ship")
+                .with_part(Some(s601_part), None),
+        ],
+    );
+    post_je(
+        "US-IC-AR",
+        &us01,
+        d(2026, 1, 16),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("600.00"), Currency::USD, "ar")
+                .with_partner(Some(de01.clone())),
+            JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("600.00"), Currency::USD, "rev")
+                .with_partner(Some(de01.clone())),
+        ],
+    );
+    post_je(
+        "DE-IC-AP",
+        &de01,
+        d(2026, 1, 16),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_COGS, dec("600.00"), Currency::USD, "5050")
+                .with_partner(Some(us01.clone())),
+            JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("600.00"), Currency::USD, "ap")
+                .with_partner(Some(us01.clone())),
+        ],
+    );
+
+    let rep = engine
+        .consolidate_group(
+            &store,
+            &[us01, de01],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+        )
+        .unwrap();
+    assert!(rep.balance_sheet.is_balanced);
+    assert_eq!(rep.balance_sheet.balance_difference, Decimal::ZERO);
+    assert!(rep.unmatched_intercompany.is_empty(), "unexpected unmatched: {:?}", rep.unmatched_intercompany);
+    assert_eq!(rep.income_statement.statement.cogs, dec("500.00"));
+    assert_eq!(rep.income_statement.statement.intercompany_revenue, Decimal::ZERO);
+    assert_eq!(rep.income_statement.statement.intercompany_cogs, Decimal::ZERO);
+    assert_eq!(
+        rep.balance_sheet
+            .assets
+            .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+            .copied(),
+        Some(dec("-20.00"))
+    );
+}
+
+#[test]
+fn rt1_p3_p1_03_in_transit_1390_sto_does_not_falsely_realize_ic_profit() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p3-p1-03");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+    let fx = FxTable::new();
+    let ext_part = PartId::new("EXT-PART");
+    let ic_part = PartId::new("PART-IC");
+
+    let post_je = |id: &str, co: &CompanyCode, dt: NaiveDate, lines: Vec<JournalLine>| {
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: id.into(),
+                    company: co.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: id.into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines,
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+    };
+
+    // DE01 buys and sells unrelated EXT-PART ($500 COGS, ending warehouse 1300 = 0).
+    post_je(
+        "DE-BUY-EXT",
+        &de01,
+        d(2026, 1, 5),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_RAW, dec("500.00"), Currency::USD, "buy ext")
+                .with_part(Some(ext_part.clone()), None),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("500.00"), Currency::USD, "cap"),
+        ],
+    );
+    post_je(
+        "DE-SELL-EXT",
+        &de01,
+        d(2026, 1, 10),
+        vec![
+            JournalLine::debit(accounts::CASH, dec("800.00"), Currency::USD, "cash"),
+            JournalLine::credit(accounts::PRODUCT_REVENUE, dec("800.00"), Currency::USD, "rev"),
+            JournalLine::debit(accounts::COGS, dec("500.00"), Currency::USD, "cogs")
+                .with_part(Some(ext_part.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_RAW, dec("500.00"), Currency::USD, "ship")
+                .with_part(Some(ext_part), None),
+        ],
+    );
+
+    // US01 ships STO PART-IC on Jan 30 (5055=$1000, 4050=$1200, profit=$200); DE01 books 1390 In-Transit.
+    post_je(
+        "US-SEED-IC",
+        &us01,
+        d(2026, 1, 1),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_RAW, dec("1000.00"), Currency::USD, "seed")
+                .with_part(Some(ic_part.clone()), None),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("1000.00"), Currency::USD, "cap"),
+        ],
+    );
+    post_je(
+        "US-STO-IC",
+        &us01,
+        d(2026, 1, 30),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("1200.00"), Currency::USD, "ar")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(ic_part.clone()), None),
+            JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("1200.00"), Currency::USD, "rev")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(ic_part.clone()), None),
+            JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("1000.00"), Currency::USD, "5055")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(ic_part.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_RAW, dec("1000.00"), Currency::USD, "inv")
+                .with_part(Some(ic_part.clone()), None),
+        ],
+    );
+    post_je(
+        "DE-IN-TRANSIT",
+        &de01,
+        d(2026, 1, 30),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_IN_TRANSIT, dec("1200.00"), Currency::USD, "1390")
+                .with_partner(Some(us01.clone()))
+                .with_part(Some(ic_part), None),
+            JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("1200.00"), Currency::USD, "ap")
+                .with_partner(Some(us01.clone())),
+        ],
+    );
+
+    let rep = engine
+        .consolidate_group(
+            &store,
+            &[us01, de01],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+        )
+        .unwrap();
+    assert!(rep.balance_sheet.is_balanced);
+    assert_eq!(rep.balance_sheet.balance_difference, Decimal::ZERO);
+    assert_eq!(rep.income_statement.statement.cogs, dec("500.00"));
+    assert_eq!(
+        rep.balance_sheet
+            .assets
+            .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+            .copied(),
+        Some(dec("-200.00"))
+    );
+}
+
+#[test]
+fn rt1_p3_p1_04_per_part_sto_profit_elimination_prevents_cross_part_markup_bleeding() {
+    let store = InMemoryEventStore::new();
+    let engine = FinanceEngine::new("rt1-p3-p1-04");
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+    let fx = FxTable::new();
+    let part_a = PartId::new("PART-A");
+    let part_b = PartId::new("PART-B");
+
+    let post_je = |id: &str, co: &CompanyCode, dt: NaiveDate, lines: Vec<JournalLine>| {
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: id.into(),
+                    company: co.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: id.into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines,
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+    };
+
+    post_je(
+        "US-SEED-AB",
+        &us01,
+        d(2026, 1, 1),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_FG, dec("200.00"), Currency::USD, "seed"),
+            JournalLine::credit(accounts::COMMON_STOCK, dec("200.00"), Currency::USD, "cap"),
+        ],
+    );
+
+    // STO PART-A: cost $100, transfer $100 ($0 markup).
+    post_je(
+        "US-STO-A",
+        &us01,
+        d(2026, 1, 5),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("100.00"), Currency::USD, "ar")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(part_a.clone()), None),
+            JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("100.00"), Currency::USD, "rev")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(part_a.clone()), None),
+            JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "5055")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(part_a.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "inv")
+                .with_part(Some(part_a.clone()), None),
+        ],
+    );
+    post_je(
+        "DE-RECV-A",
+        &de01,
+        d(2026, 1, 5),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "recv")
+                .with_partner(Some(us01.clone()))
+                .with_part(Some(part_a.clone()), None),
+            JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("100.00"), Currency::USD, "ap")
+                .with_partner(Some(us01.clone())),
+        ],
+    );
+
+    // STO PART-B: cost $100, transfer $200 ($100 markup) — stays 100% unsold in DE01!
+    post_je(
+        "US-STO-B",
+        &us01,
+        d(2026, 1, 6),
+        vec![
+            JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("200.00"), Currency::USD, "ar")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(part_b.clone()), None),
+            JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("200.00"), Currency::USD, "rev")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(part_b.clone()), None),
+            JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("100.00"), Currency::USD, "5055")
+                .with_partner(Some(de01.clone()))
+                .with_part(Some(part_b.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "inv")
+                .with_part(Some(part_b.clone()), None),
+        ],
+    );
+    post_je(
+        "DE-RECV-B",
+        &de01,
+        d(2026, 1, 6),
+        vec![
+            JournalLine::debit(accounts::INVENTORY_FG, dec("200.00"), Currency::USD, "recv")
+                .with_partner(Some(us01.clone()))
+                .with_part(Some(part_b), None),
+            JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("200.00"), Currency::USD, "ap")
+                .with_partner(Some(us01.clone())),
+        ],
+    );
+
+    // DE01 sells ONLY PART-A externally (COGS 5000 = $100).
+    post_je(
+        "DE-SELL-A",
+        &de01,
+        d(2026, 1, 15),
+        vec![
+            JournalLine::debit(accounts::CASH, dec("150.00"), Currency::USD, "cash"),
+            JournalLine::credit(accounts::PRODUCT_REVENUE, dec("150.00"), Currency::USD, "rev"),
+            JournalLine::debit(accounts::COGS, dec("100.00"), Currency::USD, "cogs")
+                .with_part(Some(part_a.clone()), None),
+            JournalLine::credit(accounts::INVENTORY_FG, dec("100.00"), Currency::USD, "ship")
+                .with_part(Some(part_a), None),
+        ],
+    );
+
+    let rep = engine
+        .consolidate_group(
+            &store,
+            &[us01, de01],
+            Currency::USD,
+            &fx,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+        )
+        .unwrap();
+    assert!(rep.balance_sheet.is_balanced);
+    assert_eq!(rep.balance_sheet.balance_difference, Decimal::ZERO);
+    // Exact group COGS = $100.00 (for PART-A), and 100% of PART-B's $100 markup stays eliminated in 1395!
+    assert_eq!(rep.income_statement.statement.cogs, dec("100.00"));
+    assert_eq!(
+        rep.balance_sheet
+            .assets
+            .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+            .copied(),
+        Some(dec("-100.00"))
+    );
+}
+
+// ============================================================================
+// Wave 8 Pass 4 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt1_p4_p0_01_atomic_fx_revaluation_with_next_period_settlement() {
+    let admin = Actor::system_admin("admin");
+    let us01 = CompanyCode::new("US01");
+    let engine = FinanceEngine::new("rt1-p4-p0-01");
+
+    // Case A: Full settlement on 2026-02-05 before running Jan 31 close with auto_reverse=true
+    // MUST succeed atomically (FX-REVAL Jan 31 + REV-FX-REVAL Feb 1 <= Feb 5) with exact GL reconciliation.
+    {
+        let store = InMemoryEventStore::new();
+        let inv = make_invoice(
+            "AR-1",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.10"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &inv, Currency::USD, None).unwrap();
+        engine
+            .post_ar_receipt(
+                &store,
+                &admin,
+                &ArReceiptRequest {
+                    receipt_id: "RCPT-1".into(),
+                    company: us01.clone(),
+                    invoice_id: "AR-1".into(),
+                    receipt_date: d(2026, 2, 5),
+                    amount: dec("1000.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.20"),
+                    cash_account: None,
+                    reference: "WIRE-1".into(),
+                },
+            )
+            .unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        let reval = engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, true)
+            .unwrap();
+        assert!(reval.revaluation_journal.is_some());
+        assert!(reval.reversal_journal.is_some());
+        assert_eq!(reval.net_unrealized_gain_loss, dec("100.00"));
+
+        let tb_jan = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+        assert_eq!(tb_jan.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), dec("1200.00"));
+        assert_eq!(tb_jan.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), dec("-100.00"));
+
+        let tb_feb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+        assert!(tb_feb.is_balanced);
+        assert_eq!(tb_feb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+        assert_eq!(tb_feb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+        assert_eq!(tb_feb.account_debit_minus_credit(accounts::FX_REALIZED_GAIN_LOSS), dec("-100.00"));
+        assert!(engine.open_ar_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+    }
+
+    // Case B: auto_reverse=false on an already-settled item MUST return Err and leave ZERO FX-REVAL committed.
+    {
+        let store = InMemoryEventStore::new();
+        let inv = make_invoice(
+            "AR-1",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.10"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &inv, Currency::USD, None).unwrap();
+        engine
+            .post_ar_receipt(
+                &store,
+                &admin,
+                &ArReceiptRequest {
+                    receipt_id: "RCPT-1".into(),
+                    company: us01.clone(),
+                    invoice_id: "AR-1".into(),
+                    receipt_date: d(2026, 2, 5),
+                    amount: dec("1000.00"),
+                    currency: Currency::EUR,
+                    fx_rate_to_functional: dec("1.20"),
+                    cash_account: None,
+                    reference: "WIRE-1".into(),
+                },
+            )
+            .unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        let err = engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+            .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+
+        let tb_feb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+        assert_eq!(tb_feb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+        assert_eq!(tb_feb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    }
+
+    // Case C: If next period (2026-02) is Closed, auto_reverse=true MUST fail atomically with no FX-REVAL persisted.
+    {
+        let store = InMemoryEventStore::new();
+        let inv = make_invoice(
+            "AR-LOCK",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.10"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &inv, Currency::USD, None).unwrap();
+        engine
+            .close_period(&store, &admin, &us01, FiscalPeriod::new(2026, 2).unwrap())
+            .unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        assert!(engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, true)
+            .is_err());
+        let tb_jan = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+        assert_eq!(tb_jan.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    }
+}
+
+#[test]
+fn rt1_p4_p0_04_payroll_batch_validate_overflow_returns_err() {
+    use bomcad_finance::{PayrollBatch, PayrollCostCenterLine};
+
+    let b1 = PayrollBatch {
+        batch_id: "PAY-OF-1".into(),
+        company: CompanyCode::new("US01"),
+        pay_period_start: d(2026, 1, 1),
+        pay_period_end: d(2026, 1, 15),
+        posting_date: d(2026, 1, 15),
+        currency: Currency::USD,
+        net_clearing_account: None,
+        lines: vec![PayrollCostCenterLine {
+            cost_center: bomcad_erp_core::CostCenter::from("CC-100"),
+            wbs: None,
+            gross_wages: Decimal::MAX,
+            employer_taxes: Decimal::ZERO,
+            employee_withholdings: Decimal::MAX,
+            net_pay: Decimal::ONE,
+        }],
+    };
+    let r1 = std::panic::catch_unwind(|| b1.validate());
+    assert!(r1.is_ok(), "PayrollBatch::validate must not panic on line sum overflow");
+    assert!(matches!(r1.unwrap(), Err(ErpError::Validation(_))));
+
+    let b2 = PayrollBatch {
+        batch_id: "PAY-OF-2".into(),
+        company: CompanyCode::new("US01"),
+        pay_period_start: d(2026, 1, 1),
+        pay_period_end: d(2026, 1, 15),
+        posting_date: d(2026, 1, 15),
+        currency: Currency::USD,
+        net_clearing_account: None,
+        lines: vec![
+            PayrollCostCenterLine {
+                cost_center: bomcad_erp_core::CostCenter::from("CC-100"),
+                wbs: None,
+                gross_wages: Decimal::MAX,
+                employer_taxes: Decimal::ZERO,
+                employee_withholdings: Decimal::ZERO,
+                net_pay: Decimal::MAX,
+            },
+            PayrollCostCenterLine {
+                cost_center: bomcad_erp_core::CostCenter::from("CC-200"),
+                wbs: None,
+                gross_wages: Decimal::ONE,
+                employer_taxes: Decimal::ZERO,
+                employee_withholdings: Decimal::ZERO,
+                net_pay: Decimal::ONE,
+            },
+        ],
+    };
+    let r2 = std::panic::catch_unwind(|| b2.validate());
+    assert!(r2.is_ok(), "PayrollBatch::validate must not panic on multi-line total overflow");
+    assert!(matches!(r2.unwrap(), Err(ErpError::Validation(_))));
+}
+
+#[test]
+fn rt1_p4_p1_01_reversed_cross_currency_ic_invoice_and_sto_translate_at_original_fx() {
+    let admin = Actor::system_admin("admin");
+    let engine = FinanceEngine::new("rt1-p4-p1-01");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.10"), d(2026, 1, 10), "ECB")
+        .unwrap();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 20), "ECB")
+        .unwrap();
+
+    // (A) Cross-currency IC invoice on Jan 10 (1.10) reversed on Jan 20 (1.20) -> 0.00 revenue, 0 unmatched!
+    {
+        let store = InMemoryEventStore::new();
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "DE-IC-INV".into(),
+                    company: de01.clone(),
+                    posting_date: d(2026, 1, 10),
+                    document_date: d(2026, 1, 10),
+                    period: FiscalPeriod::new(2026, 1).unwrap(),
+                    reference: "IC-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("1000.00"), Currency::EUR, "ar")
+                            .with_partner(Some(us01.clone())),
+                        JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("1000.00"), Currency::EUR, "rev")
+                            .with_partner(Some(us01.clone())),
+                    ],
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "US-IC-INV".into(),
+                    company: us01.clone(),
+                    posting_date: d(2026, 1, 10),
+                    document_date: d(2026, 1, 10),
+                    period: FiscalPeriod::new(2026, 1).unwrap(),
+                    reference: "IC-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(accounts::INTERCOMPANY_COGS, dec("1100.00"), Currency::USD, "cogs")
+                            .with_partner(Some(de01.clone())),
+                        JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("1100.00"), Currency::USD, "ap")
+                            .with_partner(Some(de01.clone())),
+                    ],
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+
+        engine
+            .reverse_journal_for_company(&store, &admin, &de01, "DE-IC-INV", d(2026, 1, 20))
+            .unwrap();
+        engine
+            .reverse_journal_for_company(&store, &admin, &us01, "US-IC-INV", d(2026, 1, 20))
+            .unwrap();
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01.clone(), de01.clone()],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert_eq!(rep.income_statement.statement.intercompany_revenue, Decimal::ZERO);
+        assert_eq!(rep.income_statement.statement.intercompany_cogs, Decimal::ZERO);
+        assert!(
+            rep.unmatched_intercompany.is_empty(),
+            "reversed cross-currency IC invoice must have 0 unmatched, got {:?}",
+            rep.unmatched_intercompany
+        );
+    }
+
+    // (B) Cross-currency IC STO on Jan 10 (1.10) reversed on Jan 20 (1.20) -> 1395=None, 0 phantom eliminations!
+    {
+        let store = InMemoryEventStore::new();
+        let part = PartId::new("STO-REV-P");
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "DE-SEED".into(),
+                    company: de01.clone(),
+                    posting_date: d(2026, 1, 1),
+                    document_date: d(2026, 1, 1),
+                    period: FiscalPeriod::new(2026, 1).unwrap(),
+                    reference: "SEED".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(accounts::INVENTORY_RAW, dec("800.00"), Currency::EUR, "inv")
+                            .with_part(Some(part.clone()), None),
+                        JournalLine::credit(accounts::COMMON_STOCK, dec("800.00"), Currency::EUR, "cap"),
+                    ],
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "DE-STO".into(),
+                    company: de01.clone(),
+                    posting_date: d(2026, 1, 10),
+                    document_date: d(2026, 1, 10),
+                    period: FiscalPeriod::new(2026, 1).unwrap(),
+                    reference: "STO-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("1000.00"), Currency::EUR, "ar")
+                            .with_partner(Some(us01.clone()))
+                            .with_part(Some(part.clone()), None),
+                        JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("1000.00"), Currency::EUR, "rev")
+                            .with_partner(Some(us01.clone()))
+                            .with_part(Some(part.clone()), None),
+                        JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("800.00"), Currency::EUR, "5055")
+                            .with_partner(Some(us01.clone()))
+                            .with_part(Some(part.clone()), None),
+                        JournalLine::credit(accounts::INVENTORY_RAW, dec("800.00"), Currency::EUR, "inv")
+                            .with_part(Some(part.clone()), None),
+                    ],
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+        engine
+            .post_journal(
+                &store,
+                &admin,
+                JournalEntry {
+                    id: "US-STO".into(),
+                    company: us01.clone(),
+                    posting_date: d(2026, 1, 10),
+                    document_date: d(2026, 1, 10),
+                    period: FiscalPeriod::new(2026, 1).unwrap(),
+                    reference: "STO-1".into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![
+                        JournalLine::debit(accounts::INVENTORY_RAW, dec("1100.00"), Currency::USD, "recv")
+                            .with_partner(Some(de01.clone()))
+                            .with_part(Some(part), None),
+                        JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("1100.00"), Currency::USD, "ap")
+                            .with_partner(Some(de01.clone())),
+                    ],
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+
+        engine
+            .reverse_journal_for_company(&store, &admin, &de01, "DE-STO", d(2026, 1, 20))
+            .unwrap();
+        engine
+            .reverse_journal_for_company(&store, &admin, &us01, "US-STO", d(2026, 1, 20))
+            .unwrap();
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01, de01],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert_eq!(
+            rep.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied(),
+            None,
+            "reversed IC STO must leave no phantom 1395 asset"
+        );
+        assert!(rep.eliminations.is_empty());
+        assert!(rep.unmatched_intercompany.is_empty());
+    }
+}
+
+#[test]
+fn rt1_p4_p1_02_standard_cost_ic_sto_eliminates_buyer_ic_5100_ppv() {
+    let admin = Actor::system_admin("admin");
+    let engine = FinanceEngine::new("rt1-p4-p1-02");
+    let us01 = CompanyCode::new("US01");
+    let us02 = CompanyCode::new("US02");
+    let fx = FxTable::new();
+    let part = PartId::new("STD-STO-P");
+
+    for (case_name, buyer_std_cost) in [("favorable_ppv", dec("130.00")), ("unfavorable_ppv", dec("30.00"))] {
+        let store = InMemoryEventStore::new();
+        let transfer_price = dec("100.00");
+        let seller_cost = dec("60.00");
+        let ppv = transfer_price - buyer_std_cost; // -30 (favorable) or +70 (unfavorable)
+
+        let post_je = |id: &str, co: &CompanyCode, dt: NaiveDate, lines: Vec<JournalLine>| {
+            engine
+                .post_journal(
+                    &store,
+                    &admin,
+                    JournalEntry {
+                        id: id.into(),
+                        company: co.clone(),
+                        posting_date: dt,
+                        document_date: dt,
+                        period: FiscalPeriod::from_date(dt),
+                        reference: id.into(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines,
+                        posted_by: "admin".into(),
+                    },
+                )
+                .unwrap();
+        };
+
+        post_je(
+            "US01-SEED",
+            &us01,
+            d(2026, 1, 1),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_RAW, seller_cost, Currency::USD, "seed")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::COMMON_STOCK, seller_cost, Currency::USD, "cap"),
+            ],
+        );
+        post_je(
+            "US01-STO",
+            &us01,
+            d(2026, 1, 10),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, transfer_price, Currency::USD, "ar")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, transfer_price, Currency::USD, "rev")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, seller_cost, Currency::USD, "5055")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_RAW, seller_cost, Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        let mut buyer_lines = vec![
+            JournalLine::debit(accounts::INVENTORY_RAW, buyer_std_cost, Currency::USD, "recv")
+                .with_partner(Some(us01.clone()))
+                .with_part(Some(part.clone()), None),
+            JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, transfer_price, Currency::USD, "ap")
+                .with_partner(Some(us01.clone()))
+                .with_part(Some(part.clone()), None),
+        ];
+        if ppv > Decimal::ZERO {
+            buyer_lines.push(
+                JournalLine::debit(accounts::PURCHASE_PRICE_VARIANCE, ppv, Currency::USD, "ppv")
+                    .with_partner(Some(us01.clone()))
+                    .with_part(Some(part.clone()), None),
+            );
+        } else {
+            buyer_lines.push(
+                JournalLine::credit(accounts::PURCHASE_PRICE_VARIANCE, -ppv, Currency::USD, "ppv")
+                    .with_partner(Some(us01.clone()))
+                    .with_part(Some(part.clone()), None),
+            );
+        }
+        post_je("US02-STO", &us02, d(2026, 1, 10), buyer_lines);
+
+        // Unsold: consolidated inventory MUST be seller's true group cost ($60.00) and NI = $0.00!
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01.clone(), us02.clone()],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced, "{case_name}: BS not balanced");
+        let cons_inv = rep
+            .balance_sheet
+            .assets
+            .get(&AccountCode::from(accounts::INVENTORY_RAW))
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            + rep
+                .balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+        assert_eq!(cons_inv, dec("60.00"), "{case_name}: expected true group cost $60");
+        assert_eq!(rep.income_statement.statement.purchase_price_variance, Decimal::ZERO, "{case_name}");
+        assert_eq!(rep.income_statement.statement.net_income, Decimal::ZERO, "{case_name}");
+
+        // Now sell externally for $150 -> Cons COGS = $60.00, 1395 = None, Cons NI = $90.00!
+        post_je(
+            "US02-EXT-SALE",
+            &us02,
+            d(2026, 1, 20),
+            vec![
+                JournalLine::debit(accounts::CASH, dec("150.00"), Currency::USD, "cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("150.00"), Currency::USD, "rev"),
+                JournalLine::debit(accounts::COGS, buyer_std_cost, Currency::USD, "cogs")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_RAW, buyer_std_cost, Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        let rep_sold = engine
+            .consolidate_group(
+                &store,
+                &[us01.clone(), us02.clone()],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep_sold.balance_sheet.is_balanced, "{case_name} sold: BS not balanced");
+        assert_eq!(rep_sold.income_statement.statement.cogs, dec("60.00"), "{case_name} sold");
+        assert_eq!(rep_sold.income_statement.statement.net_income, dec("90.00"), "{case_name} sold");
+        assert_eq!(
+            rep_sold
+                .balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied(),
+            None,
+            "{case_name} sold: 1395 must be cleared"
+        );
+    }
+}
+
+#[test]
+fn rt1_p4_p1_03_ic_sto_scrap_releases_1395_and_prior_external_sale_does_not_realize_later_ic_sto() {
+    let admin = Actor::system_admin("admin");
+    let engine = FinanceEngine::new("rt1-p4-p1-03");
+    let us01 = CompanyCode::new("US01");
+    let us02 = CompanyCode::new("US02");
+    let fx = FxTable::new();
+    let part = PartId::new("PART-P");
+
+    let post_je = |store: &InMemoryEventStore,
+                   id: &str,
+                   co: &CompanyCode,
+                   dt: NaiveDate,
+                   lines: Vec<JournalLine>| {
+        engine
+            .post_journal(
+                store,
+                &admin,
+                JournalEntry {
+                    id: id.into(),
+                    company: co.clone(),
+                    posting_date: dt,
+                    document_date: dt,
+                    period: FiscalPeriod::from_date(dt),
+                    reference: id.into(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines,
+                    posted_by: "admin".into(),
+                },
+            )
+            .unwrap();
+    };
+
+    // Scenario (C): US01 sells 1 unit ($80 cost -> $100 transfer) to US02; US02 scraps it (DR 5120 / CR 1300).
+    // Expected: 1300=None, 1395=None, scrap_cycle_variance=$80.00, balanced BS!
+    {
+        let store = InMemoryEventStore::new();
+        post_je(
+            &store,
+            "S-SEED",
+            &us01,
+            d(2026, 1, 1),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_RAW, dec("80.00"), Currency::USD, "seed")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::COMMON_STOCK, dec("80.00"), Currency::USD, "cap"),
+            ],
+        );
+        post_je(
+            &store,
+            "S-STO",
+            &us01,
+            d(2026, 1, 10),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("100.00"), Currency::USD, "ar")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("100.00"), Currency::USD, "rev")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("80.00"), Currency::USD, "5055")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_RAW, dec("80.00"), Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        post_je(
+            &store,
+            "B-STO",
+            &us02,
+            d(2026, 1, 10),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_RAW, dec("100.00"), Currency::USD, "recv")
+                    .with_partner(Some(us01.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("100.00"), Currency::USD, "ap")
+                    .with_partner(Some(us01.clone())),
+            ],
+        );
+        post_je(
+            &store,
+            "B-SCRAP",
+            &us02,
+            d(2026, 1, 15),
+            vec![
+                JournalLine::debit(accounts::SCRAP_CYCLE_VARIANCE, dec("100.00"), Currency::USD, "scrap")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_RAW, dec("100.00"), Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01.clone(), us02.clone()],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert_eq!(rep.balance_sheet.assets.get(&AccountCode::from(accounts::INVENTORY_RAW)).copied(), None);
+        assert_eq!(
+            rep.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied(),
+            None,
+            "scrapped IC inventory must release 1395"
+        );
+        assert_eq!(rep.income_statement.statement.scrap_cycle_variance, dec("80.00"));
+        assert_eq!(rep.income_statement.statement.net_income, dec("-80.00"));
+    }
+
+    // Scenario (D): US02 buys Part P externally on Jan 2 ($1000) & sells externally on Jan 5 ($1000 COGS);
+    // then on Jan 30 US01 transfers Part P via IC STO ($600 cost -> $1000 transfer, 100% unsold on Jan 31).
+    // Expected: 1395 = Some(-400.00), COGS = 1000.00, Cons Inv = 600.00!
+    {
+        let store = InMemoryEventStore::new();
+        post_je(
+            &store,
+            "US02-BUY-EXT",
+            &us02,
+            d(2026, 1, 2),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_RAW, dec("1000.00"), Currency::USD, "ext buy")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::COMMON_STOCK, dec("1000.00"), Currency::USD, "cap"),
+            ],
+        );
+        post_je(
+            &store,
+            "US02-SELL-EXT",
+            &us02,
+            d(2026, 1, 5),
+            vec![
+                JournalLine::debit(accounts::CASH, dec("1500.00"), Currency::USD, "cash"),
+                JournalLine::credit(accounts::PRODUCT_REVENUE, dec("1500.00"), Currency::USD, "rev"),
+                JournalLine::debit(accounts::COGS, dec("1000.00"), Currency::USD, "cogs")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_RAW, dec("1000.00"), Currency::USD, "ship")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        post_je(
+            &store,
+            "US01-SEED",
+            &us01,
+            d(2026, 1, 1),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_RAW, dec("600.00"), Currency::USD, "seed")
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::COMMON_STOCK, dec("600.00"), Currency::USD, "cap"),
+            ],
+        );
+        post_je(
+            &store,
+            "US01-STO-JAN30",
+            &us01,
+            d(2026, 1, 30),
+            vec![
+                JournalLine::debit(accounts::INTERCOMPANY_RECEIVABLE, dec("1000.00"), Currency::USD, "ar")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INTERCOMPANY_REVENUE, dec("1000.00"), Currency::USD, "rev")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::debit(accounts::INTERCOMPANY_SELLER_COGS, dec("600.00"), Currency::USD, "5055")
+                    .with_partner(Some(us02.clone()))
+                    .with_part(Some(part.clone()), None),
+                JournalLine::credit(accounts::INVENTORY_RAW, dec("600.00"), Currency::USD, "inv")
+                    .with_part(Some(part.clone()), None),
+            ],
+        );
+        post_je(
+            &store,
+            "US02-STO-JAN30",
+            &us02,
+            d(2026, 1, 30),
+            vec![
+                JournalLine::debit(accounts::INVENTORY_RAW, dec("1000.00"), Currency::USD, "recv")
+                    .with_partner(Some(us01.clone()))
+                    .with_part(Some(part), None),
+                JournalLine::credit(accounts::INTERCOMPANY_PAYABLE, dec("1000.00"), Currency::USD, "ap")
+                    .with_partner(Some(us01.clone())),
+            ],
+        );
+
+        let rep = engine
+            .consolidate_group(
+                &store,
+                &[us01, us02],
+                Currency::USD,
+                &fx,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+            )
+            .unwrap();
+        assert!(rep.balance_sheet.is_balanced);
+        assert_eq!(
+            rep.balance_sheet
+                .assets
+                .get(&AccountCode::from(accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM))
+                .copied(),
+            Some(dec("-400.00")),
+            "prior external sale must NOT realize profit on Jan 30 unsold IC STO"
+        );
+        assert_eq!(rep.income_statement.statement.cogs, dec("1000.00"));
+        assert_eq!(rep.income_statement.statement.net_income, dec("500.00"));
+    }
+}
+
+#[test]
+fn rt1_p4_p1_04_credit_note_partner_counterparty_isolation_and_symmetric_fx_revaluation() {
+    let admin = Actor::system_admin("admin");
+    let engine = FinanceEngine::new("rt1-p4-p1-04");
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+    let mx01 = CompanyCode::new("MX01");
+
+    // (A) Cross-partner IC credit note application AND cross-customer application must be rejected.
+    {
+        let store = InMemoryEventStore::new();
+        let inv_de = make_invoice(
+            "IC-INV-DE",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::USD,
+            Decimal::ONE,
+            party("US Co", "U1", "US"),
+            party("DE Sub", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            Some(de01),
+        );
+        let cn_mx = make_invoice(
+            "IC-CN-MX",
+            "US01",
+            InvoiceKind::CreditNote,
+            d(2026, 1, 12),
+            d(2026, 1, 12),
+            Currency::USD,
+            Decimal::ONE,
+            party("US Co", "U1", "US"),
+            party("MX Sub", "MX1", "MX"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            Some(mx01),
+        );
+        engine.post_ar_invoice(&store, &admin, &inv_de, Currency::USD, None).unwrap();
+        engine.post_ar_invoice(&store, &admin, &cn_mx, Currency::USD, None).unwrap();
+
+        let err = engine
+            .apply_credit_note(
+                &store,
+                &admin,
+                SubledgerKind::Ar,
+                &us01,
+                "IC-CN-MX",
+                "IC-INV-DE",
+                dec("1000.00"),
+                d(2026, 1, 15),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+
+        // Different external customers must also be rejected.
+        let inv_c1 = make_invoice(
+            "AR-C1",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::USD,
+            Decimal::ONE,
+            party("US Co", "U1", "US"),
+            party("Cust Alpha", "C-A", "US"),
+            dec("500.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        let cn_c2 = make_invoice(
+            "CN-C2",
+            "US01",
+            InvoiceKind::CreditNote,
+            d(2026, 1, 12),
+            d(2026, 1, 12),
+            Currency::USD,
+            Decimal::ONE,
+            party("US Co", "U1", "US"),
+            party("Cust Beta", "C-B", "US"),
+            dec("500.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &inv_c1, Currency::USD, None).unwrap();
+        engine.post_ar_invoice(&store, &admin, &cn_c2, Currency::USD, None).unwrap();
+        assert!(engine
+            .apply_credit_note(
+                &store,
+                &admin,
+                SubledgerKind::Ar,
+                &us01,
+                "CN-C2",
+                "AR-C1",
+                dec("500.00"),
+                d(2026, 1, 15),
+            )
+            .is_err());
+    }
+
+    // (B) +1000 EUR AR invoice & -1000 EUR unapplied AR credit note at 1.10 (net 0 EUR exposure):
+    // revaluing at 1.20 MUST yield net_unrealized_gain_loss == 0.00 and GL 1200/6110 == 0.00.
+    // Then test applying a revalued CN (booked at 1.15, revalued to 1.20) against a revalued
+    // invoice (booked at 1.10, revalued to 1.20) clears BOTH revaluation deltas cleanly!
+    {
+        let store = InMemoryEventStore::new();
+        let inv = make_invoice(
+            "AR-NET0",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.10"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        let cn = make_invoice(
+            "CN-NET0",
+            "US01",
+            InvoiceKind::CreditNote,
+            d(2026, 1, 12),
+            d(2026, 1, 12),
+            Currency::EUR,
+            dec("1.10"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &inv, Currency::USD, None).unwrap();
+        engine.post_ar_invoice(&store, &admin, &cn, Currency::USD, None).unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        let reval = engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+            .unwrap();
+        assert_eq!(reval.net_unrealized_gain_loss, Decimal::ZERO);
+        let tb = engine.trial_balance(&store, &us01, d(2026, 1, 31)).unwrap();
+        assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+    }
+
+    // (C) Revalued CN (1.15 -> 1.20, delta -50) applied to revalued AR invoice (1.10 -> 1.20, delta +100):
+    // applying on Feb 5 clears GL 1200 and GL 6110 to exact 0.00!
+    {
+        let store = InMemoryEventStore::new();
+        let inv = make_invoice(
+            "AR-REVAL-CN",
+            "US01",
+            InvoiceKind::Standard,
+            d(2026, 1, 10),
+            d(2026, 2, 10),
+            Currency::EUR,
+            dec("1.10"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        let cn = make_invoice(
+            "CN-REVAL-CN",
+            "US01",
+            InvoiceKind::CreditNote,
+            d(2026, 1, 15),
+            d(2026, 1, 15),
+            Currency::EUR,
+            dec("1.15"),
+            party("US Co", "U1", "US"),
+            party("EU Cust", "DE1", "DE"),
+            dec("1000.00"),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            None,
+            None,
+        );
+        engine.post_ar_invoice(&store, &admin, &inv, Currency::USD, None).unwrap();
+        engine.post_ar_invoice(&store, &admin, &cn, Currency::USD, None).unwrap();
+
+        let mut fx = FxTable::new();
+        fx.add_rate(Currency::EUR, Currency::USD, dec("1.20"), d(2026, 1, 31), "ECB")
+            .unwrap();
+        let reval = engine
+            .revalue_foreign_balances(&store, &admin, &us01, d(2026, 1, 31), &fx, false)
+            .unwrap();
+        assert_eq!(reval.net_unrealized_gain_loss, dec("50.00"));
+
+        engine
+            .apply_credit_note(
+                &store,
+                &admin,
+                SubledgerKind::Ar,
+                &us01,
+                "CN-REVAL-CN",
+                "AR-REVAL-CN",
+                dec("1000.00"),
+                d(2026, 2, 5),
+            )
+            .unwrap();
+
+        let tb = engine.trial_balance(&store, &us01, d(2026, 2, 28)).unwrap();
+        assert!(tb.is_balanced);
+        assert!(engine.open_ar_items(&store, &us01, d(2026, 2, 28)).unwrap().is_empty());
+        assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit(accounts::FX_UNREALIZED_GAIN_LOSS), Decimal::ZERO);
+        assert_eq!(tb.account_debit_minus_credit(accounts::FX_REALIZED_GAIN_LOSS), dec("-50.00"));
     }
 }

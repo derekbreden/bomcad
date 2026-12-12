@@ -199,7 +199,7 @@ impl GenealogyRegistry {
     }
 
     /// Validates a component barcode scan against `order`'s BOM and global serial uniqueness,
-    /// records the link, and persists `mes.genealogy_bound` to `store`.
+    /// records the link, and persists `mes.genealogy_bound` to `store` using optimistic concurrency.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_component_scan(
         &mut self,
@@ -214,6 +214,38 @@ impl GenealogyRegistry {
         meta: ComponentScanMetadata,
         writer_id: &str,
         occurred_at: Option<DateTime<Utc>>,
+    ) -> ErpResult<GenealogyBindOutcome> {
+        self.bind_component_scan_with_expected(
+            store,
+            actor,
+            order,
+            parent_serial,
+            component_part,
+            child_lot_or_serial,
+            qty,
+            solid_name,
+            meta,
+            writer_id,
+            occurred_at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_component_scan_with_expected(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        order: &WorkOrder,
+        parent_serial: &SerialNo,
+        component_part: &PartId,
+        child_lot_or_serial: ChildLotOrSerial,
+        qty: Qty,
+        solid_name: impl Into<String>,
+        meta: ComponentScanMetadata,
+        writer_id: &str,
+        occurred_at: Option<DateTime<Utc>>,
+        expected_plant_stream: Option<(&str, u64)>,
     ) -> ErpResult<GenealogyBindOutcome> {
         require_mes_permission(actor, &order.company, &order.plant)?;
 
@@ -289,13 +321,20 @@ impl GenealogyRegistry {
             bound_at,
         };
 
+        let (stream_id, expected_ver) = match expected_plant_stream {
+            Some((ps, ver)) => (ps.to_string(), Some(ver)),
+            None => match link.child_lot_or_serial.serial_no() {
+                Some(child_sn) => (format!("serial:{child_sn}"), Some(0u64)),
+                None => (order.id.as_str().to_string(), None),
+            },
+        };
         let mut ev = EventEnvelope::new(
             order.company.clone(),
             Some(order.plant.clone()),
             actor.id.clone(),
             writer_id,
             "mes",
-            order.id.as_str(),
+            &stream_id,
             "mes.genealogy_bound",
             serde_json::to_value(GenealogyBoundPayload { link: link.clone() })?,
         );
@@ -305,7 +344,10 @@ impl GenealogyRegistry {
         if let Some(ts) = occurred_at {
             ev = ev.with_occurred_at(ts);
         }
-        let appended = store.append(&[ev])?;
+        let appended = match expected_ver {
+            Some(ver) => store.append_expected("mes", &stream_id, ver, &[ev])?,
+            None => store.append(&[ev])?,
+        };
         self.apply_replayed_link(link.clone());
 
         Ok(GenealogyBindOutcome {
@@ -316,6 +358,9 @@ impl GenealogyRegistry {
 
     pub(crate) fn apply_replayed_link(&mut self, link: GenealogyLink) {
         if let Some(child_sn) = link.child_lot_or_serial.serial_no() {
+            if self.bound_serials.contains_key(child_sn) {
+                return;
+            }
             self.bound_serials.insert(
                 child_sn.clone(),
                 SerialBindingOwner {

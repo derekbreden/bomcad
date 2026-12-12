@@ -227,7 +227,12 @@ impl Equipment {
                 self.equipment_id, reading_date, last_date
             )));
         }
-        let cumulative_hours = self.runtime_hours + delta_hours;
+        let cumulative_hours = self.runtime_hours.checked_add(delta_hours).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "runtime_hours overflow on equipment '{}'",
+                self.equipment_id
+            ))
+        })?;
         let cumulative_cycles = self.cycle_count.checked_add(delta_cycles).ok_or_else(|| {
             ErpError::Validation(format!(
                 "cycle_count overflow on equipment '{}'",

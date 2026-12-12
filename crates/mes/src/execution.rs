@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::in_process_qa::OperationGate;
 use crate::station::{StationId, StepFitSpec};
 
+/// Upper bound on `OperationExecution::machine_ratio` (machine-minutes per labor-minute)
+/// so hostile ratios cannot cause decimal overflow when multiplying elapsed labor minutes.
+pub const MAX_MACHINE_RATIO: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
+
 /// Enforces shop-floor MES RBAC (`Permission::ReleaseProduction` or `Permission::PostStock`)
 /// and company/plant scope access.
 pub fn require_mes_permission(
@@ -176,7 +180,8 @@ impl OperationExecution {
     }
 
     pub fn target_total_minutes(&self) -> Decimal {
-        self.setup_target_minutes + self.run_target_minutes
+        self.setup_target_minutes
+            .saturating_add(self.run_target_minutes)
     }
 
     /// Exact active working minutes summed across all intervals (optionally including a running
@@ -184,7 +189,10 @@ impl OperationExecution {
     pub fn elapsed_active_minutes(&self, as_of: Option<DateTime<Utc>>) -> ErpResult<Decimal> {
         let mut total_ms: i64 = 0;
         for interval in &self.intervals {
-            total_ms += interval.duration_millis(as_of)?;
+            let ms = interval.duration_millis(as_of)?;
+            total_ms = total_ms.checked_add(ms).ok_or_else(|| {
+                ErpError::Validation("elapsed active timer duration overflow".into())
+            })?;
         }
         Ok(millis_to_minutes(total_ms))
     }
@@ -201,7 +209,9 @@ impl OperationExecution {
                         pause.paused_at
                     )));
                 }
-                total_ms += ms;
+                total_ms = total_ms.checked_add(ms).ok_or_else(|| {
+                    ErpError::Validation("elapsed paused timer duration overflow".into())
+                })?;
             }
         }
         Ok(millis_to_minutes(total_ms))
@@ -237,10 +247,10 @@ pub(crate) fn compute_efficiency_pct(target_minutes: Decimal, actual_minutes: De
     if actual_minutes <= Decimal::ZERO {
         return None;
     }
-    Some(
-        ((target_minutes / actual_minutes) * Decimal::from(100))
-            .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven),
-    )
+    target_minutes
+        .checked_div(actual_minutes)
+        .and_then(|ratio| ratio.checked_mul(Decimal::from(100)))
+        .map(|pct| pct.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven))
 }
 
 /// Input parameters for starting a shop-floor operation and live labor timer.

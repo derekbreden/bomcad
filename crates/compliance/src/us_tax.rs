@@ -869,6 +869,34 @@ impl CompliancePack for UsSalesTaxPack {
             ));
         }
 
+        for (idx, line) in parsed.breakdown.iter().enumerate() {
+            if line.rate < Decimal::ZERO {
+                errors.push(format!(
+                    "breakdown[{idx}] ({}) has negative tax rate {}",
+                    line.jurisdiction, line.rate
+                ));
+            }
+            if line.taxable_base < Decimal::ZERO {
+                errors.push(format!(
+                    "breakdown[{idx}] ({}) has negative taxable_base {}",
+                    line.jurisdiction, line.taxable_base
+                ));
+            }
+            if line.amount < Decimal::ZERO {
+                errors.push(format!(
+                    "breakdown[{idx}] ({}) has negative tax amount {}",
+                    line.jurisdiction, line.amount
+                ));
+            }
+            let expected_amt = round_tax(line.taxable_base * line.rate, 2);
+            if round_tax(line.amount, 2) != expected_amt {
+                errors.push(format!(
+                    "breakdown[{idx}] ({}) amount {} != round(taxable_base {} * rate {}, 2) = {}",
+                    line.jurisdiction, line.amount, line.taxable_base, line.rate, expected_amt
+                ));
+            }
+        }
+
         let breakdown_sum: Decimal = parsed.breakdown.iter().map(|b| b.amount).sum();
         if round_tax(breakdown_sum, 2) != round_tax(parsed.tax_total, 2) {
             errors.push(format!(

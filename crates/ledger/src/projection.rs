@@ -306,7 +306,10 @@ impl StockLedger {
             existing.remaining_qty += delta.qty_delta;
             existing.remaining_value += delta.value_delta;
             if existing.remaining_qty > Decimal::ZERO
-                && matches!(delta.valuation_method, ValuationMethod::MovingAverage)
+                && matches!(
+                    delta.valuation_method,
+                    ValuationMethod::MovingAverage | ValuationMethod::StandardCost { .. }
+                )
             {
                 existing.unit_cost =
                     (existing.remaining_value / existing.remaining_qty).round_dp(6);
@@ -578,6 +581,28 @@ impl StockLedger {
 
     pub fn is_event_reversed(&self, event_id: EventId) -> bool {
         self.reversed_event_ids.contains(&event_id)
+    }
+
+    pub(crate) fn stock_history(&self) -> &[(EventEnvelope, StockEventPayload)] {
+        &self.stock_history
+    }
+
+    pub(crate) fn stock_history_creation_order(
+        &self,
+        seq_by_id: &BTreeMap<EventId, u64>,
+    ) -> Vec<&(EventEnvelope, StockEventPayload)> {
+        let mut ordered: Vec<&(EventEnvelope, StockEventPayload)> =
+            self.stock_history.iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            a.recorded_at
+                .cmp(&b.recorded_at)
+                .then_with(|| match (seq_by_id.get(&a.id), seq_by_id.get(&b.id)) {
+                    (Some(sa), Some(sb)) => sa.cmp(sb),
+                    _ => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        ordered
     }
 
     /// Proves subledger inventory valuation equals GL inventory balance (`1300..1390`) to exact `0.00`.

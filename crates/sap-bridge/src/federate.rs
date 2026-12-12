@@ -36,7 +36,7 @@ use crate::audit::{
     AuditSummary, RescueTransferPlan, SapLandscapeSnapshot, ShadowAnomaly, run_shadow_audit,
 };
 use crate::b1::B1Extract;
-use crate::error::SapBridgeResult;
+use crate::error::{SapBridgeError, SapBridgeResult};
 use crate::s4::{
     AcdocaRow, AfkoRow, AvcMigrationReport, EkkoRow, EkpoRow, MaraRow, MarcRow, MardRow, Mb51Row,
     PlkoRow, PlpoRow, S4CsvBundle, S4Extract, StkoRow, StpoRow, VariantDep, VariantTableRow,
@@ -313,7 +313,7 @@ pub fn federate_and_audit(
     let seq_before = target_store.latest_seq()?;
     let audit = run_shadow_audit(snapshot);
 
-    let mut graph = build_unified_graph(snapshot);
+    let mut graph = build_unified_graph(snapshot)?;
     let actor = Actor::system_admin(BRIDGE_ACTOR);
     let as_of_ts = date_to_utc(snapshot.as_of_date);
 
@@ -450,7 +450,15 @@ pub fn federate_and_audit(
                 None,
                 None,
             );
-            let total_value = (qty * pos.unit_cost).round_dp(pos.currency.minor_units());
+            let total_value = qty
+                .checked_mul(pos.unit_cost)
+                .ok_or_else(|| {
+                    SapBridgeError::Validation(format!(
+                        "stock valuation overflow for '{}' at '{}/{}' (qty={} * unit_cost={})",
+                        pos.part_id, pos.plant, pos.storage_location, qty, pos.unit_cost
+                    ))
+                })?
+                .round_dp(pos.currency.minor_units());
             let layer_id = format!(
                 "FED-{}-{}-{}-{}-{}",
                 pos.company, pos.plant, pos.storage_location, pos.part_id, bucket
@@ -720,7 +728,17 @@ pub fn federate_and_audit(
             let mut tsl_valid = true;
             for r in &rows {
                 match Currency::new(&r.rtcur) {
-                    Ok(c) => *tsl_by_ccy.entry(c).or_insert(Decimal::ZERO) += r.tsl,
+                    Ok(c) => {
+                        let entry = tsl_by_ccy.entry(c).or_insert(Decimal::ZERO);
+                        match entry.checked_add(r.tsl) {
+                            Some(sum) => *entry = sum,
+                            None => {
+                                return Err(SapBridgeError::Validation(format!(
+                                    "ACDOCA TSL sum overflow for document '{belnr}' in company '{co}'"
+                                )));
+                            }
+                        }
+                    }
                     Err(_) => tsl_valid = false,
                 }
             }
@@ -844,8 +862,18 @@ pub fn federate_and_audit(
                 for l in &jlines {
                     let c = Currency::new(&l.fc_currency).unwrap();
                     let e = fc_by_ccy.entry(c).or_default();
-                    e.0 += l.fc_debit;
-                    e.1 += l.fc_credit;
+                    e.0 = e.0.checked_add(l.fc_debit).ok_or_else(|| {
+                        SapBridgeError::Validation(format!(
+                            "B1 JDT1 FC debit sum overflow for TransId={trans_id} in {}",
+                            b1.company_code
+                        ))
+                    })?;
+                    e.1 = e.1.checked_add(l.fc_credit).ok_or_else(|| {
+                        SapBridgeError::Validation(format!(
+                            "B1 JDT1 FC credit sum overflow for TransId={trans_id} in {}",
+                            b1.company_code
+                        ))
+                    })?;
                 }
             }
             let use_fc = all_have_fc && fc_by_ccy.values().all(|(d, c)| d == c);
@@ -970,7 +998,7 @@ fn ensure_account_registered(finance: &mut FinanceEngine, code: &AccountCode) {
     }
 }
 
-fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
+fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> SapBridgeResult<UnifiedEntityGraph> {
     let mut entities: BTreeMap<CompanyCode, FederatedEntity> = BTreeMap::new();
     let mut parts: BTreeMap<PartId, CanonicalPart> = BTreeMap::new();
     let mut sku_crosswalk: BTreeMap<(CompanyCode, String), PartId> = BTreeMap::new();
@@ -1057,13 +1085,17 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
         // Compute implied unit costs from MBEW / MB51 / EKPO for federated stock layer valuation.
         let mut unit_cost_by_plant_mat: BTreeMap<(String, String), Decimal> = BTreeMap::new();
         for mbew in &s4.mbew {
-            let p = mbew.effective_unit_price();
+            let p = mbew.checked_effective_unit_price()?;
             if p > Decimal::ZERO {
                 unit_cost_by_plant_mat.insert(
                     (mbew.bwkey.trim().to_string(), mbew.matnr.trim().to_string()),
                     p,
                 );
             }
+        }
+        // Validate every VBAP row's implied unit price upfront so even unmatched VBAP rows cannot panic.
+        for vbap in &s4.vbap {
+            let _ = vbap.checked_unit_price()?;
         }
         let mut mb51_accum: BTreeMap<(String, String), (Decimal, Decimal)> = BTreeMap::new();
         let mut mb51_global_accum: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
@@ -1085,13 +1117,33 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
                 let e = mb51_accum
                     .entry((m.werks.trim().to_string(), m.matnr.trim().to_string()))
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                e.0 += amt;
-                e.1 += q;
+                e.0 = e.0.checked_add(amt).ok_or_else(|| {
+                    SapBridgeError::Validation(format!(
+                        "MB51 value accumulation overflow for '{}' in '{}'",
+                        m.matnr, m.werks
+                    ))
+                })?;
+                e.1 = e.1.checked_add(q).ok_or_else(|| {
+                    SapBridgeError::Validation(format!(
+                        "MB51 quantity accumulation overflow for '{}' in '{}'",
+                        m.matnr, m.werks
+                    ))
+                })?;
                 let g = mb51_global_accum
                     .entry(m.matnr.trim().to_string())
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
-                g.0 += amt;
-                g.1 += q;
+                g.0 = g.0.checked_add(amt).ok_or_else(|| {
+                    SapBridgeError::Validation(format!(
+                        "MB51 global value accumulation overflow for '{}'",
+                        m.matnr
+                    ))
+                })?;
+                g.1 = g.1.checked_add(q).ok_or_else(|| {
+                    SapBridgeError::Validation(format!(
+                        "MB51 global quantity accumulation overflow for '{}'",
+                        m.matnr
+                    ))
+                })?;
             }
         }
         let ekko_by_ebeln: BTreeMap<&str, &EkkoRow> =
@@ -1122,11 +1174,25 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
             } else if let Some(&(val, qty)) = mb51_accum.get(&key)
                 && qty > Decimal::ZERO
             {
-                (val / qty).round_dp(6)
+                val.checked_div(qty)
+                    .ok_or_else(|| {
+                        SapBridgeError::Validation(format!(
+                            "MB51 unit cost division overflow for '{}' in '{}' ({val} / {qty})",
+                            m.matnr, m.werks
+                        ))
+                    })?
+                    .round_dp(6)
             } else if let Some(&(val, qty)) = mb51_global_accum.get(m.matnr.trim())
                 && qty > Decimal::ZERO
             {
-                (val / qty).round_dp(6)
+                val.checked_div(qty)
+                    .ok_or_else(|| {
+                        SapBridgeError::Validation(format!(
+                            "MB51 global unit cost division overflow for '{}' ({val} / {qty})",
+                            m.matnr
+                        ))
+                    })?
+                    .round_dp(6)
             } else if let Some(&(netpr, po_ccy)) = ekpo_unit_cost.get(m.matnr.trim()) {
                 if po_ccy == ccy {
                     netpr
@@ -1363,31 +1429,28 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
                 );
             }
 
-            let lines = raw_lines
-                .iter()
-                .enumerate()
-                .map(|(i, l)| {
-                    let pid = PartId::from(l.matnr.trim());
-                    let unit = if !l.vrkme.trim().is_empty() {
-                        Unit::parse(&l.vrkme).unwrap_or(Unit::Ea)
-                    } else {
-                        parts.get(&pid).map(|p| p.base_unit).unwrap_or(Unit::Ea)
-                    };
-                    UnifiedSalesOrderLine {
-                        line_no: parse_line_no(&l.posnr, ((i + 1) * 10) as u32),
-                        part_id: pid,
-                        local_sku: l.matnr.trim().to_string(),
-                        plant: PlantId::from(l.werks.trim()),
-                        warehouse: StorageLocation::from("FG"),
-                        quantity: l.kwmeng,
-                        open_qty: l.kwmeng,
-                        unit,
-                        net_value: l.netwr,
-                        unit_price: l.unit_price(),
-                        ship_date: hdr.vdatu,
-                    }
-                })
-                .collect();
+            let mut lines = Vec::with_capacity(raw_lines.len());
+            for (i, l) in raw_lines.iter().enumerate() {
+                let pid = PartId::from(l.matnr.trim());
+                let unit = if !l.vrkme.trim().is_empty() {
+                    Unit::parse(&l.vrkme).unwrap_or(Unit::Ea)
+                } else {
+                    parts.get(&pid).map(|p| p.base_unit).unwrap_or(Unit::Ea)
+                };
+                lines.push(UnifiedSalesOrderLine {
+                    line_no: parse_line_no(&l.posnr, ((i + 1) * 10) as u32),
+                    part_id: pid,
+                    local_sku: l.matnr.trim().to_string(),
+                    plant: PlantId::from(l.werks.trim()),
+                    warehouse: StorageLocation::from("FG"),
+                    quantity: l.kwmeng,
+                    open_qty: l.kwmeng,
+                    unit,
+                    net_value: l.netwr,
+                    unit_price: l.checked_unit_price()?,
+                    ship_date: hdr.vdatu,
+                });
+            }
 
             sales_orders.push(UnifiedSalesOrder {
                 so_id: format!("S4-SO-{}-{}", co, hdr.vbeln.trim()),
@@ -1610,38 +1673,50 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
         }
         for so in &b1.ordr {
             let ccy = Currency::new(&so.doc_cur).unwrap_or(b1.functional_currency);
-            let lines = rdr1_by_entry
+            let mut lines = Vec::new();
+            for (i, l) in rdr1_by_entry
                 .get(&so.doc_entry)
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .map(|(i, l)| {
-                    let local = l.item_code.trim().to_string();
-                    let pid = local_to_canon
-                        .get(&local)
-                        .cloned()
-                        .unwrap_or_else(|| PartId::from(local.as_str()));
-                    let unit = local_unit.get(&local).copied().unwrap_or(Unit::Ea);
-                    let net_val = (l.quantity * l.price).round_dp(ccy.minor_units());
-                    UnifiedSalesOrderLine {
-                        line_no: if l.line_num > 0 {
-                            l.line_num
-                        } else {
-                            (i + 1) as u32
-                        },
-                        part_id: pid,
-                        local_sku: local,
-                        plant: b1.plant_id.clone(),
-                        warehouse: StorageLocation::from(l.whs_code.trim()),
-                        quantity: l.quantity,
-                        open_qty: l.effective_open_qty(),
-                        unit,
-                        net_value: net_val,
-                        unit_price: l.price,
-                        ship_date: l.ship_date,
-                    }
-                })
-                .collect();
+            {
+                let local = l.item_code.trim().to_string();
+                let pid = local_to_canon
+                    .get(&local)
+                    .cloned()
+                    .unwrap_or_else(|| PartId::from(local.as_str()));
+                let unit = local_unit.get(&local).copied().unwrap_or(Unit::Ea);
+                let net_val = l
+                    .quantity
+                    .checked_mul(l.price)
+                    .ok_or_else(|| {
+                        SapBridgeError::Validation(format!(
+                            "B1 RDR1 extended amount overflow for SO '{}' item '{}' ({} * {})",
+                            so.doc_num.trim(),
+                            local,
+                            l.quantity,
+                            l.price
+                        ))
+                    })?
+                    .round_dp(ccy.minor_units());
+                lines.push(UnifiedSalesOrderLine {
+                    line_no: if l.line_num > 0 {
+                        l.line_num
+                    } else {
+                        (i + 1) as u32
+                    },
+                    part_id: pid,
+                    local_sku: local,
+                    plant: b1.plant_id.clone(),
+                    warehouse: StorageLocation::from(l.whs_code.trim()),
+                    quantity: l.quantity,
+                    open_qty: l.effective_open_qty(),
+                    unit,
+                    net_value: net_val,
+                    unit_price: l.price,
+                    ship_date: l.ship_date,
+                });
+            }
 
             sales_orders.push(UnifiedSalesOrder {
                 so_id: format!("B1-SO-{}-{}", b1.company_code, so.doc_num.trim()),
@@ -1662,7 +1737,7 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
 
     let avc_migration = migrate_lovc_to_avc(&variant_tables, &variant_deps);
 
-    UnifiedEntityGraph {
+    Ok(UnifiedEntityGraph {
         snapshot_id: snapshot.snapshot_id.clone(),
         as_of_date: snapshot.as_of_date,
         entities,
@@ -1680,7 +1755,7 @@ fn build_unified_graph(snapshot: &SapLandscapeSnapshot) -> UnifiedEntityGraph {
         variant_deps,
         avc_migration,
         federation_stats: FederationStats::default(),
-    }
+    })
 }
 
 // ============================================================================
@@ -1748,10 +1823,10 @@ pub fn export_to_sap_s4_csv(
                     .or_insert((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
                 match pos.key.bucket {
                     StockBucket::Unrestricted | StockBucket::ProjectQStock(_) | StockBucket::InTransit => {
-                        e.0 += pos.on_hand;
+                        e.0 = e.0.saturating_add(pos.on_hand);
                     }
-                    StockBucket::Quarantine => e.1 += pos.on_hand,
-                    StockBucket::Blocked => e.2 += pos.on_hand,
+                    StockBucket::Quarantine => e.1 = e.1.saturating_add(pos.on_hand),
+                    StockBucket::Blocked => e.2 = e.2.saturating_add(pos.on_hand),
                 }
             }
         }

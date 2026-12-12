@@ -1,13 +1,14 @@
 use bomcad_erp_core::{
-    Actor, BinId, CompanyCode, Currency, ErpError, EventStore, InMemoryEventStore,
+    Actor, BinId, CompanyCode, Currency, ErpError, EventEnvelope, EventStore, InMemoryEventStore,
     JsonlSqliteStore, LotId, PartId, PlantId, Qty, Role, SerialNo, StorageLocation, Unit, WbsId,
 };
 use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, StockBucket, StockLedger};
 use bomcad_wms::{
     AbcClass, AllocationStrategy, BarcodePayload, BinLocation, BinSlotKey, BinStockSlot,
-    CartonDimensionsCm, CartonSpec, CartonizeLine, HandlingUnitKind, HandlingUnitStatus,
-    PickTaskStatus, PickWave, PutawayConfirmationInput, PutawayLotMetadata, PutawayPolicy,
-    PutawayRequest, RejectionReason, ScanCommand, ScanOutcome, ScanSession, Sscc18, WarehouseZone,
+    CartonDimensionsCm, CartonSpec, CartonizeLine, CycleCountInput, CycleCountedPayload,
+    HandlingUnitKind, HandlingUnitStatus, PackToHandlingUnitInput, PickTaskStatus, PickWave,
+    PutawayConfirmationInput, PutawayLotMetadata, PutawayPolicy, PutawayRequest, RejectionReason,
+    ScanCommand, ScanOutcome, ScanSession, Sscc18, WMS_AGGREGATE_TYPE, WarehouseZone,
     WaveDemandLine, WaveDemandSource, WaveStatus, WmsError, WmsProjection,
     compute_gs1_mod10_check_digit, events, parse_barcode, plan_cartonization, plan_wave_picks,
     suggest_putaway_bin,
@@ -1496,4 +1497,1232 @@ fn multi_plant_replay_isolation_and_mixed_lot_policy_and_hu_guards() {
         )
         .unwrap_err();
     assert!(matches!(ship_empty, WmsError::InvalidHandlingUnitState { .. }));
+}
+
+// ============================================================================
+// Wave 8 Regression Tests: RT3-P0-08 (Concurrent Pick/Pack + Mixed-Unit Putaway)
+// ============================================================================
+
+#[test]
+fn rt3_p0_08_concurrent_confirm_pick_prevents_negative_and_phantom_stock() {
+    use std::sync::{Arc, Barrier};
+
+    let co = CompanyCode::from("US01");
+    let plant = PlantId::from("US-OCC-1");
+    let op = warehouse_operator("US01", "US-OCC-1");
+    let part = PartId::from("MOTOR-OCC");
+    let lot = LotId::from("LOT-OCC-1");
+
+    // Case (a1): 4 threads concurrently picking 6 EA from a 10 EA bin/task -> exactly 1 succeeds,
+    // remaining slot qty = 4 EA, zero negative slots, 100% conserved.
+    let store = Arc::new(bomcad_erp_core::SqliteWalServerStore::open_in_memory().unwrap());
+    let session = Arc::new(ScanSession::new("occ-pick-6", co.clone(), plant.clone(), op.clone()));
+    let bin = BinLocation::new(
+        "A01-01",
+        plant.as_str(),
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    let bin_barcode = bin.barcode.clone();
+    session.register_bin(store.as_ref(), bin).unwrap();
+    session
+        .confirm_putaway_detailed(
+            store.as_ref(),
+            PutawayConfirmationInput {
+                bin_barcode: bin_barcode.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: Some(lot.clone()),
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("20"),
+                volume_m3: dec("0.5"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+    let wave = PickWave::new_draft(
+        "W-OCC-6",
+        co.clone(),
+        plant.clone(),
+        AllocationStrategy::Fifo,
+        NaiveDate::from_ymd_opt(2026, 4, 15).unwrap(),
+        vec![WaveDemandLine::new(
+            "L1",
+            WaveDemandSource::SalesOrder("SO-OCC-6".into()),
+            part.clone(),
+            StockBucket::Unrestricted,
+            dec("10"),
+            Unit::Ea,
+        )],
+    )
+    .unwrap();
+    session.create_wave(store.as_ref(), wave).unwrap();
+    let (released, _) = session.release_wave(store.as_ref(), "W-OCC-6").unwrap();
+    let task_id = released.tasks[0].task_id.clone();
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let st = store.clone();
+        let sess = session.clone();
+        let bar = barrier.clone();
+        let tid = task_id.clone();
+        let bcode = bin_barcode.clone();
+        let l = lot.clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            sess.execute(
+                st.as_ref(),
+                ScanCommand::ConfirmPick {
+                    wave_id: "W-OCC-6".into(),
+                    task_id: tid,
+                    scanned_bin_barcode: bcode,
+                    scanned_lot_id: Some(l),
+                    qty: dec("6"),
+                },
+            )
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(ok_count, 1, "only 1 of 4 concurrent 6-EA picks may succeed on 10 EA bin");
+
+    let proj = WmsProjection::replay(store.as_ref(), &plant).unwrap();
+    let report = proj.verify_conservation();
+    assert!(report.is_conserved, "stock conservation failed: {report:#?}");
+    assert_eq!(report.negative_bin_slots, 0);
+    assert_eq!(report.total_discrepancy, Decimal::ZERO);
+    assert_eq!(
+        proj.bin_qty(&BinId::from("A01-01"), &part, &StockBucket::Unrestricted, Some(&lot)),
+        dec("4")
+    );
+
+    // Case (a2): 4 threads concurrently picking full 10 EA -> exactly 1 succeeds, zero phantom stock.
+    let store2 = Arc::new(InMemoryEventStore::new());
+    let session2 = Arc::new(ScanSession::new("occ-pick-10", co.clone(), plant.clone(), op));
+    let bin2 = BinLocation::new(
+        "A01-02",
+        plant.as_str(),
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        2,
+        dec("500"),
+        dec("5.0"),
+    );
+    let bin2_barcode = bin2.barcode.clone();
+    session2.register_bin(store2.as_ref(), bin2).unwrap();
+    session2
+        .confirm_putaway_detailed(
+            store2.as_ref(),
+            PutawayConfirmationInput {
+                bin_barcode: bin2_barcode.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: Some(lot.clone()),
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("20"),
+                volume_m3: dec("0.5"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+    let wave2 = PickWave::new_draft(
+        "W-OCC-10",
+        co,
+        plant.clone(),
+        AllocationStrategy::Fifo,
+        NaiveDate::from_ymd_opt(2026, 4, 15).unwrap(),
+        vec![WaveDemandLine::new(
+            "L1",
+            WaveDemandSource::SalesOrder("SO-OCC-10".into()),
+            part.clone(),
+            StockBucket::Unrestricted,
+            dec("10"),
+            Unit::Ea,
+        )],
+    )
+    .unwrap();
+    session2.create_wave(store2.as_ref(), wave2).unwrap();
+    let (released2, _) = session2.release_wave(store2.as_ref(), "W-OCC-10").unwrap();
+    let task2_id = released2.tasks[0].task_id.clone();
+
+    let barrier2 = Arc::new(Barrier::new(4));
+    let mut handles2 = Vec::new();
+    for _ in 0..4 {
+        let st = store2.clone();
+        let sess = session2.clone();
+        let bar = barrier2.clone();
+        let tid = task2_id.clone();
+        let bcode = bin2_barcode.clone();
+        let l = lot.clone();
+        handles2.push(std::thread::spawn(move || {
+            bar.wait();
+            sess.execute(
+                st.as_ref(),
+                ScanCommand::ConfirmPick {
+                    wave_id: "W-OCC-10".into(),
+                    task_id: tid,
+                    scanned_bin_barcode: bcode,
+                    scanned_lot_id: Some(l),
+                    qty: dec("10"),
+                },
+            )
+        }));
+    }
+    let results2: Vec<_> = handles2.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results2.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "only 1 of 4 concurrent 10-EA picks may succeed"
+    );
+    let proj2 = WmsProjection::replay(store2.as_ref(), &plant).unwrap();
+    let report2 = proj2.verify_conservation();
+    assert!(report2.is_conserved, "phantom stock detected: {report2:#?}");
+    assert_eq!(report2.total_discrepancy, Decimal::ZERO);
+    assert_eq!(report2.lines[0].picked_staging_qty, dec("10"));
+    assert_eq!(report2.lines[0].in_bin_qty, Decimal::ZERO);
+
+    // Case (a3): Replay strictly rejects a forged PICK_CONFIRMED when bin slot is absent/exhausted.
+    let forged = bomcad_erp_core::EventEnvelope::new(
+        CompanyCode::from("US01"),
+        Some(plant.clone()),
+        "forged",
+        "test",
+        bomcad_wms::WMS_AGGREGATE_TYPE,
+        "US01:US-OCC-1",
+        events::PICK_CONFIRMED,
+        serde_json::to_value(bomcad_wms::PickConfirmedPayload {
+            wave_id: "W-OCC-10".into(),
+            task_id: task2_id,
+            bin_id: BinId::from("A01-02"),
+            bin_barcode: bin2_barcode,
+            part_id: part,
+            bucket: StockBucket::Unrestricted,
+            lot_id: Some(lot),
+            unit: Unit::Ea,
+            qty: dec("1"),
+            weight_kg: dec("1"),
+            volume_m3: dec("0.1"),
+            picked_at: Utc::now() + chrono::Duration::seconds(10),
+        })
+        .unwrap(),
+    )
+    .with_occurred_at(Utc::now() + chrono::Duration::seconds(10));
+    store2.append(&[forged]).unwrap();
+    let replay_err = WmsProjection::replay(store2.as_ref(), &plant).unwrap_err();
+    assert!(
+        matches!(replay_err, WmsError::InsufficientBinStock { .. }),
+        "expected InsufficientBinStock, got {replay_err:?}"
+    );
+}
+
+#[test]
+fn rt3_p0_08_concurrent_pack_to_hu_prevents_double_packing() {
+    use std::sync::{Arc, Barrier};
+
+    let co = CompanyCode::from("US01");
+    let plant = PlantId::from("US-PACK-1");
+    let op = warehouse_operator("US01", "US-PACK-1");
+    let part = PartId::from("PACK-PART");
+    let lot = LotId::from("LOT-P1");
+
+    let store = Arc::new(bomcad_erp_core::SqliteWalServerStore::open_in_memory().unwrap());
+    let session = Arc::new(ScanSession::new("occ-pack", co.clone(), plant.clone(), op));
+    let bin = BinLocation::new(
+        "P01-01",
+        plant.as_str(),
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "P01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    let bin_barcode = bin.barcode.clone();
+    session.register_bin(store.as_ref(), bin).unwrap();
+    session
+        .confirm_putaway_detailed(
+            store.as_ref(),
+            PutawayConfirmationInput {
+                bin_barcode: bin_barcode.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: Some(lot.clone()),
+                unit: Unit::Ea,
+                qty: dec("5"),
+                weight_kg: dec("5"),
+                volume_m3: dec("0.2"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    let wave = PickWave::new_draft(
+        "W-PACK-1",
+        co,
+        plant.clone(),
+        AllocationStrategy::Fifo,
+        NaiveDate::from_ymd_opt(2026, 4, 15).unwrap(),
+        vec![WaveDemandLine::new(
+            "L1",
+            WaveDemandSource::SalesOrder("SO-PACK-1".into()),
+            part.clone(),
+            StockBucket::Unrestricted,
+            dec("5"),
+            Unit::Ea,
+        )],
+    )
+    .unwrap();
+    session.create_wave(store.as_ref(), wave).unwrap();
+    let (released, _) = session.release_wave(store.as_ref(), "W-PACK-1").unwrap();
+    session
+        .execute(
+            store.as_ref(),
+            ScanCommand::ConfirmPick {
+                wave_id: "W-PACK-1".into(),
+                task_id: released.tasks[0].task_id.clone(),
+                scanned_bin_barcode: bin_barcode,
+                scanned_lot_id: Some(lot.clone()),
+                qty: dec("5"),
+            },
+        )
+        .unwrap();
+
+    let (hu1, _) = session
+        .create_handling_unit(store.as_ref(), &standard_carton_spec(dec("20")))
+        .unwrap();
+    let (hu2, _) = session
+        .create_handling_unit(store.as_ref(), &standard_carton_spec(dec("20")))
+        .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for lpn in [hu1.lpn.clone(), hu2.lpn.clone()] {
+        let st = store.clone();
+        let sess = session.clone();
+        let bar = barrier.clone();
+        let p = part.clone();
+        let l = lot.clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            sess.execute(
+                st.as_ref(),
+                ScanCommand::PackToHandlingUnit {
+                    lpn,
+                    part_id: p,
+                    lot_id: Some(l),
+                    qty: dec("5"),
+                    weight_kg: dec("5"),
+                },
+            )
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "only 1 of 2 concurrent PackToHandlingUnit calls may pack LOT-P1"
+    );
+    assert!(results.iter().any(|r| matches!(r, Err(WmsError::InsufficientPickedStock { .. }))));
+
+    let proj = WmsProjection::replay(store.as_ref(), &plant).unwrap();
+    let report = proj.verify_conservation();
+    assert!(report.is_conserved, "double-pack broke conservation: {report:#?}");
+    assert_eq!(report.total_discrepancy, Decimal::ZERO);
+    let total_packed: Decimal = proj
+        .handling_units
+        .values()
+        .flat_map(|h| h.items.iter())
+        .map(|i| i.qty)
+        .sum();
+    assert_eq!(total_packed, dec("5"));
+}
+
+#[test]
+fn rt3_p0_08_mixed_unit_putaway_converts_and_rejects_incompatible_units() {
+    let store = InMemoryEventStore::new();
+    let plant = PlantId::from("US-UNIT-1");
+    let session = ScanSession::new(
+        "mixed-unit",
+        CompanyCode::from("US01"),
+        plant.clone(),
+        warehouse_operator("US01", "US-UNIT-1"),
+    );
+    let bin = BinLocation::new(
+        "U01-01",
+        plant.as_str(),
+        "MAIN",
+        WarehouseZone::BulkStorage,
+        "U01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    let bcode = bin.barcode.clone();
+    session.register_bin(&store, bin).unwrap();
+
+    let part = PartId::from("RESIN-PELLET");
+    let lot = Some(LotId::from("LOT-MASS-1"));
+
+    // Put away 1 KG then 500 G into the exact same (bin, part, bucket, lot) slot.
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bcode.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: lot.clone(),
+                unit: Unit::Kg,
+                qty: dec("1"),
+                weight_kg: dec("1.0"),
+                volume_m3: dec("0.01"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bcode.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: lot.clone(),
+                unit: Unit::G,
+                qty: dec("500"),
+                weight_kg: dec("0.5"),
+                volume_m3: dec("0.005"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    let proj = WmsProjection::replay(&store, &plant).unwrap();
+    assert_eq!(
+        proj.bin_qty(&BinId::from("U01-01"), &part, &StockBucket::Unrestricted, lot.as_ref()),
+        dec("1.5"),
+        "1 KG + 500 G must convert to 1.5 KG (not 501 KG)"
+    );
+    let report = proj.verify_conservation();
+    assert!(report.is_conserved, "mixed-unit putaway broke conservation: {report:#?}");
+    assert_eq!(report.total_discrepancy, Decimal::ZERO);
+
+    // Putting away incompatible dimension (EA into a KG slot) MUST be rejected before persisting!
+    let err = session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bcode,
+                part_id: part,
+                bucket: StockBucket::Unrestricted,
+                lot_id: lot,
+                unit: Unit::Ea,
+                qty: dec("5"),
+                weight_kg: dec("1.0"),
+                volume_m3: dec("0.01"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, WmsError::Erp(ErpError::DimensionMismatch { .. })));
+}
+
+#[test]
+fn rt3_p2_003_non_ascii_gs1_barcodes_return_error_without_panic() {
+    let store = InMemoryEventStore::new();
+    let plant = PlantId::from("US-UTF8-1");
+    let session = ScanSession::new(
+        "utf8-scan",
+        CompanyCode::from("US01"),
+        plant.clone(),
+        auditor_actor("US01", "US-UTF8-1"),
+    );
+
+    // Exact repros from RT3-P2-003 plus additional multibyte UTF-8 GS1 payloads.
+    for hostile in [
+        "€€",
+        "00a€€€€€€",
+        "]C1€€",
+        "01€€€€€€€€",
+        "(01)00012345678905(10)LOT€1",
+        "\x1d€€",
+    ] {
+        let err = parse_barcode(hostile).expect_err("non-ASCII GS1 barcode must return Err");
+        assert!(
+            matches!(err, WmsError::InvalidBarcode { .. }),
+            "expected InvalidBarcode for '{hostile}', got {err:?}"
+        );
+        let cmd_err = session
+            .execute(&store, ScanCommand::ParseBarcode(hostile.to_string()))
+            .expect_err("ScanCommand::ParseBarcode must return Err on non-ASCII GS1");
+        assert!(matches!(cmd_err, WmsError::InvalidBarcode { .. }));
+    }
+}
+
+#[test]
+fn rt3_p2_009_cycle_count_enforces_bin_capacity_and_project_q_isolation() {
+    let store = InMemoryEventStore::new();
+    let plant = PlantId::from("US-CC-CAP");
+    let co = CompanyCode::from("US01");
+    let mut session = ScanSession::new(
+        "cc-cap",
+        co.clone(),
+        plant.clone(),
+        warehouse_operator("US01", "US-CC-CAP"),
+    );
+
+    // 1. Register bin B1 (max_weight_kg = 100, max_volume_m3 = 2.0) and put away qty 10 (50 kg, 1.0 m3).
+    let bin_b1 = BinLocation::new(
+        "B1",
+        plant.as_str(),
+        "MAIN",
+        WarehouseZone::BulkStorage,
+        "A01",
+        1,
+        1,
+        dec("100"),
+        dec("2.0"),
+    );
+    let b1_code = bin_b1.barcode.clone();
+    session.register_bin(&store, bin_b1).unwrap();
+
+    let part = PartId::from("HEAVY-PART");
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: b1_code.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("50"),
+                volume_m3: dec("1.0"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    // Upward CycleCountScan to qty 30 (projected 150 kg > 100 kg, 3.0 m3 > 2.0 m3) MUST fail!
+    let err_over_wt = session
+        .execute(
+            &store,
+            ScanCommand::CycleCountScan {
+                bin_barcode: b1_code.clone(),
+                part_id: part.clone(),
+                lot_id: None,
+                counted_qty: dec("30"),
+            },
+        )
+        .expect_err("CycleCountScan exceeding bin max_weight_kg must be rejected");
+    assert!(
+        matches!(err_over_wt, WmsError::BinCapacityExceeded { ref dimension, .. } if dimension == "weight_kg"),
+        "expected weight_kg BinCapacityExceeded, got {err_over_wt:?}"
+    );
+
+    // Volume-only overflow check: register bin B2 with high weight limit (1000 kg) and tight volume (1.0 m3).
+    let bin_b2 = BinLocation::new(
+        "B2",
+        plant.as_str(),
+        "MAIN",
+        WarehouseZone::BulkStorage,
+        "A02",
+        1,
+        1,
+        dec("1000"),
+        dec("1.0"),
+    );
+    let b2_code = bin_b2.barcode.clone();
+    session.register_bin(&store, bin_b2).unwrap();
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: b2_code.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("10"),
+                volume_m3: dec("0.6"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+    let err_over_vol = session
+        .execute(
+            &store,
+            ScanCommand::CycleCountScan {
+                bin_barcode: b2_code,
+                part_id: part.clone(),
+                lot_id: None,
+                counted_qty: dec("20"),
+            },
+        )
+        .expect_err("CycleCountScan exceeding bin max_volume_m3 must be rejected");
+    assert!(
+        matches!(err_over_vol, WmsError::BinCapacityExceeded { ref dimension, .. } if dimension == "volume_m3"),
+        "expected volume_m3 BinCapacityExceeded, got {err_over_vol:?}"
+    );
+
+    // Within-capacity upward count on B1 (qty 15 -> 75 kg <= 100 kg, 1.5 m3 <= 2.0 m3) succeeds.
+    session
+        .execute(
+            &store,
+            ScanCommand::CycleCountScan {
+                bin_barcode: b1_code,
+                part_id: part.clone(),
+                lot_id: None,
+                counted_qty: dec("15"),
+            },
+        )
+        .expect("within-capacity CycleCountScan must succeed");
+
+    // 2. ProjectQZone bucket isolation: new slot without ProjectQStock metadata MUST be rejected!
+    let q_bin = BinLocation::new(
+        "Q01-01",
+        plant.as_str(),
+        "PROJ-Q",
+        WarehouseZone::ProjectQZone,
+        "Q01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    let q_code = q_bin.barcode.clone();
+    session.register_bin(&store, q_bin).unwrap();
+
+    let err_unrestricted_in_q = session
+        .execute(
+            &store,
+            ScanCommand::CycleCountScan {
+                bin_barcode: q_code.clone(),
+                part_id: PartId::from("Q-ONLY-PART"),
+                lot_id: None,
+                counted_qty: dec("5"),
+            },
+        )
+        .expect_err("CycleCountScan without ProjectQStock metadata in ProjectQZone must fail");
+    assert!(matches!(err_unrestricted_in_q, WmsError::Validation(_)));
+
+    // Registering explicit ProjectQStock metadata allows cycle-counting into ProjectQZone with proper bucket!
+    let wbs = WbsId::new("WBS-CRANE-42");
+    session.register_lot_metadata(
+        PartId::from("Q-ONLY-PART"),
+        None,
+        PutawayLotMetadata {
+            bucket: StockBucket::ProjectQStock(wbs.clone()),
+            unit: Unit::Ea,
+            volume_per_unit_m3: dec("0.1"),
+            received_at: None,
+            expiry_date: None,
+            is_hazmat: false,
+        },
+    );
+    let cc_q = session
+        .execute(
+            &store,
+            ScanCommand::CycleCountScan {
+                bin_barcode: q_code,
+                part_id: PartId::from("Q-ONLY-PART"),
+                lot_id: None,
+                counted_qty: dec("5"),
+            },
+        )
+        .expect("CycleCountScan with ProjectQStock metadata in ProjectQZone succeeds");
+    match cc_q {
+        ScanOutcome::CycleCounted(rec) => {
+            assert_eq!(rec.bucket, StockBucket::ProjectQStock(wbs));
+        }
+        other => panic!("expected CycleCounted, got {other:?}"),
+    }
+
+    // Conservation report MUST remain 100% conserved with 0 capacity violations!
+    let proj = WmsProjection::replay(&store, &plant).unwrap();
+    let report = proj.verify_conservation();
+    assert!(report.is_conserved, "conservation broken: {report:#?}");
+    assert_eq!(report.capacity_violations, 0);
+}
+
+#[test]
+fn regression_rt3_p3_p0_04_pack_to_hu_rounding_never_produces_negative_slice_weight() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let session = ScanSession::new(
+        "handheld-rt3-p0-04",
+        company.clone(),
+        plant.clone(),
+        warehouse_operator("US01", "US-01"),
+    );
+
+    let bin = BinLocation::new(
+        "FP-CHIP-01",
+        "US-01",
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        1,
+        dec("50"),
+        dec("1.0"),
+    );
+    session.register_bin(&store, bin.clone()).unwrap();
+
+    let part = PartId::from("TINY-CHIP");
+    let lot = LotId::from("LOT-TINY");
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bin.barcode.clone(),
+                part_id: part.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: Some(lot.clone()),
+                unit: Unit::Ea,
+                qty: dec("7"),
+                weight_kg: dec("0.0002"),
+                volume_m3: dec("0.0001"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    // Pick across 4 waves with qtys [2, 2, 2, 1] into picked_staging.
+    for (idx, q) in ["2", "2", "2", "1"].iter().enumerate() {
+        let wid = format!("WAVE-TINY-{}", idx + 1);
+        let wave = PickWave::new_draft(
+            wid.clone(),
+            company.clone(),
+            plant.clone(),
+            AllocationStrategy::Fifo,
+            NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+            vec![WaveDemandLine::new(
+                format!("SO-TINY-{}", idx + 1),
+                WaveDemandSource::SalesOrder(format!("SO-TINY-{}", idx + 1)),
+                part.clone(),
+                StockBucket::Unrestricted,
+                dec(q),
+                Unit::Ea,
+            )],
+        )
+        .unwrap();
+        session.create_wave(&store, wave).unwrap();
+        let (released, _) = session.release_wave(&store, &wid).unwrap();
+        let task = &released.tasks[0];
+        session
+            .execute(
+                &store,
+                ScanCommand::ConfirmPick {
+                    wave_id: wid,
+                    task_id: task.task_id.clone(),
+                    scanned_bin_barcode: task.bin_barcode.clone(),
+                    scanned_lot_id: task.lot_id.clone(),
+                    qty: task.planned_qty,
+                },
+            )
+            .unwrap();
+    }
+
+    // Tight carton max gross weight exactly equal to tare + 0.0002 so any transient overshoot fails.
+    let spec = CartonSpec {
+        spec_id: "TINY-CARTON".into(),
+        kind: HandlingUnitKind::Carton,
+        tare_weight_kg: dec("0.5000"),
+        max_gross_weight_kg: dec("0.5002"),
+        dimensions_cm: CartonDimensionsCm {
+            length_cm: dec("20"),
+            width_cm: dec("15"),
+            height_cm: dec("10"),
+        },
+    };
+    let (hu, _) = session.create_handling_unit(&store, &spec).unwrap();
+
+    let outcome = session
+        .execute(
+            &store,
+            ScanCommand::PackToHandlingUnit {
+                lpn: hu.lpn.clone(),
+                part_id: part.clone(),
+                lot_id: Some(lot.clone()),
+                qty: dec("7"),
+                weight_kg: dec("0.0002"),
+            },
+        )
+        .expect("PackToHandlingUnit with 4 tiny slices must succeed without negative slice weight");
+    match outcome {
+        ScanOutcome::PackedToHandlingUnit {
+            net_weight_kg,
+            gross_weight_kg,
+            ..
+        } => {
+            assert_eq!(net_weight_kg, dec("0.0002"));
+            assert_eq!(gross_weight_kg, dec("0.5002"));
+        }
+        other => panic!("expected PackedToHandlingUnit, got {other:?}"),
+    }
+
+    // Replay MUST succeed cleanly (never bricked by negative slice weight or transient overshoot).
+    let proj = WmsProjection::replay(&store, &plant)
+        .expect("WmsProjection::replay must succeed after multi-slice tiny-weight pack");
+    let replayed_hu = &proj.handling_units[&hu.lpn];
+    assert_eq!(replayed_hu.net_weight_kg, dec("0.0002"));
+    assert_eq!(replayed_hu.gross_weight_kg, dec("0.5002"));
+    assert_eq!(replayed_hu.items.len(), 4);
+    for item in &replayed_hu.items {
+        assert!(
+            item.net_weight_kg >= Decimal::ZERO,
+            "slice weight must never be negative: {item:?}"
+        );
+    }
+    let slice_sum: Decimal = replayed_hu.items.iter().map(|i| i.net_weight_kg).sum();
+    assert_eq!(slice_sum, dec("0.0002"));
+    assert!(proj.verify_conservation().is_conserved);
+}
+
+#[test]
+fn regression_rt3_p3_p0_05_cycle_count_inherits_pool_unit_and_rejects_incompatible_units() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let op = warehouse_operator("US01", "US-01");
+    let session = ScanSession::new("handheld-rt3-p0-05", company.clone(), plant.clone(), op.clone());
+
+    let fp1 = BinLocation::new(
+        "FP-01",
+        "US-01",
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    let fp2 = BinLocation::new(
+        "FP-02",
+        "US-01",
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        2,
+        dec("500"),
+        dec("5.0"),
+    );
+    session.register_bin(&store, fp1.clone()).unwrap();
+    session.register_bin(&store, fp2.clone()).unwrap();
+
+    let wire = PartId::from("WIRE-HARNESS");
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: fp1.barcode.clone(),
+                part_id: wire.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::M,
+                qty: dec("10"),
+                weight_kg: dec("2.0"),
+                volume_m3: dec("0.1"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    // 1) Explicit incompatible unit (Unit::Ea into Unit::M pool) MUST fail loudly!
+    let err_incompat = session
+        .cycle_count_detailed(
+            &store,
+            CycleCountInput {
+                bin_barcode: fp2.barcode.clone(),
+                part_id: wire.clone(),
+                lot_id: None,
+                unit: Some(Unit::Ea),
+                counted_qty: dec("5"),
+            },
+        )
+        .expect_err("CycleCount with incompatible Unit::Ea into Unit::M pool must fail");
+    assert!(
+        matches!(err_incompat, WmsError::Erp(ErpError::DimensionMismatch { .. })),
+        "expected DimensionMismatch, got {err_incompat:?}"
+    );
+
+    // 2) Handheld CycleCountScan without metadata on empty FP-02 MUST inherit Unit::M from pool_units!
+    session
+        .execute(
+            &store,
+            ScanCommand::CycleCountScan {
+                bin_barcode: fp2.barcode.clone(),
+                part_id: wire.clone(),
+                lot_id: None,
+                counted_qty: dec("5"),
+            },
+        )
+        .expect("CycleCountScan inheriting Unit::M from pool_units must succeed");
+
+    let proj = WmsProjection::replay(&store, &plant).unwrap();
+    let fp2_slot = proj
+        .slots
+        .get(&BinSlotKey::new(
+            BinId::from("FP-02"),
+            wire.clone(),
+            StockBucket::Unrestricted,
+            None,
+        ))
+        .expect("FP-02 slot must exist");
+    assert_eq!(fp2_slot.unit, Unit::M, "FP-02 slot must inherit Unit::M, never Unit::Ea");
+    assert!(proj.verify_conservation().is_conserved);
+
+    // 3) Reconcile against 15 M in StockLedger -> must reconcile cleanly.
+    let mut ledger_policy_m = LedgerPolicy::new(Currency::USD);
+    ledger_policy_m.default_base_unit = Unit::M;
+    let post_date = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+    let req_m = MovementRequest::goods_receipt_po(
+        "US01",
+        "US-01",
+        "MAIN",
+        "WIRE-HARNESS",
+        Qty::new(dec("15"), Unit::M),
+        dec("4.00"),
+        post_date,
+        "PO-WIRE-1",
+    );
+    LedgerService::post_movement(&store, &op, &ledger_policy_m, req_m).unwrap();
+    let ledger_m = StockLedger::project(&store, &company).unwrap();
+    let rec_m = proj.reconcile_with_ledger(&ledger_m);
+    assert!(rec_m.is_reconciled, "15 M WMS vs 15 M ledger should reconcile: {rec_m:#?}");
+
+    // 4) Reconciling 15 M WMS against a 15 Ea StockLedger MUST report a unit dimension discrepancy!
+    let ledger_policy = LedgerPolicy::new(Currency::USD);
+    let store_ea = InMemoryEventStore::new();
+    LedgerService::post_movement(
+        &store_ea,
+        &op,
+        &ledger_policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "MAIN",
+            "WIRE-HARNESS",
+            Qty::new(dec("15"), Unit::Ea),
+            dec("4.00"),
+            post_date,
+            "PO-WIRE-EA",
+        ),
+    )
+    .unwrap();
+    let ledger_ea = StockLedger::project(&store_ea, &company).unwrap();
+    let rec_mismatch = proj.reconcile_with_ledger(&ledger_ea);
+    assert!(
+        !rec_mismatch.is_reconciled,
+        "15 M WMS must NEVER falsely reconcile against 15 Ea ledger"
+    );
+    assert!(!rec_mismatch.discrepancies.is_empty());
+    assert!(!rec_mismatch.unit_mismatches.is_empty());
+
+    // 5) Replaying a corrupted/hostile CYCLE_COUNTED event with Unit::Ea into a Unit::M pool MUST fail loudly!
+    let mut corrupted_events = store
+        .query(&bomcad_erp_core::EventFilter {
+            plant: Some(plant.clone()),
+            aggregate_type: Some(WMS_AGGREGATE_TYPE.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let bad_cc = CycleCountedPayload {
+        bin_id: BinId::from("FP-02"),
+        bin_barcode: fp2.barcode.clone(),
+        part_id: wire.clone(),
+        bucket: StockBucket::Unrestricted,
+        lot_id: None,
+        unit: Unit::Ea,
+        system_qty: dec("0"),
+        counted_qty: dec("5"),
+        variance_qty: dec("5"),
+        weight_delta_kg: Decimal::ZERO,
+        volume_delta_m3: Decimal::ZERO,
+        counted_at: Utc::now(),
+    };
+    corrupted_events.push(EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        "corrupt-writer",
+        "corrupt-writer",
+        WMS_AGGREGATE_TYPE,
+        "US01:US-01",
+        events::CYCLE_COUNTED,
+        serde_json::to_value(&bad_cc).unwrap(),
+    ));
+    let replay_err = WmsProjection::replay_events(&plant, &corrupted_events)
+        .expect_err("replaying incompatible Unit::Ea cycle count into Unit::M pool must fail");
+    assert!(matches!(replay_err, WmsError::Erp(ErpError::DimensionMismatch { .. })));
+
+    // 6) Compatible unit normalization in reconcile_with_ledger: 1500 Cm in WMS == 15 M in ledger!
+    let store_cm = InMemoryEventStore::new();
+    let sess_cm = ScanSession::new("handheld-cm", company.clone(), plant.clone(), op.clone());
+    sess_cm.register_bin(&store_cm, fp1.clone()).unwrap();
+    sess_cm
+        .confirm_putaway_detailed(
+            &store_cm,
+            PutawayConfirmationInput {
+                bin_barcode: fp1.barcode.clone(),
+                part_id: wire.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: None,
+                unit: Unit::Cm,
+                qty: dec("1500"),
+                weight_kg: dec("3.0"),
+                volume_m3: dec("0.1"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+    let proj_cm = WmsProjection::replay(&store_cm, &plant).unwrap();
+    let rec_cm = proj_cm.reconcile_with_ledger(&ledger_m);
+    assert!(rec_cm.is_reconciled, "1500 Cm WMS should reconcile to 15 M ledger: {rec_cm:#?}");
+}
+
+#[test]
+fn regression_rt3_p3_p1_03_pack_to_hu_forbids_cross_bucket_mixing_and_supports_scoping() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let session = ScanSession::new(
+        "handheld-rt3-p1-03",
+        company.clone(),
+        plant.clone(),
+        warehouse_operator("US01", "US-01"),
+    );
+
+    let bin_unr = BinLocation::new(
+        "FP-BOLT-01",
+        "US-01",
+        "MAIN",
+        WarehouseZone::ForwardPick,
+        "A01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    let bin_q = BinLocation::new(
+        "Q-BOLT-01",
+        "US-01",
+        "PROJ-Q",
+        WarehouseZone::ProjectQZone,
+        "Q01",
+        1,
+        1,
+        dec("500"),
+        dec("5.0"),
+    );
+    session.register_bin(&store, bin_unr.clone()).unwrap();
+    session.register_bin(&store, bin_q.clone()).unwrap();
+
+    let bolt = PartId::from("BOLT-M8");
+    let lot = LotId::from("LOT-B1");
+    let wbs = WbsId::new("WBS-99");
+
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bin_unr.barcode.clone(),
+                part_id: bolt.clone(),
+                bucket: StockBucket::Unrestricted,
+                lot_id: Some(lot.clone()),
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("1.0"),
+                volume_m3: dec("0.01"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+    session
+        .confirm_putaway_detailed(
+            &store,
+            PutawayConfirmationInput {
+                bin_barcode: bin_q.barcode.clone(),
+                part_id: bolt.clone(),
+                bucket: StockBucket::ProjectQStock(wbs.clone()),
+                lot_id: Some(lot.clone()),
+                unit: Unit::Ea,
+                qty: dec("10"),
+                weight_kg: dec("1.0"),
+                volume_m3: dec("0.01"),
+                received_at: None,
+                expiry_date: None,
+                is_hazmat: false,
+            },
+        )
+        .unwrap();
+
+    // Pick both buckets into picked_staging.
+    let w_unr = PickWave::new_draft(
+        "WAVE-UNR",
+        company.clone(),
+        plant.clone(),
+        AllocationStrategy::Fifo,
+        NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+        vec![WaveDemandLine::new(
+            "SO-UNR",
+            WaveDemandSource::SalesOrder("SO-UNR".into()),
+            bolt.clone(),
+            StockBucket::Unrestricted,
+            dec("10"),
+            Unit::Ea,
+        )],
+    )
+    .unwrap();
+    session.create_wave(&store, w_unr).unwrap();
+    let (rel_unr, _) = session.release_wave(&store, "WAVE-UNR").unwrap();
+    session
+        .execute(
+            &store,
+            ScanCommand::ConfirmPick {
+                wave_id: "WAVE-UNR".into(),
+                task_id: rel_unr.tasks[0].task_id.clone(),
+                scanned_bin_barcode: rel_unr.tasks[0].bin_barcode.clone(),
+                scanned_lot_id: rel_unr.tasks[0].lot_id.clone(),
+                qty: dec("10"),
+            },
+        )
+        .unwrap();
+
+    let w_q = PickWave::new_draft(
+        "WAVE-Q99",
+        company.clone(),
+        plant.clone(),
+        AllocationStrategy::Fifo,
+        NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+        vec![WaveDemandLine::new(
+            "WO-Q-99",
+            WaveDemandSource::WorkOrderKit("WO-Q-99".into()),
+            bolt.clone(),
+            StockBucket::ProjectQStock(wbs.clone()),
+            dec("10"),
+            Unit::Ea,
+        )],
+    )
+    .unwrap();
+    session.create_wave(&store, w_q).unwrap();
+    let (rel_q, _) = session.release_wave(&store, "WAVE-Q99").unwrap();
+    session
+        .execute(
+            &store,
+            ScanCommand::ConfirmPick {
+                wave_id: "WAVE-Q99".into(),
+                task_id: rel_q.tasks[0].task_id.clone(),
+                scanned_bin_barcode: rel_q.tasks[0].bin_barcode.clone(),
+                scanned_lot_id: rel_q.tasks[0].lot_id.clone(),
+                qty: dec("10"),
+            },
+        )
+        .unwrap();
+
+    let (hu_unr, _) = session
+        .create_handling_unit(&store, &standard_carton_spec(dec("15")))
+        .unwrap();
+    let (hu_q, _) = session
+        .create_handling_unit(&store, &standard_carton_spec(dec("15")))
+        .unwrap();
+
+    // Unscoped PackToHandlingUnit across Unrestricted + ProjectQStock MUST be rejected!
+    let err_mix = session
+        .execute(
+            &store,
+            ScanCommand::PackToHandlingUnit {
+                lpn: hu_unr.lpn.clone(),
+                part_id: bolt.clone(),
+                lot_id: Some(lot.clone()),
+                qty: dec("20"),
+                weight_kg: dec("2.0"),
+            },
+        )
+        .expect_err("unscoped PackToHandlingUnit mixing Unrestricted and ProjectQStock must fail");
+    assert!(matches!(err_mix, WmsError::Validation(_)));
+
+    // Scoped packing by explicit bucket succeeds cleanly for each bucket without cross-draining!
+    session
+        .pack_to_handling_unit_detailed(
+            &store,
+            PackToHandlingUnitInput {
+                lpn: hu_unr.lpn.clone(),
+                part_id: bolt.clone(),
+                lot_id: Some(lot.clone()),
+                bucket: Some(StockBucket::Unrestricted),
+                wave_id: None,
+                qty: dec("10"),
+                weight_kg: dec("1.0"),
+            },
+        )
+        .expect("bucket-scoped Unrestricted pack must succeed");
+    session
+        .execute(
+            &store,
+            ScanCommand::PackToHandlingUnitScoped {
+                lpn: hu_q.lpn.clone(),
+                part_id: bolt.clone(),
+                lot_id: Some(lot.clone()),
+                bucket: Some(StockBucket::ProjectQStock(wbs.clone())),
+                wave_id: Some("WAVE-Q99".into()),
+                qty: dec("10"),
+                weight_kg: dec("1.0"),
+            },
+        )
+        .expect("bucket+wave-scoped ProjectQStock pack must succeed");
+
+    let proj = WmsProjection::replay(&store, &plant).unwrap();
+    assert_eq!(proj.handling_units[&hu_unr.lpn].items.len(), 1);
+    assert_eq!(
+        proj.handling_units[&hu_unr.lpn].items[0].bucket,
+        StockBucket::Unrestricted
+    );
+    assert_eq!(proj.handling_units[&hu_q.lpn].items.len(), 1);
+    assert_eq!(
+        proj.handling_units[&hu_q.lpn].items[0].bucket,
+        StockBucket::ProjectQStock(wbs)
+    );
+    assert!(proj.verify_conservation().is_conserved);
 }

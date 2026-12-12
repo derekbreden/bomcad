@@ -3,9 +3,9 @@ use rust_decimal::Decimal;
 use tempfile::TempDir;
 
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, CustomerId, EventFilter, EventStore, InMemoryEventStore,
-    JsonlSqliteStore, LotId, PartId, PartyTaxInfo, PlantId, Qty, Revision, Role, StorageLocation,
-    Unit, VendorId, WbsId, accounts,
+    Actor, CompanyCode, Currency, CustomerId, ErpError, EventFilter, EventStore, FxRate, FxTable,
+    InMemoryEventStore, JsonlSqliteStore, LotId, PartId, PartyTaxInfo, PlantId, Qty, Revision,
+    Role, StorageLocation, Unit, VendorId, WbsId, accounts,
 };
 use bomcad_eto::{
     BillingMilestone, BomLineMaturity, BomLineSupersession, CreateEtoProjectInput, EtoProject,
@@ -16,7 +16,9 @@ use bomcad_eto::{
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_ledger::{InventoryClass, LedgerPolicy, PartValuationConfig, StockLedger, ValuationMethod};
-use bomcad_procure::{PriceBreak, PurchasingInfoRecord, SourcingCatalog, Vendor};
+use bomcad_procure::{
+    PoLine, PriceBreak, PurchaseOrder, PurchasingInfoRecord, SourcingCatalog, Vendor,
+};
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, day).unwrap()
@@ -970,4 +972,708 @@ fn eto_overrun_evm_and_wbs_tree_cycle_rejection() {
     assert_eq!(evm.eac, dec("750000.00"));
     assert_eq!(evm.forecast_margin, dec("-100000.00"));
     assert_eq!(evm.margin_pct, Some(dec("-15.38")));
+}
+
+#[test]
+fn rt1_p1_08_q_stock_currency_conversion_and_deferred_revenue_fx_release() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+    let finance = FinanceEngine::new("eto-fin-fx");
+    let us01 = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let root_wbs = WbsId::from("WBS-FX-2026");
+
+    // EUR-denominated ETO project inside a USD functional-currency company (US01).
+    let mut project = EtoProject::create(
+        CreateEtoProjectInput {
+            id: "PRJ-FX-01".into(),
+            root_wbs: root_wbs.clone(),
+            name: "EUR Crane Project in USD Company".into(),
+            company: us01.clone(),
+            plant: plant.clone(),
+            customer_id: CustomerId::from("CUST-EU-01"),
+            currency: Currency::EUR,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: dec("1.08"),
+            contract_value: dec("200000.00"),
+            planned_start: d(2026, 1, 1),
+            planned_finish: d(2026, 12, 31),
+            elements: vec![WbsElement::new(
+                root_wbs.clone(),
+                None,
+                "00",
+                "Root Crane Scope",
+                WbsPhase::Fabrication,
+                d(2026, 1, 1),
+                d(2026, 12, 31),
+                dec("120000.00"),
+            )],
+            milestones: vec![
+                BillingMilestone::new(
+                    "MS-DEF",
+                    root_wbs.clone(),
+                    "Advance Deferred Billing",
+                    dec("50"),
+                    dec("100000.00"),
+                    d(2026, 2, 1),
+                    RevenueRecognitionMode::DeferredBilling,
+                ),
+                BillingMilestone::new(
+                    "MS-REL",
+                    root_wbs.clone(),
+                    "Delivery + Full Deferred Release",
+                    dec("50"),
+                    dec("100000.00"),
+                    d(2026, 6, 1),
+                    RevenueRecognitionMode::BillAndReleaseDeferred,
+                ),
+            ],
+            progressive_bom: ProgressiveBom::new("PRJ-FX-01", Revision::from("A")),
+            git_commit: None,
+        },
+        &admin,
+        &store,
+        "eto-fx-test",
+    )
+    .unwrap();
+
+    // 1) Receiving a 20,000 MXN PO into a EUR project WITHOUT an MXN->EUR rate MUST fail
+    //    (never mixing raw 20,000 MXN into EUR actual_cost!).
+    let mut po_mxn = PurchaseOrder::draft(
+        "PO-MXN-01",
+        us01.clone(),
+        plant.clone(),
+        VendorId::from("V-MX-01"),
+        Currency::MXN,
+        Currency::USD,
+        dec("0.05"), // 20,000 MXN = $1,000 USD
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::from("BRACKET-MX"),
+            description: "Stamped bracket".into(),
+            ordered_qty: dec("100"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("200.00"), // 20,000 MXN total
+            weight_kg_per_unit: None,
+            wbs_id: Some(root_wbs.clone()),
+            expected_delivery: Some(d(2026, 3, 1)),
+        }],
+        &admin,
+        &store,
+        "eto-fx-test",
+    )
+    .unwrap();
+    po_mxn.approve(&admin, &store, "eto-fx-test").unwrap();
+
+    let mut policy_no_fx = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_writer("eto-fx-ledger");
+    policy_no_fx.register_part(PartValuationConfig::new(
+        "BRACKET-MX",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+    let err = receive_q_stock_from_po(
+        &mut project,
+        &mut po_mxn,
+        QStockReceiptInput {
+            gr_id: "GR-MXN-ERR".into(),
+            po_line_no: 1,
+            quantity: dec("100"),
+            receipt_date: d(2026, 2, 15),
+            delivery_note: Some("DN-1".into()),
+            lot_id: None,
+            serial_no: None,
+            storage_location: Some(StorageLocation::from("Q-PROJ")),
+        },
+        &policy_no_fx,
+        &admin,
+        &store,
+        "eto-fx-test",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ErpError::CurrencyMismatch {
+                expected: Currency::EUR,
+                actual: Currency::MXN
+            }
+        ),
+        "expected CurrencyMismatch(EUR vs MXN), got {err:?}"
+    );
+    assert_eq!(project.elements[&root_wbs].actual_cost, Decimal::ZERO);
+
+    // With MXN->EUR FX rate configured (1 MXN = 0.045 EUR => 20,000 MXN = 900.00 EUR),
+    // receive_q_stock_from_po converts into project currency (EUR) instead of adding raw 20,000.
+    let mut fx = FxTable::new();
+    fx.insert(FxRate {
+        from: Currency::MXN,
+        to: Currency::EUR,
+        as_of: d(2026, 1, 1),
+        rate: dec("0.045"),
+        source: "test".into(),
+    })
+    .unwrap();
+    let mut policy_with_fx = policy_no_fx;
+    policy_with_fx.fx_table = fx;
+    receive_q_stock_from_po(
+        &mut project,
+        &mut po_mxn,
+        QStockReceiptInput {
+            gr_id: "GR-MXN-OK".into(),
+            po_line_no: 1,
+            quantity: dec("100"),
+            receipt_date: d(2026, 2, 15),
+            delivery_note: Some("DN-1".into()),
+            lot_id: None,
+            serial_no: None,
+            storage_location: Some(StorageLocation::from("Q-PROJ")),
+        },
+        &policy_with_fx,
+        &admin,
+        &store,
+        "eto-fx-test",
+    )
+    .unwrap();
+    assert_eq!(project.elements[&root_wbs].actual_cost, dec("900.00"));
+
+    // 2) Bill 100,000 EUR DeferredBilling milestone @ fx=1.08 -> CR 2400 = $108,000 USD.
+    bill_milestone(
+        &mut project,
+        MilestoneBillingInput {
+            milestone_id: "MS-DEF".into(),
+            invoice_id: "INV-FX-DEF-1".into(),
+            series: "ETO".into(),
+            folio: "201".into(),
+            billing_date: d(2026, 2, 1),
+            due_date: d(2026, 3, 3),
+            seller: seller_us(),
+            buyer: buyer_port(),
+            payment_terms: "NET30".into(),
+            payment_method: "WIRE".into(),
+            payment_form: "30".into(),
+            buyer_reference: None,
+            commodity_code: None,
+            tax_category: "Z".into(),
+            tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: Some(dec("1.08")),
+            deferred_release_amount: None,
+        },
+        &finance,
+        &admin,
+        &store,
+        "eto-fx-test",
+    )
+    .unwrap();
+    assert_eq!(project.elements[&root_wbs].deferred_revenue_balance, dec("100000.00"));
+    assert_eq!(
+        project.elements[&root_wbs].deferred_revenue_functional_balance,
+        dec("108000.00")
+    );
+
+    // Replay mid-flight and confirm functional deferred balance survives EventStore replay.
+    let mut replayed_mid = EtoProject::replay_from_store_for_company(&store, &us01, &root_wbs).unwrap();
+    assert_eq!(
+        replayed_mid.elements[&root_wbs].deferred_revenue_functional_balance,
+        dec("108000.00")
+    );
+
+    // Release 100,000 EUR via BillAndReleaseDeferred @ fx=1.15 -> must release 2400 at historical $108,000 USD!
+    bill_milestone(
+        &mut replayed_mid,
+        MilestoneBillingInput {
+            milestone_id: "MS-REL".into(),
+            invoice_id: "INV-FX-REL-2".into(),
+            series: "ETO".into(),
+            folio: "202".into(),
+            billing_date: d(2026, 6, 1),
+            due_date: d(2026, 7, 1),
+            seller: seller_us(),
+            buyer: buyer_port(),
+            payment_terms: "NET30".into(),
+            payment_method: "WIRE".into(),
+            payment_form: "30".into(),
+            buyer_reference: None,
+            commodity_code: None,
+            tax_category: "Z".into(),
+            tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: Some(dec("1.15")),
+            deferred_release_amount: Some(dec("100000.00")),
+        },
+        &finance,
+        &admin,
+        &store,
+        "eto-fx-test",
+    )
+    .unwrap();
+
+    assert_eq!(replayed_mid.elements[&root_wbs].deferred_revenue_balance, Decimal::ZERO);
+    assert_eq!(
+        replayed_mid.elements[&root_wbs].deferred_revenue_functional_balance,
+        Decimal::ZERO
+    );
+
+    // GL 2400 DEFERRED_REVENUE MUST be exact $0.00 USD (not -$7,000.00 stranded)!
+    let tb = finance
+        .trial_balance(&store, &us01, d(2026, 12, 31))
+        .unwrap();
+    assert!(tb.is_balanced);
+    assert_eq!(
+        tb.account_debit_minus_credit(accounts::DEFERRED_REVENUE),
+        Decimal::ZERO
+    );
+    // Total ETO Project Revenue = $115,000 (direct milestone @ 1.15) + $108,000 (historical deferred release) = $223,000.
+    assert_eq!(
+        tb.account_debit_minus_credit(accounts::ETO_PROJECT_REVENUE),
+        dec("-223000.00")
+    );
+}
+
+#[test]
+fn rt1_p2_p0_04_receive_q_stock_from_po_is_atomic_on_closed_period_and_duplicate_serial() {
+    use bomcad_erp_core::{FiscalPeriod, SerialNo};
+    use bomcad_procure::PoStatus;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("eto-admin");
+    let finance = FinanceEngine::new("eto-atomic-fin");
+    let us01 = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let root_wbs = WbsId::from("WBS-ATOMIC-01");
+
+    let mut project = EtoProject::create(
+        CreateEtoProjectInput {
+            id: "PRJ-ATOMIC-01".into(),
+            name: "Atomic Q-Stock Test".into(),
+            company: us01.clone(),
+            plant: plant.clone(),
+            customer_id: CustomerId::from("CUST-1"),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            contract_value: dec("10000.00"),
+            root_wbs: root_wbs.clone(),
+            planned_start: d(2026, 1, 1),
+            planned_finish: d(2026, 6, 1),
+            elements: vec![WbsElement::new(
+                root_wbs.clone(),
+                None,
+                "00",
+                "Root",
+                WbsPhase::Fabrication,
+                d(2026, 1, 1),
+                d(2026, 6, 1),
+                dec("5000.00"),
+            )],
+            milestones: vec![],
+            progressive_bom: ProgressiveBom::new("PRJ-ATOMIC-01", Revision::from("A")),
+            git_commit: None,
+        },
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+
+    let mut po = PurchaseOrder::draft(
+        "PO-ETO-ATOMIC",
+        us01.clone(),
+        plant.clone(),
+        VendorId::from("V-US-1"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 1,
+            part_id: PartId::from("CRANE-MOTOR"),
+            description: "Hoist Motor".into(),
+            ordered_qty: dec("2"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("1000.00"),
+            weight_kg_per_unit: None,
+            wbs_id: Some(root_wbs.clone()),
+            expected_delivery: Some(d(2026, 2, 1)),
+        }],
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+    po.approve(&admin, &store, "eto-test").unwrap();
+
+    let mut policy = LedgerPolicy::new(Currency::USD)
+        .with_company_currency("US01", Currency::USD)
+        .with_writer("eto-ledger");
+    policy.register_part(PartValuationConfig::new(
+        "CRANE-MOTOR",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+
+    // Close 2026-01 via FinanceEngine -> receive_q_stock_from_po in Jan MUST fail cleanly
+    // with zero persisted `po.received`, zero stock, and PO still Approved!
+    finance
+        .close_period(&store, &admin, &us01, FiscalPeriod::new(2026, 1).unwrap())
+        .unwrap();
+
+    let closed_err = receive_q_stock_from_po(
+        &mut project,
+        &mut po,
+        QStockReceiptInput {
+            gr_id: "GR-CLOSED-Q".into(),
+            po_line_no: 1,
+            quantity: dec("2"),
+            receipt_date: d(2026, 1, 15),
+            delivery_note: None,
+            lot_id: None,
+            serial_no: None,
+            storage_location: Some(StorageLocation::from("Q-PROJ")),
+        },
+        &policy,
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap_err();
+    assert!(matches!(closed_err, ErpError::ClosedPeriod { .. }));
+    let replayed_po =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-ETO-ATOMIC").unwrap();
+    assert_eq!(replayed_po.status, PoStatus::Approved);
+    assert_eq!(replayed_po.lines[0].received_qty, Decimal::ZERO);
+    let ledger = StockLedger::project(&store, &us01).unwrap();
+    assert_eq!(ledger.total_stock_value(), Decimal::ZERO);
+
+    // Receive 1 unit with SN-MOTOR-1 in open Feb -> succeeds.
+    receive_q_stock_from_po(
+        &mut project,
+        &mut po,
+        QStockReceiptInput {
+            gr_id: "GR-SN-1".into(),
+            po_line_no: 1,
+            quantity: dec("1"),
+            receipt_date: d(2026, 2, 10),
+            delivery_note: None,
+            lot_id: None,
+            serial_no: Some(SerialNo::from("SN-MOTOR-1")),
+            storage_location: Some(StorageLocation::from("Q-PROJ")),
+        },
+        &policy,
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+
+    // Attempt to receive 2nd unit with DUPLICATE SN-MOTOR-1 -> LedgerService fails, so PO MUST NOT
+    // advance to Received or persist `GR-SN-DUP`!
+    let dup_err = receive_q_stock_from_po(
+        &mut project,
+        &mut po,
+        QStockReceiptInput {
+            gr_id: "GR-SN-DUP".into(),
+            po_line_no: 1,
+            quantity: dec("1"),
+            receipt_date: d(2026, 2, 11),
+            delivery_note: None,
+            lot_id: None,
+            serial_no: Some(SerialNo::from("SN-MOTOR-1")),
+            storage_location: Some(StorageLocation::from("Q-PROJ")),
+        },
+        &policy,
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap_err();
+    assert!(matches!(dup_err, ErpError::Validation(_)));
+    let replayed_after =
+        PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-ETO-ATOMIC").unwrap();
+    assert_eq!(replayed_after.status, PoStatus::PartiallyReceived);
+    assert_eq!(replayed_after.lines[0].received_qty, dec("1"));
+    let ledger2 = StockLedger::project(&store, &us01).unwrap();
+    assert_eq!(ledger2.total_stock_value(), dec("1000.00"));
+    assert!(ledger2.reconcile().is_reconciled);
+}
+
+#[test]
+fn rt1_p4_p0_02_bill_milestone_rounds_deferred_release_and_commits_atomically() {
+    use bomcad_erp_core::{FiscalPeriod, JournalEntry, JournalLine};
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("eto-admin");
+    let finance = FinanceEngine::new("eto-fin-rt1-p4-p0-02");
+    let us01 = CompanyCode::from("US01");
+    let root_wbs = WbsId::from("WBS-MS-ATOMIC");
+
+    let mut project = EtoProject::create(
+        CreateEtoProjectInput {
+            id: "PRJ-MS-ATOMIC".into(),
+            name: "Atomic Milestone Test".into(),
+            company: us01.clone(),
+            plant: PlantId::from("US-01"),
+            customer_id: CustomerId::from("CUST-1"),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            contract_value: dec("200.00"),
+            root_wbs: root_wbs.clone(),
+            planned_start: d(2026, 1, 1),
+            planned_finish: d(2026, 6, 1),
+            elements: vec![WbsElement::new(
+                root_wbs.clone(),
+                None,
+                "00",
+                "Root",
+                WbsPhase::Fabrication,
+                d(2026, 1, 1),
+                d(2026, 6, 1),
+                dec("100.00"),
+            )],
+            milestones: vec![
+                BillingMilestone {
+                    milestone_id: "MS-1".into(),
+                    name: "Deposit".into(),
+                    wbs_id: root_wbs.clone(),
+                    billing_pct: dec("50"),
+                    amount: dec("100.00"),
+                    target_date: d(2026, 2, 1),
+                    recognition_mode: RevenueRecognitionMode::DeferredBilling,
+                    status: MilestoneStatus::Pending,
+                    invoice_id: None,
+                    journal_entry_id: None,
+                    billed_date: None,
+                },
+                BillingMilestone {
+                    milestone_id: "MS-2".into(),
+                    name: "Delivery".into(),
+                    wbs_id: root_wbs.clone(),
+                    billing_pct: dec("50"),
+                    amount: dec("100.00"),
+                    target_date: d(2026, 3, 1),
+                    recognition_mode: RevenueRecognitionMode::BillAndReleaseDeferred,
+                    status: MilestoneStatus::Pending,
+                    invoice_id: None,
+                    journal_entry_id: None,
+                    billed_date: None,
+                },
+            ],
+            progressive_bom: ProgressiveBom::new("PRJ-MS-ATOMIC", Revision::from("A")),
+            git_commit: None,
+        },
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+
+    // 1. Bill MS-1 ($100 deferred revenue).
+    bill_milestone(
+        &mut project,
+        MilestoneBillingInput {
+            milestone_id: "MS-1".into(),
+            invoice_id: "INV-MS1".into(),
+            series: "ETO".into(),
+            folio: "1".into(),
+            billing_date: d(2026, 2, 1),
+            due_date: d(2026, 3, 1),
+            seller: seller_us(),
+            buyer: buyer_port(),
+            payment_terms: "NET30".into(),
+            payment_method: "PPD".into(),
+            payment_form: "03".into(),
+            buyer_reference: None,
+            commodity_code: None,
+            tax_category: "Z".into(),
+            tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: None,
+            deferred_release_amount: None,
+        },
+        &finance,
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+
+    // 2. Pre-create a conflicting journal id "ETO-DEF-REL-INV-MS2-FAIL" so step 2 fails validation!
+    // Must fail ATOMICALLY with ZERO orphaned AR invoice and MS-2 still Pending.
+    finance
+        .post_journal(
+            &store,
+            &admin,
+            JournalEntry {
+                id: "ETO-DEF-REL-INV-MS2-FAIL".into(),
+                company: us01.clone(),
+                posting_date: d(2026, 3, 1),
+                document_date: d(2026, 3, 1),
+                period: FiscalPeriod::new(2026, 3).unwrap(),
+                reference: "CONFLICT".into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, dec("1.00"), Currency::USD, "d"),
+                    JournalLine::credit(accounts::COMMON_STOCK, dec("1.00"), Currency::USD, "c"),
+                ],
+                posted_by: "admin".into(),
+            },
+        )
+        .unwrap();
+
+    let atomic_err = bill_milestone(
+        &mut project,
+        MilestoneBillingInput {
+            milestone_id: "MS-2".into(),
+            invoice_id: "INV-MS2-FAIL".into(),
+            series: "ETO".into(),
+            folio: "2".into(),
+            billing_date: d(2026, 3, 1),
+            due_date: d(2026, 4, 1),
+            seller: seller_us(),
+            buyer: buyer_port(),
+            payment_terms: "NET30".into(),
+            payment_method: "PPD".into(),
+            payment_form: "03".into(),
+            buyer_reference: None,
+            commodity_code: None,
+            tax_category: "Z".into(),
+            tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: None,
+            deferred_release_amount: Some(dec("50.00")),
+        },
+        &finance,
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap_err();
+    assert!(matches!(atomic_err, ErpError::Validation(_)));
+    assert_eq!(project.milestones[1].status, MilestoneStatus::Pending);
+    // GL 1200 AR must still be EXACTLY $100.00 (no orphaned INV-MS2-FAIL!).
+    let tb_after_fail = finance.trial_balance(&store, &us01, d(2026, 3, 31)).unwrap();
+    assert_eq!(tb_after_fail.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), dec("100.00"));
+
+    // 3. Bill MS-2 with unrounded deferred_release_amount = Some(50.004) -> rounds to 50.00 and succeeds atomically!
+    let ok = bill_milestone(
+        &mut project,
+        MilestoneBillingInput {
+            milestone_id: "MS-2".into(),
+            invoice_id: "INV-MS2".into(),
+            series: "ETO".into(),
+            folio: "2".into(),
+            billing_date: d(2026, 3, 1),
+            due_date: d(2026, 4, 1),
+            seller: seller_us(),
+            buyer: buyer_port(),
+            payment_terms: "NET30".into(),
+            payment_method: "PPD".into(),
+            payment_form: "03".into(),
+            buyer_reference: None,
+            commodity_code: None,
+            tax_category: "Z".into(),
+            tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: None,
+            deferred_release_amount: Some(dec("50.004")),
+        },
+        &finance,
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+    assert!(ok.deferred_release_posting.is_some());
+    assert_eq!(project.milestones[1].status, MilestoneStatus::Billed);
+
+    let tb_final = finance.trial_balance(&store, &us01, d(2026, 3, 31)).unwrap();
+    assert!(tb_final.is_balanced);
+    assert_eq!(tb_final.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), dec("200.00"));
+    assert_eq!(tb_final.account_debit_minus_credit(accounts::DEFERRED_REVENUE), dec("-50.00"));
+    assert_eq!(tb_final.account_debit_minus_credit(accounts::ETO_PROJECT_REVENUE), dec("-150.00"));
+}
+
+#[test]
+fn rt1_p4_p0_06_eto_release_bom_lines_rejects_hostile_lead_days_without_panic() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("eto-admin");
+    let root_wbs = WbsId::from("WBS-LEAD-OVERFLOW");
+
+    let mut bom = ProgressiveBom::new("PRJ-LEAD", Revision::from("A"));
+    bom.add_line(ProgressiveBomLine {
+        line_no: 1,
+        part_id: PartId::from("HUGE-LEAD-PART"),
+        description: "Hostile lead time".into(),
+        qty: Qty::new(Decimal::ONE, Unit::Ea),
+        wbs_id: root_wbs.clone(),
+        maturity: BomLineMaturity::ProvisionalLongLead,
+        lead_days: u32::MAX,
+        unit_estimated_cost: dec("100.00"),
+        vendor_id: Some(VendorId::from("V-HOSTILE")),
+        storage_location: StorageLocation::from("Q01"),
+        released_po_id: None,
+        released_po_line_no: None,
+        released_qty: Decimal::ZERO,
+        received_q_stock_qty: Decimal::ZERO,
+        frozen_git_commit: None,
+        superseded_by_line: None,
+    })
+    .unwrap();
+
+    let mut project = EtoProject::create(
+        CreateEtoProjectInput {
+            id: "PRJ-LEAD".into(),
+            name: "Lead Overflow Test".into(),
+            company: CompanyCode::from("US01"),
+            plant: PlantId::from("US-01"),
+            customer_id: CustomerId::from("CUST-1"),
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            contract_value: dec("1000.00"),
+            root_wbs: root_wbs.clone(),
+            planned_start: d(2026, 1, 1),
+            planned_finish: d(2026, 6, 1),
+            elements: vec![WbsElement::new(
+                root_wbs,
+                None,
+                "00",
+                "Root",
+                WbsPhase::Fabrication,
+                d(2026, 1, 1),
+                d(2026, 6, 1),
+                dec("500.00"),
+            )],
+            milestones: vec![],
+            progressive_bom: bom,
+            git_commit: None,
+        },
+        &admin,
+        &store,
+        "eto-test",
+    )
+    .unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        release_provisional_procurement(
+            &mut project,
+            None,
+            None,
+            d(2026, 1, 10),
+            "PO-LEAD",
+            &admin,
+            &store,
+            "eto-test",
+        )
+    }));
+    assert!(res.is_ok(), "release_provisional_procurement must not panic on u32::MAX lead_days");
+    assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
 }

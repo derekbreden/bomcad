@@ -7,8 +7,8 @@ use bomcad_ecm::{
     WipDisposition, compare_serial, compute_bom_diff,
 };
 use bomcad_erp_core::{
-    Actor, BusinessCalendar, CompanyCode, Currency, ErpError, EventFilter, EventStore,
-    InMemoryEventStore, JsonlSqliteStore, LotId, PartId, PlantId, Qty, Revision, Role,
+    Actor, BusinessCalendar, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter,
+    EventStore, InMemoryEventStore, JsonlSqliteStore, LotId, PartId, PlantId, Qty, Revision, Role,
     StorageLocation, Unit, VendorId, WbsId,
 };
 use bomcad_ledger::{
@@ -1985,4 +1985,252 @@ fn revision_validation_and_broken_chain_errors() {
         reg.resolve_supersession_chain(&PartId::from("P-BROKEN"), &Revision::from("A")),
         Err(ErpError::NotFound(_))
     ));
+}
+
+#[test]
+fn regression_rt4_p1_06_bom_cycles_self_supersession_occ_double_implement_and_seq_replay() {
+    let mut reg = RevisionRegistry::new();
+
+    // 1a. BOM self-loop rejected in PartRevision::validate and RevisionRegistry::register/upsert.
+    let self_loop = PartRevision {
+        part_id: PartId::from("SELF-A"),
+        rev: Revision::from("A"),
+        status: RevisionStatus::Released,
+        effective_from: d(2026, 1, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![RevisionBomLine::new(10, "SELF-A", Qty::each(1), dec("10.00"))],
+        unit_cost: dec("10.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    };
+    assert!(matches!(self_loop.validate(), Err(ErpError::Validation(_))));
+    assert!(matches!(reg.register(self_loop.clone()), Err(ErpError::Validation(_))));
+    assert!(matches!(reg.upsert(self_loop), Err(ErpError::Validation(_))));
+
+    // 1b. Multi-level BOM cycle A -> B -> C -> A rejected on register and upsert.
+    let make_rev = |part: &str, child: &str| PartRevision {
+        part_id: PartId::from(part),
+        rev: Revision::from("A"),
+        status: RevisionStatus::Released,
+        effective_from: d(2026, 1, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![RevisionBomLine::new(10, child, Qty::each(1), dec("5.00"))],
+        unit_cost: dec("5.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    };
+    reg.register(make_rev("CYC-A", "CYC-B")).unwrap();
+    reg.register(make_rev("CYC-B", "CYC-C")).unwrap();
+    assert!(matches!(
+        reg.register(make_rev("CYC-C", "CYC-A")),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        reg.upsert(make_rev("CYC-C", "CYC-A")),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 2. Explicit self-supersession (superseded_by_part == Some(self.part_id) && superseded_by == Some(self.rev)) rejected.
+    let explicit_self_sup = PartRevision {
+        part_id: PartId::from("SUP-SELF"),
+        rev: Revision::from("A"),
+        status: RevisionStatus::Superseded,
+        effective_from: d(2026, 1, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![],
+        unit_cost: dec("10.00"),
+        supersedes: None,
+        superseded_by: Some(Revision::from("A")),
+        superseded_by_part: Some(PartId::from("SUP-SELF")),
+        interchangeability: Interchangeability::DropIn,
+    };
+    assert!(matches!(
+        reg.register(explicit_self_sup),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 3. Cross-instance OCC prevents double implementation of an Approved ECO.
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let engineer = actor_with_role("eng-occ", Role::Engineer, vec!["US01"]);
+    let ledger = StockLedger::project(&store, &company).unwrap();
+
+    let mut base_reg = RevisionRegistry::new();
+    base_reg
+        .register(PartRevision {
+            part_id: PartId::from("OCC-PART"),
+            rev: Revision::from("A"),
+            status: RevisionStatus::Released,
+            effective_from: d(2025, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("25.00"),
+            supersedes: None,
+            superseded_by: None,
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .unwrap();
+
+    let mut ecm = EcmEngine::new("ecm-occ-1");
+    let eco_id = EcoId::from("ECO-OCC-001");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_id.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: PartId::from("OCC-PART"),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "OCC cutover".into(),
+            description: "Ensure single implementation".into(),
+            reason: EcoReason::DesignImprovement,
+            interchangeability: Interchangeability::DropIn,
+            wbs_id: None,
+            effective_date: d(2026, 6, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("25.00")),
+            after_unit_cost: Some(dec("28.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+    ecm.analyze_blast_radius(
+        &store,
+        &engineer,
+        &eco_id,
+        &BlastRadiusInput::without_scenes(&ledger, &[], &[]),
+    )
+    .unwrap();
+    ecm.submit_for_approval(&store, &engineer, &eco_id).unwrap();
+    ecm.approve_eco(&store, &engineer, &eco_id).unwrap();
+
+    let mut inst_a = EcmEngine::replay_from_store(&store, &company, "ecm-a").unwrap();
+    let mut inst_b = EcmEngine::replay_from_store(&store, &company, "ecm-b").unwrap();
+    let mut reg_a = base_reg.clone();
+    let mut reg_b = base_reg.clone();
+
+    inst_a
+        .implement_eco(&store, &engineer, &eco_id, &mut reg_a)
+        .expect("first implement_eco succeeds");
+    let conflict = inst_b
+        .implement_eco(&store, &engineer, &eco_id, &mut reg_b)
+        .expect_err("second concurrent implement_eco must fail with ConcurrencyConflict");
+    assert!(
+        matches!(conflict, ErpError::ConcurrencyConflict { .. }),
+        "expected ConcurrencyConflict, got {conflict:?}"
+    );
+    assert!(
+        reg_b.get(&PartId::from("OCC-PART"), &Revision::from("B")).is_none(),
+        "failed implement_eco must not mutate registry"
+    );
+    let impl_events: Vec<_> = store
+        .query(&EventFilter {
+            aggregate_type: Some("eco".into()),
+            aggregate_id: Some(eco_id.as_str().into()),
+            event_type: Some("eco.implemented".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(impl_events.len(), 1, "exactly one eco.implemented event must be persisted");
+
+    // 4. replay_from_store orders strictly by seq (ignoring skewed occurred_at) and ignores duplicate eco.drafted.
+    let skew_store = InMemoryEventStore::new();
+    let mut skew_ecm = EcmEngine::new("ecm-skew");
+    let skew_id = EcoId::from("ECO-SKEW-001");
+    let drafted = skew_ecm
+        .draft_eco(
+            &skew_store,
+            &engineer,
+            DraftEcoInput {
+                id: skew_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: PartId::from("SKEW-PART"),
+                from_rev: Revision::from("A"),
+                to_rev: Revision::from("B"),
+                title: "Skewed timestamp test".into(),
+                description: "Verify seq ordering".into(),
+                reason: EcoReason::CostReduction,
+                interchangeability: Interchangeability::DropIn,
+                wbs_id: None,
+                effective_date: d(2026, 7, 1),
+                serial_from: None,
+                git_commit: None,
+                currency: Currency::USD,
+                before_bom: vec![],
+                after_bom: vec![],
+                before_unit_cost: Some(dec("10.00")),
+                after_unit_cost: Some(dec("9.00")),
+                before_scene: None,
+                after_scene: None,
+                rework_cost_per_unit: None,
+            },
+        )
+        .unwrap();
+
+    // Append eco.rejected with an earlier occurred_at (skewed clock) but higher seq.
+    let mut rej_env = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &engineer.id,
+        "ecm-skew",
+        "eco",
+        skew_id.as_str(),
+        "eco.rejected",
+        serde_json::json!({
+            "eco_id": skew_id.as_str(),
+            "rejected_by": engineer.id,
+            "rejected_at": drafted.event.occurred_at - chrono::Duration::hours(2),
+            "reason": "Rejected despite clock skew"
+        }),
+    );
+    rej_env.occurred_at = drafted.event.occurred_at - chrono::Duration::hours(2);
+    skew_store.append(&[rej_env]).unwrap();
+
+    // Also append a duplicate eco.drafted event at a higher seq: replay must NOT reset Rejected back to Draft.
+    let dup_draft_env = EventEnvelope::new(
+        company.clone(),
+        Some(plant.clone()),
+        &engineer.id,
+        "ecm-skew",
+        "eco",
+        skew_id.as_str(),
+        "eco.drafted",
+        drafted.event.payload.clone(),
+    );
+    skew_store.append(&[dup_draft_env]).unwrap();
+
+    let replayed = EcmEngine::replay_from_store(&skew_store, &company, "ecm-skew-replay").unwrap();
+    let eco_state = replayed.eco(&skew_id).unwrap();
+    assert_eq!(
+        eco_state.status,
+        EcoStatus::Rejected,
+        "seq-ordered replay must end in Rejected despite earlier occurred_at and duplicate eco.drafted"
+    );
 }

@@ -237,6 +237,14 @@ fn measure_pair_prepared(
     spec: &SubstituteFitSpec,
     opts: &FitOptions,
 ) -> ErpResult<SubstituteFitMeasurement> {
+    measure_pair_prepared_with_indices(prepared, spec, opts).map(|(m, _, _)| m)
+}
+
+fn measure_pair_prepared_with_indices(
+    prepared: &Prepared,
+    spec: &SubstituteFitSpec,
+    opts: &FitOptions,
+) -> ErpResult<(SubstituteFitMeasurement, Vec<usize>, Vec<usize>)> {
     if spec.substitute_solids.is_empty() || spec.mating_solids.is_empty() {
         return Err(ErpError::Validation(format!(
             "fit spec '{}' must specify solids on both substitute and mating sides",
@@ -310,20 +318,24 @@ fn measure_pair_prepared(
     let a_label = spec.substitute_solids.join("+");
     let b_label = spec.mating_solids.join("+");
 
-    Ok(SubstituteFitMeasurement {
-        spec_id: spec.spec_id.clone(),
-        name: spec.name.clone(),
-        substitute_solids: spec.substitute_solids.clone(),
-        mating_solids: spec.mating_solids.clone(),
-        passed,
-        fit_state,
-        gap_mm,
-        interference_mm3,
-        min_gap_mm: spec.min_gap_mm,
-        max_gap_mm: spec.max_gap_mm,
-        summary: report.summary_of(&a_label, &b_label),
-        reasons: report.reasons_of(&a_label, &b_label),
-    })
+    Ok((
+        SubstituteFitMeasurement {
+            spec_id: spec.spec_id.clone(),
+            name: spec.name.clone(),
+            substitute_solids: spec.substitute_solids.clone(),
+            mating_solids: spec.mating_solids.clone(),
+            passed,
+            fit_state,
+            gap_mm,
+            interference_mm3,
+            min_gap_mm: spec.min_gap_mm,
+            max_gap_mm: spec.max_gap_mm,
+            summary: report.summary_of(&a_label, &b_label),
+            reasons: report.reasons_of(&a_label, &b_label),
+        },
+        side_a,
+        side_b,
+    ))
 }
 
 fn classify_fit(
@@ -455,8 +467,101 @@ pub fn run_shortage_copilot(
 
             let prepared = Prepared::new(Arc::new(cand.assembly_scene.clone()));
             let mut fit_checks = Vec::with_capacity(cand.fit_specs.len());
+            let mut covered_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
             for spec in &cand.fit_specs {
-                fit_checks.push(measure_pair_prepared(&prepared, spec, &fit_opts)?);
+                let (m, side_a, side_b) =
+                    measure_pair_prepared_with_indices(&prepared, spec, &fit_opts)?;
+                for &a in &side_a {
+                    for &b in &side_b {
+                        let pair = if a < b { (a, b) } else { (b, a) };
+                        covered_pairs.insert(pair);
+                    }
+                }
+                fit_checks.push(m);
+            }
+
+            // Automatic all-pairs AABB-filtered interference sweep across all solids in
+            // `cand.assembly_scene` not already explicitly checked in `cand.fit_specs`.
+            let solid_names = prepared.names();
+            let n_solids = solid_names.len();
+            let all_indices: Vec<usize> = (0..n_solids).collect();
+            for i in 0..n_solids {
+                let Some([lo_a, hi_a]) = prepared.bounds(i) else {
+                    continue;
+                };
+                for j in (i + 1)..n_solids {
+                    if covered_pairs.contains(&(i, j)) {
+                        continue;
+                    }
+                    let Some([lo_b, hi_b]) = prepared.bounds(j) else {
+                        continue;
+                    };
+                    const AABB_EPS_MM: f64 = 1e-6;
+                    let aabb_strictly_overlaps = (0..3).all(|k| {
+                        lo_a[k] < hi_b[k] - AABB_EPS_MM && lo_b[k] < hi_a[k] - AABB_EPS_MM
+                    });
+                    if !aabb_strictly_overlaps {
+                        continue;
+                    }
+
+                    let around: Vec<usize> = all_indices
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != i && id != j)
+                        .collect();
+                    let meant = Meant {
+                        kind: Kind::Clear,
+                        gap: Some([0.0, f64::INFINITY]),
+                        pull: None,
+                        travel: None,
+                    };
+                    let report =
+                        bomcad_fit::measure(&prepared, &[i], &[j], &around, &meant, &fit_opts)
+                            .map_err(|e| {
+                                ErpError::Validation(format!(
+                                    "bomcad-fit failed on auto interference check ('{}' vs '{}'): {e:#}",
+                                    solid_names[i], solid_names[j]
+                                ))
+                            })?;
+
+                    let interference_mm3 = report.interference_mm3.unwrap_or(0.0);
+                    let collides = interference_mm3 > CONTACT_RESIDUE_MM3
+                        || report.state == State::Cuts
+                        || report.volume_error.is_some();
+                    if collides {
+                        let name_i = solid_names[i].clone();
+                        let name_j = solid_names[j].clone();
+                        let gap_mm = match &report.least {
+                            Some(least) => {
+                                if report.state == State::Cuts && least.mm >= 0.0 {
+                                    -least.mm
+                                } else {
+                                    least.mm
+                                }
+                            }
+                            None => f64::NAN,
+                        };
+                        let fit_state = if report.volume_error.is_some() {
+                            "unmeasured".to_string()
+                        } else {
+                            "cuts".to_string()
+                        };
+                        fit_checks.push(SubstituteFitMeasurement {
+                            spec_id: format!("auto_interference_{name_i}_vs_{name_j}"),
+                            name: format!("Auto interference sweep: {name_i} vs {name_j}"),
+                            substitute_solids: vec![name_i.clone()],
+                            mating_solids: vec![name_j.clone()],
+                            passed: false,
+                            fit_state,
+                            gap_mm,
+                            interference_mm3,
+                            min_gap_mm: 0.0,
+                            max_gap_mm: None,
+                            summary: report.summary_of(&name_i, &name_j),
+                            reasons: report.reasons_of(&name_i, &name_j),
+                        });
+                    }
+                }
             }
 
             let geometry_verified = !fit_checks.is_empty() && fit_checks.iter().all(|m| m.passed);
@@ -651,7 +756,7 @@ pub fn run_shortage_copilot(
                         part_rejected_subs.len(),
                     ),
                     severity,
-                    required_human_roles: vec![Role::Engineer, Role::Buyer, Role::Planner],
+                    required_human_roles: vec![Role::Engineer],
                     evidence,
                     action_payload: ProposalAction::ApprovedSubstituteSwap {
                         parent_part_id: parent_id,
@@ -671,11 +776,12 @@ pub fn run_shortage_copilot(
         }
 
         // 2. Evaluate Cross-Plant STO Rescue options via real branchable `WhatIfScenario`.
-        for opt in req
-            .cross_plant_options
-            .iter()
-            .filter(|o| &o.part_id == shortage_part && o.available_qty > Decimal::ZERO)
-        {
+        // Enforce actor company/plant scope on every source plant before exposing cross-company stock.
+        for opt in req.cross_plant_options.iter().filter(|o| {
+            &o.part_id == shortage_part
+                && o.available_qty > Decimal::ZERO
+                && actor.can_access_scope(&o.from_company, Some(&o.from_plant))
+        }) {
             let rescue_qty = opt.available_qty.min(needed_qty);
             if rescue_qty <= Decimal::ZERO {
                 continue;
@@ -931,7 +1037,9 @@ pub fn run_shortage_copilot(
                     )?;
                     proposals.push(prop);
                 }
-                MakeOrBuy::Transfer { source_plant } => {
+                MakeOrBuy::Transfer { source_plant }
+                    if actor.can_access_scope(&req.company, Some(source_plant)) =>
+                {
                     let sto_id = format!("STO-MRP-{}-{}-{}", source_plant, req.plant, shortage_part);
                     let evidence = serde_json::json!({
                         "shortage_part_id": shortage_part,
@@ -978,7 +1086,7 @@ pub fn run_shortage_copilot(
                     )?;
                     proposals.push(prop);
                 }
-                MakeOrBuy::Make => {}
+                MakeOrBuy::Transfer { .. } | MakeOrBuy::Make => {}
             }
         }
     }

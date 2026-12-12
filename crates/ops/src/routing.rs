@@ -64,9 +64,37 @@ impl RoutingOperation {
         self.setup_minutes + self.run_minutes_per_unit * qty
     }
 
+    /// Overflow-checked active work-center time (`setup + run_per_unit * qty`).
+    pub fn checked_active_minutes(&self, qty: Decimal) -> ErpResult<Decimal> {
+        let run = self.run_minutes_per_unit.checked_mul(qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "routing operation {} active_minutes multiplication overflow ({} * {})",
+                self.seq, self.run_minutes_per_unit, qty
+            ))
+        })?;
+        self.setup_minutes.checked_add(run).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "routing operation {} active_minutes addition overflow ({} + {})",
+                self.seq, self.setup_minutes, run
+            ))
+        })
+    }
+
     /// Total elapsed operation lead time including queue (`setup + run_per_unit * qty + queue`).
     pub fn total_minutes(&self, qty: Decimal) -> Decimal {
         self.active_minutes(qty) + self.queue_minutes
+    }
+
+    /// Overflow-checked total elapsed operation lead time including queue.
+    pub fn checked_total_minutes(&self, qty: Decimal) -> ErpResult<Decimal> {
+        self.checked_active_minutes(qty)?
+            .checked_add(self.queue_minutes)
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "routing operation {} total_minutes addition overflow",
+                    self.seq
+                ))
+            })
     }
 }
 

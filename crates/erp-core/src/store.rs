@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -492,6 +492,7 @@ fn query_sqlite(
 ///   that auto-catches up whenever `git clone`/`pull`/`checkout` changes any JSONL segment.
 pub struct JsonlSqliteStore {
     root: PathBuf,
+    canon_root: PathBuf,
     events_dir: PathBuf,
     checkpoints_dir: PathBuf,
     conn: Mutex<Connection>,
@@ -508,19 +509,29 @@ impl JsonlSqliteStore {
         upcasters: UpcasterRegistry,
     ) -> ErpResult<Self> {
         let root = project_root.as_ref().to_path_buf();
-        let events_dir = root.join("ledger").join("events");
-        let checkpoints_dir = root.join("ledger").join("checkpoints");
-        let index_dir = root.join(".bomcad");
-        fs::create_dir_all(&events_dir)?;
-        fs::create_dir_all(&checkpoints_dir)?;
-        fs::create_dir_all(&index_dir)?;
+        fs::create_dir_all(&root)?;
+        let canon_root = fs::canonicalize(&root)?;
+        let events_dir = ensure_no_symlink_dir(&canon_root, &["ledger", "events"])?;
+        let checkpoints_dir = ensure_no_symlink_dir(&canon_root, &["ledger", "checkpoints"])?;
+        let index_dir = ensure_no_symlink_dir(&canon_root, &[".bomcad"])?;
+
+        for sidecar in [
+            "ledger.sqlite",
+            "ledger.sqlite-wal",
+            "ledger.sqlite-shm",
+            "ledger.sqlite-journal",
+        ] {
+            ensure_file_no_symlink_confined(&index_dir.join(sidecar), &index_dir, true)?;
+        }
 
         let db_path = index_dir.join("ledger.sqlite");
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SQLITE_SCHEMA)?;
 
         let store = Self {
             root,
+            canon_root,
             events_dir,
             checkpoints_dir,
             conn: Mutex::new(conn),
@@ -534,23 +545,39 @@ impl JsonlSqliteStore {
         &self.root
     }
 
-    /// Scans all `ledger/events/**/*.jsonl` segments and `ledger/checkpoints/*.json`, rebuilding
-    /// or incrementally catching up SQLite whenever Git checkout/pull changed any segment.
-    pub fn sync_index_from_disk(&self) -> ErpResult<usize> {
-        let mut segments = Vec::new();
-        collect_jsonl_files(&self.events_dir, &mut segments)?;
-        segments.sort();
+    fn verify_store_dirs(&self) -> ErpResult<()> {
+        let ledger_dir = self.canon_root.join("ledger");
+        for dir in [&ledger_dir, &self.events_dir, &self.checkpoints_dir] {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ErpError::Validation(format!(
+                    "symlink or non-directory rejected in ledger store: '{}'",
+                    dir.display()
+                )));
+            }
+            let canon = fs::canonicalize(dir)?;
+            if !canon.starts_with(&self.canon_root) {
+                return Err(ErpError::Validation(format!(
+                    "ledger store directory escapes workspace root: '{}'",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
 
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
+    fn sync_events_in_tx(&self, tx: &rusqlite::Transaction<'_>) -> ErpResult<usize> {
+        self.verify_store_dirs()?;
+
+        let mut segments = Vec::new();
+        collect_jsonl_files(&self.events_dir, &self.events_dir, &mut segments)?;
+        segments.sort();
 
         // Check if any previously indexed file was removed or rewritten (e.g. git checkout).
         let mut existing_map: std::collections::BTreeMap<String, (u64, String)> =
             std::collections::BTreeMap::new();
         {
-            let mut stmt = conn.prepare("SELECT rel_path, byte_len, sha256 FROM segment_sync")?;
+            let mut stmt = tx.prepare("SELECT rel_path, byte_len, sha256 FROM segment_sync")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -565,21 +592,56 @@ impl JsonlSqliteStore {
         }
 
         let mut disk_meta = Vec::new();
+        let mut parsed_cache: BTreeMap<String, Vec<EventEnvelope>> = BTreeMap::new();
         let mut needs_full_rebuild = false;
         let mut disk_paths = BTreeSet::new();
         for seg in &segments {
+            ensure_file_no_symlink_confined(seg, &self.events_dir, false)?;
             let rel = seg
                 .strip_prefix(&self.events_dir)
                 .unwrap_or(seg)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let bytes = fs::read(seg)?;
-            let len = bytes.len() as u64;
-            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let raw_bytes = fs::read(seg)?;
+            let raw_len = raw_bytes.len() as u64;
+            let raw_hash = format!("{:x}", Sha256::digest(&raw_bytes));
+
+            let properly_terminated = raw_bytes.is_empty() || raw_bytes.ends_with(b"\n");
+            let exactly_unchanged = properly_terminated
+                && existing_map
+                    .get(&rel)
+                    .map(|(ol, oh)| *ol == raw_len && oh == &raw_hash)
+                    .unwrap_or(false);
+
+            let (len, hash, clean_bytes) = if exactly_unchanged {
+                (raw_len, raw_hash, raw_bytes)
+            } else {
+                let (evs, clean, _truncated) = parse_jsonl_segment_with_tail_recovery(
+                    seg,
+                    &self.events_dir,
+                    &rel,
+                    &raw_bytes,
+                )?;
+                let clean_len = clean.len() as u64;
+                let clean_hash = format!("{:x}", Sha256::digest(&clean));
+                parsed_cache.insert(rel.clone(), evs);
+                (clean_len, clean_hash, clean)
+            };
+
             disk_paths.insert(rel.clone());
             if let Some((old_len, old_hash)) = existing_map.get(&rel) {
-                if len < *old_len || (len == *old_len && &hash != old_hash) {
+                if len < *old_len {
                     needs_full_rebuild = true;
+                } else if len == *old_len {
+                    if &hash != old_hash {
+                        needs_full_rebuild = true;
+                    }
+                } else {
+                    let prefix_hash =
+                        format!("{:x}", Sha256::digest(&clean_bytes[..*old_len as usize]));
+                    if &prefix_hash != old_hash {
+                        needs_full_rebuild = true;
+                    }
                 }
             }
             disk_meta.push((seg.clone(), rel, len, hash));
@@ -590,7 +652,6 @@ impl JsonlSqliteStore {
             }
         }
 
-        let tx = conn.transaction()?;
         if needs_full_rebuild {
             tx.execute("DELETE FROM events", [])?;
             tx.execute("DELETE FROM segment_sync", [])?;
@@ -607,15 +668,18 @@ impl JsonlSqliteStore {
             if unchanged {
                 continue;
             }
-            let file = fs::File::open(seg_path)?;
-            for line in BufReader::new(file).lines() {
-                let line = line?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let ev: EventEnvelope = serde_json::from_str(trimmed)?;
-                all_new_events.push(ev);
+            if let Some(evs) = parsed_cache.remove(rel) {
+                all_new_events.extend(evs);
+            } else {
+                ensure_file_no_symlink_confined(seg_path, &self.events_dir, false)?;
+                let raw_bytes = fs::read(seg_path)?;
+                let (evs, _, _) = parse_jsonl_segment_with_tail_recovery(
+                    seg_path,
+                    &self.events_dir,
+                    rel,
+                    &raw_bytes,
+                )?;
+                all_new_events.extend(evs);
             }
             tx.execute(
                 "INSERT OR REPLACE INTO segment_sync(rel_path, byte_len, sha256, synced_at) VALUES (?1, ?2, ?3, ?4)",
@@ -626,25 +690,270 @@ impl JsonlSqliteStore {
         // Causal deterministic order across offline writer shards before SQLite insert.
         all_new_events.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.id.cmp(&b.id)));
         for ev in &all_new_events {
-            if insert_event_row(&tx, ev)?.is_some() {
+            if insert_event_row(tx, ev)?.is_some() {
                 loaded += 1;
             }
         }
 
-        // Sync checkpoints from disk as well.
+        Ok(loaded)
+    }
+
+    fn sync_target_segments_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        events: &[EventEnvelope],
+    ) -> ErpResult<()> {
+        self.verify_store_dirs()?;
+
+        let mut targets: BTreeMap<PathBuf, (String, String)> = BTreeMap::new();
+        for ev in events {
+            let bucket = ev.period_bucket();
+            let writer = Self::sanitize_writer(&ev.writer_id);
+            let seg_dir = self.events_dir.join(&bucket);
+            let seg_path = seg_dir.join(format!("{writer}.jsonl"));
+            let rel = format!("{bucket}/{writer}.jsonl");
+            targets.entry(seg_path).or_insert((bucket, rel));
+        }
+
+        let mut existing_evs_all: Vec<EventEnvelope> = Vec::new();
+        let mut synced_meta: Vec<(String, u64, String)> = Vec::new();
+
+        for (seg_path, (bucket, rel)) in &targets {
+            let seg_dir = self.events_dir.join(bucket);
+            match fs::symlink_metadata(&seg_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(ErpError::Validation(format!(
+                            "symlink or non-directory rejected in ledger/events: '{}'",
+                            seg_dir.display()
+                        )));
+                    }
+                    let canon_dir = fs::canonicalize(&seg_dir)?;
+                    if !canon_dir.starts_with(&self.events_dir) {
+                        return Err(ErpError::Validation(format!(
+                            "segment directory escapes ledger/events: '{}'",
+                            seg_dir.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ErpError::Io(e)),
+            }
+
+            match fs::symlink_metadata(seg_path) {
+                Ok(_) => {
+                    ensure_file_no_symlink_confined(seg_path, &self.events_dir, false)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ErpError::Io(e)),
+            }
+
+            let raw_bytes = fs::read(seg_path)?;
+            let raw_len = raw_bytes.len() as u64;
+            let raw_hash = format!("{:x}", Sha256::digest(&raw_bytes));
+            let synced_row: Option<(u64, String)> = tx
+                .query_row(
+                    "SELECT byte_len, sha256 FROM segment_sync WHERE rel_path = ?1",
+                    params![rel],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let properly_terminated = raw_bytes.is_empty() || raw_bytes.ends_with(b"\n");
+            let exactly_unchanged = properly_terminated
+                && synced_row
+                    .as_ref()
+                    .map(|(ol, oh)| *ol == raw_len && oh == &raw_hash)
+                    .unwrap_or(false);
+
+            if !exactly_unchanged {
+                let (existing_evs, clean, _truncated) = parse_jsonl_segment_with_tail_recovery(
+                    seg_path,
+                    &self.events_dir,
+                    rel,
+                    &raw_bytes,
+                )?;
+                existing_evs_all.extend(existing_evs);
+                let clean_len = clean.len() as u64;
+                let clean_hash = format!("{:x}", Sha256::digest(&clean));
+                synced_meta.push((rel.clone(), clean_len, clean_hash));
+            }
+        }
+
+        existing_evs_all.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.id.cmp(&b.id)));
+        for existing_ev in &existing_evs_all {
+            let _ = insert_event_row(tx, existing_ev)?;
+        }
+        for (rel, len, hash) in synced_meta {
+            tx.execute(
+                "INSERT OR REPLACE INTO segment_sync(rel_path, byte_len, sha256, synced_at) VALUES (?1, ?2, ?3, ?4)",
+                params![rel, len as i64, hash, Utc::now().to_rfc3339()],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Scans all `ledger/events/**/*.jsonl` segments and `ledger/checkpoints/*.json`, rebuilding
+    /// or incrementally catching up SQLite whenever Git checkout/pull changed any segment.
+    pub fn sync_index_from_disk(&self) -> ErpResult<usize> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        // Acquire the cross-process SQLite IMMEDIATE write lock before scanning, reading,
+        // or repairing any JSONL segment so concurrent writers in append_locked cannot race.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let loaded = self.sync_events_in_tx(&tx)?;
+
+        // Sync checkpoints from disk as well, rejecting symlinks/escapes and clearing deleted
+        // checkpoints from SQLite while ignoring corrupt regular JSON files with a logged warning.
+        let mut disk_checkpoints = Vec::new();
         if self.checkpoints_dir.exists() {
             for entry in fs::read_dir(&self.checkpoints_dir)? {
                 let path = entry?.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                    let raw = fs::read_to_string(&path)?;
-                    let cp: Checkpoint = serde_json::from_str(&raw)?;
-                    upsert_checkpoint(&tx, &cp)?;
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.file_type().is_symlink() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink rejected inside ledger/checkpoints: '{}'",
+                        path.display()
+                    )));
+                }
+                let canon = fs::canonicalize(&path)?;
+                if !canon.starts_with(&self.checkpoints_dir) {
+                    return Err(ErpError::Validation(format!(
+                        "checkpoint path escapes ledger/checkpoints: '{}'",
+                        path.display()
+                    )));
+                }
+                if meta.is_file() && canon.extension().and_then(|e| e.to_str()) == Some("json") {
+                    match fs::read_to_string(&canon)
+                        .map_err(ErpError::Io)
+                        .and_then(|raw| {
+                            serde_json::from_str::<Checkpoint>(&raw)
+                                .map_err(ErpError::Serialization)
+                        }) {
+                        Ok(cp) => disk_checkpoints.push(cp),
+                        Err(err) => {
+                            eprintln!(
+                                "[bomcad-erp-core] WARN: ignoring corrupt checkpoint file '{}': {err}",
+                                canon.display()
+                            );
+                        }
+                    }
                 }
             }
+        }
+        tx.execute("DELETE FROM checkpoints", [])?;
+        for cp in &disk_checkpoints {
+            upsert_checkpoint(&tx, cp)?;
         }
 
         tx.commit()?;
         Ok(loaded)
+    }
+
+    fn append_locked(
+        &self,
+        expected: Option<(&str, &str, u64)>,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // Sync unsynced on-disk JSONL segments BEFORE checking OCC expected_version and BEFORE
+        // deduplicating/inserting incoming events into SQLite or buffering lines for disk write.
+        if expected.is_some() {
+            self.sync_events_in_tx(&tx)?;
+        } else {
+            self.sync_target_segments_in_tx(&tx, events)?;
+        }
+
+        if let Some((aggregate_type, aggregate_id, expected_version)) = expected {
+            let actual: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                params![aggregate_type, aggregate_id],
+                |r| r.get(0),
+            )?;
+            if actual as u64 != expected_version {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("{aggregate_type}:{aggregate_id}"),
+                    expected: expected_version,
+                    actual: actual as u64,
+                });
+            }
+        }
+
+        if events.is_empty() {
+            tx.commit()?;
+            return Ok(vec![]);
+        }
+
+        let mut appended = Vec::with_capacity(events.len());
+        let mut segment_buffers: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+
+        for ev in events {
+            let Some(seq) = insert_event_row(&tx, ev)? else {
+                continue;
+            };
+            let bucket = ev.period_bucket();
+            let writer = Self::sanitize_writer(&ev.writer_id);
+            let seg_dir = ensure_no_symlink_dir(&self.events_dir, &[&bucket])?;
+            let seg_path = seg_dir.join(format!("{writer}.jsonl"));
+            ensure_file_no_symlink_confined(&seg_path, &self.events_dir, true)?;
+
+            let mut stored = ev.clone();
+            stored.seq = None; // Git JSONL never embeds local SQLite autoincrement seq
+            let buf = segment_buffers.entry(seg_path).or_default();
+            serde_json::to_writer(&mut *buf, &stored)?;
+            buf.push(b'\n');
+
+            let mut ret = ev.clone();
+            ret.seq = Some(seq);
+            appended.push(ret);
+        }
+
+        let mut written_segments: Vec<(PathBuf, u64)> = Vec::with_capacity(segment_buffers.len());
+        let write_result: ErpResult<()> = (|| {
+            for (seg_path, buf) in &segment_buffers {
+                ensure_file_no_symlink_confined(seg_path, &self.events_dir, true)?;
+                let rel = seg_path
+                    .strip_prefix(&self.events_dir)
+                    .unwrap_or(seg_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let prev_len = fs::metadata(seg_path).map(|m| m.len()).unwrap_or(0);
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(seg_path)?;
+                written_segments.push((seg_path.clone(), prev_len));
+                file.write_all(buf)?;
+                file.sync_data()?;
+
+                let bytes = fs::read(seg_path)?;
+                let hash = format!("{:x}", Sha256::digest(&bytes));
+                tx.execute(
+                    "INSERT OR REPLACE INTO segment_sync(rel_path, byte_len, sha256, synced_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![rel, bytes.len() as i64, hash, Utc::now().to_rfc3339()],
+                )?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            rollback_segment_lengths(&written_segments);
+            return Err(err);
+        }
+
+        if let Err(err) = tx.commit() {
+            rollback_segment_lengths(&written_segments);
+            return Err(ErpError::Storage(err.to_string()));
+        }
+        Ok(appended)
     }
 
     fn sanitize_writer(writer_id: &str) -> String {
@@ -664,18 +973,303 @@ impl JsonlSqliteStore {
             s
         }
     }
+
+    fn sanitize_checkpoint_company(company: &str) -> ErpResult<String> {
+        let trimmed = company.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || trimmed.contains("..")
+        {
+            return Err(ErpError::Validation(format!(
+                "invalid company code for checkpoint filename: '{company}'"
+            )));
+        }
+        let s: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if s.is_empty() || s == "." || s == ".." {
+            return Err(ErpError::Validation(format!(
+                "invalid company code for checkpoint filename: '{company}'"
+            )));
+        }
+        Ok(s)
+    }
 }
 
-fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) -> ErpResult<()> {
-    if !dir.exists() {
-        return Ok(());
+fn trim_ascii_whitespace(mut slice: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
     }
-    for entry in fs::read_dir(dir)? {
+    while let Some((last, rest)) = slice.split_last() {
+        if last.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+fn ensure_no_symlink_dir(canon_base: &Path, rel_parts: &[&str]) -> ErpResult<PathBuf> {
+    let mut cur = canon_base.to_path_buf();
+    for part in rel_parts {
+        cur = cur.join(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink rejected in ledger store path: '{}'",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(ErpError::Validation(format!(
+                        "expected directory in ledger store path: '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(ErpError::Io(e)),
+        }
+        let canon = fs::canonicalize(&cur)?;
+        if !canon.starts_with(canon_base) {
+            return Err(ErpError::Validation(format!(
+                "ledger store path escapes workspace root: '{}'",
+                cur.display()
+            )));
+        }
+    }
+    fs::canonicalize(&cur).map_err(ErpError::Io)
+}
+
+fn ensure_file_no_symlink_confined(
+    path: &Path,
+    canon_base: &Path,
+    allow_missing: bool,
+) -> ErpResult<()> {
+    if let Ok(rel) = path.strip_prefix(canon_base) {
+        let mut cur = canon_base.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    cur.push(part);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(ErpError::Validation(format!(
+                                    "symlink rejected in ledger store path: '{}'",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {}
+                        Err(e) => return Err(ErpError::Io(e)),
+                    }
+                }
+                _ => {
+                    return Err(ErpError::Validation(format!(
+                        "invalid relative component in ledger store path: '{}'",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ErpError::Validation(format!(
+                    "symlink rejected in ledger store path: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(ErpError::Validation(format!(
+                    "expected regular file in ledger store path: '{}'",
+                    path.display()
+                )));
+            }
+            let canon = fs::canonicalize(path)?;
+            if !canon.starts_with(canon_base) {
+                return Err(ErpError::Validation(format!(
+                    "file path escapes ledger store directory: '{}'",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+            if let Some(parent) = path.parent() {
+                let pmeta = fs::symlink_metadata(parent)?;
+                if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                    return Err(ErpError::Validation(format!(
+                        "invalid or symlinked parent directory in ledger store: '{}'",
+                        parent.display()
+                    )));
+                }
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(canon_base) {
+                    return Err(ErpError::Validation(format!(
+                        "parent directory escapes ledger store: '{}'",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+        Err(e) => return Err(ErpError::Io(e)),
+    }
+    Ok(())
+}
+
+fn parse_jsonl_segment_with_tail_recovery(
+    seg_path: &Path,
+    canon_events_dir: &Path,
+    rel: &str,
+    raw_bytes: &[u8],
+) -> ErpResult<(Vec<EventEnvelope>, Vec<u8>, bool)> {
+    ensure_file_no_symlink_confined(seg_path, canon_events_dir, false)?;
+    let mut events = Vec::new();
+    let mut pos = 0usize;
+    let mut valid_end_offset = 0usize;
+    let mut truncated_tail = false;
+
+    while pos < raw_bytes.len() {
+        let line_start = pos;
+        let next_nl = raw_bytes[pos..].iter().position(|&b| b == b'\n');
+        let (line_bytes, next_pos) = match next_nl {
+            Some(rel_nl) => (&raw_bytes[pos..pos + rel_nl], pos + rel_nl + 1),
+            None => (&raw_bytes[pos..], raw_bytes.len()),
+        };
+        pos = next_pos;
+
+        let trimmed = trim_ascii_whitespace(line_bytes);
+        if trimmed.is_empty() {
+            valid_end_offset = next_pos;
+            continue;
+        }
+
+        let parsed = std::str::from_utf8(trimmed)
+            .map_err(|e| {
+                ErpError::Validation(format!("invalid UTF-8 in JSONL segment '{rel}': {e}"))
+            })
+            .and_then(|s| serde_json::from_str::<EventEnvelope>(s).map_err(ErpError::Serialization));
+
+        match parsed {
+            Ok(ev) => {
+                events.push(ev);
+                valid_end_offset = next_pos;
+            }
+            Err(err) => {
+                let only_ws_after = raw_bytes[pos..].iter().all(|b| b.is_ascii_whitespace());
+                if only_ws_after {
+                    eprintln!(
+                        "[bomcad-erp-core] WARN: truncating torn trailing JSONL line in '{rel}' at byte offset {line_start}: {err}"
+                    );
+                    ensure_file_no_symlink_confined(seg_path, canon_events_dir, false)?;
+                    let file = OpenOptions::new().write(true).open(seg_path)?;
+                    file.set_len(valid_end_offset as u64)?;
+                    file.sync_data()?;
+                    truncated_tail = true;
+                    break;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let mut clean = raw_bytes[..valid_end_offset].to_vec();
+    if !clean.is_empty() && !clean.ends_with(b"\n") {
+        ensure_file_no_symlink_confined(seg_path, canon_events_dir, false)?;
+        let mut file = OpenOptions::new().append(true).open(seg_path)?;
+        file.write_all(b"\n")?;
+        file.sync_data()?;
+        clean.push(b'\n');
+    }
+
+    Ok((events, clean, truncated_tail))
+}
+
+fn rollback_segment_lengths(written_segments: &[(PathBuf, u64)]) {
+    for (seg_path, prev_len) in written_segments {
+        if fs::symlink_metadata(seg_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+        {
+            if let Ok(file) = OpenOptions::new().write(true).open(seg_path) {
+                let _ = file.set_len(*prev_len);
+                let _ = file.sync_data();
+            }
+        }
+    }
+}
+
+fn collect_jsonl_files(
+    dir: &Path,
+    canon_events_dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> ErpResult<()> {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ErpError::Io(e)),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(ErpError::Validation(format!(
+            "symlink rejected inside ledger/events: '{}'",
+            dir.display()
+        )));
+    }
+    if !dir_meta.is_dir() {
+        return Err(ErpError::Validation(format!(
+            "expected directory inside ledger/events: '{}'",
+            dir.display()
+        )));
+    }
+    let canon_dir = fs::canonicalize(dir)?;
+    if !canon_dir.starts_with(canon_events_dir) {
+        return Err(ErpError::Validation(format!(
+            "directory escapes ledger/events: '{}'",
+            dir.display()
+        )));
+    }
+    for entry in fs::read_dir(&canon_dir)? {
         let path = entry?.path();
-        if path.is_dir() {
-            collect_jsonl_files(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            out.push(path);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(ErpError::Validation(format!(
+                "symlink rejected inside ledger/events: '{}'",
+                path.display()
+            )));
+        }
+        let canon = fs::canonicalize(&path)?;
+        if !canon.starts_with(canon_events_dir) {
+            return Err(ErpError::Validation(format!(
+                "path escapes ledger/events: '{}'",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            collect_jsonl_files(&canon, canon_events_dir, out)?;
+        } else if meta.is_file() && canon.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(canon);
         }
     }
     Ok(())
@@ -709,55 +1303,17 @@ impl EventStore for JsonlSqliteStore {
         if events.is_empty() {
             return Ok(vec![]);
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction()?;
-        let mut appended = Vec::new();
-        let mut touched_segments: BTreeSet<PathBuf> = BTreeSet::new();
+        self.append_locked(None, events)
+    }
 
-        for ev in events {
-            let Some(seq) = insert_event_row(&tx, ev)? else {
-                continue;
-            };
-            let bucket = ev.period_bucket();
-            let writer = Self::sanitize_writer(&ev.writer_id);
-            let seg_dir = self.events_dir.join(&bucket);
-            fs::create_dir_all(&seg_dir)?;
-            let seg_path = seg_dir.join(format!("{writer}.jsonl"));
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&seg_path)?;
-            let mut stored = ev.clone();
-            stored.seq = None; // Git JSONL never embeds local SQLite autoincrement seq
-            serde_json::to_writer(&mut file, &stored)?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-            touched_segments.insert(seg_path);
-
-            let mut ret = ev.clone();
-            ret.seq = Some(seq);
-            appended.push(ret);
-        }
-
-        for seg_path in touched_segments {
-            let rel = seg_path
-                .strip_prefix(&self.events_dir)
-                .unwrap_or(&seg_path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let bytes = fs::read(&seg_path)?;
-            let hash = format!("{:x}", Sha256::digest(&bytes));
-            tx.execute(
-                "INSERT OR REPLACE INTO segment_sync(rel_path, byte_len, sha256, synced_at) VALUES (?1, ?2, ?3, ?4)",
-                params![rel, bytes.len() as i64, hash, Utc::now().to_rfc3339()],
-            )?;
-        }
-
-        tx.commit()?;
-        Ok(appended)
+    fn append_expected(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        expected_version: u64,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        self.append_locked(Some((aggregate_type, aggregate_id, expected_version)), events)
     }
 
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
@@ -796,16 +1352,40 @@ impl EventStore for JsonlSqliteStore {
     }
 
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
-        let path = self
+        self.verify_store_dirs()?;
+        let safe_company = Self::sanitize_checkpoint_company(cp.company.as_str())?;
+        let filename = format!("{}-{}.checkpoint.json", safe_company, cp.period.key());
+        let path = self.checkpoints_dir.join(&filename);
+        ensure_file_no_symlink_confined(&path, &self.checkpoints_dir, true)?;
+        let tmp_path = self
             .checkpoints_dir
-            .join(format!("{}-{}.checkpoint.json", cp.company, cp.period.key()));
+            .join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4()));
+        if path.parent() != Some(self.checkpoints_dir.as_path())
+            || tmp_path.parent() != Some(self.checkpoints_dir.as_path())
+        {
+            return Err(ErpError::Validation(format!(
+                "checkpoint path escapes checkpoints directory for company '{}'",
+                cp.company
+            )));
+        }
         let pretty = serde_json::to_string_pretty(cp)?;
-        fs::write(path, pretty)?;
         let mut conn = self
             .conn
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let write_result: ErpResult<()> = (|| {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(pretty.as_bytes())?;
+            f.sync_data()?;
+            drop(f);
+            fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         upsert_checkpoint(&tx, cp)?;
         tx.commit()?;
         Ok(())

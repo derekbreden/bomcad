@@ -157,15 +157,15 @@ pub fn render_shop_floor_traveler_pdf(
     let git_short = work_order
         .git_commit
         .as_deref()
-        .map(|s| if s.len() > 10 { &s[..10] } else { s })
-        .unwrap_or("-");
+        .map(|s| s.chars().take(10).collect::<String>())
+        .unwrap_or_else(|| "-".into());
     doc.draw_kv_strip(&[
         ("Part ID", work_order.part_id.0.clone()),
         ("Revision", work_order.revision.0.clone()),
         ("Plant", work_order.plant.0.clone()),
         ("Planned Start", work_order.planned_start.to_string()),
         ("Planned Due", work_order.planned_due.to_string()),
-        ("CAD Commit", git_short.to_string()),
+        ("CAD Commit", git_short),
     ]);
 
     // Part Specification & MES Scan Cards.

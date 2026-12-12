@@ -858,11 +858,30 @@ async fn live_enterprise_http_endpoints_and_rbac_enforcement() {
     assert_eq!(st, 200);
     assert_eq!(assets["data"]["assets"].as_array().unwrap().len(), 1);
 
-    let (st, spare) = http_json(
+    // Role::Agent can preview 3D spare picks read-only, while direct persistence requires human role.
+    let (st_agent_persist, agent_persist_err) = http_json(
         addr,
         "POST",
         "/api/field/pick-spare",
         &[("X-Bomcad-Actor", "field-agent"), ("X-Bomcad-Role", "agent")],
+        Some(&json!({
+            "serial_no": "SN-VT-2016-0042",
+            "picked_solid": "slip_ring_brush_01@face:3",
+            "as_of": "2026-06-15",
+            "preview_only": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_agent_persist, 403,
+        "Role::Agent must be blocked from directly persisting field.spare_resolved: {agent_persist_err}"
+    );
+
+    let (st, spare) = http_json(
+        addr,
+        "POST",
+        "/api/field/pick-spare",
+        &[("X-Bomcad-Actor", "field-sales"), ("X-Bomcad-Role", "sales_rep")],
         Some(&json!({
             "serial_no": "SN-VT-2016-0042",
             "picked_solid": "slip_ring_brush_01@face:3",

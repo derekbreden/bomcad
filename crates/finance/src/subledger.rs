@@ -206,6 +206,41 @@ pub(crate) struct SubledgerSettlementPayload {
     pub cash_functional_amount: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub realized_fx_gain_loss: Decimal,
+    /// Unreversed FX revaluation balance delta reclassified out of `6110` on settlement.
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub revaluation_delta_cleared: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CreditNoteAppliedPayload {
+    pub application_id: String,
+    pub credit_note_id: String,
+    pub target_invoice_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_entry_id: Option<String>,
+    pub apply_date: NaiveDate,
+    pub currency: Currency,
+    pub functional_currency: Currency,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub functional_amount: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub target_functional_amount: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub credit_note_functional_amount: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub revaluation_delta_cleared: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub credit_note_revaluation_delta_cleared: Decimal,
 }
 
 fn round_ccy(amount: Decimal, currency: Currency) -> Decimal {
@@ -500,7 +535,9 @@ impl FinanceEngine {
             ));
         }
 
-        let open_items = self.open_ap_items(store, &payment.company, payment.payment_date)?;
+        // Validate remaining open balance across ALL unreversed settlements regardless of date
+        // so backdated payments cannot double-settle an already paid invoice.
+        let open_items = self.open_ap_items(store, &payment.company, NaiveDate::MAX)?;
         let item = open_items
             .into_iter()
             .find(|i| i.invoice_id == payment.invoice_id)
@@ -510,6 +547,19 @@ impl FinanceEngine {
                     payment.invoice_id, payment.company, payment.payment_date
                 ))
             })?;
+
+        if item.open_amount <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "cannot post AP payment against credit note '{}' (open_amount={})",
+                item.invoice_id, item.open_amount
+            )));
+        }
+        if payment.payment_date < item.issue_date {
+            return Err(ErpError::Validation(format!(
+                "payment date {} precedes AP invoice '{}' posting date {}",
+                payment.payment_date, item.invoice_id, item.issue_date
+            )));
+        }
 
         if payment.currency != item.currency {
             return Err(ErpError::CurrencyMismatch {
@@ -545,6 +595,50 @@ impl FinanceEngine {
             round_ccy(payment.amount * payment.fx_rate_to_functional, fn_ccy)
         };
 
+        // Reject payments on or before any FX revaluation that has not already been reversed
+        // on or before payment_date (including auto-reversed revaluations reversed later).
+        self.ensure_no_blocking_fx_revaluation(
+            store,
+            &payment.company,
+            SubledgerKind::Ap,
+            &item.invoice_id,
+            payment.payment_date,
+            "post AP payment",
+        )?;
+
+        // Query active revaluation deltas at NaiveDate::MAX (matching open_ap_items(NaiveDate::MAX))
+        // and forbid backdating before an existing unreversed settlement whenever an active
+        // revaluation delta exists so partial settlements can never double-clear 6110/2100.
+        let active_reval = self
+            .active_revaluation_deltas(store, &payment.company, NaiveDate::MAX)?
+            .get(&(SubledgerKind::Ap, item.invoice_id.clone()))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let (latest_settle_date, any_reval_cleared) = self.latest_unreversed_settlement_info(
+            store,
+            &payment.company,
+            SubledgerKind::Ap,
+            &item.invoice_id,
+        )?;
+        if (!active_reval.is_zero() || any_reval_cleared)
+            && let Some(latest) = latest_settle_date
+            && payment.payment_date < latest
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate AP payment for '{}' to {} before existing unreversed settlement on {} while FX revaluation clearing is active",
+                item.invoice_id, payment.payment_date, latest
+            )));
+        }
+
+        let reval_cleared = if active_reval.is_zero() {
+            Decimal::ZERO
+        } else if payment.amount == item.open_amount {
+            active_reval
+        } else {
+            round_ccy(active_reval * payment.amount / item.open_amount, fn_ccy)
+        };
+        let control_clear_fn = booked_fn + reval_cleared;
+
         // Paying a liability: if cash_fn < booked_fn => Gain (+); if cash_fn > booked_fn => Loss (-).
         let realized_fx_gain_loss = booked_fn - cash_fn;
 
@@ -553,27 +647,85 @@ impl FinanceEngine {
             .clone()
             .unwrap_or_else(|| AccountCode::from(accounts::CASH));
 
-        let mut lines = vec![
-            make_line(
-                item.control_account.clone(),
-                true,
-                payment.amount,
-                payment.currency,
-                booked_fn,
-                fn_ccy,
-                format!("AP Payment {} settling {}", payment.payment_id, item.invoice_id),
-            )
-            .with_partner(item.partner_company.clone()),
-            make_line(
-                cash_account,
+        let mut lines = Vec::new();
+        if control_clear_fn >= Decimal::ZERO {
+            lines.push(
+                make_line(
+                    item.control_account.clone(),
+                    true,
+                    payment.amount,
+                    payment.currency,
+                    control_clear_fn,
+                    fn_ccy,
+                    format!("AP Payment {} settling {}", payment.payment_id, item.invoice_id),
+                )
+                .with_partner(item.partner_company.clone()),
+            );
+        } else {
+            // Revaluation write-down exceeded remaining booked functional amount (e.g., JPY penny
+            // residual on final installment): clear tx amount with 0 fn debit and post the exact
+            // functional credit adjustment so GL 2100 and 6110 reconcile to 0.00.
+            lines.push(
+                make_line(
+                    item.control_account.clone(),
+                    true,
+                    payment.amount,
+                    payment.currency,
+                    Decimal::ZERO,
+                    fn_ccy,
+                    format!("AP Payment {} settling {}", payment.payment_id, item.invoice_id),
+                )
+                .with_partner(item.partner_company.clone()),
+            );
+            lines.push(
+                make_line(
+                    item.control_account.clone(),
+                    false,
+                    Decimal::ZERO,
+                    payment.currency,
+                    -control_clear_fn,
+                    fn_ccy,
+                    format!(
+                        "AP Payment {} FX revaluation carrying adjustment for {}",
+                        payment.payment_id, item.invoice_id
+                    ),
+                )
+                .with_partner(item.partner_company.clone()),
+            );
+        }
+        lines.push(make_line(
+            cash_account,
+            false,
+            payment.amount,
+            payment.currency,
+            cash_fn,
+            fn_ccy,
+            format!("Cash disbursement {} for {}", payment.payment_id, item.invoice_id),
+        ));
+
+        if reval_cleared > Decimal::ZERO {
+            // Prior AP revaluation increased liability (DR 6110 / CR 2100); reverse by crediting 6110.
+            lines.push(make_line(
+                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
                 false,
-                payment.amount,
+                Decimal::ZERO,
                 payment.currency,
-                cash_fn,
+                reval_cleared,
                 fn_ccy,
-                format!("Cash disbursement {} for {}", payment.payment_id, item.invoice_id),
-            ),
-        ];
+                format!("Reclassify unrealized FX loss on AP payment {}", payment.payment_id),
+            ));
+        } else if reval_cleared < Decimal::ZERO {
+            // Prior AP revaluation decreased liability (DR 2100 / CR 6110); reverse by debiting 6110.
+            lines.push(make_line(
+                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                true,
+                Decimal::ZERO,
+                payment.currency,
+                -reval_cleared,
+                fn_ccy,
+                format!("Reclassify unrealized FX gain on AP payment {}", payment.payment_id),
+            ));
+        }
 
         if realized_fx_gain_loss > Decimal::ZERO {
             // FX Gain -> Credit 6100 (zero in foreign tx currency; functional currency gain).
@@ -625,6 +777,7 @@ impl FinanceEngine {
             booked_functional_amount: booked_fn,
             cash_functional_amount: cash_fn,
             realized_fx_gain_loss,
+            revaluation_delta_cleared: reval_cleared,
         };
         let sub_ev = EventEnvelope::new(
             payment.company.clone(),
@@ -655,19 +808,17 @@ impl FinanceEngine {
         })
     }
 
-    /// Posts a Customer Invoice (`TaxInvoice`) to the AR subledger and Universal Journal.
-    ///
-    /// - Uses `1250` (`INTERCOMPANY_RECEIVABLE`) for intercompany invoices and `1200` (`ACCOUNTS_RECEIVABLE`) otherwise.
-    /// - Credits `revenue_account` (defaults to `4050` for intercompany, `4100` for WBS ETO invoices,
-    ///   or `4000` `PRODUCT_REVENUE` otherwise) plus `2200` (`TAX_PAYABLE`) when `tax_total > 0`.
-    pub fn post_ar_invoice(
+    /// Validates and stages a Customer Invoice (`TaxInvoice`) for the AR subledger and Universal
+    /// Journal without appending to `store`, allowing callers to commit AR + companion events in a
+    /// single atomic `store.append(&batch)` call.
+    pub fn prepare_ar_invoice(
         &self,
         store: &dyn EventStore,
         actor: &Actor,
         invoice: &TaxInvoice,
         functional_currency: Currency,
         revenue_account: Option<AccountCode>,
-    ) -> ErpResult<SubledgerInvoicePosting> {
+    ) -> ErpResult<(SubledgerInvoicePosting, Vec<EventEnvelope>)> {
         Authorizer::check(actor, Permission::PostInvoice, &invoice.company, None)?;
         validate_invoice(invoice, functional_currency)?;
 
@@ -795,15 +946,37 @@ impl FinanceEngine {
         .with_occurred_at(date_to_utc(posting_date));
         let sub_ev_id = sub_ev.id;
 
-        let journal = self.post_journal_checked(store, actor, entry, vec![sub_ev])?;
-        Ok(SubledgerInvoicePosting {
-            invoice_id: invoice.invoice_id.clone(),
-            subledger: SubledgerKind::Ar,
-            journal,
-            subledger_event_id: sub_ev_id,
-            control_account: receivable_account,
-            functional_grand_total: fn_grand,
-        })
+        let (journal, batch) = self.prepare_journal_checked(store, actor, entry, vec![sub_ev])?;
+        Ok((
+            SubledgerInvoicePosting {
+                invoice_id: invoice.invoice_id.clone(),
+                subledger: SubledgerKind::Ar,
+                journal,
+                subledger_event_id: sub_ev_id,
+                control_account: receivable_account,
+                functional_grand_total: fn_grand,
+            },
+            batch,
+        ))
+    }
+
+    /// Posts a Customer Invoice (`TaxInvoice`) to the AR subledger and Universal Journal.
+    ///
+    /// - Uses `1250` (`INTERCOMPANY_RECEIVABLE`) for intercompany invoices and `1200` (`ACCOUNTS_RECEIVABLE`) otherwise.
+    /// - Credits `revenue_account` (defaults to `4050` for intercompany, `4100` for WBS ETO invoices,
+    ///   or `4000` `PRODUCT_REVENUE` otherwise) plus `2200` (`TAX_PAYABLE`) when `tax_total > 0`.
+    pub fn post_ar_invoice(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        invoice: &TaxInvoice,
+        functional_currency: Currency,
+        revenue_account: Option<AccountCode>,
+    ) -> ErpResult<SubledgerInvoicePosting> {
+        let (posting, batch) =
+            self.prepare_ar_invoice(store, actor, invoice, functional_currency, revenue_account)?;
+        store.append(&batch)?;
+        Ok(posting)
     }
 
     /// Posts a Customer Receipt against an open AR invoice, automatically booking Realized FX
@@ -827,7 +1000,9 @@ impl FinanceEngine {
             ));
         }
 
-        let open_items = self.open_ar_items(store, &receipt.company, receipt.receipt_date)?;
+        // Validate remaining open balance across ALL unreversed settlements regardless of date
+        // so backdated receipts cannot double-settle an already settled invoice.
+        let open_items = self.open_ar_items(store, &receipt.company, NaiveDate::MAX)?;
         let item = open_items
             .into_iter()
             .find(|i| i.invoice_id == receipt.invoice_id)
@@ -837,6 +1012,19 @@ impl FinanceEngine {
                     receipt.invoice_id, receipt.company, receipt.receipt_date
                 ))
             })?;
+
+        if item.open_amount <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "cannot post AR receipt against credit note '{}' (open_amount={})",
+                item.invoice_id, item.open_amount
+            )));
+        }
+        if receipt.receipt_date < item.issue_date {
+            return Err(ErpError::Validation(format!(
+                "receipt date {} precedes AR invoice '{}' posting date {}",
+                receipt.receipt_date, item.invoice_id, item.issue_date
+            )));
+        }
 
         if receipt.currency != item.currency {
             return Err(ErpError::CurrencyMismatch {
@@ -872,6 +1060,50 @@ impl FinanceEngine {
             round_ccy(receipt.amount * receipt.fx_rate_to_functional, fn_ccy)
         };
 
+        // Reject receipts on or before any FX revaluation that has not already been reversed
+        // on or before receipt_date (including auto-reversed revaluations reversed later).
+        self.ensure_no_blocking_fx_revaluation(
+            store,
+            &receipt.company,
+            SubledgerKind::Ar,
+            &item.invoice_id,
+            receipt.receipt_date,
+            "post AR receipt",
+        )?;
+
+        // Query active revaluation deltas at NaiveDate::MAX (matching open_ar_items(NaiveDate::MAX))
+        // and forbid backdating before an existing unreversed settlement whenever an active
+        // revaluation delta exists so partial settlements can never double-clear 6110/1200.
+        let active_reval = self
+            .active_revaluation_deltas(store, &receipt.company, NaiveDate::MAX)?
+            .get(&(SubledgerKind::Ar, item.invoice_id.clone()))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let (latest_settle_date, any_reval_cleared) = self.latest_unreversed_settlement_info(
+            store,
+            &receipt.company,
+            SubledgerKind::Ar,
+            &item.invoice_id,
+        )?;
+        if (!active_reval.is_zero() || any_reval_cleared)
+            && let Some(latest) = latest_settle_date
+            && receipt.receipt_date < latest
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate AR receipt for '{}' to {} before existing unreversed settlement on {} while FX revaluation clearing is active",
+                item.invoice_id, receipt.receipt_date, latest
+            )));
+        }
+
+        let reval_cleared = if active_reval.is_zero() {
+            Decimal::ZERO
+        } else if receipt.amount == item.open_amount {
+            active_reval
+        } else {
+            round_ccy(active_reval * receipt.amount / item.open_amount, fn_ccy)
+        };
+        let control_clear_fn = booked_fn + reval_cleared;
+
         // Collecting a receivable: if cash_fn > booked_fn => Gain (+); if cash_fn < booked_fn => Loss (-).
         let realized_fx_gain_loss = cash_fn - booked_fn;
 
@@ -880,27 +1112,83 @@ impl FinanceEngine {
             .clone()
             .unwrap_or_else(|| AccountCode::from(accounts::CASH));
 
-        let mut lines = vec![
-            make_line(
-                cash_account,
+        let mut lines = vec![make_line(
+            cash_account,
+            true,
+            receipt.amount,
+            receipt.currency,
+            cash_fn,
+            fn_ccy,
+            format!("Cash receipt {} for {}", receipt.receipt_id, item.invoice_id),
+        )];
+        if control_clear_fn >= Decimal::ZERO {
+            lines.push(
+                make_line(
+                    item.control_account.clone(),
+                    false,
+                    receipt.amount,
+                    receipt.currency,
+                    control_clear_fn,
+                    fn_ccy,
+                    format!("AR Receipt {} settling {}", receipt.receipt_id, item.invoice_id),
+                )
+                .with_partner(item.partner_company.clone()),
+            );
+        } else {
+            // Revaluation write-down exceeded remaining booked functional amount: clear tx amount
+            // with 0 fn credit and post the exact functional debit adjustment so GL 1200 & 6110 clear to 0.00.
+            lines.push(
+                make_line(
+                    item.control_account.clone(),
+                    false,
+                    receipt.amount,
+                    receipt.currency,
+                    Decimal::ZERO,
+                    fn_ccy,
+                    format!("AR Receipt {} settling {}", receipt.receipt_id, item.invoice_id),
+                )
+                .with_partner(item.partner_company.clone()),
+            );
+            lines.push(
+                make_line(
+                    item.control_account.clone(),
+                    true,
+                    Decimal::ZERO,
+                    receipt.currency,
+                    -control_clear_fn,
+                    fn_ccy,
+                    format!(
+                        "AR Receipt {} FX revaluation carrying adjustment for {}",
+                        receipt.receipt_id, item.invoice_id
+                    ),
+                )
+                .with_partner(item.partner_company.clone()),
+            );
+        }
+
+        if reval_cleared > Decimal::ZERO {
+            // Prior AR revaluation increased receivable (DR 1200 / CR 6110); reverse by debiting 6110.
+            lines.push(make_line(
+                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
                 true,
-                receipt.amount,
+                Decimal::ZERO,
                 receipt.currency,
-                cash_fn,
+                reval_cleared,
                 fn_ccy,
-                format!("Cash receipt {} for {}", receipt.receipt_id, item.invoice_id),
-            ),
-            make_line(
-                item.control_account.clone(),
+                format!("Reclassify unrealized FX gain on AR receipt {}", receipt.receipt_id),
+            ));
+        } else if reval_cleared < Decimal::ZERO {
+            // Prior AR revaluation decreased receivable (DR 6110 / CR 1200); reverse by crediting 6110.
+            lines.push(make_line(
+                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
                 false,
-                receipt.amount,
+                Decimal::ZERO,
                 receipt.currency,
-                booked_fn,
+                -reval_cleared,
                 fn_ccy,
-                format!("AR Receipt {} settling {}", receipt.receipt_id, item.invoice_id),
-            )
-            .with_partner(item.partner_company.clone()),
-        ];
+                format!("Reclassify unrealized FX loss on AR receipt {}", receipt.receipt_id),
+            ));
+        }
 
         if realized_fx_gain_loss > Decimal::ZERO {
             lines.push(make_line(
@@ -950,6 +1238,7 @@ impl FinanceEngine {
             booked_functional_amount: booked_fn,
             cash_functional_amount: cash_fn,
             realized_fx_gain_loss,
+            revaluation_delta_cleared: reval_cleared,
         };
         let sub_ev = EventEnvelope::new(
             receipt.company.clone(),
@@ -1020,6 +1309,431 @@ impl FinanceEngine {
         self.build_aging_report(store, company, SubledgerKind::Ar, as_of)
     }
 
+    /// Explicitly applies an unapplied AP or AR credit note against a specific open target invoice,
+    /// reducing both the credit note's unapplied balance and the target invoice's open balance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_credit_note(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        kind: SubledgerKind,
+        company: &CompanyCode,
+        credit_note_id: &str,
+        target_invoice_id: &str,
+        amount: Decimal,
+        apply_date: NaiveDate,
+    ) -> ErpResult<EventId> {
+        Authorizer::check(actor, Permission::PostJournal, company, None)?;
+        self.validate_entry_period_writable(
+            store,
+            actor,
+            company,
+            FiscalPeriod::from_date(apply_date),
+            apply_date,
+        )?;
+        if amount <= Decimal::ZERO {
+            return Err(ErpError::Validation(
+                "credit note application amount must be positive".into(),
+            ));
+        }
+
+        let open_items = self.compute_open_items(store, company, kind, NaiveDate::MAX)?;
+        let cn = open_items
+            .iter()
+            .find(|i| i.invoice_id == credit_note_id)
+            .ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "open credit note '{credit_note_id}' not found for company '{company}'"
+                ))
+            })?;
+        if cn.open_amount >= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "'{credit_note_id}' is not an unapplied credit note (open_amount={})",
+                cn.open_amount
+            )));
+        }
+        let target = open_items
+            .iter()
+            .find(|i| i.invoice_id == target_invoice_id)
+            .ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "open invoice '{target_invoice_id}' not found for company '{company}'"
+                ))
+            })?;
+        if target.open_amount <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "target '{target_invoice_id}' is not an open positive invoice"
+            )));
+        }
+        if cn.currency != target.currency {
+            return Err(ErpError::CurrencyMismatch {
+                expected: target.currency,
+                actual: cn.currency,
+            });
+        }
+        if cn.control_account != target.control_account {
+            return Err(ErpError::Validation(format!(
+                "credit note '{credit_note_id}' control account ({}) differs from target invoice '{target_invoice_id}' ({})",
+                cn.control_account.as_str(),
+                target.control_account.as_str()
+            )));
+        }
+        if cn.partner_company != target.partner_company {
+            return Err(ErpError::Validation(format!(
+                "credit note '{credit_note_id}' partner company ({:?}) differs from target invoice '{target_invoice_id}' ({:?})",
+                cn.partner_company, target.partner_company
+            )));
+        }
+        if cn.counterparty_name != target.counterparty_name
+            || cn.counterparty_tax_id != target.counterparty_tax_id
+        {
+            return Err(ErpError::Validation(format!(
+                "credit note '{credit_note_id}' counterparty ('{}' / '{}') differs from target invoice '{target_invoice_id}' ('{}' / '{}')",
+                cn.counterparty_name,
+                cn.counterparty_tax_id,
+                target.counterparty_name,
+                target.counterparty_tax_id
+            )));
+        }
+        if apply_date < cn.issue_date || apply_date < target.issue_date {
+            return Err(ErpError::Validation(format!(
+                "credit note application date {apply_date} precedes credit note ({}) or target invoice ({}) posting date",
+                cn.issue_date, target.issue_date
+            )));
+        }
+
+        self.ensure_no_blocking_fx_revaluation(
+            store,
+            company,
+            kind,
+            target_invoice_id,
+            apply_date,
+            "apply credit note",
+        )?;
+        self.ensure_no_blocking_fx_revaluation(
+            store,
+            company,
+            kind,
+            credit_note_id,
+            apply_date,
+            "apply credit note",
+        )?;
+
+        let cn_avail = -cn.open_amount;
+        let cn_avail_fn = -cn.open_functional_amount;
+        if amount > cn_avail {
+            return Err(ErpError::Validation(format!(
+                "application amount ({amount}) exceeds unapplied credit note balance ({cn_avail}) on '{credit_note_id}'"
+            )));
+        }
+        if amount > target.open_amount {
+            return Err(ErpError::Validation(format!(
+                "application amount ({amount}) exceeds open balance ({}) on target invoice '{target_invoice_id}'",
+                target.open_amount
+            )));
+        }
+
+        let fn_ccy = target.functional_currency;
+        let target_fn = if amount == target.open_amount {
+            target.open_functional_amount
+        } else {
+            round_ccy(amount * target.booking_fx_rate, fn_ccy)
+                .min(target.open_functional_amount)
+        };
+        let cn_fn = if amount == cn_avail {
+            cn_avail_fn
+        } else {
+            round_ccy(amount * cn.booking_fx_rate, fn_ccy).min(cn_avail_fn)
+        };
+
+        // Query active revaluation deltas at NaiveDate::MAX (matching compute_open_items(NaiveDate::MAX))
+        // and forbid backdating before an existing unreversed settlement/CN application whenever FX
+        // revaluation clearing is active on either the target invoice or the credit note.
+        let active_revals = self.active_revaluation_deltas(store, company, NaiveDate::MAX)?;
+        let active_reval_target = active_revals
+            .get(&(kind, target_invoice_id.to_string()))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let active_reval_cn = active_revals
+            .get(&(kind, credit_note_id.to_string()))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let (latest_settle_date, any_reval_cleared) = self.latest_unreversed_settlement_info(
+            store,
+            company,
+            kind,
+            target_invoice_id,
+        )?;
+        if (!active_reval_target.is_zero() || any_reval_cleared)
+            && let Some(latest) = latest_settle_date
+            && apply_date < latest
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate credit note application on '{target_invoice_id}' to {apply_date} before existing unreversed settlement on {latest} while FX revaluation clearing is active"
+            )));
+        }
+        let (latest_cn_date, any_cn_reval_cleared) =
+            self.latest_unreversed_settlement_info(store, company, kind, credit_note_id)?;
+        if (!active_reval_cn.is_zero() || any_cn_reval_cleared)
+            && let Some(latest) = latest_cn_date
+            && apply_date < latest
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate credit note application on '{credit_note_id}' to {apply_date} before existing unreversed application on {latest} while FX revaluation clearing is active"
+            )));
+        }
+        let target_reval_cleared = if active_reval_target.is_zero() {
+            Decimal::ZERO
+        } else if amount == target.open_amount {
+            active_reval_target
+        } else {
+            round_ccy(active_reval_target * amount / target.open_amount, fn_ccy)
+        };
+        let cn_reval_cleared = if active_reval_cn.is_zero() {
+            Decimal::ZERO
+        } else if amount == cn_avail {
+            active_reval_cn
+        } else {
+            round_ccy(active_reval_cn * amount / cn_avail, fn_ccy)
+        };
+
+        let net_reval_cleared = target_reval_cleared + cn_reval_cleared;
+        let (control_debit_delta, reval_debit_6110, realized_credit_6100) = match kind {
+            SubledgerKind::Ar => (
+                cn_fn - target_fn - net_reval_cleared,
+                net_reval_cleared,
+                cn_fn - target_fn,
+            ),
+            SubledgerKind::Ap => (
+                target_fn + net_reval_cleared - cn_fn,
+                -net_reval_cleared,
+                target_fn - cn_fn,
+            ),
+        };
+
+        let mut gl_lines = Vec::new();
+        if !control_debit_delta.is_zero() {
+            gl_lines.push(
+                make_line(
+                    target.control_account.clone(),
+                    control_debit_delta > Decimal::ZERO,
+                    Decimal::ZERO,
+                    cn.currency,
+                    control_debit_delta.abs(),
+                    fn_ccy,
+                    format!(
+                        "FX clearing adjustment applying credit note {credit_note_id} to {target_invoice_id}"
+                    ),
+                )
+                .with_partner(target.partner_company.clone()),
+            );
+        }
+        if !reval_debit_6110.is_zero() {
+            gl_lines.push(make_line(
+                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                reval_debit_6110 > Decimal::ZERO,
+                Decimal::ZERO,
+                cn.currency,
+                reval_debit_6110.abs(),
+                fn_ccy,
+                format!(
+                    "Reclassify unrealized FX revaluation applying credit note {credit_note_id} to {target_invoice_id}"
+                ),
+            ));
+        }
+        if !realized_credit_6100.is_zero() {
+            gl_lines.push(make_line(
+                AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS),
+                realized_credit_6100 < Decimal::ZERO,
+                Decimal::ZERO,
+                cn.currency,
+                realized_credit_6100.abs(),
+                fn_ccy,
+                format!(
+                    "Realized FX difference applying credit note {credit_note_id} to {target_invoice_id}"
+                ),
+            ));
+        }
+
+        let (agg_type, ev_type) = match kind {
+            SubledgerKind::Ap => ("ap", "ap.credit_note_applied"),
+            SubledgerKind::Ar => ("ar", "ar.credit_note_applied"),
+        };
+        let app_id = format!("CN-APP-{credit_note_id}-{target_invoice_id}-{}", EventId::now());
+        let je_id = if gl_lines.is_empty() {
+            None
+        } else {
+            Some(format!("CN-FX-{app_id}"))
+        };
+        let payload = CreditNoteAppliedPayload {
+            application_id: app_id.clone(),
+            credit_note_id: credit_note_id.to_string(),
+            target_invoice_id: target_invoice_id.to_string(),
+            journal_entry_id: je_id.clone(),
+            apply_date,
+            currency: cn.currency,
+            functional_currency: fn_ccy,
+            amount,
+            functional_amount: target_fn,
+            target_functional_amount: Some(target_fn),
+            credit_note_functional_amount: Some(cn_fn),
+            revaluation_delta_cleared: target_reval_cleared,
+            credit_note_revaluation_delta_cleared: cn_reval_cleared,
+        };
+        let ev = EventEnvelope::new(
+            company.clone(),
+            None,
+            &actor.id,
+            &self.writer_id,
+            agg_type,
+            target_invoice_id,
+            ev_type,
+            serde_json::to_value(&payload)?,
+        )
+        .with_occurred_at(date_to_utc(apply_date));
+        let ev_id = ev.id;
+
+        if let Some(entry_id) = je_id {
+            let entry = JournalEntry {
+                id: entry_id,
+                company: company.clone(),
+                posting_date: apply_date,
+                document_date: apply_date,
+                period: FiscalPeriod::from_date(apply_date),
+                reference: format!("{credit_note_id}->{target_invoice_id}"),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: gl_lines,
+                posted_by: actor.id.clone(),
+            };
+            self.post_journal_checked(store, actor, entry, vec![ev])?;
+        } else {
+            store.append(&[ev])?;
+        }
+        Ok(ev_id)
+    }
+
+    /// Guard called by `FinanceEngine::reverse_journal_event` so AP/AR invoice, credit-note,
+    /// and `fx.revalued` journals cannot be reversed while dependent unreversed settlements,
+    /// credit-note applications, or FX revaluations would diverge or double-clear GL `1200`/`2100`/`6110`.
+    pub(crate) fn ensure_subledger_invoice_reversible(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        journal_entry_id: &str,
+        reversal_date: NaiveDate,
+    ) -> ErpResult<()> {
+        self.ensure_fx_revaluation_reversible(store, company, journal_entry_id, reversal_date)?;
+        let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+        for (kind, agg, inv_ev, settle_ev, cn_ev) in [
+            (
+                SubledgerKind::Ap,
+                "ap",
+                "ap.invoice_posted",
+                "ap.payment_posted",
+                "ap.credit_note_applied",
+            ),
+            (
+                SubledgerKind::Ar,
+                "ar",
+                "ar.invoice_posted",
+                "ar.receipt_posted",
+                "ar.credit_note_applied",
+            ),
+        ] {
+            let events = store.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                ..Default::default()
+            })?;
+            let mut matched_invoice: Option<SubledgerInvoicePayload> = None;
+            let mut settlements: Vec<SubledgerSettlementPayload> = Vec::new();
+            let mut cn_apps: Vec<CreditNoteAppliedPayload> = Vec::new();
+            for ev in events {
+                if ev.event_type == inv_ev {
+                    let p: SubledgerInvoicePayload = serde_json::from_value(ev.payload)?;
+                    if p.journal_entry_id == journal_entry_id {
+                        matched_invoice = Some(p);
+                    }
+                } else if ev.event_type == settle_ev {
+                    settlements.push(serde_json::from_value(ev.payload)?);
+                } else if ev.event_type == cn_ev {
+                    cn_apps.push(serde_json::from_value(ev.payload)?);
+                }
+            }
+            let Some(inv) = matched_invoice else {
+                continue;
+            };
+
+            let active_settlements: Vec<&str> = settlements
+                .iter()
+                .filter(|s| {
+                    s.invoice_id == inv.invoice_id && !reversed_all.contains(&s.journal_entry_id)
+                })
+                .map(|s| s.settlement_id.as_str())
+                .collect();
+            if !active_settlements.is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') while unreversed settlements exist ({}); reverse settlements first",
+                    inv.invoice_id,
+                    active_settlements.join(", ")
+                )));
+            }
+
+            let active_cn_apps: Vec<&str> = cn_apps
+                .iter()
+                .filter(|app| {
+                    (app.target_invoice_id == inv.invoice_id
+                        || app.credit_note_id == inv.invoice_id)
+                        && !app
+                            .journal_entry_id
+                            .as_ref()
+                            .is_some_and(|je| reversed_all.contains(je))
+                })
+                .map(|app| app.application_id.as_str())
+                .collect();
+            if !active_cn_apps.is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') while active credit-note applications exist ({})",
+                    inv.invoice_id,
+                    active_cn_apps.join(", ")
+                )));
+            }
+
+            self.ensure_no_blocking_fx_revaluation(
+                store,
+                company,
+                kind,
+                &inv.invoice_id,
+                reversal_date,
+                "reverse invoice journal",
+            )?;
+
+            let active_reval = self
+                .active_revaluation_deltas(store, company, NaiveDate::MAX)?
+                .get(&(kind, inv.invoice_id.clone()))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let active_reval_as_of = self
+                .active_revaluation_deltas(store, company, reversal_date)?
+                .get(&(kind, inv.invoice_id.clone()))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if !active_reval.is_zero() || !active_reval_as_of.is_zero() {
+                let delta = if !active_reval.is_zero() {
+                    active_reval
+                } else {
+                    active_reval_as_of
+                };
+                return Err(ErpError::Validation(format!(
+                    "cannot reverse {agg} invoice journal '{journal_entry_id}' (invoice '{}') while active unreversed FX revaluation delta ({delta}) exists; reverse the FX revaluation first",
+                    inv.invoice_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn compute_open_items(
         &self,
         store: &dyn EventStore,
@@ -1027,9 +1741,19 @@ impl FinanceEngine {
         kind: SubledgerKind,
         as_of: NaiveDate,
     ) -> ErpResult<Vec<OpenItem>> {
-        let (agg_type, inv_event, settle_event) = match kind {
-            SubledgerKind::Ap => ("ap", "ap.invoice_posted", "ap.payment_posted"),
-            SubledgerKind::Ar => ("ar", "ar.invoice_posted", "ar.receipt_posted"),
+        let (agg_type, inv_event, settle_event, cn_apply_event) = match kind {
+            SubledgerKind::Ap => (
+                "ap",
+                "ap.invoice_posted",
+                "ap.payment_posted",
+                "ap.credit_note_applied",
+            ),
+            SubledgerKind::Ar => (
+                "ar",
+                "ar.invoice_posted",
+                "ar.receipt_posted",
+                "ar.credit_note_applied",
+            ),
         };
 
         let reversed_jes = self.reversed_entry_ids_as_of(store, company, as_of)?;
@@ -1040,22 +1764,60 @@ impl FinanceEngine {
         })?;
 
         let mut invoices: BTreeMap<String, SubledgerInvoicePayload> = BTreeMap::new();
+        let mut credit_notes: BTreeMap<String, SubledgerInvoicePayload> = BTreeMap::new();
         let mut settlements: BTreeMap<String, Vec<SubledgerSettlementPayload>> = BTreeMap::new();
+        let mut cn_applications: Vec<CreditNoteAppliedPayload> = Vec::new();
 
         for ev in events {
             if ev.event_type == inv_event {
                 let p: SubledgerInvoicePayload = serde_json::from_value(ev.payload)?;
-                if p.posting_date <= as_of
-                    && p.kind != InvoiceKind::CreditNote
-                    && !reversed_jes.contains(&p.journal_entry_id)
-                {
-                    invoices.insert(p.invoice_id.clone(), p);
+                if p.posting_date <= as_of && !reversed_jes.contains(&p.journal_entry_id) {
+                    if p.kind == InvoiceKind::CreditNote {
+                        credit_notes.insert(p.invoice_id.clone(), p);
+                    } else {
+                        invoices.insert(p.invoice_id.clone(), p);
+                    }
                 }
             } else if ev.event_type == settle_event {
                 let p: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
                 if p.settlement_date <= as_of && !reversed_jes.contains(&p.journal_entry_id) {
                     settlements.entry(p.invoice_id.clone()).or_default().push(p);
                 }
+            } else if ev.event_type == cn_apply_event {
+                let p: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                if p.apply_date <= as_of
+                    && !p
+                        .journal_entry_id
+                        .as_ref()
+                        .is_some_and(|je| reversed_jes.contains(je))
+                {
+                    cn_applications.push(p);
+                }
+            }
+        }
+
+        let mut applied_to_target: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+        let mut applied_from_cn: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+        for app in cn_applications {
+            if credit_notes.contains_key(&app.credit_note_id)
+                && invoices.contains_key(&app.target_invoice_id)
+            {
+                let target_fn = app.target_functional_amount.unwrap_or(app.functional_amount);
+                let cn_fn = app
+                    .credit_note_functional_amount
+                    .unwrap_or(app.functional_amount);
+
+                let t = applied_to_target
+                    .entry(app.target_invoice_id)
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                t.0 += app.amount;
+                t.1 += target_fn;
+
+                let c = applied_from_cn
+                    .entry(app.credit_note_id)
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                c.0 += app.amount;
+                c.1 += cn_fn;
             }
         }
 
@@ -1068,6 +1830,10 @@ impl FinanceEngine {
                     open_amt -= s.amount;
                     open_fn -= s.booked_functional_amount;
                 }
+            }
+            if let Some((cn_amt, cn_fn)) = applied_to_target.get(&inv_id) {
+                open_amt -= *cn_amt;
+                open_fn -= *cn_fn;
             }
             if open_amt > Decimal::ZERO {
                 let days_past_due = (as_of - inv.due_date).num_days().max(0);
@@ -1091,6 +1857,40 @@ impl FinanceEngine {
                     open_functional_amount: open_fn,
                     days_past_due,
                     bucket: AgingBucket::from_days_past_due(days_past_due),
+                });
+            }
+        }
+
+        // Include unapplied Credit Notes as negative open items so subledger totals & AgingReport
+        // reconcile with GL 1200/2100 control accounts.
+        for (cn_id, cn) in credit_notes {
+            let (used_amt, used_fn) = applied_from_cn
+                .get(&cn_id)
+                .copied()
+                .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+            let remaining_amt = cn.grand_total - used_amt;
+            let remaining_fn = cn.functional_grand_total - used_fn;
+            if remaining_amt > Decimal::ZERO {
+                open.push(OpenItem {
+                    subledger: kind,
+                    invoice_id: cn.invoice_id,
+                    journal_entry_id: cn.journal_entry_id,
+                    company: company.clone(),
+                    counterparty_name: cn.counterparty_name,
+                    counterparty_tax_id: cn.counterparty_tax_id,
+                    partner_company: cn.partner_company,
+                    control_account: cn.control_account,
+                    issue_date: cn.posting_date,
+                    due_date: cn.due_date,
+                    currency: cn.currency,
+                    functional_currency: cn.functional_currency,
+                    booking_fx_rate: cn.booking_fx_rate,
+                    original_amount: -cn.grand_total,
+                    original_functional_amount: -cn.functional_grand_total,
+                    open_amount: -remaining_amt,
+                    open_functional_amount: -remaining_fn,
+                    days_past_due: 0,
+                    bucket: AgingBucket::Current,
                 });
             }
         }

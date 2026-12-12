@@ -98,8 +98,8 @@ impl Unit {
             Self::Mg => Decimal::new(1, 3),      // 0.001 g
             Self::G => Decimal::ONE,
             Self::Kg => Decimal::from(1_000),
-            Self::Lb => Decimal::new(45359237, 5), // 453.59237 g
-            Self::Oz => Decimal::new(28349523, 6), // 28.349523 g
+            Self::Lb => Decimal::new(45359237, 5),       // 453.59237 g
+            Self::Oz => Decimal::new(28349523125, 9),    // 28.349523125 g (exact 453.59237 / 16)
             // Volume base = ml (= cm3)
             Self::Mm3 => Decimal::new(1, 3),
             Self::Cm3 | Self::Ml => Decimal::ONE,
@@ -305,8 +305,14 @@ impl Qty {
                 self.unit, target
             )));
         }
-        let in_base = self.value * self.unit.to_base_factor();
-        let converted = (in_base / target.to_base_factor()).normalize();
+        let in_base = self
+            .value
+            .checked_mul(self.unit.to_base_factor())
+            .ok_or_else(|| ErpError::Validation("quantity conversion overflow".into()))?;
+        let converted = in_base
+            .checked_div(target.to_base_factor())
+            .ok_or_else(|| ErpError::Validation("quantity conversion overflow".into()))?
+            .normalize();
         Ok(Self {
             value: converted,
             unit: target,
@@ -315,16 +321,24 @@ impl Qty {
 
     pub fn checked_add(self, other: Self) -> ErpResult<Self> {
         let converted = other.convert_to(self.unit)?;
+        let value = self
+            .value
+            .checked_add(converted.value)
+            .ok_or_else(|| ErpError::Validation("quantity overflow in checked_add".into()))?;
         Ok(Self {
-            value: self.value + converted.value,
+            value,
             unit: self.unit,
         })
     }
 
     pub fn checked_sub(self, other: Self) -> ErpResult<Self> {
         let converted = other.convert_to(self.unit)?;
+        let value = self
+            .value
+            .checked_sub(converted.value)
+            .ok_or_else(|| ErpError::Validation("quantity overflow in checked_sub".into()))?;
         Ok(Self {
-            value: self.value - converted.value,
+            value,
             unit: self.unit,
         })
     }

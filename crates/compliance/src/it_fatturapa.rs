@@ -252,22 +252,24 @@ impl ItFatturaPaPack {
             escape_xml(&codice_destinatario)
         );
         let seller_phone = sanitize_telfax(&self.config.telefono);
-        let seller_email = invoice
+        let raw_seller_email = invoice
             .seller
             .email
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.config.email);
-        xml.push_str("      <ContattiTrasmittente>\n");
-        if let Some(ph) = &seller_phone {
-            let _ = writeln!(xml, "        <Telefono>{}</Telefono>", escape_xml(ph));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.email.trim());
+        let seller_email = is_valid_email_contatti(raw_seller_email).then_some(raw_seller_email);
+        if seller_phone.is_some() || seller_email.is_some() {
+            xml.push_str("      <ContattiTrasmittente>\n");
+            if let Some(ph) = &seller_phone {
+                let _ = writeln!(xml, "        <Telefono>{}</Telefono>", escape_xml(ph));
+            }
+            if let Some(em) = seller_email {
+                let _ = writeln!(xml, "        <Email>{}</Email>", escape_xml(em));
+            }
+            xml.push_str("      </ContattiTrasmittente>\n");
         }
-        let _ = writeln!(
-            xml,
-            "        <Email>{}</Email>",
-            escape_xml(seller_email.trim())
-        );
-        xml.push_str("      </ContattiTrasmittente>\n");
         if let Some(pec) = pec_destinatario {
             let _ = writeln!(
                 xml,
@@ -297,7 +299,7 @@ impl ItFatturaPaPack {
         let _ = writeln!(
             xml,
             "          <Denominazione>{}</Denominazione>",
-            escape_xml(&truncate_latin(&invoice.seller.legal_name, 80))
+            escape_xml(&truncate_latin_or(&invoice.seller.legal_name, 80, "CEDENTE"))
         );
         xml.push_str("        </Anagrafica>\n");
         let _ = writeln!(
@@ -310,13 +312,13 @@ impl ItFatturaPaPack {
         let _ = writeln!(
             xml,
             "        <Indirizzo>{}</Indirizzo>",
-            escape_xml(&truncate_latin(&invoice.seller.street, 60))
+            escape_xml(&truncate_latin_or(&invoice.seller.street, 60, "VIA NON SPECIFICATA"))
         );
         let _ = writeln!(xml, "        <CAP>{}</CAP>", escape_xml(&seller_cap));
         let _ = writeln!(
             xml,
             "        <Comune>{}</Comune>",
-            escape_xml(&truncate_latin(&invoice.seller.city, 60))
+            escape_xml(&truncate_latin_or(&invoice.seller.city, 60, "MILANO"))
         );
         if let Some(prov) = normalize_provincia(&invoice.seller.state) {
             let _ = writeln!(xml, "        <Provincia>{prov}</Provincia>");
@@ -324,14 +326,13 @@ impl ItFatturaPaPack {
         xml.push_str("        <Nazione>IT</Nazione>\n");
         xml.push_str("      </Sede>\n");
         if let (Some(uff), Some(num)) = (&self.config.rea_ufficio, &self.config.rea_numero) {
-            if let Some(prov) = normalize_provincia(uff) {
+            let clean_num = truncate_basic_latin(num, 20);
+            if let Some(prov) = normalize_provincia(uff)
+                && !clean_num.is_empty()
+            {
                 xml.push_str("      <IscrizioneREA>\n");
                 let _ = writeln!(xml, "        <Ufficio>{prov}</Ufficio>");
-                let _ = writeln!(
-                    xml,
-                    "        <NumeroREA>{}</NumeroREA>",
-                    escape_xml(&truncate_basic_latin(num, 20))
-                );
+                let _ = writeln!(xml, "        <NumeroREA>{}</NumeroREA>", escape_xml(&clean_num));
                 xml.push_str("        <StatoLiquidazione>LN</StatoLiquidazione>\n");
                 xml.push_str("      </IscrizioneREA>\n");
             }
@@ -369,11 +370,7 @@ impl ItFatturaPaPack {
             // Foreign buyer: IdFiscaleIVA with buyer ISO2 country + stripped foreign tax ID
             // (fallback "OO99999999999" per SDI technical specs when foreign buyer has no tax ID).
             let raw_foreign = strip_tax_prefix(&invoice.buyer.tax_id, &buyer_country);
-            let id_codice = if raw_foreign.is_empty() {
-                "OO99999999999".to_string()
-            } else {
-                truncate_basic_latin(&raw_foreign, 28)
-            };
+            let id_codice = truncate_basic_latin_or(&raw_foreign, 28, "OO99999999999");
             xml.push_str("        <IdFiscaleIVA>\n");
             let _ = writeln!(xml, "          <IdPaese>{}</IdPaese>", escape_xml(&buyer_country));
             let _ = writeln!(xml, "          <IdCodice>{}</IdCodice>", escape_xml(&id_codice));
@@ -383,7 +380,7 @@ impl ItFatturaPaPack {
         let _ = writeln!(
             xml,
             "          <Denominazione>{}</Denominazione>",
-            escape_xml(&truncate_latin(&invoice.buyer.legal_name, 80))
+            escape_xml(&truncate_latin_or(&invoice.buyer.legal_name, 80, "CESSIONARIO"))
         );
         xml.push_str("        </Anagrafica>\n");
         xml.push_str("      </DatiAnagrafici>\n");
@@ -391,13 +388,13 @@ impl ItFatturaPaPack {
         let _ = writeln!(
             xml,
             "        <Indirizzo>{}</Indirizzo>",
-            escape_xml(&truncate_latin(&invoice.buyer.street, 60))
+            escape_xml(&truncate_latin_or(&invoice.buyer.street, 60, "VIA NON SPECIFICATA"))
         );
         let _ = writeln!(xml, "        <CAP>{}</CAP>", escape_xml(&buyer_cap));
         let _ = writeln!(
             xml,
             "        <Comune>{}</Comune>",
-            escape_xml(&truncate_latin(&invoice.buyer.city, 60))
+            escape_xml(&truncate_latin_or(&invoice.buyer.city, 60, "NON SPECIFICATO"))
         );
         if buyer_is_it {
             if let Some(prov) = normalize_provincia(&invoice.buyer.state) {
@@ -435,12 +432,9 @@ impl ItFatturaPaPack {
             "        <ImportoTotaleDocumento>{}</ImportoTotaleDocumento>",
             format_tax_fixed(invoice.grand_total, 2)
         );
-        if !invoice.payment_terms.trim().is_empty() {
-            let _ = writeln!(
-                xml,
-                "        <Causale>{}</Causale>",
-                escape_xml(&truncate_latin(&invoice.payment_terms, 200))
-            );
+        let causale = truncate_latin(&invoice.payment_terms, 200);
+        if !causale.is_empty() {
+            let _ = writeln!(xml, "        <Causale>{}</Causale>", escape_xml(&causale));
         }
         xml.push_str("      </DatiGeneraliDocumento>\n");
         if let Some(po) = invoice.reference_po.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -448,7 +442,7 @@ impl ItFatturaPaPack {
             let _ = writeln!(
                 xml,
                 "        <IdDocumento>{}</IdDocumento>",
-                escape_xml(&truncate_basic_latin(po, 20))
+                escape_xml(&truncate_basic_latin_or(po, 20, "N/A"))
             );
             xml.push_str("      </DatiOrdineAcquisto>\n");
         }
@@ -457,6 +451,12 @@ impl ItFatturaPaPack {
         // 2. DatiBeniServizi
         xml.push_str("    <DatiBeniServizi>\n");
         for line in &invoice.lines {
+            if line.quantity.is_sign_negative() {
+                return Err(ErpError::Validation(format!(
+                    "FatturaPA DettaglioLinee {} has negative quantity '{}', which violates SDI QuantitaType",
+                    line.line_no, line.quantity
+                )));
+            }
             let pct = round_tax(line.tax_rate * Decimal::from(100), 2);
             xml.push_str("      <DettaglioLinee>\n");
             let _ = writeln!(xml, "        <NumeroLinea>{}</NumeroLinea>", line.line_no);
@@ -465,28 +465,28 @@ impl ItFatturaPaPack {
             let _ = writeln!(
                 xml,
                 "          <CodiceValore>{}</CodiceValore>",
-                escape_xml(&truncate_latin(line.part_id.as_str(), 35))
+                escape_xml(&truncate_latin_or(line.part_id.as_str(), 35, "SKU"))
             );
             xml.push_str("        </CodiceArticolo>\n");
             let _ = writeln!(
                 xml,
                 "        <Descrizione>{}</Descrizione>",
-                escape_xml(&truncate_latin(&line.description, 1000))
+                escape_xml(&truncate_latin_or(&line.description, 1000, "ARTICOLO"))
             );
             let _ = writeln!(
                 xml,
                 "        <Quantita>{}</Quantita>",
-                format_tax_fixed(line.quantity, 2)
+                format_fatturapa_decimal_2_to_8(line.quantity)
             );
             let _ = writeln!(
                 xml,
                 "        <UnitaMisura>{}</UnitaMisura>",
-                escape_xml(&truncate_basic_latin(line.unit.un_cefact_code(), 10))
+                escape_xml(&truncate_basic_latin_or(line.unit.un_cefact_code(), 10, "C62"))
             );
             let _ = writeln!(
                 xml,
                 "        <PrezzoUnitario>{}</PrezzoUnitario>",
-                format_tax_fixed(line.unit_price, 2)
+                format_fatturapa_decimal_2_to_8(line.unit_price)
             );
             let _ = writeln!(
                 xml,
@@ -550,7 +550,7 @@ impl ItFatturaPaPack {
         let _ = writeln!(
             xml,
             "        <Beneficiario>{}</Beneficiario>",
-            escape_xml(&truncate_latin(&invoice.seller.legal_name, 200))
+            escape_xml(&truncate_latin_or(&invoice.seller.legal_name, 200, "CEDENTE"))
         );
         let _ = writeln!(
             xml,
@@ -565,11 +565,12 @@ impl ItFatturaPaPack {
             "        <ImportoPagamento>{}</ImportoPagamento>",
             format_tax_fixed(invoice.grand_total, 2)
         );
-        if !self.config.istituto_finanziario.trim().is_empty() {
+        let istituto = truncate_latin(&self.config.istituto_finanziario, 80);
+        if !istituto.is_empty() {
             let _ = writeln!(
                 xml,
                 "        <IstitutoFinanziario>{}</IstitutoFinanziario>",
-                escape_xml(&truncate_latin(&self.config.istituto_finanziario, 80))
+                escape_xml(&istituto)
             );
         }
         if !self.config.iban.trim().is_empty() {
@@ -616,6 +617,21 @@ impl CompliancePack for ItFatturaPaPack {
         let buyer_is_it = buyer_country == "IT";
         let buyer_is_eu_other = !buyer_is_it && is_eu_member_state(&buyer_country);
 
+        // SDI FatturaPA `QuantitaType` (`[0-9]{1,12}\.[0-9]{2,8}`) forbids negative quantities;
+        // normalize negative quantities via `.abs()` on TD04 credit notes and reject them on invoices.
+        for line in &mut invoice.lines {
+            if line.quantity.is_sign_negative() {
+                if invoice.kind == InvoiceKind::CreditNote {
+                    line.quantity = line.quantity.abs();
+                } else {
+                    return Err(ErpError::Validation(format!(
+                        "FatturaPA DettaglioLinee {} has negative quantity '{}', which violates SDI QuantitaType",
+                        line.line_no, line.quantity
+                    )));
+                }
+            }
+        }
+
         let mut subtotal = Decimal::ZERO;
         let mut tax_total = Decimal::ZERO;
         let mut grouped: BTreeMap<(String, Decimal), (Decimal, Decimal, bool)> = BTreeMap::new();
@@ -630,7 +646,8 @@ impl CompliancePack for ItFatturaPaPack {
             validate_eu_vat_id(&invoice.buyer.tax_id, &buyer_country)?;
 
             for line in &mut invoice.lines {
-                line.line_total = round_tax(line.quantity * line.unit_price, 2);
+                line.line_total =
+                    round_tax(round_tax(line.quantity, 8) * round_tax(line.unit_price, 8), 2);
                 let requested = line.tax_category.trim().to_ascii_uppercase();
                 let natura = if requested == "N3.2"
                     || (requested.starts_with("N6.") && is_valid_sdi_natura(&requested))
@@ -660,7 +677,8 @@ impl CompliancePack for ItFatturaPaPack {
             // Non-EU export: 0% IVA, official SDI Natura N3.1 (Art. 8 DPR 633/72)
             exempt_reason = Some(natura_legal_reference("N3.1").to_string());
             for line in &mut invoice.lines {
-                line.line_total = round_tax(line.quantity * line.unit_price, 2);
+                line.line_total =
+                    round_tax(round_tax(line.quantity, 8) * round_tax(line.unit_price, 8), 2);
                 line.tax_category = "N3.1".into();
                 line.tax_rate = Decimal::ZERO;
                 line.tax_amount = Decimal::ZERO;
@@ -691,7 +709,8 @@ impl CompliancePack for ItFatturaPaPack {
             let rate_04 = Decimal::new(4, 2);
 
             for line in &mut invoice.lines {
-                line.line_total = round_tax(line.quantity * line.unit_price, 2);
+                line.line_total =
+                    round_tax(round_tax(line.quantity, 8) * round_tax(line.unit_price, 8), 2);
                 line.withholding_rate = Decimal::ZERO;
                 line.withholding_amount = Decimal::ZERO;
 
@@ -1037,7 +1056,7 @@ fn resolve_sdi_recipient(
         .email
         .as_deref()
         .map(str::trim)
-        .filter(|s| s.contains('@') && !s.is_empty())
+        .filter(|s| is_valid_pec_email(s))
         .map(str::to_string);
 
     match raw_code {
@@ -1048,6 +1067,11 @@ fn resolve_sdi_recipient(
                     "FPA12 (Pubblica Amministrazione) requires a 6-character IPA CodiceDestinatario, not PEC"
                         .into(),
                 ));
+            }
+            if !is_valid_pec_email(c) {
+                return Err(ErpError::Validation(format!(
+                    "invalid FatturaPA PECDestinatario email '{c}': must be a valid ASCII email address matching FatturaPA EmailType"
+                )));
             }
             Ok((
                 FATTURAPA_PEC_FALLBACK_SDI_CODE.to_string(),
@@ -1155,20 +1179,78 @@ fn strip_tax_prefix(tax_id: &str, country_iso2: &str) -> String {
         .to_string()
 }
 
+fn is_email_atom_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'/'..=b'9' | b'=' | b'?' | b'A'..=b'Z' | b'^'..=b'~'
+    )
+}
+
+fn is_valid_email_dot_atom(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(is_email_atom_byte))
+}
+
+/// Validates an address against the strict ASCII `EmailType` facet in
+/// `Schema_del_file_xml_FatturaPA_v1.2.2.xsd` (used for `<PECDestinatario>`).
+fn is_valid_pec_email(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 256 || !s.is_ascii() {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || !domain.contains('.') {
+        return false;
+    }
+    is_valid_email_dot_atom(local) && is_valid_email_dot_atom(domain)
+}
+
+fn is_valid_email_contatti(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() >= 7 && is_valid_pec_email(s)
+}
+
 fn truncate_basic_latin(s: &str, max_len: usize) -> String {
-    s.trim()
-        .chars()
-        .filter(|c| (' '..='~').contains(c))
-        .take(max_len)
-        .collect()
+    let filtered: String = s.chars().filter(|c| (' '..='~').contains(c)).collect();
+    let taken: String = filtered.trim().chars().take(max_len).collect();
+    taken.trim().to_string()
+}
+
+fn truncate_basic_latin_or(s: &str, max_len: usize, fallback: &str) -> String {
+    let cleaned = truncate_basic_latin(s, max_len);
+    if cleaned.is_empty() {
+        fallback.chars().take(max_len).collect()
+    } else {
+        cleaned
+    }
+}
+
+fn format_fatturapa_decimal_2_to_8(val: Decimal) -> String {
+    let rounded = round_tax(val, 8).normalize();
+    let dp = rounded.scale().clamp(2, 8);
+    format_tax_fixed(rounded, dp)
 }
 
 fn truncate_latin(s: &str, max_len: usize) -> String {
-    s.trim()
+    let filtered: String = s
         .chars()
         .filter(|c| (' '..='~').contains(c) || ('\u{00A0}'..='\u{00FF}').contains(c))
-        .take(max_len)
-        .collect()
+        .collect();
+    let taken: String = filtered.trim().chars().take(max_len).collect();
+    taken.trim().to_string()
+}
+
+fn truncate_latin_or(s: &str, max_len: usize, fallback: &str) -> String {
+    let cleaned = truncate_latin(s, max_len);
+    if cleaned.is_empty() {
+        fallback.chars().take(max_len).collect()
+    } else {
+        cleaned
+    }
 }
 
 // ============================================================================
@@ -1359,10 +1441,40 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
         errors.push(format!("[SDI-00301] invalid CedentePrestatore Partita IVA: {e}"));
     }
 
-    if buyer_nazione != "IT" && codice_destinatario != FATTURAPA_FOREIGN_SDI_CODE {
-        errors.push(format!(
-            "[SDI-00427] foreign CessionarioCommittente ({buyer_nazione}) must use CodiceDestinatario 'XXXXXXX', got '{codice_destinatario}'"
-        ));
+    match formato_trasmissione.as_str() {
+        "FPA12" => {
+            if let Err(e) = validate_codice_destinatario(&codice_destinatario, FatturaPaFormat::Fpa12)
+            {
+                errors.push(format!("[SDI-00311] {e}"));
+            }
+        }
+        "FPR12" => {
+            if let Err(e) = validate_codice_destinatario(&codice_destinatario, FatturaPaFormat::Fpr12)
+            {
+                errors.push(format!("[SDI-00311] {e}"));
+            }
+        }
+        other => {
+            errors.push(format!(
+                "[SDI-00428] unsupported FormatoTrasmissione '{other}' (expected FPA12 or FPR12)"
+            ));
+        }
+    }
+
+    if buyer_nazione != "IT" {
+        if codice_destinatario != FATTURAPA_FOREIGN_SDI_CODE {
+            errors.push(format!(
+                "[SDI-00427] foreign CessionarioCommittente ({buyer_nazione}) must use CodiceDestinatario 'XXXXXXX', got '{codice_destinatario}'"
+            ));
+        }
+    } else if codice_destinatario
+        .trim()
+        .eq_ignore_ascii_case(FATTURAPA_FOREIGN_SDI_CODE)
+    {
+        errors.push(
+            "[SDI-00427] domestic IT CessionarioCommittente cannot use foreign CodiceDestinatario 'XXXXXXX'"
+                .into(),
+        );
     }
 
     // Group lines by (AliquotaIVA, Natura) to cross-check against DatiRiepilogo
@@ -1456,20 +1568,21 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
         ));
     }
 
+    let expected_total = round_tax(sum_imponibile + sum_imposta, 2);
     if let Some(doc_total) = importo_totale_doc {
-        let expected_total = round_tax(sum_imponibile + sum_imposta, 2);
         if round_tax(doc_total, 2) != expected_total {
             errors.push(format!(
                 "[SDI-Math] ImportoTotaleDocumento ({doc_total}) != sum(ImponibileImporto) ({sum_imponibile}) + sum(Imposta) ({sum_imposta}) = {expected_total}"
             ));
         }
-        if !payment_amounts.is_empty() {
-            let pay_sum: Decimal = payment_amounts.iter().copied().sum();
-            if round_tax(pay_sum, 2) != round_tax(doc_total, 2) {
-                errors.push(format!(
-                    "[SDI-Math] sum(ImportoPagamento) ({pay_sum}) != ImportoTotaleDocumento ({doc_total})"
-                ));
-            }
+    }
+    if !payment_amounts.is_empty() {
+        let target_total = importo_totale_doc.unwrap_or(expected_total);
+        let pay_sum: Decimal = payment_amounts.iter().copied().sum();
+        if round_tax(pay_sum, 2) != round_tax(target_total, 2) {
+            errors.push(format!(
+                "[SDI-Math] sum(ImportoPagamento) ({pay_sum}) != expected total ({target_total})"
+            ));
         }
     }
 

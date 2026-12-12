@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{AccountCode, CompanyCode, Currency, ErpOrigin, PlantId};
 use bomcad_ledger::InventoryClass;
 
-use crate::error::SapBridgeResult;
+use crate::error::{SapBridgeError, SapBridgeResult};
 use crate::serde_helpers::{
     default_one_decimal, parse_csv_rows, parse_json_rows, sap_date, sap_decimal, sap_decimal_one,
     sap_decimal_zero, sap_opt_date, sap_u32_zero, write_csv_rows, write_json_rows,
@@ -105,8 +105,22 @@ pub struct MardRow {
 }
 
 impl MardRow {
+    pub fn checked_total_stock(&self) -> SapBridgeResult<Decimal> {
+        self.labst
+            .checked_add(self.insme)
+            .and_then(|v| v.checked_add(self.speme))
+            .ok_or_else(|| {
+                SapBridgeError::Validation(format!(
+                    "MARD total stock overflow for '{}' at '{}/{}'",
+                    self.matnr, self.werks, self.lgort
+                ))
+            })
+    }
+
     pub fn total_stock(&self) -> Decimal {
-        self.labst + self.insme + self.speme
+        self.labst
+            .saturating_add(self.insme)
+            .saturating_add(self.speme)
     }
 }
 
@@ -141,8 +155,9 @@ pub struct MbewRow {
 }
 
 impl MbewRow {
-    /// Returns the effective per-unit valuation price (`STPRS/PEINH` for `S`, else `VERPR/PEINH`).
-    pub fn effective_unit_price(&self) -> Decimal {
+    /// Returns the effective per-unit valuation price (`STPRS/PEINH` for `S`, else `VERPR/PEINH`),
+    /// failing with [`SapBridgeError::Validation`] if Decimal division overflows.
+    pub fn checked_effective_unit_price(&self) -> SapBridgeResult<Decimal> {
         let peinh = if self.peinh > Decimal::ZERO {
             self.peinh
         } else {
@@ -155,7 +170,20 @@ impl MbewRow {
         } else {
             self.stprs
         };
-        (raw / peinh).round_dp(6)
+        raw.checked_div(peinh)
+            .map(|v| v.round_dp(6))
+            .ok_or_else(|| {
+                SapBridgeError::Validation(format!(
+                    "MBEW unit price division overflow for '{}' in '{}': price {} / PEINH {}",
+                    self.matnr, self.bwkey, raw, peinh
+                ))
+            })
+    }
+
+    /// Returns the effective per-unit valuation price (`STPRS/PEINH` for `S`, else `VERPR/PEINH`),
+    /// returning `0` if division overflows.
+    pub fn effective_unit_price(&self) -> Decimal {
+        self.checked_effective_unit_price().unwrap_or(Decimal::ZERO)
     }
 }
 
@@ -371,13 +399,27 @@ pub struct VbapRow {
 }
 
 impl VbapRow {
-    /// Returns implied unit price (`NETWR / KWMENG`), or `0` when `KWMENG == 0`.
-    pub fn unit_price(&self) -> Decimal {
+    /// Returns implied unit price (`NETWR / KWMENG`), or `0` when `KWMENG == 0`,
+    /// failing with [`SapBridgeError::Validation`] if Decimal division overflows.
+    pub fn checked_unit_price(&self) -> SapBridgeResult<Decimal> {
         if self.kwmeng.is_zero() {
-            Decimal::ZERO
+            Ok(Decimal::ZERO)
         } else {
-            (self.netwr / self.kwmeng).round_dp(6)
+            self.netwr
+                .checked_div(self.kwmeng)
+                .map(|v| v.round_dp(6))
+                .ok_or_else(|| {
+                    SapBridgeError::Validation(format!(
+                        "VBAP unit price division overflow for '{}' item '{}': NETWR {} / KWMENG {}",
+                        self.vbeln, self.posnr, self.netwr, self.kwmeng
+                    ))
+                })
         }
+    }
+
+    /// Returns implied unit price (`NETWR / KWMENG`), or `0` when `KWMENG == 0` or division overflows.
+    pub fn unit_price(&self) -> Decimal {
+        self.checked_unit_price().unwrap_or(Decimal::ZERO)
     }
 }
 

@@ -60,8 +60,17 @@ pub fn apply_lot_sizing(
                     "FixedOrderQty must be strictly positive".into(),
                 ));
             }
-            let mult = (net_req / foq).ceil();
-            Ok(mult * foq)
+            let mult = net_req
+                .checked_div(foq)
+                .ok_or_else(|| {
+                    ErpError::Validation(
+                        "numeric overflow computing FixedOrderQty multiple".into(),
+                    )
+                })?
+                .ceil();
+            mult.checked_mul(foq).ok_or_else(|| {
+                ErpError::Validation("numeric overflow computing FixedOrderQty order qty".into())
+            })
         }
         LotSizingRule::PackMultiple(pack) => {
             if pack <= Decimal::ZERO {
@@ -69,8 +78,15 @@ pub fn apply_lot_sizing(
                     "PackMultiple must be strictly positive".into(),
                 ));
             }
-            let mult = (net_req / pack).ceil();
-            Ok(mult * pack)
+            let mult = net_req
+                .checked_div(pack)
+                .ok_or_else(|| {
+                    ErpError::Validation("numeric overflow computing PackMultiple multiple".into())
+                })?
+                .ceil();
+            mult.checked_mul(pack).ok_or_else(|| {
+                ErpError::Validation("numeric overflow computing PackMultiple order qty".into())
+            })
         }
         LotSizingRule::PeriodOfSupply(days) => {
             if days <= 1 {
@@ -89,12 +105,20 @@ pub fn apply_lot_sizing(
                 if d > window_end {
                     break;
                 }
-                running += net_delta;
+                running = running.checked_add(net_delta).ok_or_else(|| {
+                    ErpError::Validation(
+                        "numeric overflow computing PeriodOfSupply running balance".into(),
+                    )
+                })?;
                 if running < -extra_needed {
                     extra_needed = -running;
                 }
             }
-            Ok(net_req + extra_needed)
+            net_req.checked_add(extra_needed).ok_or_else(|| {
+                ErpError::Validation(
+                    "numeric overflow computing PeriodOfSupply order qty".into(),
+                )
+            })
         }
     }
 }
@@ -246,10 +270,11 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
             analyze_rescheduling(
                 &part,
                 initial_on_hand,
+                input.planning_date,
                 &receipts,
                 &demands,
                 &mut part_exceptions,
-            );
+            )?;
 
             // 3. Collect sorted distinct event dates across receipts & demands.
             let mut dates: BTreeSet<NaiveDate> = BTreeSet::new();
@@ -259,24 +284,40 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
             for d in &demands {
                 dates.insert(d.date);
             }
+            if initial_on_hand < part.safety_stock {
+                dates.insert(input.planning_date);
+            }
 
             // Build date-bucketed net changes (receipts - demands) for PeriodOfSupply look-ahead.
             let mut receipts_by_date: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
             let mut demands_by_date: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
             for r in &receipts {
-                *receipts_by_date.entry(r.due_date).or_default() += r.qty;
+                let entry = receipts_by_date.entry(r.due_date).or_default();
+                *entry = entry.checked_add(r.qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow summing scheduled receipts for part '{part_id}'"
+                    ))
+                })?;
             }
             for d in &demands {
-                *demands_by_date.entry(d.date).or_default() += d.qty;
+                let entry = demands_by_date.entry(d.date).or_default();
+                *entry = entry.checked_add(d.qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow summing demands for part '{part_id}'"
+                    ))
+                })?;
             }
-            let bucket_net_changes: Vec<(NaiveDate, Decimal)> = dates
-                .iter()
-                .map(|&dt| {
-                    let sup = receipts_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
-                    let dem = demands_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
-                    (dt, sup - dem)
-                })
-                .collect();
+            let mut bucket_net_changes: Vec<(NaiveDate, Decimal)> = Vec::with_capacity(dates.len());
+            for &dt in &dates {
+                let sup = receipts_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
+                let dem = demands_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
+                let net = sup.checked_sub(dem).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow computing net bucket delta for part '{part_id}'"
+                    ))
+                })?;
+                bucket_net_changes.push((dt, net));
+            }
 
             // 4. Time-phased netting & planned order generation.
             let mut projected = initial_on_hand;
@@ -285,6 +326,11 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
 
             // Check if initial stock itself starts below safety stock when there is no demand on planning_date.
             if initial_on_hand < part.safety_stock {
+                let initial_deficit = part.safety_stock.checked_sub(initial_on_hand).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow computing initial safety-stock deficit for part '{part_id}'"
+                    ))
+                })?;
                 ss_breach_dates.insert(input.planning_date);
                 part_exceptions.push(MrpException {
                     part_id: part_id.clone(),
@@ -296,24 +342,32 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
                             .calendar
                             .add_working_days(input.planning_date, part.lead_days as i64),
                     ),
-                    qty: part.safety_stock - initial_on_hand,
+                    qty: initial_deficit,
                     message: format!(
                         "Initial stock ({}) below safety stock ({})",
                         initial_on_hand, part.safety_stock
                     ),
                 });
-                if dates.is_empty() {
-                    dates.insert(input.planning_date);
-                }
             }
 
             for &dt in &dates {
                 let sup = receipts_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
                 let dem = demands_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
-                projected += sup - dem;
+                projected = projected
+                    .checked_add(sup)
+                    .and_then(|v| v.checked_sub(dem))
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "numeric overflow updating projected stock for part '{part_id}'"
+                        ))
+                    })?;
 
                 if projected < part.safety_stock {
-                    let net_req = part.safety_stock - projected;
+                    let net_req = part.safety_stock.checked_sub(projected).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "numeric overflow computing net requirement for part '{part_id}'"
+                        ))
+                    })?;
 
                     if part.safety_stock > Decimal::ZERO && !ss_breach_dates.contains(&dt) {
                         ss_breach_dates.insert(dt);
@@ -351,8 +405,18 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
                             source_plant: source_plant.clone(),
                         },
                     };
-                    let est_cost = order_qty * part.unit_cost;
-                    total_planned_spend += est_cost;
+                    let est_cost = order_qty.checked_mul(part.unit_cost).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "numeric overflow computing estimated cost for part '{part_id}' (qty={order_qty}, unit_cost={})",
+                            part.unit_cost
+                        ))
+                    })?;
+                    total_planned_spend =
+                        total_planned_spend.checked_add(est_cost).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow accumulating total_planned_spend at part '{part_id}'"
+                            ))
+                        })?;
 
                     if start_date < input.planning_date {
                         let earliest_arrival = input
@@ -395,7 +459,11 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
                         qty: order_qty,
                         estimated_cost: est_cost,
                     });
-                    projected += order_qty;
+                    projected = projected.checked_add(order_qty).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "numeric overflow updating projected stock after planned order for part '{part_id}'"
+                        ))
+                    })?;
                 }
             }
 
@@ -406,7 +474,7 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
                 &receipts,
                 &part_planned_orders,
                 &demands,
-            );
+            )?;
 
             // 6. Explode Make planned orders down to BOM children with exact root pegging propagation.
             let (children, eff_qtys) = bom.children_of(part_idx);
@@ -424,15 +492,37 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
 
                 for plo in &part_planned_orders {
                     let pegged_list = links_by_plo.get(plo.id.as_str()).cloned().unwrap_or_default();
-                    let total_pegged: Decimal = pegged_list.iter().map(|l| l.pegged_qty).sum();
-                    let unpegged_surplus = (plo.qty - total_pegged).max(Decimal::ZERO);
+                    let mut total_pegged = Decimal::ZERO;
+                    for l in &pegged_list {
+                        total_pegged = total_pegged.checked_add(l.pegged_qty).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow summing pegged qty for planned order '{}'",
+                                plo.id
+                            ))
+                        })?;
+                    }
+                    let unpegged_surplus = plo
+                        .qty
+                        .checked_sub(total_pegged)
+                        .ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow computing unpegged surplus for planned order '{}'",
+                                plo.id
+                            ))
+                        })?
+                        .max(Decimal::ZERO);
 
                     for (&child_idx, &eff_qty_per) in children.iter().zip(eff_qtys.iter()) {
-                        let child_part_id = bom.idx_to_part[child_idx as usize].clone();
-                        let child_demands = demands_by_part.entry(child_part_id).or_default();
+                        let child_part_id = &bom.idx_to_part[child_idx as usize];
+                        let child_demands = demands_by_part.entry(child_part_id.clone()).or_default();
 
                         for link in &pegged_list {
-                            let child_qty = link.pegged_qty * eff_qty_per;
+                            let child_qty =
+                                link.pegged_qty.checked_mul(eff_qty_per).ok_or_else(|| {
+                                    ErpError::Validation(format!(
+                                        "numeric overflow exploding BOM demand {part_id} -> {child_part_id}"
+                                    ))
+                                })?;
                             if child_qty > Decimal::ZERO {
                                 child_demands.push(DemandSlot {
                                     date: plo.start_date,
@@ -453,7 +543,12 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
 
                         if unpegged_surplus > Decimal::ZERO {
                             // Safety stock or lot-size surplus still requires child components!
-                            let child_qty = unpegged_surplus * eff_qty_per;
+                            let child_qty =
+                                unpegged_surplus.checked_mul(eff_qty_per).ok_or_else(|| {
+                                    ErpError::Validation(format!(
+                                        "numeric overflow exploding surplus BOM demand {part_id} -> {child_part_id}"
+                                    ))
+                                })?;
                             let (root_id, root_src, root_part, root_due, lvl) =
                                 if let Some(first) = pegged_list.first() {
                                     (
@@ -501,7 +596,7 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
                 &demands,
                 &part_planned_orders,
                 &part_exceptions,
-            );
+            )?;
             md04_map.insert(part_id, md04);
 
             all_planned_orders.extend(part_planned_orders);
@@ -526,15 +621,16 @@ pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
 fn analyze_rescheduling(
     part: &MrpPart,
     initial_on_hand: Decimal,
+    planning_date: NaiveDate,
     receipts: &[ScheduledReceipt],
     demands: &[DemandSlot],
     exceptions: &mut Vec<MrpException>,
-) {
+) -> ErpResult<()> {
     if receipts.is_empty() {
-        return;
+        return Ok(());
     }
 
-    // Collect all event dates.
+    // Collect all event dates, including planning_date whenever initial stock starts below safety stock.
     let mut dates: BTreeSet<NaiveDate> = BTreeSet::new();
     for r in receipts {
         dates.insert(r.due_date);
@@ -542,11 +638,20 @@ fn analyze_rescheduling(
     for d in demands {
         dates.insert(d.date);
     }
+    if initial_on_hand < part.safety_stock {
+        dates.insert(planning_date);
+    }
 
     // Precompute aggregate demands per date.
     let mut dem_by_date: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     for d in demands {
-        *dem_by_date.entry(d.date).or_default() += d.qty;
+        let entry = dem_by_date.entry(d.date).or_default();
+        *entry = entry.checked_add(d.qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow summing demands during rescheduling for part '{}'",
+                part.part_id
+            ))
+        })?;
     }
 
     for (idx, target) in receipts.iter().enumerate() {
@@ -555,25 +660,34 @@ fn analyze_rescheduling(
         let mut sup_without: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
         for (j, r) in receipts.iter().enumerate() {
             if j != idx {
-                *sup_without.entry(r.due_date).or_default() += r.qty;
+                let entry = sup_without.entry(r.due_date).or_default();
+                *entry = entry.checked_add(r.qty).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow summing scheduled receipts during rescheduling for part '{}'",
+                        part.part_id
+                    ))
+                })?;
             }
         }
 
         let mut avail = initial_on_hand;
-        let mut first_need_date: Option<NaiveDate> = if avail < part.safety_stock {
-            dates.iter().next().copied()
-        } else {
-            None
-        };
+        let mut first_need_date: Option<NaiveDate> = None;
 
-        if first_need_date.is_none() {
-            for &dt in &dates {
-                avail += sup_without.get(&dt).copied().unwrap_or(Decimal::ZERO);
-                avail -= dem_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
-                if avail < part.safety_stock {
-                    first_need_date = Some(dt);
-                    break;
-                }
+        for &dt in &dates {
+            let sup = sup_without.get(&dt).copied().unwrap_or(Decimal::ZERO);
+            let dem = dem_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
+            avail = avail
+                .checked_add(sup)
+                .and_then(|v| v.checked_sub(dem))
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow simulating available stock during rescheduling for part '{}'",
+                        part.part_id
+                    ))
+                })?;
+            if avail < part.safety_stock {
+                first_need_date = Some(dt);
+                break;
             }
         }
 
@@ -623,6 +737,7 @@ fn analyze_rescheduling(
             Some(_) => {}
         }
     }
+    Ok(())
 }
 
 /// Chronological FIFO supply-to-demand pegging linking each `PlannedOrder` to the exact
@@ -633,9 +748,9 @@ fn compute_fifo_pegging(
     receipts: &[ScheduledReceipt],
     planned_orders: &[PlannedOrder],
     demands: &[DemandSlot],
-) -> Vec<PeggingLink> {
+) -> ErpResult<Vec<PeggingLink>> {
     if planned_orders.is_empty() || demands.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Build chronological supply stream: InitialStock first, then receipts & planned orders sorted by date.
@@ -670,6 +785,32 @@ fn compute_fifo_pegging(
 
     let mut raw_links: Vec<PeggingLink> = Vec::new();
     let mut s_idx = 0usize;
+
+    // Model negative initial_on_hand as an opening deficit demand due before all other demands,
+    // so earliest supply (opening replenishment PLOs / receipts) covers the opening shortfall
+    // instead of stealing pegging links from downstream WBS/Sales Order demands.
+    if initial_on_hand < Decimal::ZERO {
+        let mut deficit = -initial_on_hand;
+        while deficit > Decimal::ZERO && s_idx < supplies.len() {
+            let depleted = match &mut supplies[s_idx].2 {
+                SupplySlot::InitialStock { remaining }
+                | SupplySlot::ScheduledReceipt { remaining }
+                | SupplySlot::PlannedOrder { remaining, .. } => {
+                    if *remaining <= Decimal::ZERO {
+                        true
+                    } else {
+                        let t = deficit.min(*remaining);
+                        *remaining -= t;
+                        deficit -= t;
+                        *remaining <= Decimal::ZERO
+                    }
+                }
+            };
+            if depleted {
+                s_idx += 1;
+            }
+        }
+    }
 
     for dem in demands {
         let mut need = dem.qty;
@@ -727,12 +868,20 @@ fn compute_fifo_pegging(
                 && m.root_demand_id == link.root_demand_id
                 && m.level == link.level
         }) {
-            existing.pegged_qty += link.pegged_qty;
+            existing.pegged_qty = existing
+                .pegged_qty
+                .checked_add(link.pegged_qty)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow merging pegging qty for planned order '{}'",
+                        existing.planned_order_id
+                    ))
+                })?;
         } else {
             merged.push(link);
         }
     }
-    merged
+    Ok(merged)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -745,7 +894,7 @@ fn build_md04_list(
     demands: &[DemandSlot],
     planned_orders: &[PlannedOrder],
     exceptions: &[MrpException],
-) -> Md04List {
+) -> ErpResult<Md04List> {
     let mut exc_by_ref: BTreeMap<&str, Vec<MrpExceptionKind>> = BTreeMap::new();
     for e in exceptions {
         let entry = exc_by_ref.entry(e.reference_id.as_str()).or_default();
@@ -814,7 +963,12 @@ fn build_md04_list(
     });
 
     for ev in events {
-        running += ev.change_qty;
+        running = running.checked_add(ev.change_qty).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "numeric overflow building MD04 running balance for part '{}'",
+                part.part_id
+            ))
+        })?;
         let exc = exc_by_ref
             .get(ev.reference_id.as_str())
             .cloned()
@@ -829,11 +983,11 @@ fn build_md04_list(
         });
     }
 
-    Md04List {
+    Ok(Md04List {
         part_id: part.part_id.clone(),
         plant: part.plant.clone(),
         llc,
         safety_stock: part.safety_stock,
         rows,
-    }
+    })
 }

@@ -472,7 +472,6 @@ pub(crate) fn copilot_invoice_match(
         posting_date: parse_opt_date(arguments, "posting_date")?,
         price_tolerance_pct: parse_opt_decimal(arguments, "price_tolerance_pct")?,
         qty_tolerance_pct: parse_opt_decimal(arguments, "qty_tolerance_pct")?,
-        purchase_orders: None,
     };
 
     let report = run_invoice_match_copilot_live(&state, &forked, &agent, &input).map_err(|e| {

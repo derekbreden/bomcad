@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +98,14 @@ impl ChartOfAccounts {
             AccountDef::new(accounts::INTERCOMPANY_IN_TRANSIT, "Intercompany Inventory In-Transit", AccountType::Asset)
                 .intercompany(),
         );
+        coa.register(
+            AccountDef::new(
+                accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
+                "Intercompany Unrealized Inventory Profit Elimination",
+                AccountType::ContraAsset,
+            )
+            .intercompany(),
+        );
         coa.register(AccountDef::new(accounts::INPUT_VAT_RECEIVABLE, "Input VAT / Tax Receivable", AccountType::Asset));
 
         // Liabilities & Clearing (2xxx)
@@ -138,6 +146,14 @@ impl ChartOfAccounts {
         coa.register(
             AccountDef::new(accounts::INTERCOMPANY_COGS, "Intercompany Cost of Goods Sold", AccountType::Expense)
                 .intercompany(),
+        );
+        coa.register(
+            AccountDef::new(
+                accounts::INTERCOMPANY_SELLER_COGS,
+                "Intercompany Seller Cost of Goods Shipped",
+                AccountType::Expense,
+            )
+            .intercompany(),
         );
         coa.register(AccountDef::new(
             accounts::PURCHASE_PRICE_VARIANCE,
@@ -347,7 +363,7 @@ impl FinanceEngine {
             "period.opened",
             payload,
         )
-        .with_occurred_at(period_end_utc(period));
+        .with_occurred_at(period_end_utc(period)?);
         store.append(&[ev])?;
         Ok(PeriodStatus::Open)
     }
@@ -383,7 +399,7 @@ impl FinanceEngine {
             "period.soft_closed",
             payload,
         )
-        .with_occurred_at(period_end_utc(period));
+        .with_occurred_at(period_end_utc(period)?);
         store.append(&[ev])?;
         Ok(PeriodStatus::SoftClosed)
     }
@@ -406,7 +422,7 @@ impl FinanceEngine {
             });
         }
 
-        let cutoff_date = period_end_date(period);
+        let cutoff_date = period_end_date(period)?;
         let tb = self.trial_balance(store, company, cutoff_date)?;
         if tb.total_debits != tb.total_credits {
             return Err(ErpError::UnbalancedJournal {
@@ -431,7 +447,7 @@ impl FinanceEngine {
             "period.closed",
             close_payload,
         )
-        .with_occurred_at(period_end_utc(period));
+        .with_occurred_at(period_end_utc(period)?);
 
         let appended = store.append(&[close_ev])?;
         let persisted_close = appended.into_iter().next().ok_or_else(|| {
@@ -484,17 +500,40 @@ impl FinanceEngine {
         self.post_journal_checked(store, actor, entry, vec![])
     }
 
+    /// Validates RBAC (`Permission::PostJournal`), fiscal period writability, COA accounts, and
+    /// double-entry balance in memory, returning the staged `PostedJournal` and `journal.posted`
+    /// envelope without appending to `store` (enabling atomic multi-event commits).
+    pub fn prepare_journal(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        entry: JournalEntry,
+    ) -> ErpResult<(PostedJournal, EventEnvelope)> {
+        Authorizer::check(actor, Permission::PostJournal, &entry.company, None)?;
+        let (posted, mut batch) = self.prepare_journal_checked(store, actor, entry, vec![])?;
+        let env = batch
+            .pop()
+            .ok_or_else(|| ErpError::Storage("missing staged journal.posted envelope".into()))?;
+        Ok((posted, env))
+    }
+
     /// Internal helper used by subledgers / payroll / FX after domain-specific permission checks,
-    /// appending the `journal.posted` event together with companion subledger events atomically.
-    pub(crate) fn post_journal_checked(
+    /// validating and building the `journal.posted` + companion envelopes without appending.
+    pub(crate) fn prepare_journal_checked(
         &self,
         store: &dyn EventStore,
         actor: &Actor,
         entry: JournalEntry,
         companion_events: Vec<EventEnvelope>,
-    ) -> ErpResult<PostedJournal> {
-        self.validate_period_writable(store, actor, &entry.company, entry.period)?;
-        self.validate_entry_for_posting(store, &entry)?;
+    ) -> ErpResult<(PostedJournal, Vec<EventEnvelope>)> {
+        self.validate_entry_for_posting(store, &entry, false)?;
+        self.validate_entry_period_writable(
+            store,
+            actor,
+            &entry.company,
+            entry.period,
+            entry.posting_date,
+        )?;
 
         let je_ev = EventEnvelope::new(
             entry.company.clone(),
@@ -518,14 +557,59 @@ impl FinanceEngine {
             batch.push(ev);
         }
 
+        Ok((
+            PostedJournal {
+                event_id: je_event_id,
+                entry,
+            },
+            batch,
+        ))
+    }
+
+    /// Internal helper used by subledgers / payroll / FX after domain-specific permission checks,
+    /// appending the `journal.posted` event together with companion subledger events atomically.
+    pub(crate) fn post_journal_checked(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        entry: JournalEntry,
+        companion_events: Vec<EventEnvelope>,
+    ) -> ErpResult<PostedJournal> {
+        let (posted, batch) =
+            self.prepare_journal_checked(store, actor, entry, companion_events)?;
         store.append(&batch)?;
-        Ok(PostedJournal {
-            event_id: je_event_id,
-            entry,
-        })
+        Ok(posted)
+    }
+
+    /// Posts an exact balanced reversal of a previously posted journal entry in `company` on `date`.
+    pub fn reverse_journal_for_company(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: &CompanyCode,
+        entry_id: &str,
+        date: NaiveDate,
+    ) -> ErpResult<PostedJournal> {
+        let existing = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            aggregate_id: Some(entry_id.to_string()),
+            event_type: Some("journal.posted".to_string()),
+            ..Default::default()
+        })?;
+        let orig_ev = existing.into_iter().next().ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "journal entry '{entry_id}' not found for company '{company}'"
+            ))
+        })?;
+        self.reverse_journal_event(store, actor, orig_ev, entry_id, date)
     }
 
     /// Posts an exact balanced reversal of a previously posted journal entry on `date`.
+    ///
+    /// When the same `entry_id` exists in multiple companies, only matches authorized for `actor`
+    /// are considered; if multiple authorized companies match, returns a validation error requiring
+    /// [`FinanceEngine::reverse_journal_for_company`] so reversals never hijack another entity.
     pub fn reverse_journal(
         &self,
         store: &dyn EventStore,
@@ -539,12 +623,80 @@ impl FinanceEngine {
             event_type: Some("journal.posted".to_string()),
             ..Default::default()
         })?;
-        let orig_ev = existing.into_iter().next().ok_or_else(|| {
-            ErpError::NotFound(format!("journal entry '{entry_id}' not found"))
-        })?;
+        if existing.is_empty() {
+            return Err(ErpError::NotFound(format!(
+                "journal entry '{entry_id}' not found"
+            )));
+        }
+        if existing.len() == 1 {
+            let orig_ev = existing.into_iter().next().unwrap();
+            return self.reverse_journal_event(store, actor, orig_ev, entry_id, date);
+        }
+
+        // Multiple companies hold `entry_id`: narrow to companies this actor is authorized to post in.
+        let mut authorized = Vec::new();
+        let mut first_auth_err: Option<ErpError> = None;
+        for ev in existing {
+            match Authorizer::check(actor, Permission::PostJournal, &ev.company, None) {
+                Ok(()) => authorized.push(ev),
+                Err(e) => {
+                    if first_auth_err.is_none() {
+                        first_auth_err = Some(e);
+                    }
+                }
+            }
+        }
+        match authorized.len() {
+            0 => Err(first_auth_err.unwrap_or_else(|| {
+                ErpError::NotFound(format!("journal entry '{entry_id}' not found"))
+            })),
+            1 => {
+                let orig_ev = authorized.into_iter().next().unwrap();
+                self.reverse_journal_event(store, actor, orig_ev, entry_id, date)
+            }
+            _ => {
+                let companies: Vec<String> = authorized
+                    .iter()
+                    .map(|e| e.company.to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                Err(ErpError::Validation(format!(
+                    "ambiguous journal entry id '{entry_id}' exists in multiple companies ({}); call reverse_journal_for_company with an explicit CompanyCode",
+                    companies.join(", ")
+                )))
+            }
+        }
+    }
+
+    fn reverse_journal_event(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        orig_ev: EventEnvelope,
+        entry_id: &str,
+        date: NaiveDate,
+    ) -> ErpResult<PostedJournal> {
         let orig_entry: JournalEntry = serde_json::from_value(orig_ev.payload.clone())?;
 
         Authorizer::check(actor, Permission::PostJournal, &orig_entry.company, None)?;
+
+        // Reject reversing stock/source-linked journal entries directly through FinanceEngine so
+        // MATDOC and ACDOCA remain atomic (callers must use LedgerService::reverse_movement).
+        if let Some(src_id) = orig_entry.source_event_id {
+            return Err(ErpError::Validation(format!(
+                "journal entry '{entry_id}' is linked to source event '{src_id}' and cannot be reversed via FinanceEngine::reverse_journal; use LedgerService::reverse_movement to keep MATDOC and ACDOCA atomic"
+            )));
+        }
+
+        // Reject backdating a reversal before the original journal entry's posting date,
+        // which would create negative historical balances / inventory.
+        if date < orig_entry.posting_date {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate reversal of journal entry '{entry_id}' to {date} before original posting date {}",
+                orig_entry.posting_date
+            )));
+        }
 
         // Prevent double-reversal of the same journal entry.
         let prior_reversals = store.query(&EventFilter {
@@ -561,11 +713,28 @@ impl FinanceEngine {
             }
         }
 
-        let reversal_id = format!("REV-{entry_id}");
-        let reversal = orig_entry.reversal(reversal_id, date, &actor.id);
+        // Guard AP/AR subledger and FX revaluation integrity: before reversing an AP/AR invoice,
+        // credit note, or fx.revalued journal, verify no dependent unreversed settlements,
+        // credit-note applications, or subsequent revaluations would be orphaned or double-cleared.
+        self.ensure_subledger_invoice_reversible(store, &orig_entry.company, entry_id, date)?;
 
-        self.validate_period_writable(store, actor, &reversal.company, reversal.period)?;
-        self.validate_entry_for_posting(store, &reversal)?;
+        let reversal_id = format!("REV-{entry_id}");
+        let mut reversal = orig_entry.reversal(reversal_id, date, &actor.id);
+        if orig_entry.period.period == 13
+            && date.year() == orig_entry.period.year
+            && date.month() == 12
+        {
+            reversal.period = orig_entry.period;
+        }
+
+        self.validate_entry_for_posting(store, &reversal, true)?;
+        self.validate_entry_period_writable(
+            store,
+            actor,
+            &reversal.company,
+            reversal.period,
+            reversal.posting_date,
+        )?;
 
         let rev_ev = EventEnvelope::new(
             reversal.company.clone(),
@@ -614,19 +783,73 @@ impl FinanceEngine {
         }
     }
 
-    fn validate_entry_for_posting(
+    /// Validates period writability for an entry with declared `entry_period` and `posting_date`:
+    /// - Period 13 adjustments (validated as December dates) check `YYYY-13` writability even when
+    ///   regular December period `YYYY-12` is already closed.
+    /// - Regular Period 12 postings also verify that year-end adjustment period `YYYY-13` is still
+    ///   writable so closing `YYYY-13` locks the year-end checkpoint against retroactive December entries.
+    pub(crate) fn validate_entry_period_writable(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: &CompanyCode,
+        entry_period: FiscalPeriod,
+        posting_date: NaiveDate,
+    ) -> ErpResult<()> {
+        self.validate_period_writable(store, actor, company, entry_period)?;
+        let date_period = FiscalPeriod::from_date(posting_date);
+        if entry_period.period == 13
+            && entry_period.year == date_period.year
+            && date_period.period == 12
+        {
+            return Ok(());
+        }
+        if date_period != entry_period {
+            self.validate_period_writable(store, actor, company, date_period)?;
+        }
+        if entry_period.period == 12 {
+            let p13 = FiscalPeriod::new(entry_period.year, 13)?;
+            self.validate_period_writable(store, actor, company, p13)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_entry_for_posting(
         &self,
         store: &dyn EventStore,
         entry: &JournalEntry,
+        allow_reversal: bool,
     ) -> ErpResult<()> {
         if entry.id.trim().is_empty() {
             return Err(ErpError::Validation(
                 "journal entry id must not be empty".to_string(),
             ));
         }
+        if !allow_reversal && entry.reverses_entry_id.is_some() {
+            return Err(ErpError::Validation(format!(
+                "journal entry '{}' cannot set reverses_entry_id on manual posting; use FinanceEngine::reverse_journal",
+                entry.id
+            )));
+        }
+
+        // Enforce that entry.period matches posting_date (allowing period 13 only for December).
+        let date_period = FiscalPeriod::from_date(entry.posting_date);
+        let period_matches = entry.period == date_period
+            || (entry.period.period == 13
+                && entry.period.year == date_period.year
+                && date_period.period == 12);
+        if !period_matches {
+            return Err(ErpError::Validation(format!(
+                "journal entry '{}' period ({}) does not match posting_date {} (expected {} or {:04}-13 for December adjustments)",
+                entry.id, entry.period, entry.posting_date, date_period, date_period.year
+            )));
+        }
+
         entry.validate_balanced()?;
 
-        // Ensure every line references a known account in the Chart of Accounts.
+        // Ensure every line references a known account, shares one functional currency, and has
+        // consistent tx vs functional amounts when tx currency == functional currency.
+        let entry_fn_ccy = entry.lines[0].functional_currency;
         for line in &entry.lines {
             if !self.coa.contains(&line.account) {
                 return Err(ErpError::Validation(format!(
@@ -635,6 +858,41 @@ impl FinanceEngine {
                     entry.id
                 )));
             }
+            if line.functional_currency != entry_fn_ccy {
+                return Err(ErpError::CurrencyMismatch {
+                    expected: entry_fn_ccy,
+                    actual: line.functional_currency,
+                });
+            }
+            if line.currency == line.functional_currency
+                && (line.debit != line.functional_debit || line.credit != line.functional_credit)
+            {
+                return Err(ErpError::Validation(format!(
+                    "journal entry '{}' line '{}' has currency == functional_currency ({}) but debit/credit ({}/{}) != functional ({}/{})",
+                    entry.id,
+                    line.account.as_str(),
+                    line.currency,
+                    line.debit,
+                    line.credit,
+                    line.functional_debit,
+                    line.functional_credit,
+                )));
+            }
+        }
+
+        // Enforce company-wide functional currency consistency against existing posted entries.
+        let existing_entries = self.load_journal_entries(store, &entry.company)?;
+        if let Some(existing_fn_ccy) = existing_entries
+            .iter()
+            .flat_map(|e| e.lines.iter())
+            .next()
+            .map(|l| l.functional_currency)
+            && existing_fn_ccy != entry_fn_ccy
+        {
+            return Err(ErpError::CurrencyMismatch {
+                expected: existing_fn_ccy,
+                actual: entry_fn_ccy,
+            });
         }
 
         // Prevent duplicate posting with the exact same entry ID within the same company.
@@ -678,18 +936,25 @@ impl FinanceEngine {
         Ok(entries)
     }
 
-    /// Returns the set of original journal entry IDs that have been reversed on or before `as_of`.
+    /// Returns the set of original journal entry IDs that have been reversed via canonical
+    /// `journal.reversed` events on or before `as_of`.
     pub(crate) fn reversed_entry_ids_as_of(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,
         as_of: NaiveDate,
     ) -> ErpResult<BTreeSet<String>> {
-        let entries = self.load_journal_entries(store, company)?;
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })?;
         let mut reversed = BTreeSet::new();
-        for e in entries {
-            if e.posting_date <= as_of
-                && let Some(orig_id) = e.reverses_entry_id
+        for ev in events {
+            let entry: JournalEntry = serde_json::from_value(ev.payload)?;
+            if entry.posting_date <= as_of
+                && let Some(orig_id) = entry.reverses_entry_id
             {
                 reversed.insert(orig_id);
             }
@@ -704,24 +969,38 @@ pub(crate) fn date_to_utc(date: NaiveDate) -> DateTime<Utc> {
         .and_utc()
 }
 
-/// Computes the calendar last day of a [`FiscalPeriod`].
-pub fn period_end_date(period: FiscalPeriod) -> NaiveDate {
+/// Computes the calendar last day of a [`FiscalPeriod`], validating year and period bounds.
+pub fn period_end_date(period: FiscalPeriod) -> ErpResult<NaiveDate> {
+    if !(1..=13).contains(&period.period) {
+        return Err(ErpError::Validation(format!(
+            "fiscal period must be 1..=13, got {}",
+            period.period
+        )));
+    }
     let month = period.period.min(12) as u32;
-    let (next_year, next_month) = if month == 12 {
-        (period.year + 1, 1)
-    } else {
-        (period.year, month + 1)
-    };
-    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+    if month == 12 {
+        return NaiveDate::from_ymd_opt(period.year, 12, 31).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "fiscal period {} is outside valid calendar date range",
+                period
+            ))
+        });
+    }
+    NaiveDate::from_ymd_opt(period.year, month + 1, 1)
         .and_then(|d| d.pred_opt())
-        .expect("valid period end date")
+        .ok_or_else(|| {
+            ErpError::Validation(format!(
+                "fiscal period {} is outside valid calendar date range",
+                period
+            ))
+        })
 }
 
-pub(crate) fn period_end_utc(period: FiscalPeriod) -> DateTime<Utc> {
-    period_end_date(period)
+pub(crate) fn period_end_utc(period: FiscalPeriod) -> ErpResult<DateTime<Utc>> {
+    Ok(period_end_date(period)?
         .and_hms_opt(23, 59, 59)
         .expect("23:59:59 is always valid")
-        .and_utc()
+        .and_utc())
 }
 
 /// Infers a company's functional currency from its journal entries (defaulting to USD if empty),

@@ -1024,3 +1024,676 @@ fn sales_validation_guards_expired_quote_serial_mismatch_and_split_stock_plus_ct
     )
     .is_err());
 }
+
+#[test]
+fn rt1_p1_09_invoice_sales_order_rejects_cancelled_and_duplicate_invoice_id() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("sales-admin");
+    let finance = FinanceEngine::new("sd-fin-rt1-p1-09");
+    let customer = customer_monterrey();
+    let part = PartId::from("BRUSH-CARTRIDGE");
+
+    let mut pl = PriceList::new("PL-MX-RT1", "MX Local", Currency::MXN);
+    pl.add_entry(PriceListEntry {
+        part_id: part.clone(),
+        description: "Brush Cartridge".into(),
+        unit: Unit::Ea,
+        base_unit_price: dec("1000"),
+        volume_tiers: vec![],
+        max_discount_pct: dec("10"),
+        commodity_code: None,
+    })
+    .unwrap();
+
+    // 1) Cancelled SalesOrder MUST NOT be invoiceable (even when shipped_only = false).
+    let mut q_cancel = SalesQuote::configure(
+        "QT-CANCEL-1",
+        &customer,
+        &pl,
+        d(2026, 5, 1),
+        d(2026, 5, 31),
+        d(2026, 5, 10),
+        &[QuoteLineRequest {
+            line_no: 1,
+            part_id: part.clone(),
+            quantity: dec("2"),
+            wbs_id: None,
+        }],
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let mut so_cancelled = SalesOrder::from_quote(
+        "SO-CANCEL-1",
+        &mut q_cancel,
+        None,
+        Currency::MXN,
+        Decimal::ONE,
+        d(2026, 5, 1),
+        d(2026, 5, 10),
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    so_cancelled.status = SalesOrderStatus::Cancelled;
+
+    let err_cancelled = invoice_sales_order(
+        &mut so_cancelled,
+        &customer,
+        SalesInvoiceRequest {
+            invoice_id: "INV-CANCELLED-1".into(),
+            series: "F".into(),
+            folio: "1001".into(),
+            invoice_date: d(2026, 5, 2),
+            seller: seller_mx(),
+            tax_category: None,
+            fallback_tax_rate: dec("0.16"),
+            fx_rate_to_functional: None,
+            export_code: None,
+            revenue_account: None,
+            shipped_only: false,
+        },
+        None,
+        Some(&finance),
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap_err();
+    assert!(
+        err_cancelled.to_string().to_lowercase().contains("cancelled"),
+        "expected cancelled rejection, got {err_cancelled}"
+    );
+    let tb_after_cancel = finance
+        .trial_balance(&store, &CompanyCode::from("MX01"), d(2026, 5, 31))
+        .unwrap();
+    assert_eq!(
+        tb_after_cancel.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE),
+        Decimal::ZERO
+    );
+
+    // 2) Duplicate invoice_id on an active SalesOrder MUST be rejected.
+    let mut q_dup = SalesQuote::configure(
+        "QT-DUP-1",
+        &customer,
+        &pl,
+        d(2026, 5, 1),
+        d(2026, 5, 31),
+        d(2026, 5, 10),
+        &[QuoteLineRequest {
+            line_no: 1,
+            part_id: part,
+            quantity: dec("2"),
+            wbs_id: None,
+        }],
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let mut so_dup = SalesOrder::from_quote(
+        "SO-DUP-1",
+        &mut q_dup,
+        None,
+        Currency::MXN,
+        Decimal::ONE,
+        d(2026, 5, 1),
+        d(2026, 5, 10),
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    invoice_sales_order(
+        &mut so_dup,
+        &customer,
+        SalesInvoiceRequest {
+            invoice_id: "INV-DUP-001".into(),
+            series: "F".into(),
+            folio: "1002".into(),
+            invoice_date: d(2026, 5, 2),
+            seller: seller_mx(),
+            tax_category: None,
+            fallback_tax_rate: dec("0.16"),
+            fx_rate_to_functional: None,
+            export_code: None,
+            revenue_account: None,
+            shipped_only: false,
+        },
+        None,
+        Some(&finance),
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    let err_dup = invoice_sales_order(
+        &mut so_dup,
+        &customer,
+        SalesInvoiceRequest {
+            invoice_id: "INV-DUP-001".into(),
+            series: "F".into(),
+            folio: "1002".into(),
+            invoice_date: d(2026, 5, 3),
+            seller: seller_mx(),
+            tax_category: None,
+            fallback_tax_rate: dec("0.16"),
+            fx_rate_to_functional: None,
+            export_code: None,
+            revenue_account: None,
+            shipped_only: false,
+        },
+        None,
+        Some(&finance),
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap_err();
+    assert!(
+        err_dup.to_string().contains("duplicate invoice_id"),
+        "expected duplicate invoice_id rejection, got {err_dup}"
+    );
+}
+
+#[test]
+fn rt1_p2_p0_05_atomic_ship_sales_order_aborts_cleanly_with_zero_leaked_stock_or_cogs() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("sales-admin");
+    let finance = FinanceEngine::new("sd-fin-rt1-p2-p0-05");
+    let customer = customer_monterrey();
+    let part = PartId::from("P-SER");
+
+    let mut policy = LedgerPolicy::new(Currency::MXN).with_company_currency("MX01", Currency::MXN);
+    policy.register_part(PartValuationConfig::new(
+        "P-SER",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::FinishedGoods,
+        Currency::MXN,
+    ));
+
+    // Seed ONLY SN-001 ($1,000) in FG01 — SN-MISSING does not exist!
+    let mut gr = MovementRequest::goods_receipt_po(
+        "MX01",
+        "MX-01",
+        "FG01",
+        "P-SER",
+        Qty::each(1),
+        dec("1000.00"),
+        d(2026, 4, 1),
+        "PO-SER-1",
+    );
+    gr.serial_no = Some(SerialNo::from("SN-001"));
+    LedgerService::post_movement(&store, &admin, &policy, gr).unwrap();
+
+    let mut pl = PriceList::new("PL-MX-SER", "MX Local", Currency::MXN);
+    pl.add_entry(PriceListEntry {
+        part_id: part.clone(),
+        description: "Serialized Unit".into(),
+        unit: Unit::Ea,
+        base_unit_price: dec("1500.00"),
+        volume_tiers: vec![],
+        max_discount_pct: dec("10"),
+        commodity_code: None,
+    })
+    .unwrap();
+
+    let mut quote = SalesQuote::configure(
+        "QT-SER-1",
+        &customer,
+        &pl,
+        d(2026, 4, 2),
+        d(2026, 4, 30),
+        d(2026, 4, 10),
+        &[QuoteLineRequest {
+            line_no: 1,
+            part_id: part.clone(),
+            quantity: dec("2"),
+            wbs_id: None,
+        }],
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let mut so = SalesOrder::from_quote(
+        "SO-SER-1",
+        &mut quote,
+        None,
+        Currency::MXN,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 10),
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    // Attempt shipment with [SN-001, SN-MISSING] -> MUST fail atomically!
+    let err = ship_sales_order(
+        &mut so,
+        ShipmentRequest {
+            shipment_id: "SHP-PARTIAL-FAIL".into(),
+            ship_date: d(2026, 4, 5),
+            ship_from_plant: Some(PlantId::from("MX-01")),
+            carrier: "DHL".into(),
+            tracking_no: None,
+            lines: vec![ShipmentLineInput {
+                so_line_no: 1,
+                quantity: dec("2"),
+                storage_location: StorageLocation::from("FG01"),
+                lot_id: None,
+                serial_nos: vec![SerialNo::from("SN-001"), SerialNo::from("SN-MISSING")],
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap_err();
+    assert!(matches!(err, bomcad_erp_core::ErpError::Validation(_)));
+
+    // SO state, StockLedger (SN-001 intact @ $1,000), and GL 5000 COGS (exact 0.00) must be untouched!
+    assert_eq!(so.lines[0].shipped_qty, Decimal::ZERO);
+    assert!(so.shipments.is_empty());
+    let ledger = StockLedger::project(&store, &CompanyCode::from("MX01")).unwrap();
+    assert_eq!(ledger.total_stock_value(), dec("1000.00"));
+    assert!(ledger.reconcile().is_reconciled);
+    let tb = finance
+        .trial_balance(&store, &CompanyCode::from("MX01"), d(2026, 4, 30))
+        .unwrap();
+    assert_eq!(tb.account_debit_minus_credit(accounts::COGS), Decimal::ZERO);
+
+    // Also test cumulative quantity overflow across two lines drawing from the same non-serialized StockKey.
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "MX01",
+            "MX-01",
+            "FG01",
+            "P-BULK",
+            Qty::each(5),
+            dec("100.00"),
+            d(2026, 4, 1),
+            "PO-BULK-1",
+        ),
+    )
+    .unwrap();
+    pl.add_entry(PriceListEntry {
+        part_id: PartId::from("P-BULK"),
+        description: "Bulk Part".into(),
+        unit: Unit::Ea,
+        base_unit_price: dec("150.00"),
+        volume_tiers: vec![],
+        max_discount_pct: dec("10"),
+        commodity_code: None,
+    })
+    .unwrap();
+    let mut q_bulk = SalesQuote::configure(
+        "QT-BULK-1",
+        &customer,
+        &pl,
+        d(2026, 4, 2),
+        d(2026, 4, 30),
+        d(2026, 4, 10),
+        &[
+            QuoteLineRequest {
+                line_no: 1,
+                part_id: PartId::from("P-BULK"),
+                quantity: dec("4"),
+                wbs_id: None,
+            },
+            QuoteLineRequest {
+                line_no: 2,
+                part_id: PartId::from("P-BULK"),
+                quantity: dec("3"),
+                wbs_id: None,
+            },
+        ],
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let mut so_bulk = SalesOrder::from_quote(
+        "SO-BULK-1",
+        &mut q_bulk,
+        None,
+        Currency::MXN,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 10),
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    // 4 + 3 = 7 > 5 on hand -> must abort cleanly leaving all 5 units ($500) + SN-001 ($1,000) intact!
+    assert!(ship_sales_order(
+        &mut so_bulk,
+        ShipmentRequest {
+            shipment_id: "SHP-BULK-OVER".into(),
+            ship_date: d(2026, 4, 5),
+            ship_from_plant: Some(PlantId::from("MX-01")),
+            carrier: "DHL".into(),
+            tracking_no: None,
+            lines: vec![
+                ShipmentLineInput {
+                    so_line_no: 1,
+                    quantity: dec("4"),
+                    storage_location: StorageLocation::from("FG01"),
+                    lot_id: None,
+                    serial_nos: vec![],
+                    source_bucket: None,
+                    consume_reservation: false,
+                },
+                ShipmentLineInput {
+                    so_line_no: 2,
+                    quantity: dec("3"),
+                    storage_location: StorageLocation::from("FG01"),
+                    lot_id: None,
+                    serial_nos: vec![],
+                    source_bucket: None,
+                    consume_reservation: false,
+                },
+            ],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .is_err());
+    let ledger2 = StockLedger::project(&store, &CompanyCode::from("MX01")).unwrap();
+    assert_eq!(ledger2.total_stock_value(), dec("1500.00"));
+    assert!(ledger2.reconcile().is_reconciled);
+}
+
+#[test]
+fn rt1_p3_p1_06_pre_shipment_invoicing_allows_subsequent_fulfillment_and_cogs_recognition() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("sales-admin");
+    let finance = FinanceEngine::new("sd-fin-rt1-p3-p1-06");
+    let customer = customer_monterrey();
+    let part = PartId::from("FG-1");
+
+    let mut policy = LedgerPolicy::new(Currency::MXN).with_company_currency("MX01", Currency::MXN);
+    policy.register_part(PartValuationConfig::new(
+        "FG-1",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::FinishedGoods,
+        Currency::MXN,
+    ));
+
+    // Seed 5 Ea of FG-1 @ 200 MXN each ($1,000 MXN inventory).
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "MX01",
+            "MX-01",
+            "FG01",
+            "FG-1",
+            Qty::each(5),
+            dec("200.00"),
+            d(2026, 4, 1),
+            "PO-PREPAY-1",
+        ),
+    )
+    .unwrap();
+
+    let mut so = SalesOrder::create(
+        "SO-PREPAY-1",
+        CompanyCode::from("MX01"),
+        PlantId::from("MX-01"),
+        customer.id.clone(),
+        None,
+        Some("CUST-PO-PREPAY".into()),
+        Currency::MXN,
+        Currency::MXN,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 10),
+        vec![bomcad_sales::SalesOrderLine {
+            line_no: 1,
+            part_id: part.clone(),
+            description: "Finished Good 1".into(),
+            ordered_qty: dec("5"),
+            allocated_qty: Decimal::ZERO,
+            shipped_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            list_unit_price: dec("500.00"),
+            discount_pct: Decimal::ZERO,
+            net_unit_price: dec("500.00"),
+            line_total: dec("2500.00"),
+            commodity_code: None,
+            wbs_id: None,
+            source_plant: Some(PlantId::from("MX-01")),
+            fulfillment_path: None,
+            promised_date: Some(d(2026, 4, 10)),
+        }],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    // 1) Pre-shipment invoice (shipped_only = false) bills all 5 Ea BEFORE shipping.
+    let inv_out = invoice_sales_order(
+        &mut so,
+        &customer,
+        SalesInvoiceRequest {
+            invoice_id: "INV-PREPAY-1".into(),
+            series: "F".into(),
+            folio: "2001".into(),
+            invoice_date: d(2026, 4, 3),
+            seller: seller_mx(),
+            tax_category: None,
+            fallback_tax_rate: dec("0.16"),
+            fx_rate_to_functional: None,
+            export_code: None,
+            revenue_account: None,
+            shipped_only: false,
+        },
+        None,
+        Some(&finance),
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    assert!(inv_out.ar_posting.is_some());
+    assert_eq!(so.lines[0].invoiced_qty, dec("5"));
+    assert_eq!(so.lines[0].shipped_qty, Decimal::ZERO);
+    // Must NOT transition to Invoiced while 5 Ea remain unshipped.
+    assert_ne!(so.status, SalesOrderStatus::Invoiced);
+
+    // 2) Ship the 5 prepaid units — must succeed, recognize COGS = 1,000 MXN, and transition to Invoiced!
+    let shipment = ship_sales_order(
+        &mut so,
+        ShipmentRequest {
+            shipment_id: "SHP-PREPAY-1".into(),
+            ship_date: d(2026, 4, 5),
+            ship_from_plant: Some(PlantId::from("MX-01")),
+            carrier: "FEDEX".into(),
+            tracking_no: Some("TRK-PREPAY".into()),
+            lines: vec![ShipmentLineInput {
+                so_line_no: 1,
+                quantity: dec("5"),
+                storage_location: StorageLocation::from("FG01"),
+                lot_id: None,
+                serial_nos: vec![],
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    assert_eq!(shipment.total_cogs.amount, dec("1000.00"));
+    assert_eq!(so.status, SalesOrderStatus::Invoiced);
+    assert_eq!(so.lines[0].shipped_qty, dec("5"));
+
+    // Replay confirms deterministic Invoiced status, inventory = 0, COGS = 1,000 MXN.
+    let replayed = SalesOrder::replay_from_store_for_company(
+        &store,
+        &CompanyCode::from("MX01"),
+        "SO-PREPAY-1",
+    )
+    .unwrap();
+    assert_eq!(replayed.status, SalesOrderStatus::Invoiced);
+    assert_eq!(replayed.lines[0].shipped_qty, dec("5"));
+    assert_eq!(replayed.lines[0].invoiced_qty, dec("5"));
+
+    let ledger = StockLedger::project(&store, &CompanyCode::from("MX01")).unwrap();
+    assert!(ledger.reconcile().is_reconciled);
+    assert_eq!(ledger.total_stock_value(), Decimal::ZERO);
+    assert_eq!(ledger.gl_balance(bomcad_erp_core::accounts::COGS), dec("1000.00"));
+}
+
+#[test]
+fn rt1_p4_p0_06_and_p1_06_sales_payment_days_overflow_and_same_ccy_fx_without_finance() {
+    use bomcad_erp_core::ErpError;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("sales-admin");
+    let mut bad_customer = customer_monterrey();
+    bad_customer.payment_days = i64::MAX;
+
+    // 1. CustomerMaster::validate must reject hostile payment_days = i64::MAX.
+    assert!(matches!(bad_customer.validate(), Err(ErpError::Validation(_))));
+
+    // 2. Even if validate() was bypassed, invoice_sales_order must return Err (NOT panic).
+    let good_customer = customer_monterrey();
+    let part = PartId::from("SD-HOSTILE-PART");
+    let mut pl = PriceList::new("PL-HOSTILE", "MX", Currency::MXN);
+    pl.add_entry(PriceListEntry {
+        part_id: part.clone(),
+        description: "Part".into(),
+        unit: Unit::Ea,
+        base_unit_price: dec("100.00"),
+        volume_tiers: vec![],
+        max_discount_pct: dec("10"),
+        commodity_code: None,
+    })
+    .unwrap();
+
+    let mut q = SalesQuote::configure(
+        "QT-HOSTILE",
+        &good_customer,
+        &pl,
+        d(2026, 4, 1),
+        d(2026, 4, 30),
+        d(2026, 4, 10),
+        &[QuoteLineRequest {
+            line_no: 1,
+            part_id: part,
+            quantity: dec("1"),
+            wbs_id: None,
+        }],
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let mut so = SalesOrder::from_quote(
+        "SO-HOSTILE",
+        &mut q,
+        None,
+        Currency::MXN,
+        Decimal::ONE,
+        d(2026, 4, 1),
+        d(2026, 4, 10),
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        invoice_sales_order(
+            &mut so,
+            &bad_customer,
+            SalesInvoiceRequest {
+                invoice_id: "INV-HOSTILE-DAYS".into(),
+                series: "F".into(),
+                folio: "1".into(),
+                invoice_date: d(2026, 4, 2),
+                seller: seller_mx(),
+                tax_category: None,
+                fallback_tax_rate: Decimal::ZERO,
+                fx_rate_to_functional: None,
+                export_code: None,
+                revenue_account: None,
+                shipped_only: false,
+            },
+            None,
+            None,
+            &admin,
+            &store,
+            "sd-test",
+        )
+    }));
+    assert!(res.is_ok(), "invoice_sales_order must not panic on i64::MAX payment_days");
+    assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
+
+    // 3. RT1-P4-P1-06: same-currency (MXN/MXN) invoice with fx_rate_to_functional = 2.50 and finance = None
+    // MUST be rejected unconditionally!
+    let fx_err = invoice_sales_order(
+        &mut so,
+        &good_customer,
+        SalesInvoiceRequest {
+            invoice_id: "INV-BAD-FX".into(),
+            series: "F".into(),
+            folio: "2".into(),
+            invoice_date: d(2026, 4, 2),
+            seller: seller_mx(),
+            tax_category: None,
+            fallback_tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: Some(dec("2.50")),
+            export_code: None,
+            revenue_account: None,
+            shipped_only: false,
+        },
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap_err();
+    assert!(matches!(fx_err, ErpError::Validation(_)));
+}

@@ -17,7 +17,10 @@ use crate::pdf_writer::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfA3Attachment, PdfDocument,
     TableColumn, TableRow,
 };
-use crate::{format_amount, format_fixed, format_money, format_qty, PdfError, PdfResult};
+use crate::{
+    format_amount, format_fixed, format_money, format_qty, format_unit_price, round_tax, PdfError,
+    PdfResult,
+};
 
 /// Seller banking details rendered in the payment instructions block of a hybrid invoice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,23 +202,21 @@ pub fn render_hybrid_facturx_pdf(
     let columns = vec![
         TableColumn::new("Ln", 24.0, Align::Center),
         TableColumn::new("Part ID", 78.0, Align::Left),
-        TableColumn::new("Description", 168.0, Align::Left),
+        TableColumn::new("Description", 160.0, Align::Left),
         TableColumn::new("Qty", 44.0, Align::Right),
         TableColumn::new("UoM", 32.0, Align::Center),
         TableColumn::new("Unit Price", 64.0, Align::Right),
-        TableColumn::new("VAT", 40.0, Align::Right),
+        TableColumn::new("VAT", 48.0, Align::Right),
         TableColumn::new("Net Total", 73.0, Align::Right),
     ];
 
-    let mut tax_groups: BTreeMap<(String, Decimal), (Decimal, Decimal)> = BTreeMap::new();
+    let mut tax_groups: BTreeMap<(String, Decimal), Decimal> = BTreeMap::new();
     let mut rows = Vec::with_capacity(invoice.lines.len());
     for l in &invoice.lines {
         let rate_pct = l.tax_rate * Decimal::from(100);
-        let entry = tax_groups
-            .entry((l.tax_category.clone(), l.tax_rate))
-            .or_insert((Decimal::ZERO, Decimal::ZERO));
-        entry.0 += l.line_total;
-        entry.1 += l.tax_amount;
+        *tax_groups
+            .entry((l.tax_category.clone(), l.tax_rate.normalize()))
+            .or_insert(Decimal::ZERO) += l.line_total;
 
         let mut desc = l.description.clone();
         if let Some(ref cc) = l.commodity_code {
@@ -228,14 +229,14 @@ pub fn render_hybrid_facturx_pdf(
             CellContent::Text(desc),
             CellContent::Monospace(format_qty(l.quantity)),
             CellContent::Text(l.unit.code().to_string()),
-            CellContent::Monospace(format_amount(l.unit_price, invoice.currency)),
-            CellContent::Monospace(format!("{}% ({})", format_fixed(rate_pct, 0), l.tax_category)),
+            CellContent::Monospace(format_unit_price(l.unit_price, invoice.currency)),
+            CellContent::Monospace(format!("{}% ({})", rate_pct.normalize(), l.tax_category)),
             CellContent::Monospace(format_amount(l.line_total, invoice.currency)),
         ]));
     }
     doc.draw_table(&columns, &rows);
 
-    // VAT / Tax Breakdown Table (EN 16931 BG-23).
+    // VAT / Tax Breakdown Table (EN 16931 BG-23 / BR-CO-17: category tax computed at subtotal level).
     if !tax_groups.is_empty() {
         doc.draw_section_heading("Tax / VAT Summary Breakdown");
         let tax_cols = vec![
@@ -245,14 +246,17 @@ pub fn render_hybrid_facturx_pdf(
             TableColumn::new("Tax Amount", 140.0, Align::Right),
             TableColumn::new("Currency", 77.0, Align::Center),
         ];
+        let dp = invoice.currency.minor_units();
         let mut tax_rows = Vec::with_capacity(tax_groups.len());
-        for ((cat, rate), (base, tax_amt)) in &tax_groups {
+        for ((cat, rate), base) in &tax_groups {
             let pct = *rate * Decimal::from(100);
+            let base_rounded = round_tax(*base, dp);
+            let tax_amt = round_tax(base_rounded * *rate, dp);
             tax_rows.push(TableRow::new(vec![
                 CellContent::Bold(cat.clone()),
                 CellContent::Monospace(format!("{}%", format_fixed(pct, 2))),
-                CellContent::Monospace(format_amount(*base, invoice.currency)),
-                CellContent::Monospace(format_amount(*tax_amt, invoice.currency)),
+                CellContent::Monospace(format_amount(base_rounded, invoice.currency)),
+                CellContent::Monospace(format_amount(tax_amt, invoice.currency)),
                 CellContent::Monospace(invoice.currency.to_string()),
             ]));
         }

@@ -7,12 +7,13 @@ use bomcad_erp_core::{
 use bomcad_mrp::{
     apply_lot_sizing, run_mrp, schedule_finite_capacity, ApsConfig, BomChangeDelta, BomEdge,
     CapacityExceptionKind, CompactBom, DemandSource, FastMrpEngine, IndependentDemand,
-    LotSizingRule, MakeOrBuy, Md04ElementKind, MrpExceptionKind, MrpInput, MrpPart,
-    PlannedOrderKind, ScheduledReceipt, SupplySource, WhatIfScenario,
+    LotSizingRule, MakeOrBuy, Md04ElementKind, MrpExceptionKind, MrpInput, MrpPart, PeggingLink,
+    PlannedOrder, PlannedOrderKind, ScheduledReceipt, SupplySource, WhatIfScenario,
 };
 use bomcad_ops::{
-    ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
-    WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
+    ComponentReservation, CreateWorkOrderInput, OperationConfirmation, OpsEngine, Routing,
+    RoutingId, RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind, WorkOrder, WorkOrderId,
+    WorkOrderStatus,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -635,4 +636,1301 @@ proptest::proptest! {
         proptest::prop_assert!(fx >= nr);
         proptest::prop_assert_eq!(fx % Decimal::from(foq), Decimal::ZERO);
     }
+}
+
+#[test]
+fn rt5_p1_04_run_mrp_nets_negative_initial_stock_on_planning_date_and_expedites_late_receipt() {
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let planning_date = d(2026, 6, 1); // Monday
+    let plus_30d = cal.add_working_days(planning_date, 30);
+    let part_id = PartId::new("NEG-INIT-PART");
+
+    // Case (A): initial_stock = -5, safety_stock = 0, lead_days = 5, demand = 25 at +30 working days.
+    let mut initial_stock = BTreeMap::new();
+    initial_stock.insert(part_id.clone(), Decimal::from(-5));
+    let input_a = MrpInput {
+        planning_date,
+        calendar: cal.clone(),
+        parts: vec![MrpPart {
+            part_id: part_id.clone(),
+            plant: PlantId::new("US-01"),
+            lead_days: 5,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::from(10),
+        }],
+        bom_edges: vec![],
+        initial_stock: initial_stock.clone(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-30D".into(),
+            part_id: part_id.clone(),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: plus_30d,
+            qty: Decimal::from(25),
+        }],
+    };
+
+    let mrp_a = run_mrp(&input_a).unwrap();
+    let (fast_engine, _) = FastMrpEngine::from_mrp_input(&input_a, 60).unwrap();
+    let fast_a = fast_engine.run();
+
+    // Both run_mrp and FastMrpEngine must emit [(planning_date, 5), (+30d, 25)] with PastDue=1, Shortage=1!
+    let mrp_orders: Vec<(NaiveDate, Decimal)> = mrp_a
+        .planned_orders
+        .iter()
+        .map(|o| (o.due_date, o.qty))
+        .collect();
+    assert_eq!(
+        mrp_orders,
+        vec![
+            (planning_date, Decimal::from(5)),
+            (plus_30d, Decimal::from(25)),
+        ]
+    );
+    let past_due_count = mrp_a
+        .exceptions
+        .iter()
+        .filter(|e| e.kind == MrpExceptionKind::PastDue)
+        .count();
+    let shortage_count = mrp_a
+        .exceptions
+        .iter()
+        .filter(|e| e.kind == MrpExceptionKind::Shortage)
+        .count();
+    assert_eq!(past_due_count, 1);
+    assert_eq!(shortage_count, 1);
+    assert_eq!(fast_a.planned_orders.len(), 2);
+    assert_eq!(fast_a.past_due_count, 1);
+    assert_eq!(fast_a.shortage_count, 1);
+
+    // Case (B): initial_stock = -5, open ScheduledReceipt of 5 at +30 working days, no demand ->
+    // MUST emit an Expedite exception recommending planning_date!
+    let input_b = MrpInput {
+        planning_date,
+        calendar: cal,
+        parts: input_a.parts,
+        bom_edges: vec![],
+        initial_stock,
+        scheduled_receipts: vec![ScheduledReceipt {
+            id: "PO-LATE-5".into(),
+            part_id: part_id.clone(),
+            plant: PlantId::new("US-01"),
+            source: SupplySource::PurchaseOrder,
+            due_date: plus_30d,
+            qty: Decimal::from(5),
+        }],
+        independent_demands: vec![],
+    };
+    let mrp_b = run_mrp(&input_b).unwrap();
+    let expedites: Vec<_> = mrp_b
+        .exceptions
+        .iter()
+        .filter(|e| e.kind == MrpExceptionKind::Expedite)
+        .collect();
+    assert_eq!(
+        expedites.len(),
+        1,
+        "expected 1 Expedite alert for late receipt covering negative initial stock, got {:?}",
+        mrp_b.exceptions
+    );
+    assert_eq!(expedites[0].reference_id, "PO-LATE-5");
+    assert_eq!(expedites[0].recommended_date, Some(planning_date));
+}
+
+#[test]
+fn rt5_p1_05_aps_bottleneck_attribution_and_sub_day_queue_minutes() {
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let start_date = d(2026, 12, 14); // Monday
+    let part = PartId::new("BATCH25-HOUSING");
+
+    // Exact repro: Op 10 WC-MACHINING (55 min/u = 1,375 min, 3 days; queue_minutes=240 on 480 min/d WC)
+    // followed by Op 20 WC-3DP-H2C (11,574 min/u = 289,350 min, 155 days on 1,872 min/d WC).
+    let wc_mach = WorkCenter::new(
+        "WC-MACHINING",
+        "US-01",
+        "CNC Machining",
+        WorkCenterKind::Cnc,
+        480,
+        Decimal::from(80),
+        Decimal::from(40),
+        cal.clone(),
+    );
+    let wc_3dp = WorkCenter::new(
+        "WC-3DP-H2C",
+        "US-01",
+        "3D Printer Farm",
+        WorkCenterKind::Printer3d,
+        1872,
+        Decimal::from(15),
+        Decimal::from(10),
+        cal.clone(),
+    );
+
+    let mut routings = BTreeMap::new();
+    routings.insert(
+        part.clone(),
+        Routing {
+            id: RoutingId::new("RTG-BATCH25"),
+            part_id: part.clone(),
+            revision: Revision::new("A"),
+            plant: PlantId::new("US-01"),
+            operations: vec![
+                RoutingOperation {
+                    seq: 10,
+                    work_center_id: WorkCenterId::new("WC-MACHINING"),
+                    description: "Machine manifold".into(),
+                    setup_minutes: Decimal::ZERO,
+                    run_minutes_per_unit: Decimal::from(55),
+                    queue_minutes: Decimal::from(240), // 0.5 day queue -> must NOT truncate to 0 days!
+                    linked_plate_or_guide: None,
+                },
+                RoutingOperation {
+                    seq: 20,
+                    work_center_id: WorkCenterId::new("WC-3DP-H2C"),
+                    description: "Print enclosure shells".into(),
+                    setup_minutes: Decimal::ZERO,
+                    run_minutes_per_unit: Decimal::from(11574),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                },
+            ],
+        },
+    );
+
+    let mrp_input = MrpInput {
+        planning_date: start_date,
+        calendar: cal,
+        parts: vec![MrpPart {
+            part_id: part.clone(),
+            plant: PlantId::new("US-01"),
+            lead_days: 1,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Make,
+            unit_cost: Decimal::from(200),
+        }],
+        bom_edges: vec![],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-BATCH-25".into(),
+            part_id: part.clone(),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2026, 12, 15),
+            qty: Decimal::from(25),
+        }],
+    };
+    let mrp_out = run_mrp(&mrp_input).unwrap();
+    let aps_cfg = ApsConfig::new(vec![wc_mach, wc_3dp], routings, vec![]);
+    let schedule = schedule_finite_capacity(
+        start_date,
+        &aps_cfg,
+        &mrp_out.planned_orders,
+        &mrp_out.pegging_links,
+    )
+    .unwrap();
+
+    assert_eq!(schedule.operations.len(), 2);
+    let op1 = &schedule.operations[0];
+    let op2 = &schedule.operations[1];
+    assert_eq!(op1.work_center_id, WorkCenterId::new("WC-MACHINING"));
+    assert_eq!(op2.work_center_id, WorkCenterId::new("WC-3DP-H2C"));
+
+    // Sub-day 240-min queue on 480 min/d WC must advance Op 20 to the next working day (not same day)!
+    assert!(
+        op2.start_date > op1.end_date,
+        "Op 10 240-min queue must not truncate to 0 days: op1_end={} op2_start={}",
+        op1.end_date,
+        op2.start_date
+    );
+
+    // Bottleneck on single-batch order must be 155-day WC-3DP-H2C, NOT 3-day WC-MACHINING!
+    let ctp = schedule.order_ctps.values().next().unwrap();
+    assert_eq!(
+        ctp.bottleneck_work_center,
+        Some(WorkCenterId::new("WC-3DP-H2C"))
+    );
+}
+
+// ============================================================================
+// Wave 8 Pass 2 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt4_p2_p1_06_fast_mrp_detects_bom_cycle_through_undeclared_part() {
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let input = MrpInput {
+        planning_date: d(2026, 6, 1),
+        calendar: cal,
+        parts: vec![
+            MrpPart {
+                part_id: PartId::new("A"),
+                plant: PlantId::new("US-01"),
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: Decimal::from(10),
+            },
+            MrpPart {
+                part_id: PartId::new("B"),
+                plant: PlantId::new("US-01"),
+                lead_days: 1,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: Decimal::from(5),
+            },
+        ],
+        // Part C is omitted from `parts`, forming a cycle A -> C -> A.
+        bom_edges: vec![
+            BomEdge::new("A", "C", Decimal::ONE),
+            BomEdge::new("C", "A", Decimal::ONE),
+        ],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![],
+    };
+
+    assert!(run_mrp(&input).is_err());
+    let fast_err = FastMrpEngine::from_mrp_input(&input, 30);
+    assert!(
+        fast_err.is_err(),
+        "FastMrpEngine::from_mrp_input must reject BOM cycles involving undeclared parts"
+    );
+}
+
+#[test]
+fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosion() {
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let planning_date = d(2026, 6, 1);
+    let day_5 = cal.add_working_days(planning_date, 5);
+    let day_20 = cal.add_working_days(planning_date, 20);
+
+    let sub = PartId::new("SUB");
+    let leaf = PartId::new("LEAF");
+    let mut initial_stock = BTreeMap::new();
+    initial_stock.insert(sub.clone(), Decimal::from(-7));
+
+    let input = MrpInput {
+        planning_date,
+        calendar: cal,
+        parts: vec![
+            MrpPart {
+                part_id: sub.clone(),
+                plant: PlantId::new("US-01"),
+                lead_days: 2,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Make,
+                unit_cost: Decimal::from(50),
+            },
+            MrpPart {
+                part_id: leaf.clone(),
+                plant: PlantId::new("US-01"),
+                lead_days: 2,
+                safety_stock: Decimal::ZERO,
+                lot_sizing: LotSizingRule::LotForLot,
+                make_or_buy: MakeOrBuy::Buy,
+                unit_cost: Decimal::from(10),
+            },
+        ],
+        bom_edges: vec![BomEdge::new("SUB", "LEAF", Decimal::from(2))],
+        initial_stock,
+        scheduled_receipts: vec![ScheduledReceipt {
+            id: "PO-OPEN-5".into(),
+            part_id: sub.clone(),
+            plant: PlantId::new("US-01"),
+            source: SupplySource::PurchaseOrder,
+            due_date: day_5,
+            qty: Decimal::from(5),
+        }],
+        independent_demands: vec![IndependentDemand {
+            id: "WBS-DEM-10".into(),
+            part_id: sub.clone(),
+            plant: PlantId::new("US-01"),
+            source: DemandSource::Wbs(WbsId::new("WBS-DEM-10")),
+            due_date: day_20,
+            qty: Decimal::from(10),
+        }],
+    };
+
+    let out = run_mrp(&input).unwrap();
+    let sub_plos: Vec<&PlannedOrder> = out
+        .planned_orders
+        .iter()
+        .filter(|o| o.part_id == sub)
+        .collect();
+    assert_eq!(sub_plos.len(), 2);
+    let plo_wbs = sub_plos
+        .iter()
+        .find(|o| o.due_date == day_20)
+        .expect("expected SUB PLO for day+20 WBS demand");
+    assert_eq!(plo_wbs.qty, Decimal::from(5));
+
+    // PLO-2 (day+20, qty 5) MUST be pegged to WBS-DEM-10 at level 0!
+    let sub_wbs_links: Vec<&PeggingLink> = out
+        .pegging_links
+        .iter()
+        .filter(|l| l.planned_order_id == plo_wbs.id)
+        .collect();
+    assert_eq!(sub_wbs_links.len(), 1, "links={:?}", out.pegging_links);
+    assert_eq!(sub_wbs_links[0].root_demand_id, "WBS-DEM-10");
+    assert_eq!(
+        sub_wbs_links[0].root_source,
+        DemandSource::Wbs(WbsId::new("WBS-DEM-10"))
+    );
+    assert_eq!(sub_wbs_links[0].pegged_qty, Decimal::from(5));
+    assert_eq!(sub_wbs_links[0].level, 0);
+
+    // Exploded LEAF PLO for PLO-2 (qty 10) MUST propagate WBS-DEM-10 at level 1!
+    let leaf_wbs_links: Vec<&PeggingLink> = out
+        .pegging_links
+        .iter()
+        .filter(|l| l.part_id == leaf && l.parent_planned_order_id.as_deref() == Some(&plo_wbs.id))
+        .collect();
+    assert_eq!(leaf_wbs_links.len(), 1, "links={:?}", out.pegging_links);
+    assert_eq!(leaf_wbs_links[0].root_demand_id, "WBS-DEM-10");
+    assert_eq!(
+        leaf_wbs_links[0].root_source,
+        DemandSource::Wbs(WbsId::new("WBS-DEM-10"))
+    );
+    assert_eq!(leaf_wbs_links[0].pegged_qty, Decimal::from(10));
+    assert_eq!(leaf_wbs_links[0].level, 1);
+}
+
+#[test]
+fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_confirmations() {
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let start = d(2026, 12, 14); // Monday
+
+    // 1) 5 sequential 8-hour (480 min) ops across 5 different 480 min/day WCs (queue_minutes = 0)
+    //    must span 5 working days (2026-12-14 ..= 2026-12-18), never collapsing onto 1 day!
+    let wcs: Vec<WorkCenter> = (1..=5)
+        .map(|i| {
+            WorkCenter::new(
+                format!("WC-SEQ-{i}"),
+                "US-01",
+                format!("Station {i}"),
+                WorkCenterKind::Assembly,
+                480,
+                Decimal::from(50),
+                Decimal::from(20),
+                cal.clone(),
+            )
+        })
+        .collect();
+    let ops: Vec<RoutingOperation> = (1..=5)
+        .map(|i| RoutingOperation {
+            seq: i * 10,
+            work_center_id: WorkCenterId::new(format!("WC-SEQ-{i}")),
+            description: format!("Step {i}"),
+            setup_minutes: Decimal::ZERO,
+            run_minutes_per_unit: Decimal::from(480),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        })
+        .collect();
+    let part5 = PartId::new("FIVE-DAY-ASSY");
+    let rtg5 = Routing {
+        id: RoutingId::new("RTG-5DAY"),
+        part_id: part5.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: ops,
+    };
+    let plo5 = PlannedOrder {
+        id: "PLO-5DAY".into(),
+        part_id: part5.clone(),
+        plant: PlantId::new("US-01"),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: start,
+        due_date: d(2026, 12, 25),
+        qty: Decimal::ONE,
+        estimated_cost: Decimal::from(1000),
+    };
+    let cfg5 = ApsConfig::new(wcs, BTreeMap::from([(part5, rtg5)]), vec![]);
+    let sched5 = schedule_finite_capacity(start, &cfg5, &[plo5], &[]).unwrap();
+    let ctp5 = sched5.order_ctps.get("PLO-5DAY").unwrap();
+    assert_eq!(ctp5.finite_start_date, d(2026, 12, 14));
+    assert_eq!(ctp5.ctp_date, d(2026, 12, 18));
+    for (idx, op) in sched5.operations.iter().enumerate() {
+        let expected_day = d(2026, 12, 14 + idx as u32);
+        assert_eq!(op.start_date, expected_day);
+        assert_eq!(op.end_date, expected_day);
+    }
+
+    // 2) Single unit (qty=1): 37h (2,220 min) serial curing on 2-oven WC-CURE-OVEN (2,880 min/day)
+    //    must cap per-unit daily consumption at <= 1,440 min/day (spanning >= 2 calendar days),
+    //    and 156 min hydro/vac followed by 480 min shop labor on 480 min/day WCs must not overlap.
+    let wc_cure = WorkCenter::new(
+        "WC-CURE-OVEN",
+        "US-01",
+        "Dual Cure Oven",
+        WorkCenterKind::Assembly,
+        2_880,
+        Decimal::from(10),
+        Decimal::from(5),
+        cal.clone(),
+    );
+    let wc_test = WorkCenter::new(
+        "WC-HYDRO",
+        "US-01",
+        "Hydro/Vac Test",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(50),
+        Decimal::from(20),
+        cal.clone(),
+    );
+    let wc_shop = WorkCenter::new(
+        "WC-SHOP",
+        "US-01",
+        "Final Assembly",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(60),
+        Decimal::from(20),
+        cal.clone(),
+    );
+    let part_unit = PartId::new("UNIT-SER");
+    let rtg_unit = Routing {
+        id: RoutingId::new("RTG-UNIT"),
+        part_id: part_unit.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CURE-OVEN"),
+                description: "37h serial cure".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(2_220),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-HYDRO"),
+                description: "Hydro/vac test".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(156),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 30,
+                work_center_id: WorkCenterId::new("WC-SHOP"),
+                description: "Final assembly".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(480),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let plo_unit = PlannedOrder {
+        id: "PLO-UNIT-1".into(),
+        part_id: part_unit.clone(),
+        plant: PlantId::new("US-01"),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: start,
+        due_date: d(2026, 12, 31),
+        qty: Decimal::ONE,
+        estimated_cost: Decimal::from(500),
+    };
+    let cfg_unit = ApsConfig::new(
+        vec![wc_cure, wc_test.clone(), wc_shop.clone()],
+        BTreeMap::from([(part_unit.clone(), rtg_unit)]),
+        vec![],
+    );
+    let sched_unit = schedule_finite_capacity(start, &cfg_unit, &[plo_unit], &[]).unwrap();
+    let cure_op = &sched_unit.operations[0];
+    assert!(
+        cure_op.end_date > cure_op.start_date,
+        "37h single-unit cure cannot finish in 1 calendar day: {cure_op:?}"
+    );
+    for alloc in &cure_op.daily_allocations {
+        assert!(
+            alloc.minutes <= Decimal::from(1_440),
+            "single unit exceeded 1,440 min/day: {alloc:?}"
+        );
+    }
+    let hydro_op = &sched_unit.operations[1];
+    let shop_op = &sched_unit.operations[2];
+    // Total minutes of hydro + shop on any single shared calendar day must not exceed 480!
+    let mut mins_by_day: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
+    for a in hydro_op.daily_allocations.iter().chain(shop_op.daily_allocations.iter()) {
+        *mins_by_day.entry(a.date).or_default() += a.minutes;
+    }
+    for (dt, mins) in &mins_by_day {
+        assert!(
+            *mins <= Decimal::from(480),
+            "hydro + shop overlapped on {dt}: {mins} min > 480"
+        );
+    }
+
+    // 3) Aggregated partial OperationConfirmations on seq 10 (6 + 3 + 1 == 10 planned) must skip seq 10!
+    let mut wo = WorkOrder {
+        id: WorkOrderId::new("WO-PARTIAL-CONF"),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        part_id: part_unit.clone(),
+        revision: Revision::new("A"),
+        planned_qty: Qty::each(10),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: Decimal::ZERO,
+        status: WorkOrderStatus::InProgress,
+        routing_id: RoutingId::new("RTG-CONF"),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: Decimal::from(500),
+        planned_start: start,
+        planned_due: d(2026, 12, 31),
+        actual_start: Some(start),
+        actual_finish: None,
+        git_commit: None,
+        reservations: vec![],
+        confirmations: vec![
+            OperationConfirmation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-HYDRO"),
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::from(60),
+                actual_labor_minutes: Decimal::from(60),
+                actual_machine_minutes: Decimal::from(60),
+                good_qty: Decimal::from(6),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                labor_cost: Decimal::from(50),
+                machine_cost: Decimal::from(20),
+                scrap_cost: Decimal::ZERO,
+                confirmed_at: start,
+                operator_id: "op1".into(),
+            },
+            OperationConfirmation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-HYDRO"),
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::from(40),
+                actual_labor_minutes: Decimal::from(40),
+                actual_machine_minutes: Decimal::from(40),
+                good_qty: Decimal::from(3),
+                scrap_qty: Decimal::from(1),
+                scrap_reason: Some("rework".into()),
+                labor_cost: Decimal::from(33),
+                machine_cost: Decimal::from(13),
+                scrap_cost: Decimal::from(500),
+                confirmed_at: start,
+                operator_id: "op2".into(),
+            },
+        ],
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: Decimal::ZERO,
+        wip_machine_cost: Decimal::ZERO,
+        wip_scrapped_cost: Decimal::ZERO,
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: Decimal::ZERO,
+    };
+    let rtg_conf = Routing {
+        id: RoutingId::new("RTG-CONF"),
+        part_id: part_unit.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-HYDRO"),
+                description: "Confirmed in two partial runs".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(10),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-SHOP"),
+                description: "Remaining op".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(10),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let cfg_conf = ApsConfig::new(
+        vec![wc_test, wc_shop],
+        BTreeMap::from([(part_unit, rtg_conf)]),
+        vec![wo.clone()],
+    );
+    let sched_conf = schedule_finite_capacity(start, &cfg_conf, &[], &[]).unwrap();
+    let seqs: Vec<u32> = sched_conf.operations.iter().map(|o| o.seq).collect();
+    assert_eq!(seqs, vec![20], "summed partial confirmations (6+3+1=10) must skip seq 10");
+    // Verify incomplete sum (6+2=8 < 10) still schedules seq 10.
+    wo.confirmations[1].good_qty = Decimal::from(2);
+    wo.confirmations[1].scrap_qty = Decimal::ZERO;
+    let cfg_partial = ApsConfig::new(
+        cfg_conf.work_centers,
+        cfg_conf.routings,
+        vec![wo],
+    );
+    let sched_partial = schedule_finite_capacity(start, &cfg_partial, &[], &[]).unwrap();
+    let seqs2: Vec<u32> = sched_partial.operations.iter().map(|o| o.seq).collect();
+    assert_eq!(seqs2, vec![10, 20]);
+}
+
+#[test]
+fn rt5_p3_p0_03_compact_bom_and_run_mrp_reject_decimal_overflow_without_panicking() {
+    // 1) CompactBom::build with Decimal::MAX * (1 + 1) must return ErpError::Validation, not panic.
+    let err_bom = CompactBom::build(
+        &[],
+        &[BomEdge::new("A", "B", Decimal::MAX).with_scrap_rate(Decimal::ONE)],
+    )
+    .unwrap_err();
+    assert!(matches!(err_bom, bomcad_erp_core::ErpError::Validation(_)));
+
+    // 2) run_mrp with qty = 2 and unit_cost = Decimal::MAX must return ErpError::Validation, not panic.
+    let part = MrpPart {
+        part_id: PartId::new("P-OVERFLOW"),
+        plant: PlantId::new("US-01"),
+        lead_days: 1,
+        safety_stock: Decimal::ZERO,
+        lot_sizing: LotSizingRule::LotForLot,
+        make_or_buy: MakeOrBuy::Buy,
+        unit_cost: Decimal::MAX,
+    };
+    let input = MrpInput {
+        planning_date: d(2026, 12, 12),
+        calendar: BusinessCalendar::standard_mon_fri("5D"),
+        parts: vec![part],
+        bom_edges: vec![],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![IndependentDemand {
+            id: "SO-OVR".into(),
+            source: DemandSource::SalesOrder,
+            part_id: PartId::new("P-OVERFLOW"),
+            plant: PlantId::new("US-01"),
+            due_date: d(2026, 12, 20),
+            qty: Decimal::from(2),
+        }],
+    };
+    let err_mrp = run_mrp(&input).unwrap_err();
+    assert!(matches!(err_mrp, bomcad_erp_core::ErpError::Validation(_)));
+}
+
+#[test]
+fn rt5_p3_p1_01_unrouted_intermediate_make_propagates_child_ctp_to_parent() {
+    let start = d(2026, 12, 14);
+    let cal_7d = BusinessCalendar {
+        id: "7D".into(),
+        workdays: [1, 2, 3, 4, 5, 6, 7].into_iter().collect(),
+        holidays: Default::default(),
+    };
+    let wc_print = WorkCenter::new(
+        "WC-3DP",
+        "US-01",
+        "3D Printer",
+        WorkCenterKind::Assembly,
+        1_440,
+        Decimal::from(10),
+        Decimal::from(5),
+        cal_7d.clone(),
+    );
+    let wc_asm = WorkCenter::new(
+        "WC-ASM",
+        "US-01",
+        "Final Assembly",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(50),
+        Decimal::from(20),
+        cal_7d,
+    );
+
+    let rtg_a = Routing {
+        id: RoutingId::new("RTG-A"),
+        part_id: PartId::new("PART-A"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-ASM"),
+            description: "Final asm 1d".into(),
+            setup_minutes: Decimal::ZERO,
+            run_minutes_per_unit: Decimal::from(480),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+    let rtg_c = Routing {
+        id: RoutingId::new("RTG-C"),
+        part_id: PartId::new("PART-C"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-3DP"),
+            description: "20d print".into(),
+            setup_minutes: Decimal::ZERO,
+            run_minutes_per_unit: Decimal::from(20 * 1_440),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+
+    // 3-level Make chain: PLO-A (LLC 0, routed) -> PLO-B (LLC 1, UNROUTED) -> PLO-C (LLC 2, 20d print).
+    let plos = vec![
+        PlannedOrder {
+            id: "PLO-A".into(),
+            part_id: PartId::new("PART-A"),
+            plant: PlantId::new("US-01"),
+            kind: PlannedOrderKind::Make,
+            llc: 0,
+            start_date: d(2026, 12, 18),
+            due_date: d(2026, 12, 19),
+            qty: Decimal::ONE,
+            estimated_cost: Decimal::from(100),
+        },
+        PlannedOrder {
+            id: "PLO-B".into(),
+            part_id: PartId::new("PART-B"),
+            plant: PlantId::new("US-01"),
+            kind: PlannedOrderKind::Make,
+            llc: 1,
+            start_date: d(2026, 12, 17),
+            due_date: d(2026, 12, 18),
+            qty: Decimal::ONE,
+            estimated_cost: Decimal::from(50),
+        },
+        PlannedOrder {
+            id: "PLO-C".into(),
+            part_id: PartId::new("PART-C"),
+            plant: PlantId::new("US-01"),
+            kind: PlannedOrderKind::Make,
+            llc: 2,
+            start_date: start,
+            due_date: d(2026, 12, 16),
+            qty: Decimal::ONE,
+            estimated_cost: Decimal::from(25),
+        },
+    ];
+    let pegging = vec![
+        PeggingLink {
+            planned_order_id: "PLO-B".into(),
+            part_id: PartId::new("PART-B"),
+            parent_planned_order_id: Some("PLO-A".into()),
+            parent_part_id: Some(PartId::new("PART-A")),
+            root_demand_id: "SO-1".into(),
+            root_source: DemandSource::SalesOrder,
+            root_part_id: PartId::new("PART-A"),
+            root_due_date: d(2026, 12, 19),
+            level: 1,
+            pegged_qty: Decimal::ONE,
+        },
+        PeggingLink {
+            planned_order_id: "PLO-C".into(),
+            part_id: PartId::new("PART-C"),
+            parent_planned_order_id: Some("PLO-B".into()),
+            parent_part_id: Some(PartId::new("PART-B")),
+            root_demand_id: "SO-1".into(),
+            root_source: DemandSource::SalesOrder,
+            root_part_id: PartId::new("PART-A"),
+            root_due_date: d(2026, 12, 19),
+            level: 2,
+            pegged_qty: Decimal::ONE,
+        },
+    ];
+
+    let cfg = ApsConfig::new(
+        vec![wc_print, wc_asm],
+        BTreeMap::from([
+            (PartId::new("PART-A"), rtg_a),
+            (PartId::new("PART-C"), rtg_c),
+        ]),
+        vec![],
+    );
+    let sched = schedule_finite_capacity(start, &cfg, &plos, &pegging).unwrap();
+
+    let ctp_c = &sched.order_ctps["PLO-C"];
+    let ctp_b = &sched.order_ctps["PLO-B"];
+    let ctp_a = &sched.order_ctps["PLO-A"];
+
+    assert!(!ctp_c.on_time);
+    assert_eq!(ctp_b.finite_start_date, ctp_c.ctp_date);
+    assert_eq!(ctp_b.ctp_date, ctp_c.ctp_date);
+    assert!(!ctp_b.on_time);
+    assert!(ctp_b.delay_days > 0);
+    assert!(
+        ctp_a.finite_start_date >= ctp_c.ctp_date,
+        "parent PLO-A started {} before child PLO-C finished {}!",
+        ctp_a.finite_start_date,
+        ctp_c.ctp_date
+    );
+    assert!(!ctp_a.on_time);
+    assert!(
+        sched
+            .exceptions
+            .iter()
+            .any(|e| e.kind == CapacityExceptionKind::LateCompletion
+                && e.order_id.as_deref() == Some("PLO-B")),
+        "unrouted late intermediate PLO-B must emit LateCompletion"
+    );
+}
+
+#[test]
+fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
+    let cal_5d = BusinessCalendar::standard_mon_fri("5D");
+    let cal_7d = BusinessCalendar {
+        id: "7D".into(),
+        workdays: [1, 2, 3, 4, 5, 6, 7].into_iter().collect(),
+        holidays: Default::default(),
+    };
+
+    // Case 1: 7D 24h printer (11,574m) -> 7D 24h cure oven (finishing Fri at 834m) -> empty 5D 8h hydro/vac (156m).
+    // Cross-shift handoff from Fri 834m to Mon on empty WC-HYDRO-VAC must NOT attribute WC-HYDRO-VAC as bottleneck!
+    let wc_3dp = WorkCenter::new(
+        "WC-3DP-H2C",
+        "US-01",
+        "3DP H2C",
+        WorkCenterKind::Assembly,
+        1_440,
+        Decimal::from(10),
+        Decimal::from(5),
+        cal_7d.clone(),
+    );
+    let wc_cure = WorkCenter::new(
+        "WC-CURE-OVEN",
+        "US-01",
+        "Cure Oven",
+        WorkCenterKind::Assembly,
+        1_440,
+        Decimal::from(10),
+        Decimal::from(5),
+        cal_7d.clone(),
+    );
+    let wc_hydro = WorkCenter::new(
+        "WC-HYDRO-VAC",
+        "US-01",
+        "Hydro Vac",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(50),
+        Decimal::from(20),
+        cal_5d.clone(),
+    );
+    let part1 = PartId::new("UNIT-XSHIFT");
+    // Start Wed 2027-02-10: 11,574m = 8d + 54m -> Thu Feb 18 @ 54m; + 2,220m cure -> Fri Feb 19 @ 834m!
+    let rtg1 = Routing {
+        id: RoutingId::new("RTG-XSHIFT"),
+        part_id: part1.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-3DP-H2C"),
+                description: "Print".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(11_574),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-CURE-OVEN"),
+                description: "Cure".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(2_220),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 30,
+                work_center_id: WorkCenterId::new("WC-HYDRO-VAC"),
+                description: "Hydro vac".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(156),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let plo1 = PlannedOrder {
+        id: "PLO-XSHIFT".into(),
+        part_id: part1.clone(),
+        plant: PlantId::new("US-01"),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: d(2027, 2, 10),
+        due_date: d(2027, 3, 1),
+        qty: Decimal::ONE,
+        estimated_cost: Decimal::from(500),
+    };
+    let cfg1 = ApsConfig::new(
+        vec![wc_3dp, wc_cure, wc_hydro],
+        BTreeMap::from([(part1, rtg1)]),
+        vec![],
+    );
+    let sched1 = schedule_finite_capacity(d(2027, 2, 10), &cfg1, &[plo1], &[]).unwrap();
+    let ctp1 = &sched1.order_ctps["PLO-XSHIFT"];
+    assert_eq!(
+        ctp1.bottleneck_work_center,
+        Some(WorkCenterId::new("WC-3DP-H2C")),
+        "empty WC-HYDRO-VAC must not be misattributed as bottleneck on cross-shift handoff"
+    );
+
+    // Case 2: 5-day Mon-Fri 480m op finishing Friday 2026-12-18 -> 7-day 1440m bench op
+    // must start Saturday 2026-12-19, NOT stall across the weekend to Monday 2026-12-21!
+    let wc_lab = WorkCenter::new(
+        "WC-LAB",
+        "US-01",
+        "5D Lab",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(50),
+        Decimal::from(20),
+        cal_5d,
+    );
+    let wc_bench = WorkCenter::new(
+        "WC-BENCH",
+        "US-01",
+        "7D Test Bench",
+        WorkCenterKind::Assembly,
+        1_440,
+        Decimal::from(10),
+        Decimal::from(5),
+        cal_7d,
+    );
+    let part2 = PartId::new("UNIT-WKND");
+    let rtg2 = Routing {
+        id: RoutingId::new("RTG-WKND"),
+        part_id: part2.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-LAB"),
+                description: "Fri full shift".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(480),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-BENCH"),
+                description: "Weekend 24h burn-in".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(1_440),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let plo2 = PlannedOrder {
+        id: "PLO-WKND".into(),
+        part_id: part2.clone(),
+        plant: PlantId::new("US-01"),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: d(2026, 12, 18), // Friday
+        due_date: d(2026, 12, 20),
+        qty: Decimal::ONE,
+        estimated_cost: Decimal::from(200),
+    };
+    let cfg2 = ApsConfig::new(
+        vec![wc_lab, wc_bench],
+        BTreeMap::from([(part2, rtg2)]),
+        vec![],
+    );
+    let sched2 = schedule_finite_capacity(d(2026, 12, 18), &cfg2, &[plo2], &[]).unwrap();
+    let bench_op = sched2.operations.iter().find(|o| o.seq == 20).unwrap();
+    assert_eq!(
+        bench_op.start_date,
+        d(2026, 12, 19),
+        "7-day bench must start Saturday 2026-12-19 without weekend stall"
+    );
+    assert_eq!(bench_op.end_date, d(2026, 12, 19));
+    assert_eq!(sched2.order_ctps["PLO-WKND"].ctp_date, d(2026, 12, 19));
+}
+
+// ============================================================================
+// Wave 8 Pass 4 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
+    use bomcad_erp_core::ErpError;
+
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let start = d(2026, 6, 1);
+    let due = d(2026, 6, 10);
+    let part = PartId::new("P-OVR");
+    let plant = PlantId::new("US-01");
+
+    // (a) 1 ScheduledReceipt + 2 IndependentDemands on the same date summing past Decimal::MAX
+    //     (previously panicked in analyze_rescheduling before line 296 checked sum).
+    let input_a = MrpInput {
+        planning_date: start,
+        calendar: cal.clone(),
+        parts: vec![MrpPart {
+            part_id: part.clone(),
+            plant: plant.clone(),
+            lead_days: 1,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::ONE,
+        }],
+        bom_edges: vec![],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![ScheduledReceipt {
+            id: "PO-1".into(),
+            part_id: part.clone(),
+            plant: plant.clone(),
+            source: SupplySource::PurchaseOrder,
+            due_date: due,
+            qty: Decimal::from(5),
+        }],
+        independent_demands: vec![
+            IndependentDemand {
+                id: "D-1".into(),
+                part_id: part.clone(),
+                plant: plant.clone(),
+                source: DemandSource::SalesOrder,
+                due_date: due,
+                qty: Decimal::MAX,
+            },
+            IndependentDemand {
+                id: "D-2".into(),
+                part_id: part.clone(),
+                plant: plant.clone(),
+                source: DemandSource::SalesOrder,
+                due_date: due,
+                qty: Decimal::ONE,
+            },
+        ],
+    };
+    let res_a = std::panic::catch_unwind(|| run_mrp(&input_a)).expect("case (a) must not panic");
+    assert!(
+        matches!(res_a, Err(ErpError::Validation(_))),
+        "expected Validation overflow error in case (a), got {res_a:?}"
+    );
+
+    // (b) initial_stock = -Decimal::MAX and safety_stock = 1 (previously panicked at safety_stock - initial_on_hand).
+    let mut initial_b = BTreeMap::new();
+    initial_b.insert(part.clone(), -Decimal::MAX);
+    let input_b = MrpInput {
+        planning_date: start,
+        calendar: cal.clone(),
+        parts: vec![MrpPart {
+            part_id: part.clone(),
+            plant: plant.clone(),
+            lead_days: 1,
+            safety_stock: Decimal::ONE,
+            lot_sizing: LotSizingRule::LotForLot,
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::ONE,
+        }],
+        bom_edges: vec![],
+        initial_stock: initial_b,
+        scheduled_receipts: vec![],
+        independent_demands: vec![],
+    };
+    let res_b = std::panic::catch_unwind(|| run_mrp(&input_b)).expect("case (b) must not panic");
+    assert!(
+        matches!(res_b, Err(ErpError::Validation(_))),
+        "expected Validation overflow error in case (b), got {res_b:?}"
+    );
+
+    // (c) LotSizingRule::PeriodOfSupply(5) with demands Decimal::MAX and 1 on adjacent days
+    //     (previously panicked in apply_lot_sizing).
+    let input_c = MrpInput {
+        planning_date: start,
+        calendar: cal,
+        parts: vec![MrpPart {
+            part_id: part.clone(),
+            plant: plant.clone(),
+            lead_days: 1,
+            safety_stock: Decimal::ZERO,
+            lot_sizing: LotSizingRule::PeriodOfSupply(5),
+            make_or_buy: MakeOrBuy::Buy,
+            unit_cost: Decimal::ONE,
+        }],
+        bom_edges: vec![],
+        initial_stock: BTreeMap::new(),
+        scheduled_receipts: vec![],
+        independent_demands: vec![
+            IndependentDemand {
+                id: "D-POS-1".into(),
+                part_id: part.clone(),
+                plant: plant.clone(),
+                source: DemandSource::SalesOrder,
+                due_date: d(2026, 6, 8),
+                qty: Decimal::MAX,
+            },
+            IndependentDemand {
+                id: "D-POS-2".into(),
+                part_id: part,
+                plant,
+                source: DemandSource::SalesOrder,
+                due_date: d(2026, 6, 9),
+                qty: Decimal::ONE,
+            },
+        ],
+    };
+    let res_c = std::panic::catch_unwind(|| run_mrp(&input_c)).expect("case (c) must not panic");
+    assert!(
+        matches!(res_c, Err(ErpError::Validation(_))),
+        "expected Validation overflow error in case (c), got {res_c:?}"
+    );
+}
+
+#[test]
+fn rt5_p4_p0_03_schedule_finite_capacity_rejects_hostile_qty_overflow() {
+    use bomcad_erp_core::ErpError;
+
+    let cal = BusinessCalendar::standard_mon_fri("US");
+    let start = d(2026, 6, 1);
+    let part = PartId::new("P-HOSTILE-APS");
+    let wc = WorkCenter::new(
+        "WC-1",
+        "US-01",
+        "Assembly",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(50),
+        Decimal::from(20),
+        cal,
+    );
+    let op = RoutingOperation {
+        seq: 10,
+        work_center_id: WorkCenterId::new("WC-1"),
+        description: "Assemble".into(),
+        setup_minutes: Decimal::from(15),
+        run_minutes_per_unit: Decimal::from(10),
+        queue_minutes: Decimal::ZERO,
+        linked_plate_or_guide: None,
+    };
+    assert!(matches!(
+        op.checked_active_minutes(Decimal::MAX),
+        Err(ErpError::Validation(_))
+    ));
+    let rtg = Routing {
+        id: RoutingId::new("RTG-HOSTILE"),
+        part_id: part.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![op],
+    };
+    let plo = PlannedOrder {
+        id: "PLO-HOSTILE".into(),
+        part_id: part.clone(),
+        plant: PlantId::new("US-01"),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: start,
+        due_date: d(2026, 6, 15),
+        qty: Decimal::MAX,
+        estimated_cost: Decimal::from(100),
+    };
+    let cfg = ApsConfig::new(vec![wc], BTreeMap::from([(part, rtg)]), vec![]);
+    let res = std::panic::catch_unwind(|| schedule_finite_capacity(start, &cfg, &[plo], &[]))
+        .expect("schedule_finite_capacity must not panic on Decimal::MAX qty");
+    assert!(
+        matches!(res, Err(ErpError::Validation(_))),
+        "expected Validation overflow error, got {res:?}"
+    );
+}
+
+#[test]
+fn rt5_p4_p1_02_aps_bottleneck_ignores_midday_handoff_calendar_spillover() {
+    let cal_7d = BusinessCalendar {
+        id: "US-7D".into(),
+        workdays: [1, 2, 3, 4, 5, 6, 7].into_iter().collect(),
+        holidays: Default::default(),
+    };
+    let start = d(2026, 6, 1);
+    let part = PartId::new("UNIT-HANDOFF");
+
+    let wc_heavy = WorkCenter::new(
+        "WC-HEAVY",
+        "US-01",
+        "Heavy 24h Station",
+        WorkCenterKind::Printer3d,
+        1_440,
+        Decimal::from(15),
+        Decimal::from(10),
+        cal_7d.clone(),
+    );
+    let wc_empty_fast = WorkCenter::new(
+        "WC-EMPTY-FAST",
+        "US-01",
+        "Dual Oven Fast Empty",
+        WorkCenterKind::Assembly,
+        2_880,
+        Decimal::from(10),
+        Decimal::from(5),
+        cal_7d,
+    );
+    let rtg = Routing {
+        id: RoutingId::new("RTG-HANDOFF"),
+        part_id: part.clone(),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-HEAVY"),
+                description: "Long print (12500m -> finishes Day 9 at elapsed 980m)".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(12_500),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-EMPTY-FAST"),
+                description: "37h cure on empty dual-oven WC (460m Day 9 + 1440m Day 10 + 320m Day 11)".into(),
+                setup_minutes: Decimal::ZERO,
+                run_minutes_per_unit: Decimal::from(2_220),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+    let plo = PlannedOrder {
+        id: "PLO-HANDOFF".into(),
+        part_id: part.clone(),
+        plant: PlantId::new("US-01"),
+        kind: PlannedOrderKind::Make,
+        llc: 0,
+        start_date: start,
+        due_date: d(2026, 6, 20),
+        qty: Decimal::ONE,
+        estimated_cost: Decimal::from(500),
+    };
+    let cfg = ApsConfig::new(
+        vec![wc_heavy, wc_empty_fast],
+        BTreeMap::from([(part, rtg)]),
+        vec![],
+    );
+    let sched = schedule_finite_capacity(start, &cfg, &[plo], &[]).unwrap();
+    let ctp = &sched.order_ctps["PLO-HANDOFF"];
+    assert_eq!(
+        ctp.bottleneck_work_center,
+        Some(WorkCenterId::new("WC-HEAVY")),
+        "empty downstream WC-EMPTY-FAST must not steal bottleneck via mid-day handoff spillover"
+    );
 }

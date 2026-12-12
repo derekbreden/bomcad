@@ -68,7 +68,10 @@ impl WorkCenterOutage {
                     if wc.is_working_day(d) {
                         lost.insert(d, machine_daily_cap);
                     }
-                    d += Duration::days(1);
+                    match d.checked_add_signed(Duration::days(1)) {
+                        Some(next) => d = next,
+                        None => break,
+                    }
                 }
             }
             MaintenanceOrderKind::Preventive | MaintenanceOrderKind::Calibration => {
@@ -85,7 +88,10 @@ impl WorkCenterOutage {
                             remaining -= take;
                         }
                     }
-                    d += Duration::days(1);
+                    match d.checked_add_signed(Duration::days(1)) {
+                        Some(next) => d = next,
+                        None => break,
+                    }
                 }
             }
         }

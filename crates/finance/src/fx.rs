@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use bomcad_erp_core::{
 };
 
 use crate::gl::{date_to_utc, FinanceEngine, PostedJournal};
-use crate::subledger::SubledgerKind;
+use crate::subledger::{CreditNoteAppliedPayload, SubledgerKind, SubledgerSettlementPayload};
 
 /// Individual open foreign-currency AP/AR item revalued at period-end closing rate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +65,9 @@ struct FxRevaluedEventPayload {
     pub net_unrealized_gain_loss: Decimal,
 }
 
-/// Computes the time-weighted daily average FX rate (`1 from_ccy = rate * to_ccy`) over `[from, to]`.
+/// Computes the time-weighted daily average FX rate (`1 from_ccy = rate * to_ccy`) over `[from, to]`
+/// using O(K) change-point intervals over `fx_table` so arbitrary date ranges including
+/// `NaiveDate::MAX` never overflow or iterate day-by-day.
 pub fn period_average_fx_rate(
     fx_table: &FxTable,
     from_ccy: Currency,
@@ -82,20 +84,36 @@ pub fn period_average_fx_rate(
         )));
     }
 
+    let change_dates = fx_table.change_dates(from, to);
     let mut sum = Decimal::ZERO;
-    let mut count: u64 = 0;
-    let mut cur = from;
-    while cur <= to {
-        if let Ok(r) = fx_table.rate(from_ccy, to_ccy, cur) {
-            sum += r;
-            count += 1;
+    let mut count: i128 = 0;
+
+    let mut seg_start = from;
+    for next_change in change_dates {
+        let days = (next_change - seg_start).num_days() as i128;
+        if days > 0 {
+            if let Ok(r) = fx_table.rate(from_ccy, to_ccy, seg_start) {
+                sum += r * Decimal::from(days);
+                count += days;
+            }
         }
-        cur += Duration::days(1);
+        seg_start = next_change;
     }
+
+    // Final inclusive segment [seg_start, to]
+    let final_days = (to - seg_start).num_days() as i128 + 1;
+    if final_days > 0 {
+        if let Ok(r) = fx_table.rate(from_ccy, to_ccy, seg_start) {
+            sum += r * Decimal::from(final_days);
+            count += final_days;
+        }
+    }
+
     if count == 0 {
         return fx_table.rate(from_ccy, to_ccy, to);
     }
-    Ok((sum / Decimal::from(count)).round_dp_with_strategy(8, RoundingStrategy::MidpointNearestEven))
+    Ok((sum / Decimal::from(count))
+        .round_dp_with_strategy(8, RoundingStrategy::MidpointNearestEven))
 }
 
 impl FinanceEngine {
@@ -112,7 +130,13 @@ impl FinanceEngine {
         auto_reverse_next_period: bool,
     ) -> ErpResult<FxRevaluationResult> {
         Authorizer::check(actor, Permission::PostJournal, company, None)?;
-        self.validate_period_writable(store, actor, company, FiscalPeriod::from_date(period_end))?;
+        self.validate_entry_period_writable(
+            store,
+            actor,
+            company,
+            FiscalPeriod::from_date(period_end),
+            period_end,
+        )?;
 
         let mut open_items = self.open_ar_items(store, company, period_end)?;
         open_items.extend(self.open_ap_items(store, company, period_end)?);
@@ -127,7 +151,7 @@ impl FinanceEngine {
 
         for item in open_items {
             functional_currency = item.functional_currency;
-            if item.currency == item.functional_currency || item.open_amount <= Decimal::ZERO {
+            if item.currency == item.functional_currency || item.open_amount.is_zero() {
                 continue;
             }
             let closing_rate =
@@ -245,7 +269,13 @@ impl FinanceEngine {
             let rev_date = period_end
                 .succ_opt()
                 .ok_or_else(|| ErpError::Validation("invalid period_end date".into()))?;
-            self.validate_period_writable(store, actor, company, FiscalPeriod::from_date(rev_date))?;
+            self.validate_entry_period_writable(
+                store,
+                actor,
+                company,
+                FiscalPeriod::from_date(rev_date),
+                rev_date,
+            )?;
             Some(rev_date)
         } else {
             None
@@ -259,7 +289,61 @@ impl FinanceEngine {
             items: details.clone(),
             net_unrealized_gain_loss,
         };
-        let fx_ev = EventEnvelope::new(
+
+        // Validate ALL entries, periods, and settlement/reversibility constraints BEFORE
+        // appending anything to `store`, then commit FX-REVAL + fx.revalued (+ auto-reversal)
+        // in a single atomic `store.append(&batch)` call.
+        self.validate_entry_for_posting(store, &entry, false)?;
+        self.validate_entry_period_writable(
+            store,
+            actor,
+            &entry.company,
+            entry.period,
+            entry.posting_date,
+        )?;
+
+        let reversal_entry = if let Some(rev_date) = reversal_date {
+            let rev_id = format!("REV-{}", entry.id);
+            let reversal = entry.reversal(rev_id, rev_date, &actor.id);
+            self.validate_entry_for_posting(store, &reversal, true)?;
+            self.validate_entry_period_writable(
+                store,
+                actor,
+                &reversal.company,
+                reversal.period,
+                reversal.posting_date,
+            )?;
+            self.validate_fx_revaluation_reversibility_payload(
+                store,
+                company,
+                &reval_payload,
+                rev_date,
+                false,
+            )?;
+            Some(reversal)
+        } else {
+            self.validate_no_post_period_end_activity_for_non_reversing_reval(
+                store,
+                company,
+                &reval_payload,
+            )?;
+            None
+        };
+
+        let je_ev = EventEnvelope::new(
+            entry.company.clone(),
+            None,
+            &actor.id,
+            &self.writer_id,
+            "journal",
+            &entry.id,
+            "journal.posted",
+            serde_json::to_value(&entry)?,
+        )
+        .with_occurred_at(date_to_utc(entry.posting_date));
+        let je_event_id = je_ev.id;
+
+        let mut fx_ev = EventEnvelope::new(
             company.clone(),
             None,
             &actor.id,
@@ -270,13 +354,37 @@ impl FinanceEngine {
             serde_json::to_value(&reval_payload)?,
         )
         .with_occurred_at(date_to_utc(period_end));
+        fx_ev.causation_id = Some(je_event_id);
 
-        let reval_posted = self.post_journal_checked(store, actor, entry, vec![fx_ev])?;
-
-        let reversal_journal = if let Some(rev_date) = reversal_date {
-            Some(self.reverse_journal(store, actor, &reval_posted.entry.id, rev_date)?)
+        let mut batch = vec![je_ev, fx_ev];
+        let reversal_journal = if let Some(reversal) = reversal_entry {
+            let rev_ev = EventEnvelope::new(
+                reversal.company.clone(),
+                None,
+                &actor.id,
+                &self.writer_id,
+                "journal",
+                &reversal.id,
+                "journal.reversed",
+                serde_json::to_value(&reversal)?,
+            )
+            .with_reverses(je_event_id)
+            .with_occurred_at(date_to_utc(reversal.posting_date));
+            let rev_event_id = rev_ev.id;
+            batch.push(rev_ev);
+            Some(PostedJournal {
+                event_id: rev_event_id,
+                entry: reversal,
+            })
         } else {
             None
+        };
+
+        store.append(&batch)?;
+
+        let reval_posted = PostedJournal {
+            event_id: je_event_id,
+            entry,
         };
 
         Ok(FxRevaluationResult {
@@ -290,7 +398,7 @@ impl FinanceEngine {
         })
     }
 
-    fn active_revaluation_deltas(
+    pub(crate) fn active_revaluation_deltas(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,
@@ -315,6 +423,422 @@ impl FinanceEngine {
                 }
             }
         }
+
+        // Subtract revaluation deltas already cleared/reclassified by unreversed settlements.
+        for (kind, agg, ev_type) in [
+            (SubledgerKind::Ap, "ap", "ap.payment_posted"),
+            (SubledgerKind::Ar, "ar", "ar.receipt_posted"),
+        ] {
+            let settles = store.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                event_type: Some(ev_type.to_string()),
+                ..Default::default()
+            })?;
+            for ev in settles {
+                let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                if s.settlement_date <= as_of
+                    && !s.revaluation_delta_cleared.is_zero()
+                    && !reversed_jes.contains(&s.journal_entry_id)
+                {
+                    *deltas
+                        .entry((kind, s.invoice_id))
+                        .or_insert(Decimal::ZERO) -= s.revaluation_delta_cleared;
+                }
+            }
+        }
+
+        // Subtract revaluation deltas cleared/reclassified by unreversed credit-note applications.
+        for (kind, agg, ev_type) in [
+            (SubledgerKind::Ap, "ap", "ap.credit_note_applied"),
+            (SubledgerKind::Ar, "ar", "ar.credit_note_applied"),
+        ] {
+            let apps = store.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                event_type: Some(ev_type.to_string()),
+                ..Default::default()
+            })?;
+            for ev in apps {
+                let app: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                if app.apply_date <= as_of
+                    && !app
+                        .journal_entry_id
+                        .as_ref()
+                        .is_some_and(|je| reversed_jes.contains(je))
+                {
+                    if !app.revaluation_delta_cleared.is_zero() {
+                        *deltas
+                            .entry((kind, app.target_invoice_id))
+                            .or_insert(Decimal::ZERO) -= app.revaluation_delta_cleared;
+                    }
+                    if !app.credit_note_revaluation_delta_cleared.is_zero() {
+                        *deltas
+                            .entry((kind, app.credit_note_id))
+                            .or_insert(Decimal::ZERO) -= app.credit_note_revaluation_delta_cleared;
+                    }
+                }
+            }
+        }
         Ok(deltas)
+    }
+
+    /// Guard against settling, applying a credit note, or reversing an invoice on `date` when
+    /// any `fx.revalued` event covering `(kind, invoice_id)` with a non-zero delta has not yet
+    /// been reversed on or before `date` and either:
+    /// - `date <= p.period_end` (on or before the revaluation date), or
+    /// - the revaluation is reversed on a later date `rev_date > date` (e.g. an auto-reversed
+    ///   revaluation whose reversal has not yet taken effect as of `date`).
+    pub(crate) fn ensure_no_blocking_fx_revaluation(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        kind: SubledgerKind,
+        invoice_id: &str,
+        date: NaiveDate,
+        action: &str,
+    ) -> ErpResult<()> {
+        let reversed_as_of = self.reversed_entry_ids_as_of(store, company, date)?;
+        let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("fx.revalued".to_string()),
+            ..Default::default()
+        })?;
+        for ev in events {
+            let p: FxRevaluedEventPayload = serde_json::from_value(ev.payload)?;
+            if reversed_as_of.contains(&p.journal_entry_id) {
+                continue;
+            }
+            let covers_invoice = p.items.iter().any(|item| {
+                item.subledger == kind
+                    && item.invoice_id == invoice_id
+                    && !item.balance_delta.is_zero()
+            });
+            if !covers_invoice {
+                continue;
+            }
+            let reversed_later = reversed_all.contains(&p.journal_entry_id);
+            if date <= p.period_end || reversed_later {
+                return Err(ErpError::Validation(format!(
+                    "cannot {action} for '{invoice_id}' on {date}: FX revaluation '{}' on {} has not been reversed on or before {date}",
+                    p.journal_entry_id, p.period_end
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(latest_date, any_reval_cleared)` across all unreversed settlements and credit-note
+    /// applications on `(kind, invoice_id)` so backdated partial settlements cannot double-clear
+    /// or misalign active FX revaluation deltas.
+    pub(crate) fn latest_unreversed_settlement_info(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        kind: SubledgerKind,
+        invoice_id: &str,
+    ) -> ErpResult<(Option<NaiveDate>, bool)> {
+        let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+        let (agg, settle_ev, cn_ev) = match kind {
+            SubledgerKind::Ap => ("ap", "ap.payment_posted", "ap.credit_note_applied"),
+            SubledgerKind::Ar => ("ar", "ar.receipt_posted", "ar.credit_note_applied"),
+        };
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some(agg.to_string()),
+            ..Default::default()
+        })?;
+        let mut latest: Option<NaiveDate> = None;
+        let mut any_reval_cleared = false;
+        for ev in events {
+            if ev.event_type == settle_ev {
+                let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                if s.invoice_id == invoice_id && !reversed_all.contains(&s.journal_entry_id) {
+                    latest = Some(match latest {
+                        Some(prev) => prev.max(s.settlement_date),
+                        None => s.settlement_date,
+                    });
+                    if !s.revaluation_delta_cleared.is_zero() {
+                        any_reval_cleared = true;
+                    }
+                }
+            } else if ev.event_type == cn_ev {
+                let app: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                let app_active = !app
+                    .journal_entry_id
+                    .as_ref()
+                    .is_some_and(|je| reversed_all.contains(je));
+                if app_active {
+                    if app.target_invoice_id == invoice_id {
+                        latest = Some(match latest {
+                            Some(prev) => prev.max(app.apply_date),
+                            None => app.apply_date,
+                        });
+                        if !app.revaluation_delta_cleared.is_zero() {
+                            any_reval_cleared = true;
+                        }
+                    }
+                    if app.credit_note_id == invoice_id {
+                        latest = Some(match latest {
+                            Some(prev) => prev.max(app.apply_date),
+                            None => app.apply_date,
+                        });
+                        if !app.credit_note_revaluation_delta_cleared.is_zero() {
+                            any_reval_cleared = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((latest, any_reval_cleared))
+    }
+
+    /// Rejects posting a non-reversing (`auto_reverse_next_period == false`) FX revaluation when
+    /// any revalued item already has an unreversed settlement, credit-note application, or later
+    /// FX revaluation on or after `p.period_end` (preventing permanent un-clearable ghost deltas).
+    fn validate_no_post_period_end_activity_for_non_reversing_reval(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        p: &FxRevaluedEventPayload,
+    ) -> ErpResult<()> {
+        let revalued_items: BTreeSet<(SubledgerKind, String)> = p
+            .items
+            .iter()
+            .filter(|i| !i.balance_delta.is_zero())
+            .map(|i| (i.subledger, i.invoice_id.clone()))
+            .collect();
+        if revalued_items.is_empty() {
+            return Ok(());
+        }
+        let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+
+        let fx_events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("fx.revalued".to_string()),
+            ..Default::default()
+        })?;
+        for ev in fx_events {
+            let other: FxRevaluedEventPayload = serde_json::from_value(ev.payload)?;
+            if other.journal_entry_id == p.journal_entry_id
+                || other.period_end < p.period_end
+                || reversed_all.contains(&other.journal_entry_id)
+            {
+                continue;
+            }
+            if let Some(conflict) = other.items.iter().find(|i| {
+                !i.balance_delta.is_zero()
+                    && revalued_items.contains(&(i.subledger, i.invoice_id.clone()))
+            }) {
+                return Err(ErpError::Validation(format!(
+                    "cannot post non-reversing FX revaluation '{}' on {}: invoice '{}' already has an unreversed FX revaluation '{}' on {}; reverse later revaluations first",
+                    p.journal_entry_id, p.period_end, conflict.invoice_id, other.journal_entry_id, other.period_end
+                )));
+            }
+        }
+
+        for (kind, agg, settle_ev, cn_ev) in [
+            (SubledgerKind::Ap, "ap", "ap.payment_posted", "ap.credit_note_applied"),
+            (SubledgerKind::Ar, "ar", "ar.receipt_posted", "ar.credit_note_applied"),
+        ] {
+            let events = store.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                ..Default::default()
+            })?;
+            for ev in events {
+                if ev.event_type == settle_ev {
+                    let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                    if revalued_items.contains(&(kind, s.invoice_id.clone()))
+                        && !reversed_all.contains(&s.journal_entry_id)
+                        && s.settlement_date >= p.period_end
+                    {
+                        return Err(ErpError::Validation(format!(
+                            "cannot post non-reversing FX revaluation '{}' on {}: invoice '{}' already has unreversed settlement '{}' on {}; use auto_reverse_next_period=true or reverse settlements first",
+                            p.journal_entry_id, p.period_end, s.invoice_id, s.settlement_id, s.settlement_date
+                        )));
+                    }
+                } else if ev.event_type == cn_ev {
+                    let app: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                    let app_reversed = app
+                        .journal_entry_id
+                        .as_ref()
+                        .is_some_and(|je| reversed_all.contains(je));
+                    if !app_reversed && app.apply_date >= p.period_end {
+                        if revalued_items.contains(&(kind, app.target_invoice_id.clone())) {
+                            return Err(ErpError::Validation(format!(
+                                "cannot post non-reversing FX revaluation '{}' on {}: invoice '{}' already has unreversed credit-note application '{}' on {}; use auto_reverse_next_period=true or reverse applications first",
+                                p.journal_entry_id, p.period_end, app.target_invoice_id, app.application_id, app.apply_date
+                            )));
+                        }
+                        if revalued_items.contains(&(kind, app.credit_note_id.clone())) {
+                            return Err(ErpError::Validation(format!(
+                                "cannot post non-reversing FX revaluation '{}' on {}: credit note '{}' already has unreversed credit-note application '{}' on {}; use auto_reverse_next_period=true or reverse applications first",
+                                p.journal_entry_id, p.period_end, app.credit_note_id, app.application_id, app.apply_date
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects reversing an `fx.revalued` journal entry when any revalued item has a subsequent
+    /// unreversed settlement, unreversed credit-note application, or later unreversed `fx.revalued`
+    /// event on or after `p.period_end` (preventing double-clearing of GL `1200`/`2100` & `6110`).
+    pub(crate) fn ensure_fx_revaluation_reversible(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        journal_entry_id: &str,
+        reversal_date: NaiveDate,
+    ) -> ErpResult<()> {
+        let fx_events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("fx.revalued".to_string()),
+            ..Default::default()
+        })?;
+        let mut target: Option<FxRevaluedEventPayload> = None;
+        for ev in fx_events {
+            let p: FxRevaluedEventPayload = serde_json::from_value(ev.payload)?;
+            if p.journal_entry_id == journal_entry_id {
+                target = Some(p);
+                break;
+            }
+        }
+        let Some(p) = target else {
+            return Ok(());
+        };
+        self.validate_fx_revaluation_reversibility_payload(store, company, &p, reversal_date, true)
+    }
+
+    fn validate_fx_revaluation_reversibility_payload(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        p: &FxRevaluedEventPayload,
+        reversal_date: NaiveDate,
+        already_persisted: bool,
+    ) -> ErpResult<()> {
+        let journal_entry_id = &p.journal_entry_id;
+        let revalued_items: BTreeSet<(SubledgerKind, String)> = p
+            .items
+            .iter()
+            .filter(|i| !i.balance_delta.is_zero())
+            .map(|i| (i.subledger, i.invoice_id.clone()))
+            .collect();
+        if revalued_items.is_empty() {
+            return Ok(());
+        }
+
+        let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+        let fx_events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("fx.revalued".to_string()),
+            ..Default::default()
+        })?;
+
+        // 1. Reject if any later unreversed fx.revalued event covers any revalued item on/after p.period_end
+        //    (except an immediate pre-commit auto-reversal whose reversal_date < other.period_end,
+        //    which cancels completely before `other` was computed).
+        for ev in fx_events {
+            let other: FxRevaluedEventPayload = serde_json::from_value(ev.payload)?;
+            if other.journal_entry_id == p.journal_entry_id
+                || other.period_end < p.period_end
+                || reversed_all.contains(&other.journal_entry_id)
+            {
+                continue;
+            }
+            if !already_persisted && reversal_date < other.period_end {
+                continue;
+            }
+            if let Some(conflict) = other.items.iter().find(|i| {
+                !i.balance_delta.is_zero()
+                    && revalued_items.contains(&(i.subledger, i.invoice_id.clone()))
+            }) {
+                return Err(ErpError::Validation(format!(
+                    "cannot reverse FX revaluation journal '{journal_entry_id}': invoice '{}' has a subsequent unreversed FX revaluation '{}' on {}; reverse later revaluations first",
+                    conflict.invoice_id, other.journal_entry_id, other.period_end
+                )));
+            }
+        }
+
+        // 2. Reject if any revalued item has a subsequent unreversed settlement or CN application
+        //    unless reversal_date <= settlement/apply date AND revaluation_delta_cleared == 0
+        //    (an immediate reversal that completely cancels the revaluation before the settlement).
+        for (kind, agg, settle_ev, cn_ev) in [
+            (SubledgerKind::Ap, "ap", "ap.payment_posted", "ap.credit_note_applied"),
+            (SubledgerKind::Ar, "ar", "ar.receipt_posted", "ar.credit_note_applied"),
+        ] {
+            let events = store.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                ..Default::default()
+            })?;
+            for ev in events {
+                if ev.event_type == settle_ev {
+                    let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                    if revalued_items.contains(&(kind, s.invoice_id.clone()))
+                        && !reversed_all.contains(&s.journal_entry_id)
+                    {
+                        let cancelled_before_settlement =
+                            s.revaluation_delta_cleared.is_zero() && reversal_date <= s.settlement_date;
+                        if !cancelled_before_settlement
+                            && (s.settlement_date >= p.period_end
+                                || !s.revaluation_delta_cleared.is_zero())
+                        {
+                            return Err(ErpError::Validation(format!(
+                                "cannot reverse FX revaluation journal '{journal_entry_id}': invoice '{}' has subsequent unreversed settlement '{}' on {}; reverse settlements first",
+                                s.invoice_id, s.settlement_id, s.settlement_date
+                            )));
+                        }
+                    }
+                } else if ev.event_type == cn_ev {
+                    let app: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                    let app_reversed = app
+                        .journal_entry_id
+                        .as_ref()
+                        .is_some_and(|je| reversed_all.contains(je));
+                    if !app_reversed {
+                        if revalued_items.contains(&(kind, app.target_invoice_id.clone())) {
+                            let cancelled_before_apply =
+                                app.revaluation_delta_cleared.is_zero() && reversal_date <= app.apply_date;
+                            if !cancelled_before_apply
+                                && (app.apply_date >= p.period_end
+                                    || !app.revaluation_delta_cleared.is_zero())
+                            {
+                                return Err(ErpError::Validation(format!(
+                                    "cannot reverse FX revaluation journal '{journal_entry_id}': invoice '{}' has subsequent unreversed credit-note application '{}' on {}",
+                                    app.target_invoice_id, app.application_id, app.apply_date
+                                )));
+                            }
+                        }
+                        if revalued_items.contains(&(kind, app.credit_note_id.clone())) {
+                            let cancelled_before_apply = app
+                                .credit_note_revaluation_delta_cleared
+                                .is_zero()
+                                && reversal_date <= app.apply_date;
+                            if !cancelled_before_apply
+                                && (app.apply_date >= p.period_end
+                                    || !app.credit_note_revaluation_delta_cleared.is_zero())
+                            {
+                                return Err(ErpError::Validation(format!(
+                                    "cannot reverse FX revaluation journal '{journal_entry_id}': credit note '{}' has subsequent unreversed credit-note application '{}' on {}",
+                                    app.credit_note_id, app.application_id, app.apply_date
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }

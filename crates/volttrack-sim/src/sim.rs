@@ -1562,7 +1562,12 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         serial_to: None,
         git_commit: Some("b71d0e4f39a1c52098ab12e47d3f9c6018e54a10".into()),
         bom_lines: vec![
-            RevisionBomLine::new(1, "VT-CRANE-BRACKET", Qty::new(Decimal::ONE, Unit::Ea), dec("310.00")),
+            RevisionBomLine::new(
+                1,
+                "VT-BRACKET-STEEL-BLANK",
+                Qty::new(Decimal::ONE, Unit::Ea),
+                dec("310.00"),
+            ),
         ],
         unit_cost: dec("310.00"),
         supersedes: None,
@@ -2585,7 +2590,7 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         },
     )?;
     let quality_capa_id = capa_out.capa.id.to_string();
-    quality.complete_corrective_action(&capa_out.capa.id, "CA-01", d(fy, 2, 20), None)?;
+    quality.complete_corrective_action(&store, &actor, &capa_out.capa.id, "CA-01", d(fy, 2, 20), None)?;
     quality.verify_and_close_capa(
         &store,
         &actor,
@@ -3230,12 +3235,17 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
             currency: Currency::USD,
             before_bom: vec![RevisionBomLine::new(
                 1,
-                "VT-CRANE-BRACKET",
+                "VT-BRACKET-STEEL-BLANK",
                 Qty::new(Decimal::ONE, Unit::Ea),
                 dec("310.00"),
             )],
             after_bom: vec![
-                RevisionBomLine::new(1, "VT-CRANE-BRACKET", Qty::new(Decimal::ONE, Unit::Ea), dec("385.00")),
+                RevisionBomLine::new(
+                    1,
+                    "VT-BRACKET-STEEL-BLANK",
+                    Qty::new(Decimal::ONE, Unit::Ea),
+                    dec("385.00"),
+                ),
                 RevisionBomLine::new(2, "VT-CU-BUSBAR", Qty::new(dec("0.5"), Unit::M), dec("38.00")),
             ],
             before_unit_cost: Some(dec("310.00")),

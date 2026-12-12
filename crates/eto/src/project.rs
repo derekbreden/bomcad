@@ -81,6 +81,9 @@ pub struct WbsElement {
     pub billed_revenue: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub deferred_revenue_balance: Decimal,
+    /// Historical functional-currency deferred revenue balance (IAS 21 / ASC 830 non-monetary).
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub deferred_revenue_functional_balance: Decimal,
     /// Physical completion percentage in `[0, 100]`.
     #[serde(with = "rust_decimal::serde::str")]
     pub percent_complete: Decimal,
@@ -115,6 +118,7 @@ impl WbsElement {
             actual_cost: Decimal::ZERO,
             billed_revenue: Decimal::ZERO,
             deferred_revenue_balance: Decimal::ZERO,
+            deferred_revenue_functional_balance: Decimal::ZERO,
             percent_complete: Decimal::ZERO,
         }
     }
@@ -598,6 +602,21 @@ impl EtoProject {
         Ok(ev)
     }
 
+    /// Deterministically replays an [`EtoProject`] from `wbs.*` events in `EventStore` for `company`.
+    pub fn replay_from_store_for_company(
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        root_wbs: &WbsId,
+    ) -> ErpResult<Self> {
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("wbs".to_string()),
+            aggregate_id: Some(root_wbs.as_str().to_string()),
+            ..Default::default()
+        })?;
+        Self::replay_events(events, root_wbs)
+    }
+
     /// Deterministically replays an [`EtoProject`] from `wbs.*` events in `EventStore`.
     pub fn replay_from_store(store: &dyn EventStore, root_wbs: &WbsId) -> ErpResult<Self> {
         let events = store.query(&EventFilter {
@@ -605,7 +624,18 @@ impl EtoProject {
             aggregate_id: Some(root_wbs.as_str().to_string()),
             ..Default::default()
         })?;
+        let companies: BTreeSet<CompanyCode> = events.iter().map(|e| e.company.clone()).collect();
+        if companies.len() > 1 {
+            let names: Vec<String> = companies.into_iter().map(|c| c.to_string()).collect();
+            return Err(ErpError::Validation(format!(
+                "ambiguous WBS '{root_wbs}' exists in multiple companies ({}); call replay_from_store_for_company",
+                names.join(", ")
+            )));
+        }
+        Self::replay_events(events, root_wbs)
+    }
 
+    fn replay_events(events: Vec<EventEnvelope>, root_wbs: &WbsId) -> ErpResult<Self> {
         let mut project_opt: Option<Self> = None;
         for ev in events {
             match ev.event_type.as_str() {
@@ -714,22 +744,43 @@ impl EtoProject {
                             el.billed_revenue += p.recognized_revenue_delta;
                             if p.deferred_revenue_delta > Decimal::ZERO {
                                 el.deferred_revenue_balance += p.deferred_revenue_delta;
+                                el.deferred_revenue_functional_balance +=
+                                    p.deferred_revenue_functional_delta;
                             }
                         }
                         if p.deferred_revenue_delta < Decimal::ZERO {
                             let mut to_drain = -p.deferred_revenue_delta;
+                            let mut to_drain_fn = -p.deferred_revenue_functional_delta;
                             if let Some(el) = proj.elements.get_mut(&p.wbs_id) {
                                 let take = el.deferred_revenue_balance.min(to_drain);
+                                let take_fn = if take == el.deferred_revenue_balance {
+                                    el.deferred_revenue_functional_balance
+                                } else {
+                                    el.deferred_revenue_functional_balance.min(to_drain_fn)
+                                };
                                 el.deferred_revenue_balance -= take;
+                                el.deferred_revenue_functional_balance =
+                                    (el.deferred_revenue_functional_balance - take_fn)
+                                        .max(Decimal::ZERO);
                                 to_drain -= take;
+                                to_drain_fn = (to_drain_fn - take_fn).max(Decimal::ZERO);
                             }
                             for el in proj.elements.values_mut() {
                                 if to_drain <= Decimal::ZERO {
                                     break;
                                 }
                                 let take = el.deferred_revenue_balance.min(to_drain);
+                                let take_fn = if take == el.deferred_revenue_balance {
+                                    el.deferred_revenue_functional_balance
+                                } else {
+                                    el.deferred_revenue_functional_balance.min(to_drain_fn)
+                                };
                                 el.deferred_revenue_balance -= take;
+                                el.deferred_revenue_functional_balance =
+                                    (el.deferred_revenue_functional_balance - take_fn)
+                                        .max(Decimal::ZERO);
                                 to_drain -= take;
+                                to_drain_fn = (to_drain_fn - take_fn).max(Decimal::ZERO);
                             }
                         }
                     }
@@ -740,6 +791,9 @@ impl EtoProject {
                         && let Some(el) = proj.elements.get_mut(&p.wbs_id)
                     {
                         el.deferred_revenue_balance -= p.amount;
+                        el.deferred_revenue_functional_balance =
+                            (el.deferred_revenue_functional_balance - p.functional_amount)
+                                .max(Decimal::ZERO);
                         el.billed_revenue += p.amount;
                     }
                 }

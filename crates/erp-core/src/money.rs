@@ -126,8 +126,12 @@ impl Money {
                 actual: other.currency,
             });
         }
+        let amount = self
+            .amount
+            .checked_add(other.amount)
+            .ok_or_else(|| ErpError::Validation("monetary overflow in checked_add".into()))?;
         Ok(Self {
-            amount: self.amount + other.amount,
+            amount,
             currency: self.currency,
         })
     }
@@ -139,8 +143,12 @@ impl Money {
                 actual: other.currency,
             });
         }
+        let amount = self
+            .amount
+            .checked_sub(other.amount)
+            .ok_or_else(|| ErpError::Validation("monetary overflow in checked_sub".into()))?;
         Ok(Self {
-            amount: self.amount - other.amount,
+            amount,
             currency: self.currency,
         })
     }
@@ -240,22 +248,83 @@ impl FxTable {
         })
     }
 
-    fn direct_rate(&self, from: Currency, to: Currency, on: NaiveDate) -> Option<Decimal> {
+    fn direct_rate_dated(
+        &self,
+        from: Currency,
+        to: Currency,
+        on: NaiveDate,
+    ) -> Option<(NaiveDate, Decimal)> {
         self.rates
             .range((from, to, NaiveDate::MIN)..=(from, to, on))
             .next_back()
-            .map(|(_, r)| r.rate)
+            .map(|((_, _, d), r)| (*d, r.rate))
     }
 
-    fn direct_or_inverse(&self, from: Currency, to: Currency, on: NaiveDate) -> Option<Decimal> {
+    fn normalize_computed_rate(
+        raw: Decimal,
+        from: Currency,
+        to: Currency,
+    ) -> ErpResult<Decimal> {
+        if raw <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "computed FX rate {from}->{to} underflows to zero"
+            )));
+        }
+        // Keep 12 dp for normal rates, falling back to full normalized Decimal precision
+        // so very small positive inverse/triangulated rates never underflow to zero.
+        let rounded = raw.round_dp(12).normalize();
+        if rounded > Decimal::ZERO {
+            Ok(rounded)
+        } else {
+            Ok(raw.normalize())
+        }
+    }
+
+    fn direct_or_inverse(
+        &self,
+        from: Currency,
+        to: Currency,
+        on: NaiveDate,
+    ) -> Option<ErpResult<Decimal>> {
         if from == to {
-            return Some(Decimal::ONE);
+            return Some(Ok(Decimal::ONE));
         }
-        if let Some(r) = self.direct_rate(from, to, on) {
-            return Some(r);
+        let direct = self.direct_rate_dated(from, to, on);
+        let inverse = self.direct_rate_dated(to, from, on);
+        let invert = |inv: Decimal| -> ErpResult<Decimal> {
+            let raw = Decimal::ONE.checked_div(inv).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "inverse FX rate {from}->{to} failed Decimal division for rate {inv}"
+                ))
+            })?;
+            Self::normalize_computed_rate(raw, from, to)
+        };
+        match (direct, inverse) {
+            (Some((d_date, d_rate)), Some((i_date, i_rate))) => {
+                if i_date > d_date {
+                    Some(invert(i_rate))
+                } else {
+                    Some(Ok(d_rate))
+                }
+            }
+            (Some((_, d_rate)), None) => Some(Ok(d_rate)),
+            (None, Some((_, i_rate))) => Some(invert(i_rate)),
+            (None, None) => None,
         }
-        self.direct_rate(to, from, on)
-            .map(|inv| (Decimal::ONE / inv).round_dp(8))
+    }
+
+    /// Returns sorted distinct effective dates strictly within `(from, to]` where any rate in the
+    /// table changes, enabling O(K) interval-weighted average FX calculations without day loops.
+    pub fn change_dates(&self, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
+        let mut dates: Vec<NaiveDate> = self
+            .rates
+            .keys()
+            .map(|(_, _, d)| *d)
+            .filter(|&d| d > from && d <= to)
+            .collect();
+        dates.sort_unstable();
+        dates.dedup();
+        dates
     }
 
     /// Look up conversion factor `1 from = factor * to` on or before `on`.
@@ -265,17 +334,24 @@ impl FxTable {
             return Ok(Decimal::ONE);
         }
         if let Some(r) = self.direct_or_inverse(from, to, on) {
-            return Ok(r);
+            return r;
         }
         for pivot in [Currency::USD, Currency::EUR] {
             if pivot == from || pivot == to {
                 continue;
             }
-            if let (Some(a), Some(b)) = (
+            if let (Some(a_res), Some(b_res)) = (
                 self.direct_or_inverse(from, pivot, on),
                 self.direct_or_inverse(pivot, to, on),
             ) {
-                return Ok((a * b).round_dp(8));
+                let a = a_res?;
+                let b = b_res?;
+                let prod = a.checked_mul(b).ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "triangulated FX rate {from}->{pivot}->{to} overflowed Decimal precision"
+                    ))
+                })?;
+                return Self::normalize_computed_rate(prod, from, to);
             }
         }
         Err(ErpError::MissingFxRate {
@@ -290,6 +366,11 @@ impl FxTable {
             return Ok(money);
         }
         let factor = self.rate(money.currency, to, on)?;
-        Ok(Money::new(money.amount * factor, to).rounded())
+        let amount = money.amount.checked_mul(factor).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "FX conversion of {money} to {to} overflowed Decimal precision"
+            ))
+        })?;
+        Ok(Money::new(amount, to).rounded())
     }
 }

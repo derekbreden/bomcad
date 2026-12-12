@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bomcad_compliance::{
     CfdiCancellationFolio, CfdiCancellationMotivo, CfdiCancellationRequest, CsdCredentials,
@@ -1183,7 +1183,7 @@ fn erp_ffi_copilots_live_queue_and_dry_run_preview() {
 fn erp_ffi_export_all_six_real_pdfs_including_hybrid_pdfa3b() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("volttrack-pdfs");
-    let out_dir = tmp.path().join("exported-pdfs");
+    let out_dir = ws.join("exported-pdfs");
     let cache = tmp.path().join("cache");
     build_enterprise_workspace(&ws);
 
@@ -1677,6 +1677,435 @@ fn erp_ffi_audit_all_seven_compliance_jurisdictions() {
     assert!(artifacts.iter().any(|a| a["jurisdiction"] == "IT" && a["valid"] == true));
     assert!(artifacts.iter().any(|a| a["jurisdiction"] == "BR" && a["valid"] == true && a["fiscal_uuid"].as_str().unwrap().len() == 44));
     assert!(artifacts.iter().any(|a| a["jurisdiction"] == "IN" && a["valid"] == true && a["fiscal_uuid"].as_str().unwrap().len() == 64));
+
+    unsafe { bc_engine_free(engine) };
+}
+
+fn decompress_pdf_text_streams(pdf_bytes: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = String::from_utf8_lossy(pdf_bytes).into_owned();
+    let mut i = 0usize;
+    let marker = b"stream";
+    let end_marker = b"endstream";
+    while i + marker.len() < pdf_bytes.len() {
+        if &pdf_bytes[i..i + marker.len()] == marker {
+            let mut start = i + marker.len();
+            if start < pdf_bytes.len() && pdf_bytes[start] == b'\r' {
+                start += 1;
+            }
+            if start < pdf_bytes.len() && pdf_bytes[start] == b'\n' {
+                start += 1;
+            }
+            if let Some(rel_end) = pdf_bytes[start..]
+                .windows(end_marker.len())
+                .position(|w| w == end_marker)
+            {
+                let mut slice = &pdf_bytes[start..start + rel_end];
+                while slice.ends_with(b"\n") || slice.ends_with(b"\r") {
+                    slice = &slice[..slice.len() - 1];
+                }
+                let mut decoder = flate2::read::ZlibDecoder::new(slice);
+                let mut buf = Vec::new();
+                if decoder.read_to_end(&mut buf).is_ok() {
+                    out.push('\n');
+                    out.push_str(&String::from_utf8_lossy(&buf));
+                }
+                i = start + rel_end + end_marker.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn rt3_p0_05_ffi_export_pdf_confines_out_path_against_traversal_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let cache = tmp.path().join("cache");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let _ = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    let engine = new_engine(&cache);
+
+    // 1. Absolute path outside workspace & cache -> rejected!
+    let outside_pdf = outside.join("escaped.pdf");
+    let res_abs = call(
+        engine,
+        json!({
+            "op": "erp.export_pdf",
+            "workspace": ws,
+            "kind": "po",
+            "out_path": outside_pdf,
+        }),
+    );
+    assert_eq!(res_abs["ok"], false, "outside absolute out_path must fail: {res_abs}");
+    assert!(!outside_pdf.exists());
+
+    // 2. Relative `..` traversal -> rejected!
+    let res_dotdot = call(
+        engine,
+        json!({
+            "op": "erp.export_pdf",
+            "workspace": ws,
+            "kind": "po",
+            "out_path": "../outside/escaped2.pdf",
+        }),
+    );
+    assert_eq!(res_dotdot["ok"], false, "dotdot out_path must fail: {res_dotdot}");
+    assert!(!outside.join("escaped2.pdf").exists());
+
+    // 3. Non-.pdf extension -> rejected!
+    let res_ext = call(
+        engine,
+        json!({
+            "op": "erp.export_pdf",
+            "workspace": ws,
+            "kind": "po",
+            "out_path": ws.join("out/not_a_pdf.txt"),
+        }),
+    );
+    assert_eq!(res_ext["ok"], false, "non-.pdf out_path must fail: {res_ext}");
+
+    // 4. Symlink inside workspace pointing outside -> rejected!
+    #[cfg(unix)]
+    {
+        let sym_target = outside.join("sym_victim.pdf");
+        let sym_link = ws.join("out_sym.pdf");
+        std::os::unix::fs::symlink(&sym_target, &sym_link).unwrap();
+        let res_sym = call(
+            engine,
+            json!({
+                "op": "erp.export_pdf",
+                "workspace": ws,
+                "kind": "po",
+                "out_path": sym_link,
+            }),
+        );
+        assert_eq!(res_sym["ok"], false, "symlink out_path must fail: {res_sym}");
+        assert!(!sym_target.exists());
+    }
+
+    // 5. Valid path inside workspace succeeds.
+    let valid_pdf = ws.join("out/valid-po.pdf");
+    let res_ok = call(
+        engine,
+        json!({
+            "op": "erp.export_pdf",
+            "workspace": ws,
+            "kind": "po",
+            "out_path": valid_pdf,
+        }),
+    );
+    assert_eq!(res_ok["ok"], true, "valid out_path failed: {res_ok}");
+    assert!(fs::read(&valid_pdf).unwrap().starts_with(b"%PDF-1."));
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn rt3_p1_03_ffi_non_volttrack_workspace_pdfs_have_zero_volttrack_demo_data() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("acme_ws");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let state_json = json!({
+        "schema_version": 1,
+        "workspace_name": "ACME Precision Hydraulics",
+        "fiscal_year": 2026,
+        "companies": [
+            {
+                "code": "ACUS",
+                "legal_name": "ACME US Hydraulics Inc.",
+                "country_iso2": "US",
+                "functional_currency": "USD",
+                "tax_id": "12-3456789",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            },
+            {
+                "code": "ACDE",
+                "legal_name": "ACME DE GmbH",
+                "country_iso2": "DE",
+                "functional_currency": "EUR",
+                "tax_id": "DE123456789",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            }
+        ],
+        "plants": [
+            {
+                "id": "AC-US-01",
+                "company": "ACUS",
+                "name": "ACME Austin Plant",
+                "city": "Austin",
+                "country_iso2": "US",
+                "calendar_id": "US-STD",
+                "default_storage_location": "RAW1"
+            },
+            {
+                "id": "AC-DE-01",
+                "company": "ACDE",
+                "name": "ACME Munich Plant",
+                "city": "Munich",
+                "country_iso2": "DE",
+                "calendar_id": "DE-STD",
+                "default_storage_location": "RAW1"
+            }
+        ],
+        "purchase_orders": [
+            {
+                "id": "PO-ACME-2026-001",
+                "company": "ACUS",
+                "plant": "AC-US-01",
+                "vendor_id": "VEND-ACME-1",
+                "currency": "USD",
+                "functional_currency": "USD",
+                "fx_rate_to_functional": "1",
+                "status": "approved",
+                "lines": [
+                    {
+                        "line_no": 1,
+                        "part_id": "ACME-VALVE-500",
+                        "description": "ACME Hydraulic Control Valve 500",
+                        "ordered_qty": "6",
+                        "received_qty": "0",
+                        "invoiced_qty": "0",
+                        "unit": "ea",
+                        "unit_price": "425.00"
+                    }
+                ],
+                "receipts": [],
+                "created_by": "buyer-acme",
+                "created_at": "2026-03-10T10:00:00Z"
+            }
+        ]
+    });
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+    let _ = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    let engine = new_engine(&cache);
+    let forbidden = [
+        "VoltTrack",
+        "Midwest Industrial Cranes",
+        "Klara Weber",
+        "Lyon Port Systems",
+        "VT-MCR-600",
+        "Elena Rostova",
+        "Camille Laurent",
+        "Heartland Steel",
+    ];
+
+    for kind in [
+        "po",
+        "packing-slip",
+        "commercial-invoice",
+        "coc",
+        "hybrid-facturx",
+        "traveler",
+    ] {
+        let out_path = ws.join(format!("out/acme-{kind}.pdf"));
+        let res = call(
+            engine,
+            json!({
+                "op": "erp.export_pdf",
+                "workspace": ws,
+                "kind": kind,
+                "out_path": out_path,
+            }),
+        );
+        assert_eq!(res["ok"], true, "FFI export_pdf failed for {kind}: {res}");
+        let bytes = fs::read(&out_path).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.7"));
+        let text = decompress_pdf_text_streams(&bytes);
+        assert!(
+            text.contains("ACME"),
+            "FFI {kind} PDF should render workspace ACME data"
+        );
+        for bad in forbidden {
+            assert!(
+                !text.contains(bad),
+                "FFI {kind} PDF leaked hardcoded VoltTrack demo string '{bad}' on non-VoltTrack workspace"
+            );
+        }
+    }
+
+    unsafe { bc_engine_free(engine) };
+}
+
+// ============================================================================
+// RT3-P2-006: `erp.export_pdf` sanitizes default_filename stems & confines
+// default output paths strictly inside `cache_dir` when `out_path` is omitted.
+// ============================================================================
+
+#[test]
+fn rt3_p2_006_ffi_export_pdf_default_out_path_sanitizes_and_confines_document_ids() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_escape");
+    let cache = tmp.path().join("sub_cache");
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let state_json = json!({
+        "schema_version": 1,
+        "workspace_name": "FFI Confinement Test",
+        "fiscal_year": 2026,
+        "companies": [
+            {
+                "code": "US01",
+                "legal_name": "Confinement Corp.",
+                "country_iso2": "US",
+                "functional_currency": "USD",
+                "tax_id": "12-3456789",
+                "fiscal_year_start_month": 1,
+                "erp_origin": "native"
+            }
+        ],
+        "plants": [
+            {
+                "id": "US-01",
+                "company": "US01",
+                "name": "Plant 1",
+                "city": "Austin",
+                "country_iso2": "US",
+                "calendar_id": "US-STD",
+                "default_storage_location": "RAW1"
+            }
+        ],
+        "purchase_orders": [
+            {
+                "id": "../../escaped_po",
+                "company": "US01",
+                "plant": "US-01",
+                "vendor_id": "V-01",
+                "currency": "USD",
+                "functional_currency": "USD",
+                "fx_rate_to_functional": "1",
+                "status": "approved",
+                "lines": [
+                    {
+                        "line_no": 1,
+                        "part_id": "PART-01",
+                        "description": "Bracket",
+                        "ordered_qty": "2",
+                        "received_qty": "0",
+                        "invoiced_qty": "0",
+                        "unit": "ea",
+                        "unit_price": "100.00"
+                    }
+                ],
+                "receipts": [],
+                "created_by": "buyer",
+                "created_at": "2026-03-10T10:00:00Z"
+            }
+        ],
+        "work_orders": [
+            {
+                "id": "/tmp/abs_escaped_wo",
+                "company": "US01",
+                "plant": "US-01",
+                "part_id": "../../escaped_part",
+                "revision": "A",
+                "routing_id": "RTG-1",
+                "planned_qty": { "value": "1", "unit": "ea" },
+                "completed_qty": "0",
+                "scrapped_qty": "0",
+                "currency": "USD",
+                "functional_currency": "USD",
+                "fx_rate": "1",
+                "standard_unit_cost": "100.00",
+                "status": "released",
+                "planned_start": "2026-03-10",
+                "planned_due": "2026-03-20",
+                "reservations": [],
+                "confirmations": [],
+                "wip_material_cost": "0",
+                "wip_labor_cost": "0",
+                "wip_machine_cost": "0",
+                "wip_scrapped_cost": "0",
+                "wip_completed_fg_cost": "0",
+                "variance_posted": "0",
+                "wip_functional_balance": "0"
+            }
+        ]
+    });
+    fs::write(
+        ws.join("state/erp_state.json"),
+        serde_json::to_string_pretty(&state_json).unwrap(),
+    )
+    .unwrap();
+    let _ = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    let engine = new_engine(&cache);
+    let canon_cache = fs::canonicalize(&cache).unwrap();
+
+    for kind in ["po", "coc", "traveler"] {
+        let res = call(
+            engine,
+            json!({
+                "op": "erp.export_pdf",
+                "workspace": ws,
+                "kind": kind,
+            }),
+        );
+        assert_eq!(res["ok"], true, "export_pdf ({kind}) failed: {res}");
+        let written = PathBuf::from(res["result"]["path"].as_str().unwrap());
+        let canon_written = fs::canonicalize(&written).unwrap();
+        assert!(
+            canon_written.starts_with(canon_cache.join("docs")),
+            "default PDF export for {kind} escaped cache_dir/docs: {}",
+            canon_written.display()
+        );
+        let bytes = fs::read(&canon_written).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1."));
+    }
+    assert!(
+        !tmp.path().join("escaped_po.pdf").exists(),
+        "path traversal escaped outside cache_dir!"
+    );
+    assert!(
+        !Path::new("/tmp/abs_escaped_wo.pdf").exists(),
+        "absolute WO ID escaped outside cache_dir!"
+    );
+
+    // If `<cache>/docs` is a symlink pointing outside `cache_dir`, omitting `out_path` MUST be rejected!
+    #[cfg(unix)]
+    {
+        let sym_cache = tmp.path().join("sym_cache");
+        let outside_dir = tmp.path().join("outside_sink");
+        fs::create_dir_all(&sym_cache).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_cache.join("docs")).unwrap();
+
+        let sym_engine = new_engine(&sym_cache);
+        let res = call(
+            sym_engine,
+            json!({
+                "op": "erp.export_pdf",
+                "workspace": ws,
+                "kind": "po",
+            }),
+        );
+        assert_eq!(
+            res["ok"], false,
+            "omitting out_path into symlinked cache_dir/docs must be rejected: {res}"
+        );
+        assert!(
+            fs::read_dir(&outside_dir).unwrap().next().is_none(),
+            "zero files may be written into symlink target outside cache_dir"
+        );
+        unsafe { bc_engine_free(sym_engine) };
+    }
 
     unsafe { bc_engine_free(engine) };
 }

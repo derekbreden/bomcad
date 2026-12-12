@@ -369,7 +369,14 @@ fn failing_inspection_drives_ncr_dispositions_capa_and_event_replay() {
 
     // Complete corrective action linked to ECO-2026-04
     engine
-        .complete_corrective_action(&capa_id, "CA-1", d(2026, 3, 16), Some("ECO-2026-04".into()))
+        .complete_corrective_action(
+            &store,
+            &inspector,
+            &capa_id,
+            "CA-1",
+            d(2026, 3, 16),
+            Some("ECO-2026-04".into()),
+        )
         .unwrap();
 
     // Closing CAPA with effective=false MUST fail!
@@ -421,6 +428,7 @@ fn failing_inspection_drives_ncr_dispositions_capa_and_event_replay() {
             "ncr.opened",
             "ncr.dispositioned",
             "capa.opened",
+            "capa.action_completed",
             "capa.closed",
         ]
     );
@@ -571,4 +579,375 @@ proptest::proptest! {
         proptest::prop_assert_eq!(eval.passed, expected_pass);
         proptest::prop_assert_eq!(eval.deviation, Decimal::new(offset, 2));
     }
+}
+
+#[test]
+fn rt5_p1_06_complete_corrective_action_enforces_rbac_and_persists_across_replay() {
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+    let auditor_only = Actor {
+        id: "read-only-auditor".into(),
+        display_name: "Read Only Auditor".into(),
+        roles: vec![Role::Auditor],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![PlantId::new("US-01")],
+    };
+    let mut engine = QualityEngine::new("qm-rt5-p1-06");
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let ncr_id = NcrId::new("NCR-RT5-06");
+    let capa_id = CapaId::new("CAPA-1");
+
+    engine
+        .open_ncr(
+            &store,
+            &inspector,
+            OpenNcrInput {
+                id: ncr_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                inspection_record_id: None,
+                part_id: PartId::new("SHAFT-10"),
+                revision: Revision::new("A"),
+                lot_id: Some(LotId::new("LOT-06")),
+                serial_no: None,
+                affected_qty: Qty::each(1),
+                unit_cost: Decimal::from(50),
+                currency: Currency::USD,
+                source_inventory_account: accounts::INVENTORY_RAW.into(),
+                severity: NcrSeverity::Major,
+                description: "Oversize bore".into(),
+                defect_codes: vec!["DIM-OVERSIZE".into()],
+                opened_at: d(2026, 5, 1),
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+
+    engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &ncr_id,
+            DispositionDecision {
+                disposition: Disposition::Scrap,
+                decided_by: "mrb".into(),
+                decided_at: d(2026, 5, 2),
+                rationale: "Out of tolerance".into(),
+                concession_approver: None,
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+
+    engine
+        .open_capa(
+            &store,
+            &inspector,
+            OpenCapaInput {
+                id: capa_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                ncr_ids: vec![ncr_id],
+                root_cause: "Worn boring bar".into(),
+                containment_action: Some("100% bore gage check".into()),
+                corrective_actions: vec![CorrectiveAction {
+                    action_id: "ACT-1".into(),
+                    description: "Replace boring bar and add tool life counter".into(),
+                    owner: "mach-lead".into(),
+                    due_date: d(2026, 5, 10),
+                    completed_at: None,
+                    linked_eco_id: None,
+                }],
+                preventive_actions: vec!["Weekly tool inspection".into()],
+                opened_at: d(2026, 5, 2),
+            },
+        )
+        .unwrap();
+
+    // 1) Unauthorized actor (Auditor lacks PostStock) MUST be rejected and leave state untouched!
+    assert!(engine
+        .complete_corrective_action(
+            &store,
+            &auditor_only,
+            &capa_id,
+            "ACT-1",
+            d(2026, 5, 5),
+            Some("ECO-99".into()),
+        )
+        .is_err());
+    assert!(engine
+        .capa(&capa_id)
+        .unwrap()
+        .corrective_actions[0]
+        .completed_at
+        .is_none());
+
+    // 2) Authorized actor succeeds and persists `capa.action_completed` to EventStore!
+    engine
+        .complete_corrective_action(
+            &store,
+            &inspector,
+            &capa_id,
+            "ACT-1",
+            d(2026, 5, 5),
+            Some("ECO-99".into()),
+        )
+        .unwrap();
+
+    let action_events = store
+        .query(&EventFilter {
+            aggregate_type: Some("capa".into()),
+            aggregate_id: Some("CAPA-1".into()),
+            event_type: Some("capa.action_completed".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(action_events.len(), 1);
+
+    // 3) Replay into a fresh QualityEngine preserves ACT-1 completion and allows verify_and_close_capa!
+    let mut replayed = QualityEngine::new("qm-replay-rt5-06");
+    replayed.replay_from_store(&store, Some(&company)).unwrap();
+    let replayed_act = &replayed.capa(&capa_id).unwrap().corrective_actions[0];
+    assert_eq!(replayed_act.completed_at, Some(d(2026, 5, 5)));
+    assert_eq!(replayed_act.linked_eco_id.as_deref(), Some("ECO-99"));
+
+    let closed = replayed
+        .verify_and_close_capa(
+            &store,
+            &inspector,
+            &capa_id,
+            EffectivenessVerification {
+                verified_by: "qa-mgr".into(),
+                verified_at: d(2026, 5, 15),
+                method: "3 consecutive lots within bore spec".into(),
+                effective: true,
+                evidence_inspection_ids: vec![],
+                notes: "Closed after replay".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.capa.status, CapaStatus::Closed);
+}
+
+// ============================================================================
+// Wave 8 Pass 4 Permanent Regression Tests
+// ============================================================================
+
+#[test]
+fn rt5_p4_p0_01_capa_blocks_cross_company_ncr_hijack_and_persists_before_mutating() {
+    use bomcad_erp_core::{Authorizer, ErpError, EventEnvelope, Permission};
+    use bomcad_quality::Capa;
+
+    let store = InMemoryEventStore::new();
+    let mut qm = QualityEngine::new("qm-cross-tenant");
+    let comp_a = CompanyCode::new("COMP_A");
+    let plant_a = PlantId::new("PLANT_A");
+    let comp_b = CompanyCode::new("COMP_B");
+    let plant_b = PlantId::new("PLANT_B");
+
+    let actor_a = Actor {
+        id: "qa-comp-a".into(),
+        display_name: "Comp A QA".into(),
+        roles: vec![Role::QualityInspector],
+        allowed_companies: vec![comp_a.clone()],
+        allowed_plants: vec![plant_a.clone()],
+    };
+    let actor_b = Actor {
+        id: "qa-comp-b".into(),
+        display_name: "Comp B QA".into(),
+        roles: vec![Role::QualityInspector],
+        allowed_companies: vec![comp_b.clone()],
+        allowed_plants: vec![plant_b.clone()],
+    };
+    assert!(matches!(
+        Authorizer::check(&actor_b, Permission::PostStock, &comp_a, Some(&plant_a)),
+        Err(ErpError::Unauthorized { .. })
+    ));
+
+    let ncr_a = NcrId::new("NCR-A-001");
+    qm.open_ncr(
+        &store,
+        &actor_a,
+        OpenNcrInput {
+            id: ncr_a.clone(),
+            company: comp_a.clone(),
+            plant: plant_a.clone(),
+            inspection_record_id: None,
+            part_id: PartId::new("PART-A"),
+            revision: Revision::new("A"),
+            lot_id: Some(LotId::new("LOT-A")),
+            serial_no: None,
+            affected_qty: Qty::each(3),
+            unit_cost: Decimal::from(40),
+            currency: Currency::USD,
+            source_inventory_account: accounts::INVENTORY_RAW.into(),
+            severity: NcrSeverity::Major,
+            description: "Comp A defect".into(),
+            defect_codes: vec!["D1".into()],
+            opened_at: d(2026, 6, 1),
+            wbs_id: None,
+        },
+    )
+    .unwrap();
+    qm.disposition_ncr(
+        &store,
+        &actor_a,
+        &ncr_a,
+        DispositionDecision {
+            disposition: Disposition::Scrap,
+            decided_by: "mrb-a".into(),
+            decided_at: d(2026, 6, 2),
+            rationale: "Scrap".into(),
+            concession_approver: None,
+            rework_routing_id: None,
+            vendor_rma_ref: None,
+            financial_impact: None,
+        },
+    )
+    .unwrap();
+
+    // COMP_B actor attempting to link COMP_A's NCR in open_capa MUST fail with Unauthorized!
+    let err_open = qm
+        .open_capa(
+            &store,
+            &actor_b,
+            OpenCapaInput {
+                id: CapaId::new("CAPA-B-CROSS"),
+                company: comp_b.clone(),
+                plant: plant_b.clone(),
+                ncr_ids: vec![ncr_a.clone()],
+                root_cause: "Cross-tenant hijack attempt".into(),
+                containment_action: None,
+                corrective_actions: vec![CorrectiveAction {
+                    action_id: "CA-B1".into(),
+                    description: "Hijack".into(),
+                    owner: "attacker".into(),
+                    due_date: d(2026, 6, 10),
+                    completed_at: None,
+                    linked_eco_id: None,
+                }],
+                preventive_actions: vec![],
+                opened_at: d(2026, 6, 3),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_open, ErpError::Unauthorized { .. }),
+        "expected Unauthorized, got {err_open:?}"
+    );
+    assert_eq!(qm.ncr(&ncr_a).unwrap().status, NcrStatus::Dispositioned);
+    assert_eq!(qm.ncr(&ncr_a).unwrap().capa_id, None);
+    assert!(qm.capa(&CapaId::new("CAPA-B-CROSS")).is_none());
+
+    // Defense-in-depth: even if a legacy/tampered cross-company CAPA exists in the store,
+    // verify_and_close_capa MUST reject closing COMP_A's NCR and leave live + replayed state consistent.
+    let legacy_capa = Capa {
+        id: CapaId::new("CAPA-LEGACY-CROSS"),
+        company: comp_b.clone(),
+        plant: plant_b.clone(),
+        ncr_ids: vec![ncr_a.clone()],
+        root_cause: "Legacy cross-tenant link".into(),
+        containment_action: None,
+        corrective_actions: vec![CorrectiveAction {
+            action_id: "CA-L1".into(),
+            description: "Done".into(),
+            owner: "b".into(),
+            due_date: d(2026, 6, 10),
+            completed_at: Some(d(2026, 6, 4)),
+            linked_eco_id: None,
+        }],
+        preventive_actions: vec![],
+        status: CapaStatus::Open,
+        opened_by: actor_b.id.clone(),
+        opened_at: d(2026, 6, 3),
+        verification: None,
+    };
+    let legacy_ev = EventEnvelope::new(
+        comp_b.clone(),
+        Some(plant_b.clone()),
+        &actor_b.id,
+        "legacy-writer",
+        "capa",
+        "CAPA-LEGACY-CROSS",
+        "capa.opened",
+        serde_json::json!({ "capa": legacy_capa }),
+    );
+    store.append(&[legacy_ev]).unwrap();
+
+    let mut replayed_all = QualityEngine::new("qm-replay-all");
+    replayed_all.replay_from_store(&store, None).unwrap();
+    let err_close = replayed_all
+        .verify_and_close_capa(
+            &store,
+            &actor_b,
+            &CapaId::new("CAPA-LEGACY-CROSS"),
+            EffectivenessVerification {
+                verified_by: "b".into(),
+                verified_at: d(2026, 6, 5),
+                method: "test".into(),
+                effective: true,
+                evidence_inspection_ids: vec![],
+                notes: "".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_close, ErpError::Unauthorized { .. }),
+        "expected Unauthorized on verify_and_close_capa, got {err_close:?}"
+    );
+    assert_eq!(
+        replayed_all.ncr(&ncr_a).unwrap().status,
+        NcrStatus::Dispositioned,
+        "COMP_A NCR must remain Dispositioned"
+    );
+
+    let mut replayed_a = QualityEngine::new("qm-replay-a");
+    replayed_a.replay_from_store(&store, Some(&comp_a)).unwrap();
+    assert_eq!(
+        replayed_a.ncr(&ncr_a).unwrap().status,
+        replayed_all.ncr(&ncr_a).unwrap().status
+    );
+}
+
+#[test]
+fn rt5_p4_p0_05_open_ncr_rejects_quarantined_value_overflow_without_panic() {
+    use bomcad_erp_core::ErpError;
+
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+    let res = std::panic::catch_unwind(|| {
+        let mut qm = QualityEngine::new("qm-overflow");
+        qm.open_ncr(
+            &store,
+            &inspector,
+            OpenNcrInput {
+                id: NcrId::new("NCR-OVR-1"),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                inspection_record_id: None,
+                part_id: PartId::new("PART-OVR"),
+                revision: Revision::new("A"),
+                lot_id: None,
+                serial_no: None,
+                affected_qty: Qty::new(Decimal::MAX, Unit::Ea),
+                unit_cost: Decimal::from(2),
+                currency: Currency::USD,
+                source_inventory_account: accounts::INVENTORY_RAW.into(),
+                severity: NcrSeverity::Critical,
+                description: "Hostile qty * unit_cost overflow".into(),
+                defect_codes: vec!["OVR".into()],
+                opened_at: d(2026, 6, 1),
+                wbs_id: None,
+            },
+        )
+    })
+    .expect("open_ncr must not panic on Decimal::MAX * 2");
+    assert!(
+        matches!(res, Err(ErpError::Validation(_))),
+        "expected Validation overflow error, got {res:?}"
+    );
+    assert!(store.query(&EventFilter::default()).unwrap().is_empty());
 }
