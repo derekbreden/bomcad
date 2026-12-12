@@ -526,6 +526,18 @@ impl SalesOrder {
         if id.trim().is_empty() {
             return Err(ErpError::Validation("sales order id cannot be empty".into()));
         }
+        let existing_orders = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("so".to_string()),
+            aggregate_id: Some(id.clone()),
+            event_type: Some("so.created".to_string()),
+            ..Default::default()
+        })?;
+        if !existing_orders.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "duplicate sales order id '{id}' for company '{company}'"
+            )));
+        }
         if fx_rate_to_functional <= Decimal::ZERO {
             return Err(ErpError::Validation(
                 "fx_rate_to_functional must be positive".into(),
@@ -558,13 +570,24 @@ impl SalesOrder {
                     l.line_no
                 )));
             }
+            if l.line_total < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "SO '{id}' line {} line_total cannot be negative",
+                    l.line_no
+                )));
+            }
             if seen.insert(l.line_no, ()).is_some() {
                 return Err(ErpError::Validation(format!(
                     "SO '{id}' duplicate line_no {}",
                     l.line_no
                 )));
             }
-            subtotal += l.line_total;
+            subtotal = subtotal.checked_add(l.line_total).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "SO '{id}' subtotal numeric overflow at line {}",
+                    l.line_no
+                ))
+            })?;
         }
 
         let promised_delivery_date = lines.iter().filter_map(|l| l.promised_date).max();
@@ -641,16 +664,43 @@ impl SalesOrder {
 
     fn replay_events(events: Vec<EventEnvelope>, so_id: &str) -> ErpResult<Self> {
         let mut so_opt: Option<Self> = None;
+        let mut allocated_plants: std::collections::BTreeSet<PlantId> =
+            std::collections::BTreeSet::new();
         for ev in events {
             match ev.event_type.as_str() {
                 "so.created" => {
-                    let created: Self = serde_json::from_value(ev.payload)?;
+                    if so_opt.is_some() {
+                        continue;
+                    }
+                    let Ok(created) = serde_json::from_value::<Self>(ev.payload) else {
+                        continue;
+                    };
+                    if created.id != ev.aggregate_id
+                        || created.company != ev.company
+                        || ev.plant.as_ref() != Some(&created.plant)
+                    {
+                        continue;
+                    }
+                    for l in &created.lines {
+                        if let Some(ref sp) = l.source_plant {
+                            allocated_plants.insert(sp.clone());
+                        }
+                    }
                     so_opt = Some(created);
                 }
                 "so.allocated" => {
-                    let p: SoAllocatedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<SoAllocatedPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(so) = so_opt.as_mut() {
+                        if ev.company != so.company || ev.plant.as_ref() != Some(&so.plant) {
+                            continue;
+                        }
                         for (line_no, pr) in p.promises {
+                            allocated_plants.insert(pr.source_plant.clone());
+                            for leg in &pr.legs {
+                                allocated_plants.insert(leg.source_plant.clone());
+                            }
                             if let Some(l) = so.lines.iter_mut().find(|l| l.line_no == line_no) {
                                 l.allocated_qty = pr.promised_qty;
                                 l.source_plant = Some(pr.source_plant);
@@ -665,8 +715,33 @@ impl SalesOrder {
                     }
                 }
                 "so.shipped" => {
-                    let p: SoShippedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<SoShippedPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(so) = so_opt.as_mut() {
+                        let is_order_plant_envelope = ev.plant.as_ref() == Some(&so.plant);
+                        let is_legacy_allocated_envelope = ev.plant.as_ref()
+                            == Some(&p.shipment.plant)
+                            && (so
+                                .lines
+                                .iter()
+                                .any(|l| l.source_plant.as_ref() == Some(&p.shipment.plant))
+                                || allocated_plants.contains(&p.shipment.plant));
+                        if ev.company != so.company
+                            || ev.aggregate_id != so.id
+                            || p.shipment.company != so.company
+                            || p.shipment.sales_order_id != so.id
+                            || !(is_order_plant_envelope || is_legacy_allocated_envelope)
+                        {
+                            continue;
+                        }
+                        if so
+                            .shipments
+                            .iter()
+                            .any(|s| s.shipment_id == p.shipment.shipment_id)
+                        {
+                            continue;
+                        }
                         for sl in &p.shipment.lines {
                             if let Some(l) = so.lines.iter_mut().find(|l| l.line_no == sl.so_line_no)
                             {
@@ -678,8 +753,13 @@ impl SalesOrder {
                     }
                 }
                 "so.invoiced" => {
-                    let p: SoInvoicedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<SoInvoicedPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(so) = so_opt.as_mut() {
+                        if ev.company != so.company || ev.plant.as_ref() != Some(&so.plant) {
+                            continue;
+                        }
                         for (line_no, qty) in p.line_invoiced_qtys {
                             if let Some(l) = so.lines.iter_mut().find(|l| l.line_no == line_no) {
                                 l.invoiced_qty += qty;
@@ -1043,7 +1123,7 @@ pub fn ship_sales_order(
     };
     let env = EventEnvelope::new(
         order.company.clone(),
-        Some(ship_plant),
+        Some(order.plant.clone()),
         &actor.id,
         writer_id,
         "so",

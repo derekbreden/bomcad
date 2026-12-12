@@ -189,6 +189,12 @@ impl PartRevision {
                 )));
             }
         }
+        if self.supersedes.as_ref() == Some(&self.rev) {
+            return Err(ErpError::Validation(format!(
+                "part '{}' rev '{}' cannot supersede itself",
+                self.part_id, self.rev
+            )));
+        }
         if self.superseded_by_part.as_ref().unwrap_or(&self.part_id) == &self.part_id
             && self.superseded_by.as_ref() == Some(&self.rev)
         {
@@ -319,6 +325,49 @@ fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
     &bytes[first_non_zero..]
 }
 
+/// Derives the immediate predecessor serial string strictly preceding `serial` in natural
+/// [`compare_serial`] order (e.g., `"SN-100"` -> `"SN-099"`, `"CRN-2026-0100"` -> `"CRN-2026-0099"`).
+fn prev_serial(serial: &str) -> Option<String> {
+    if serial.is_empty() {
+        return None;
+    }
+    let bytes = serial.as_bytes();
+    let digits_start = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    if digits_start < bytes.len() {
+        let mut digits = bytes[digits_start..].to_vec();
+        let mut borrow = true;
+        for b in digits.iter_mut().rev() {
+            if !borrow {
+                break;
+            }
+            if *b > b'0' {
+                *b -= 1;
+                borrow = false;
+            } else {
+                *b = b'9';
+            }
+        }
+        if !borrow {
+            let mut out = String::with_capacity(serial.len());
+            out.push_str(&serial[..digits_start]);
+            out.push_str(std::str::from_utf8(&digits).ok()?);
+            return Some(out);
+        }
+        return None;
+    }
+    let last = *bytes.last()?;
+    if (last > b'A' && last <= b'Z') || (last > b'a' && last <= b'z') {
+        let mut out = String::with_capacity(serial.len());
+        out.push_str(&serial[..serial.len() - 1]);
+        out.push((last - 1) as char);
+        return Some(out);
+    }
+    None
+}
+
 /// Registry of versioned [`PartRevision`] records supporting date/serial effectivity and
 /// multi-hop supersession chain resolution.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -342,6 +391,7 @@ impl RevisionRegistry {
             )));
         }
         self.check_bom_acyclic(&revision)?;
+        self.check_supersession_acyclic(&revision, None)?;
         self.revisions.insert(key, revision);
         Ok(())
     }
@@ -350,9 +400,53 @@ impl RevisionRegistry {
     pub fn upsert(&mut self, revision: PartRevision) -> ErpResult<()> {
         revision.validate()?;
         self.check_bom_acyclic(&revision)?;
+        self.check_supersession_acyclic(&revision, None)?;
         self.revisions
             .insert((revision.part_id.clone(), revision.rev.clone()), revision);
         Ok(())
+    }
+
+    fn check_supersession_acyclic(
+        &self,
+        candidate: &PartRevision,
+        extra_visited: Option<&(PartId, Revision)>,
+    ) -> ErpResult<()> {
+        let Some(first_rev) = &candidate.superseded_by else {
+            return Ok(());
+        };
+        let candidate_key = (candidate.part_id.clone(), candidate.rev.clone());
+        let mut visited: BTreeSet<(PartId, Revision)> = BTreeSet::new();
+        visited.insert(candidate_key);
+        if let Some(extra) = extra_visited {
+            visited.insert(extra.clone());
+        }
+
+        let mut next_part = candidate
+            .superseded_by_part
+            .clone()
+            .unwrap_or_else(|| candidate.part_id.clone());
+        let mut next_rev = first_rev.clone();
+
+        loop {
+            let next_key = (next_part.clone(), next_rev.clone());
+            if !visited.insert(next_key.clone()) {
+                return Err(ErpError::Validation(format!(
+                    "circular supersession chain detected at part '{}' rev '{}'",
+                    next_part, next_rev
+                )));
+            }
+            let Some(next_node) = self.revisions.get(&next_key) else {
+                return Ok(());
+            };
+            let Some(following_rev) = &next_node.superseded_by else {
+                return Ok(());
+            };
+            next_part = next_node
+                .superseded_by_part
+                .clone()
+                .unwrap_or_else(|| next_node.part_id.clone());
+            next_rev = following_rev.clone();
+        }
     }
 
     fn check_bom_acyclic(&self, candidate: &PartRevision) -> ErpResult<()> {
@@ -394,6 +488,7 @@ impl RevisionRegistry {
                     .values()
                     .filter(|pr| {
                         pr.part_id == part
+                            && matches!(pr.status, RevisionStatus::Released | RevisionStatus::Draft)
                             && (pr.part_id.clone(), pr.rev.clone()) != candidate_key
                     })
                     .collect(),
@@ -497,18 +592,34 @@ impl RevisionRegistry {
     }
 
     /// Atomically supersedes `from_rev` with `new_rev`, updating `from_rev`'s status, `effective_to`,
-    /// and `superseded_by` links, and registering `new_rev` as `Released`.
+    /// `serial_to`, and `superseded_by` links, and registering `new_rev` as `Released`.
     ///
-    /// If `from_rev` is not yet registered, `new_rev` is still registered as `Released` and `None`
-    /// is returned for the superseded revision.
+    /// Requires `from_rev` to exist and be [`RevisionStatus::Released`] whenever any `Released`
+    /// revision exists for `new_rev.part_id` (and rejects superseding `Draft`, `Obsolete`, or
+    /// already `Superseded` revisions). If no `Released` revision exists yet and `from_rev` is
+    /// unregistered, `new_rev` is registered as `Released` and `None` is returned for the
+    /// superseded revision.
     pub fn release_superseding_revision(
         &mut self,
         from_rev: &Revision,
         mut new_rev: PartRevision,
     ) -> ErpResult<(PartRevision, Option<PartRevision>)> {
+        if from_rev == &new_rev.rev {
+            return Err(ErpError::Validation(format!(
+                "part '{}' rev '{}' cannot supersede itself",
+                new_rev.part_id, new_rev.rev
+            )));
+        }
         new_rev.status = RevisionStatus::Released;
-        if new_rev.supersedes.is_none() {
-            new_rev.supersedes = Some(from_rev.clone());
+        match &new_rev.supersedes {
+            None => new_rev.supersedes = Some(from_rev.clone()),
+            Some(existing) if existing != from_rev => {
+                return Err(ErpError::Validation(format!(
+                    "part '{}' rev '{}' supersedes ('{existing}') does not match from_rev ('{from_rev}')",
+                    new_rev.part_id, new_rev.rev
+                )));
+            }
+            Some(_) => {}
         }
         new_rev.validate()?;
         self.check_bom_acyclic(&new_rev)?;
@@ -522,23 +633,90 @@ impl RevisionRegistry {
         }
 
         let old_key = (new_rev.part_id.clone(), from_rev.clone());
-        let superseded = if let Some(old) = self.revisions.get_mut(&old_key) {
+        self.check_supersession_acyclic(&new_rev, Some(&old_key))?;
+
+        let staged_old = if let Some(old) = self.revisions.get(&old_key) {
+            if old.status != RevisionStatus::Released {
+                return Err(ErpError::Validation(format!(
+                    "cannot supersede part '{}' rev '{}' in status {:?}; from_rev must be Released",
+                    old.part_id, old.rev, old.status
+                )));
+            }
             if let Some(existing_sup) = &old.superseded_by {
                 return Err(ErpError::Validation(format!(
                     "part '{}' rev '{}' is already superseded by '{existing_sup}'",
                     old.part_id, old.rev
                 )));
             }
-            old.status = RevisionStatus::Superseded;
-            old.superseded_by = Some(new_rev.rev.clone());
-            if old.effective_to.is_none() {
+            if new_rev.effective_from < old.effective_from {
+                return Err(ErpError::Validation(format!(
+                    "new revision '{}' rev '{}' effective_from ({}) precedes superseded rev '{}' effective_from ({})",
+                    new_rev.part_id, new_rev.rev, new_rev.effective_from, old.rev, old.effective_from
+                )));
+            }
+
+            let mut updated = old.clone();
+            updated.status = RevisionStatus::Superseded;
+            updated.superseded_by = Some(new_rev.rev.clone());
+
+            if updated
+                .effective_to
+                .is_none_or(|t| t >= new_rev.effective_from)
+            {
                 let day_before = new_rev
                     .effective_from
                     .pred_opt()
                     .unwrap_or(new_rev.effective_from);
-                old.effective_to = Some(day_before.max(old.effective_from));
+                updated.effective_to = Some(day_before.max(updated.effective_from));
             }
-            Some(old.clone())
+
+            if let Some(new_sf) = &new_rev.serial_from {
+                if let Some(old_sf) = &updated.serial_from
+                    && compare_serial(new_sf, old_sf) != Ordering::Greater
+                {
+                    return Err(ErpError::Validation(format!(
+                        "new revision '{}' rev '{}' serial_from ('{new_sf}') must follow superseded rev '{}' serial_from ('{old_sf}')",
+                        new_rev.part_id, new_rev.rev, updated.rev
+                    )));
+                }
+                if updated
+                    .serial_to
+                    .as_deref()
+                    .is_none_or(|t| compare_serial(t, new_sf) != Ordering::Less)
+                {
+                    let pred = prev_serial(new_sf).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "cannot derive serial_to upper bound preceding '{}' for superseded part '{}' rev '{}'",
+                            new_sf, updated.part_id, updated.rev
+                        ))
+                    })?;
+                    if let Some(old_sf) = &updated.serial_from
+                        && compare_serial(&pred, old_sf) == Ordering::Less
+                    {
+                        return Err(ErpError::Validation(format!(
+                            "derived serial_to ('{pred}') precedes superseded rev '{}' serial_from ('{old_sf}')",
+                            updated.rev
+                        )));
+                    }
+                    updated.serial_to = Some(pred);
+                }
+            }
+
+            updated.validate()?;
+            Some(updated)
+        } else {
+            if let Some(existing_rel) = self.current_released(&new_rev.part_id) {
+                return Err(ErpError::Validation(format!(
+                    "cannot supersede unregistered from_rev '{}' for part '{}': active Released revision '{}' exists",
+                    from_rev, new_rev.part_id, existing_rel.rev
+                )));
+            }
+            None
+        };
+
+        let superseded = if let Some(updated) = staged_old {
+            self.revisions.insert(old_key, updated.clone());
+            Some(updated)
         } else {
             None
         };

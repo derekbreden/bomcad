@@ -210,6 +210,19 @@ pub struct StkoRow {
     pub datub: Option<NaiveDate>,
 }
 
+impl StkoRow {
+    pub fn is_active_on(&self, date: NaiveDate) -> bool {
+        if let (Some(from), Some(to)) = (self.datuv, self.datub)
+            && from > to
+        {
+            return false;
+        }
+        let after_from = self.datuv.is_none_or(|from| date >= from);
+        let before_to = self.datub.is_none_or(|to| date <= to);
+        after_from && before_to
+    }
+}
+
 /// `STPO` — BOM Item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StpoRow {
@@ -468,6 +481,9 @@ impl Mb51Row {
             _ => {}
         }
         if self.menge < Decimal::ZERO {
+            return -1;
+        }
+        if self.menge.is_zero() && self.dmbtr < Decimal::ZERO {
             return -1;
         }
         if is_sap_issue_bwart(&self.bwart) {
@@ -842,7 +858,9 @@ impl S4Extract {
     }
 
     pub fn with_company(mut self, company: impl Into<CompanyCode>, currency: Currency) -> Self {
-        self.companies.insert(company.into(), currency);
+        let co = company.into();
+        self.companies
+            .insert(normalize_company_code(co.as_str()), currency);
         self
     }
 
@@ -851,7 +869,9 @@ impl S4Extract {
         plant: impl Into<PlantId>,
         company: impl Into<CompanyCode>,
     ) -> Self {
-        self.plant_to_company.insert(plant.into(), company.into());
+        let co = company.into();
+        self.plant_to_company
+            .insert(plant.into(), normalize_company_code(co.as_str()));
         self
     }
 
@@ -860,7 +880,9 @@ impl S4Extract {
         kunnr: impl Into<String>,
         entity: impl Into<CompanyCode>,
     ) -> Self {
-        self.customer_to_entity.insert(kunnr.into(), entity.into());
+        let co = entity.into();
+        self.customer_to_entity
+            .insert(kunnr.into(), normalize_company_code(co.as_str()));
         self
     }
 
@@ -874,37 +896,51 @@ impl S4Extract {
         self
     }
 
-    /// Resolves the [`CompanyCode`] owning an SAP plant (`WERKS`) or sales org (`VKORG`).
+    /// Resolves the normalized [`CompanyCode`] owning an SAP plant (`WERKS`) or sales org (`VKORG`).
     pub fn resolve_company_for_plant(&self, werks: &str) -> CompanyCode {
         let p = PlantId::from(werks.trim());
         if let Some(co) = self.plant_to_company.get(&p) {
-            return co.clone();
+            return normalize_company_code(co.as_str());
         }
         let normalized = normalize_company_code(werks);
-        if self.companies.contains_key(&normalized) {
+        if self.companies.contains_key(&normalized)
+            || self
+                .companies
+                .keys()
+                .any(|k| normalize_company_code(k.as_str()) == normalized)
+        {
             return normalized;
         }
         for (plant, co) in &self.plant_to_company {
             if normalize_company_code(plant.as_str()) == normalized {
-                return co.clone();
+                return normalize_company_code(co.as_str());
             }
         }
         if self.companies.len() == 1 {
-            return self.companies.keys().next().unwrap().clone();
+            return normalize_company_code(self.companies.keys().next().unwrap().as_str());
         }
         normalized
     }
 
-    /// Resolves functional currency for a company code (falls back to `USD` if undeclared).
-    pub fn functional_currency(&self, company: &CompanyCode) -> Currency {
-        if let Some(ccy) = self.companies.get(company) {
-            return *ccy;
+    /// Returns the explicitly declared functional currency for `company` (normalized lookup), if any.
+    pub fn declared_functional_currency(&self, company: &CompanyCode) -> Option<Currency> {
+        if let Some(&ccy) = self.companies.get(company) {
+            return Some(ccy);
         }
         let norm = normalize_company_code(company.as_str());
-        if let Some(ccy) = self.companies.get(&norm) {
-            return *ccy;
+        if let Some(&ccy) = self.companies.get(&norm) {
+            return Some(ccy);
         }
-        Currency::USD
+        self.companies
+            .iter()
+            .find(|(k, _)| normalize_company_code(k.as_str()) == norm)
+            .map(|(_, &ccy)| ccy)
+    }
+
+    /// Resolves functional currency for a company code (falls back to `USD` if undeclared).
+    pub fn functional_currency(&self, company: &CompanyCode) -> Currency {
+        self.declared_functional_currency(company)
+            .unwrap_or(Currency::USD)
     }
 
     /// Maps a raw SAP G/L account code (stripping leading zeros if needed) to canonical BOMCAD `AccountCode`.
@@ -1050,7 +1086,8 @@ impl S4Extract {
     }
 
     pub fn from_json(json_str: &str) -> SapBridgeResult<Self> {
-        Ok(serde_json::from_str(json_str)?)
+        let cleaned = json_str.strip_prefix('\u{feff}').unwrap_or(json_str);
+        Ok(serde_json::from_str(cleaned)?)
     }
 }
 
@@ -1060,6 +1097,8 @@ pub struct S4CsvBundle {
     pub mara: String,
     pub marc: String,
     pub mard: String,
+    #[serde(default)]
+    pub mbew: String,
     pub stko: String,
     pub stpo: String,
     pub plko: String,
@@ -1082,6 +1121,7 @@ impl S4CsvBundle {
             mara: S4Extract::write_mara_csv(&extract.mara)?,
             marc: S4Extract::write_marc_csv(&extract.marc)?,
             mard: S4Extract::write_mard_csv(&extract.mard)?,
+            mbew: S4Extract::write_mbew_csv(&extract.mbew)?,
             stko: S4Extract::write_stko_csv(&extract.stko)?,
             stpo: S4Extract::write_stpo_csv(&extract.stpo)?,
             plko: S4Extract::write_plko_csv(&extract.plko)?,
@@ -1106,11 +1146,18 @@ impl S4CsvBundle {
         plant_to_company: BTreeMap<PlantId, CompanyCode>,
     ) -> SapBridgeResult<S4Extract> {
         let mut ext = S4Extract::new(origin);
-        ext.companies = companies;
-        ext.plant_to_company = plant_to_company;
+        ext.companies = companies
+            .into_iter()
+            .map(|(co, ccy)| (normalize_company_code(co.as_str()), ccy))
+            .collect();
+        ext.plant_to_company = plant_to_company
+            .into_iter()
+            .map(|(pl, co)| (pl, normalize_company_code(co.as_str())))
+            .collect();
         ext.mara = S4Extract::parse_mara_csv(&self.mara)?;
         ext.marc = S4Extract::parse_marc_csv(&self.marc)?;
         ext.mard = S4Extract::parse_mard_csv(&self.mard)?;
+        ext.mbew = S4Extract::parse_mbew_csv(&self.mbew)?;
         ext.stko = S4Extract::parse_stko_csv(&self.stko)?;
         ext.stpo = S4Extract::parse_stpo_csv(&self.stpo)?;
         ext.plko = S4Extract::parse_plko_csv(&self.plko)?;
@@ -1140,6 +1187,8 @@ pub fn normalize_company_code(raw: &str) -> CompanyCode {
 }
 
 /// Maps a raw SAP/B1 G/L account code to canonical BOMCAD `AccountCode`.
+///
+/// Preserves blank unmapped accounts as `AccountCode("")` instead of silently mapping them to `"0"`.
 pub fn map_sap_account_code(
     raw: &str,
     account_map: &BTreeMap<String, AccountCode>,
@@ -1148,10 +1197,214 @@ pub fn map_sap_account_code(
     if let Some(mapped) = account_map.get(trimmed) {
         return mapped.clone();
     }
+    if trimmed.is_empty() {
+        return AccountCode::new("");
+    }
     let stripped = trimmed.trim_start_matches('0');
     let canonical = if stripped.is_empty() { "0" } else { stripped };
     if let Some(mapped) = account_map.get(canonical) {
         return mapped.clone();
     }
     AccountCode::new(canonical)
+}
+
+/// Merged normalized company/plant/account context spanning all [`S4Extract`]s in a snapshot.
+pub(crate) struct S4LandscapeContext {
+    pub companies: BTreeMap<CompanyCode, Currency>,
+    pub plant_to_company: BTreeMap<PlantId, CompanyCode>,
+    pub account_map: BTreeMap<String, AccountCode>,
+}
+
+impl S4LandscapeContext {
+    pub(crate) fn from_extracts(extracts: &[S4Extract]) -> Self {
+        let mut companies = BTreeMap::new();
+        let mut plant_to_company = BTreeMap::new();
+        let mut account_map = BTreeMap::new();
+        for s4 in extracts {
+            for (co, &ccy) in &s4.companies {
+                companies
+                    .entry(normalize_company_code(co.as_str()))
+                    .or_insert(ccy);
+            }
+            for (pl, co) in &s4.plant_to_company {
+                plant_to_company
+                    .entry(pl.clone())
+                    .or_insert_with(|| normalize_company_code(co.as_str()));
+            }
+            for (k, v) in &s4.account_map {
+                account_map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        Self {
+            companies,
+            plant_to_company,
+            account_map,
+        }
+    }
+
+    pub(crate) fn resolve_company_for_plant(&self, werks: &str) -> CompanyCode {
+        let p = PlantId::from(werks.trim());
+        if let Some(co) = self.plant_to_company.get(&p) {
+            return co.clone();
+        }
+        let normalized = normalize_company_code(werks);
+        if self.companies.contains_key(&normalized) {
+            return normalized;
+        }
+        for (plant, co) in &self.plant_to_company {
+            if normalize_company_code(plant.as_str()) == normalized {
+                return co.clone();
+            }
+        }
+        if self.companies.len() == 1 {
+            return self.companies.keys().next().unwrap().clone();
+        }
+        normalized
+    }
+
+    pub(crate) fn declared_functional_currency(&self, company: &CompanyCode) -> Option<Currency> {
+        let norm = normalize_company_code(company.as_str());
+        self.companies.get(&norm).copied()
+    }
+
+    pub(crate) fn functional_currency(&self, company: &CompanyCode) -> Currency {
+        self.declared_functional_currency(company)
+            .unwrap_or(Currency::USD)
+    }
+
+    pub(crate) fn map_account_with(
+        &self,
+        local_map: &BTreeMap<String, AccountCode>,
+        raw: &str,
+    ) -> AccountCode {
+        let trimmed = raw.trim();
+        if let Some(mapped) = local_map.get(trimmed) {
+            return mapped.clone();
+        }
+        if trimmed.is_empty() {
+            return self
+                .account_map
+                .get("")
+                .cloned()
+                .unwrap_or_else(|| AccountCode::new(""));
+        }
+        let stripped = trimmed.trim_start_matches('0');
+        let canonical = if stripped.is_empty() { "0" } else { stripped };
+        if let Some(mapped) = local_map.get(canonical) {
+            return mapped.clone();
+        }
+        if let Some(mapped) = self.account_map.get(trimmed) {
+            return mapped.clone();
+        }
+        if let Some(mapped) = self.account_map.get(canonical) {
+            return mapped.clone();
+        }
+        AccountCode::new(canonical)
+    }
+}
+
+/// Resolution result for an `STPO` item's matching `STKO` header(s).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StkoLookup<'a> {
+    /// No `STKO` header matched this `STLNR` (proceed with default `BMENG=1`, empty `STLAN`/`STLAL`).
+    NoHeader,
+    /// One or more `STKO` headers matched this `STLNR`, but all of them are inactive on `as_of_date`.
+    AllExpired,
+    /// Deterministic primary active `STKO` header for this `(stlnr, werks, matnr)`.
+    Active(&'a StkoRow),
+}
+
+/// Indexed lookup of `STKO` headers across all S/4 extracts keyed by `(stlnr, werks)` with
+/// `(stlnr, "")` fallback, `matnr` disambiguation, `DATUV`/`DATUB` validity, and primary `(STLAN, STLAL)` ranking.
+pub(crate) struct StkoIndex<'a> {
+    by_stlnr_werks: BTreeMap<(String, String), Vec<&'a StkoRow>>,
+    by_stlnr: BTreeMap<String, Vec<&'a StkoRow>>,
+}
+
+impl<'a> StkoIndex<'a> {
+    pub(crate) fn from_extracts(extracts: &'a [S4Extract]) -> Self {
+        let mut by_stlnr_werks: BTreeMap<(String, String), Vec<&'a StkoRow>> = BTreeMap::new();
+        let mut by_stlnr: BTreeMap<String, Vec<&'a StkoRow>> = BTreeMap::new();
+        for s4 in extracts {
+            for hdr in &s4.stko {
+                let stlnr = hdr.stlnr.trim().to_string();
+                let werks = hdr.werks.trim().to_string();
+                by_stlnr_werks
+                    .entry((stlnr.clone(), werks))
+                    .or_default()
+                    .push(hdr);
+                by_stlnr.entry(stlnr).or_default().push(hdr);
+            }
+        }
+        Self {
+            by_stlnr_werks,
+            by_stlnr,
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        stlnr: &str,
+        item_werks: &str,
+        matnr: &str,
+        as_of: NaiveDate,
+    ) -> StkoLookup<'a> {
+        let stlnr = stlnr.trim();
+        let item_werks = item_werks.trim();
+        let matnr = matnr.trim();
+
+        let candidates: Option<&Vec<&'a StkoRow>> = if !item_werks.is_empty() {
+            self.by_stlnr_werks
+                .get(&(stlnr.to_string(), item_werks.to_string()))
+                .or_else(|| self.by_stlnr_werks.get(&(stlnr.to_string(), String::new())))
+        } else {
+            self.by_stlnr_werks
+                .get(&(stlnr.to_string(), String::new()))
+                .or_else(|| self.by_stlnr.get(stlnr))
+        };
+
+        let Some(raw_list) = candidates else {
+            return StkoLookup::NoHeader;
+        };
+        if raw_list.is_empty() {
+            return StkoLookup::NoHeader;
+        }
+
+        let mat_matched: Vec<&'a StkoRow> = if !matnr.is_empty() {
+            let m: Vec<&'a StkoRow> = raw_list
+                .iter()
+                .copied()
+                .filter(|h| h.matnr.trim() == matnr)
+                .collect();
+            if m.is_empty() { raw_list.clone() } else { m }
+        } else {
+            raw_list.clone()
+        };
+
+        let mut active: Vec<&'a StkoRow> = mat_matched
+            .into_iter()
+            .filter(|h| h.is_active_on(as_of))
+            .collect();
+        if active.is_empty() {
+            return StkoLookup::AllExpired;
+        }
+
+        fn rank(h: &StkoRow) -> (u8, &str, &str) {
+            let stlan = h.stlan.trim();
+            let stlal = h.stlal.trim();
+            let tier = if stlan == "1" && stlal == "01" {
+                0
+            } else if stlan == "1" {
+                1
+            } else if stlal == "01" {
+                2
+            } else {
+                3
+            };
+            (tier, stlan, stlal)
+        }
+        active.sort_by(|a, b| rank(a).cmp(&rank(b)));
+
+        StkoLookup::Active(active[0])
+    }
 }

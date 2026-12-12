@@ -396,6 +396,17 @@ impl ComparisonOp {
             Self::Gt => ">",
         }
     }
+
+    pub fn negate(self) -> Self {
+        match self {
+            Self::Lt => Self::Gte,
+            Self::Lte => Self::Gt,
+            Self::Eq => Self::Neq,
+            Self::Neq => Self::Eq,
+            Self::Gte => Self::Lt,
+            Self::Gt => Self::Lte,
+        }
+    }
 }
 
 /// Numeric expression evaluated over configuration values.
@@ -768,6 +779,35 @@ impl QuantityExpr {
         }
     }
 
+    pub fn collect_characteristics(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Fixed(_) => {}
+            Self::Linear { characteristic, .. } | Self::CeilStep { characteristic, .. } => {
+                out.insert(characteristic.clone());
+            }
+            Self::MultiLinear { terms, .. } => {
+                for (_, characteristic) in terms {
+                    out.insert(characteristic.clone());
+                }
+            }
+        }
+    }
+
+    pub fn validate_structure(&self) -> ConfiguratorResult<()> {
+        if let Self::CeilStep {
+            step_size,
+            characteristic,
+            ..
+        } = self
+            && *step_size <= Decimal::ZERO
+        {
+            return Err(ConfiguratorError::InvalidModel(format!(
+                "CeilStep formula for '{characteristic}' step_size must be positive, got {step_size}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn evaluate(
         &self,
         values: &BTreeMap<String, CharacteristicValue>,
@@ -956,18 +996,57 @@ impl ProductModel {
     }
 
     pub fn validate_definition(&self) -> ConfiguratorResult<()> {
-        let mut names = BTreeSet::new();
+        let mut by_name: BTreeMap<&str, &CharacteristicDef> = BTreeMap::new();
         for def in &self.characteristics {
             if def.name.trim().is_empty() {
                 return Err(ConfiguratorError::InvalidModel(
                     "characteristic name must not be empty".into(),
                 ));
             }
-            if !names.insert(def.name.clone()) {
+            if by_name.insert(def.name.as_str(), def).is_some() {
                 return Err(ConfiguratorError::InvalidModel(format!(
                     "duplicate characteristic '{}' in model '{}'",
                     def.name, self.family_code
                 )));
+            }
+            match &def.characteristic {
+                Characteristic::Enum(options) => {
+                    if options.is_empty() {
+                        return Err(ConfiguratorError::InvalidModel(format!(
+                            "enum characteristic '{}' in model '{}' must have at least one option",
+                            def.name, self.family_code
+                        )));
+                    }
+                }
+                Characteristic::IntRange { min, max, step } => {
+                    if *step <= 0 {
+                        return Err(ConfiguratorError::InvalidModel(format!(
+                            "int_range characteristic '{}' in model '{}' must have step > 0, got {step}",
+                            def.name, self.family_code
+                        )));
+                    }
+                    if *max < *min {
+                        return Err(ConfiguratorError::InvalidModel(format!(
+                            "int_range characteristic '{}' in model '{}' has min ({min}) > max ({max})",
+                            def.name, self.family_code
+                        )));
+                    }
+                }
+                Characteristic::DecimalRange { min, max, step } => {
+                    if *step < Decimal::ZERO {
+                        return Err(ConfiguratorError::InvalidModel(format!(
+                            "decimal_range characteristic '{}' in model '{}' must have step >= 0, got {step}",
+                            def.name, self.family_code
+                        )));
+                    }
+                    if *max < *min {
+                        return Err(ConfiguratorError::InvalidModel(format!(
+                            "decimal_range characteristic '{}' in model '{}' has min ({min}) > max ({max})",
+                            def.name, self.family_code
+                        )));
+                    }
+                }
+                Characteristic::Bool => {}
             }
             if let Some(default) = &def.default {
                 def.characteristic.validate_value(default).map_err(|reason| {
@@ -979,9 +1058,47 @@ impl ProductModel {
                 })?;
             }
         }
+
+        let check_predicate_refs = |pred: &Predicate| -> ConfiguratorResult<()> {
+            let mut refs = BTreeSet::new();
+            pred.collect_characteristics(&mut refs);
+            for referenced in refs {
+                if !by_name.contains_key(referenced.as_str()) {
+                    return Err(ConfiguratorError::UnknownCharacteristic(
+                        referenced,
+                        self.family_code.clone(),
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        let check_qty_expr = |expr: &QuantityExpr, context: &str| -> ConfiguratorResult<()> {
+            expr.validate_structure()?;
+            let mut refs = BTreeSet::new();
+            expr.collect_characteristics(&mut refs);
+            for referenced in refs {
+                let def = by_name.get(referenced.as_str()).ok_or_else(|| {
+                    ConfiguratorError::UnknownCharacteristic(
+                        referenced.clone(),
+                        self.family_code.clone(),
+                    )
+                })?;
+                if def.characteristic.numeric_bounds().is_none() {
+                    return Err(ConfiguratorError::InvalidModel(format!(
+                        "{context} formula in model '{}' references non-numeric characteristic '{}' ({})",
+                        self.family_code,
+                        referenced,
+                        def.characteristic.kind_name()
+                    )));
+                }
+            }
+            Ok(())
+        };
+
         for rule in &self.rules {
             for referenced in rule.referenced_characteristics() {
-                if !names.contains(&referenced) {
+                if !by_name.contains_key(referenced.as_str()) {
                     return Err(ConfiguratorError::UnknownCharacteristic(
                         referenced,
                         self.family_code.clone(),
@@ -1011,6 +1128,75 @@ impl ProductModel {
                 }
             }
         }
+
+        for item in &self.super_bom {
+            check_predicate_refs(&item.selection)?;
+            check_qty_expr(
+                &item.quantity,
+                &format!("Super-BOM item {} ('{}')", item.item_no, item.part_id),
+            )?;
+            if item.unit_cost.amount < Decimal::ZERO {
+                return Err(ConfiguratorError::InvalidModel(format!(
+                    "Super-BOM item {} ('{}') unit_cost cannot be negative: {}",
+                    item.item_no, item.part_id, item.unit_cost
+                )));
+            }
+            if item.unit_cost.currency != self.pricing.currency {
+                return Err(ConfiguratorError::InvalidModel(format!(
+                    "Super-BOM item {} ('{}') currency {} does not match pricing currency {} in model '{}'",
+                    item.item_no, item.part_id, item.unit_cost.currency, self.pricing.currency, self.family_code
+                )));
+            }
+        }
+
+        for op in &self.super_routing {
+            check_predicate_refs(&op.selection)?;
+            check_qty_expr(
+                &op.setup_minutes,
+                &format!("Super-Routing op {} setup_minutes", op.seq),
+            )?;
+            check_qty_expr(
+                &op.run_minutes,
+                &format!("Super-Routing op {} run_minutes", op.seq),
+            )?;
+            if op.queue_minutes < Decimal::ZERO {
+                return Err(ConfiguratorError::InvalidModel(format!(
+                    "Super-Routing op {} queue_minutes cannot be negative: {}",
+                    op.seq, op.queue_minutes
+                )));
+            }
+            if !self.work_centers.contains_key(&op.work_center_id) {
+                return Err(ConfiguratorError::InvalidModel(format!(
+                    "Super-Routing op {} references unknown work center '{}' in model '{}'",
+                    op.seq, op.work_center_id, self.family_code
+                )));
+            }
+        }
+
+        if self.pricing.base_price < Decimal::ZERO {
+            return Err(ConfiguratorError::InvalidModel(format!(
+                "pricing base_price cannot be negative in model '{}': {}",
+                self.family_code, self.pricing.base_price
+            )));
+        }
+        for rule in &self.pricing.rules {
+            match rule {
+                PricingRule::OptionAdder { condition, .. }
+                | PricingRule::PercentageSurcharge { condition, .. } => {
+                    check_predicate_refs(condition)?;
+                }
+                PricingRule::FormulaSurcharge {
+                    id,
+                    condition,
+                    expr,
+                    ..
+                } => {
+                    check_predicate_refs(condition)?;
+                    check_qty_expr(expr, &format!("pricing FormulaSurcharge '{id}'"))?;
+                }
+            }
+        }
+
         for (wc_id, wc) in &self.work_centers {
             wc.validate().map_err(|e| {
                 ConfiguratorError::InvalidModel(format!(
@@ -1018,6 +1204,12 @@ impl ProductModel {
                     wc_id, self.family_code
                 ))
             })?;
+            if wc.currency != self.pricing.currency {
+                return Err(ConfiguratorError::InvalidModel(format!(
+                    "work center '{}' currency {} does not match pricing currency {} in model '{}'",
+                    wc_id, wc.currency, self.pricing.currency, self.family_code
+                )));
+            }
         }
         Ok(())
     }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{
     accounts, AccountCode, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult,
     EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, InvoiceKind, JournalEntry,
-    JournalLine, Permission, TaxInvoice,
+    JournalLine, PartId, Permission, TaxInvoice,
 };
 
 use crate::gl::{date_to_utc, FinanceEngine, PostedJournal};
@@ -450,22 +450,112 @@ impl FinanceEngine {
 
         let mut lines = Vec::new();
         if invoice.subtotal > Decimal::ZERO || fn_sub > Decimal::ZERO {
-            lines.push(
-                make_line(
-                    debit_account,
-                    !is_credit_note,
-                    invoice.subtotal,
-                    invoice.currency,
-                    fn_sub,
-                    functional_currency,
-                    format!(
-                        "AP Invoice {} from {}",
-                        invoice.invoice_id, invoice.seller.legal_name
-                    ),
-                )
-                .with_wbs(invoice.wbs_id.clone())
-                .with_partner(invoice.partner_company.clone()),
+            let is_inv_offset = matches!(
+                debit_account.as_str(),
+                accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::INTERCOMPANY_IN_TRANSIT
             );
+            let mut by_part: BTreeMap<Option<PartId>, Decimal> = BTreeMap::new();
+            let mut valid_line_totals = !invoice.lines.is_empty();
+            if is_inv_offset && valid_line_totals {
+                for l in &invoice.lines {
+                    if l.line_total < Decimal::ZERO {
+                        valid_line_totals = false;
+                        break;
+                    }
+                    let opt_part = if l.part_id.as_str().trim().is_empty() {
+                        None
+                    } else {
+                        Some(l.part_id.clone())
+                    };
+                    let entry = by_part.entry(opt_part).or_insert(Decimal::ZERO);
+                    if let Some(sum) = entry.checked_add(l.line_total) {
+                        *entry = sum;
+                    } else {
+                        valid_line_totals = false;
+                        break;
+                    }
+                }
+            }
+            let has_any_part = is_inv_offset
+                && valid_line_totals
+                && by_part.keys().any(|k| k.is_some());
+            let by_part_sum: Option<Decimal> = if has_any_part {
+                by_part
+                    .values()
+                    .copied()
+                    .try_fold(Decimal::ZERO, Decimal::checked_add)
+            } else {
+                None
+            };
+            let split_by_part = has_any_part
+                && by_part.len() > 1
+                && by_part_sum == Some(invoice.subtotal)
+                && invoice.subtotal > Decimal::ZERO
+                && by_part.values().all(|v| *v > Decimal::ZERO);
+
+            if split_by_part {
+                let entries: Vec<(Option<PartId>, Decimal)> = by_part.into_iter().collect();
+                let mut fn_used = Decimal::ZERO;
+                for (idx, (opt_part, tx_amt)) in entries.iter().enumerate() {
+                    let fn_amt = if idx + 1 == entries.len() {
+                        fn_sub.checked_sub(fn_used).unwrap_or(Decimal::ZERO)
+                    } else if invoice.currency == functional_currency {
+                        *tx_amt
+                    } else {
+                        let raw = fn_sub
+                            .checked_mul(*tx_amt)
+                            .and_then(|v| v.checked_div(invoice.subtotal))
+                            .unwrap_or(Decimal::ZERO);
+                        round_ccy(raw, functional_currency)
+                            .min(fn_sub.checked_sub(fn_used).unwrap_or(Decimal::ZERO))
+                    };
+                    fn_used = fn_used.checked_add(fn_amt).unwrap_or(fn_sub);
+                    lines.push(
+                        make_line(
+                            debit_account.clone(),
+                            !is_credit_note,
+                            *tx_amt,
+                            invoice.currency,
+                            fn_amt,
+                            functional_currency,
+                            format!(
+                                "AP Invoice {} from {}",
+                                invoice.invoice_id, invoice.seller.legal_name
+                            ),
+                        )
+                        .with_wbs(invoice.wbs_id.clone())
+                        .with_partner(invoice.partner_company.clone())
+                        .with_part(opt_part.clone(), None),
+                    );
+                }
+            } else {
+                let single_part = if has_any_part && by_part.len() == 1 {
+                    by_part.into_keys().next().flatten()
+                } else {
+                    None
+                };
+                lines.push(
+                    make_line(
+                        debit_account,
+                        !is_credit_note,
+                        invoice.subtotal,
+                        invoice.currency,
+                        fn_sub,
+                        functional_currency,
+                        format!(
+                            "AP Invoice {} from {}",
+                            invoice.invoice_id, invoice.seller.legal_name
+                        ),
+                    )
+                    .with_wbs(invoice.wbs_id.clone())
+                    .with_partner(invoice.partner_company.clone())
+                    .with_part(single_part, None),
+                );
+            }
         }
         if invoice.tax_total > Decimal::ZERO || fn_tax > Decimal::ZERO {
             lines.push(
@@ -695,12 +785,21 @@ impl FinanceEngine {
             .get(&(SubledgerKind::Ap, item.invoice_id.clone()))
             .copied()
             .unwrap_or(Decimal::ZERO);
-        let (latest_settle_date, any_reval_cleared) = self.latest_unreversed_settlement_info(
-            store,
-            &payment.company,
-            SubledgerKind::Ap,
-            &item.invoice_id,
-        )?;
+        let (latest_settle_date, any_reval_cleared, latest_reversal_date) = self
+            .latest_unreversed_settlement_info(
+                store,
+                &payment.company,
+                SubledgerKind::Ap,
+                &item.invoice_id,
+            )?;
+        if let Some(latest_rev) = latest_reversal_date
+            && payment.payment_date < latest_rev
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate AP payment for '{}' to {} before reversal date {} of a prior reversed settlement or credit-note application",
+                item.invoice_id, payment.payment_date, latest_rev
+            )));
+        }
         if (!active_reval.is_zero() || any_reval_cleared)
             && let Some(latest) = latest_settle_date
             && payment.payment_date < latest
@@ -1228,12 +1327,21 @@ impl FinanceEngine {
             .get(&(SubledgerKind::Ar, item.invoice_id.clone()))
             .copied()
             .unwrap_or(Decimal::ZERO);
-        let (latest_settle_date, any_reval_cleared) = self.latest_unreversed_settlement_info(
-            store,
-            &receipt.company,
-            SubledgerKind::Ar,
-            &item.invoice_id,
-        )?;
+        let (latest_settle_date, any_reval_cleared, latest_reversal_date) = self
+            .latest_unreversed_settlement_info(
+                store,
+                &receipt.company,
+                SubledgerKind::Ar,
+                &item.invoice_id,
+            )?;
+        if let Some(latest_rev) = latest_reversal_date
+            && receipt.receipt_date < latest_rev
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate AR receipt for '{}' to {} before reversal date {} of a prior reversed settlement or credit-note application",
+                item.invoice_id, receipt.receipt_date, latest_rev
+            )));
+        }
         if (!active_reval.is_zero() || any_reval_cleared)
             && let Some(latest) = latest_settle_date
             && receipt.receipt_date < latest
@@ -1678,12 +1786,15 @@ impl FinanceEngine {
             .get(&(kind, credit_note_id.to_string()))
             .copied()
             .unwrap_or(Decimal::ZERO);
-        let (latest_settle_date, any_reval_cleared) = self.latest_unreversed_settlement_info(
-            store,
-            company,
-            kind,
-            target_invoice_id,
-        )?;
+        let (latest_settle_date, any_reval_cleared, latest_target_rev_date) = self
+            .latest_unreversed_settlement_info(store, company, kind, target_invoice_id)?;
+        if let Some(latest_rev) = latest_target_rev_date
+            && apply_date < latest_rev
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate credit note application on '{target_invoice_id}' to {apply_date} before reversal date {latest_rev} of a prior reversed settlement or credit-note application"
+            )));
+        }
         if (!active_reval_target.is_zero() || any_reval_cleared)
             && let Some(latest) = latest_settle_date
             && apply_date < latest
@@ -1692,8 +1803,15 @@ impl FinanceEngine {
                 "cannot backdate credit note application on '{target_invoice_id}' to {apply_date} before existing unreversed settlement on {latest} while FX revaluation clearing is active"
             )));
         }
-        let (latest_cn_date, any_cn_reval_cleared) =
+        let (latest_cn_date, any_cn_reval_cleared, latest_cn_rev_date) =
             self.latest_unreversed_settlement_info(store, company, kind, credit_note_id)?;
+        if let Some(latest_rev) = latest_cn_rev_date
+            && apply_date < latest_rev
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate credit note application on '{credit_note_id}' to {apply_date} before reversal date {latest_rev} of a prior reversed credit-note application"
+            )));
+        }
         if (!active_reval_cn.is_zero() || any_cn_reval_cleared)
             && let Some(latest) = latest_cn_date
             && apply_date < latest
@@ -1910,6 +2028,8 @@ impl FinanceEngine {
                 ..Default::default()
             })?;
             let mut matched_invoice: Option<SubledgerInvoicePayload> = None;
+            let mut matched_settlement: Option<SubledgerSettlementPayload> = None;
+            let mut matched_cn_app: Option<CreditNoteAppliedPayload> = None;
             let mut settlements: Vec<SubledgerSettlementPayload> = Vec::new();
             let mut cn_apps: Vec<CreditNoteAppliedPayload> = Vec::new();
             for ev in events {
@@ -1919,10 +2039,46 @@ impl FinanceEngine {
                         matched_invoice = Some(p);
                     }
                 } else if ev.event_type == settle_ev {
-                    settlements.push(serde_json::from_value(ev.payload)?);
+                    let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
+                    if s.journal_entry_id == journal_entry_id {
+                        matched_settlement = Some(s.clone());
+                    }
+                    settlements.push(s);
                 } else if ev.event_type == cn_ev {
-                    cn_apps.push(serde_json::from_value(ev.payload)?);
+                    let app: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
+                    if app.journal_entry_id.as_deref() == Some(journal_entry_id) {
+                        matched_cn_app = Some(app.clone());
+                    }
+                    cn_apps.push(app);
                 }
+            }
+            if let Some(s) = matched_settlement {
+                self.ensure_no_fx_revaluation_on_or_after(
+                    store,
+                    company,
+                    kind,
+                    &s.invoice_id,
+                    reversal_date,
+                    "reverse settlement journal",
+                )?;
+            }
+            if let Some(app) = matched_cn_app {
+                self.ensure_no_fx_revaluation_on_or_after(
+                    store,
+                    company,
+                    kind,
+                    &app.target_invoice_id,
+                    reversal_date,
+                    "reverse credit-note application journal",
+                )?;
+                self.ensure_no_fx_revaluation_on_or_after(
+                    store,
+                    company,
+                    kind,
+                    &app.credit_note_id,
+                    reversal_date,
+                    "reverse credit-note application journal",
+                )?;
             }
             let Some(inv) = matched_invoice else {
                 continue;

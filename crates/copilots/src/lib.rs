@@ -22,7 +22,7 @@ pub mod shortage;
 
 pub use invoice_match::{
     IncomingInvoicePayload, InvoiceMatchCopilotReport, InvoiceMatchRequest, parse_idoc_invoic02,
-    parse_x12_810, run_invoice_match_copilot,
+    parse_x12_810, run_invoice_match_copilot, run_invoice_match_copilot_x12_batch,
 };
 pub use queue::{
     AGGREGATE_TYPE, ApprovalProposal, ApprovalQueue, BlockedApInvoiceRecord,

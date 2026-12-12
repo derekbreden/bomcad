@@ -635,6 +635,7 @@ impl ODataDataset {
                         .collect()
                 })
                 .unwrap_or_default();
+            let dp = Currency::new(&h.waers).map(|c| c.minor_units()).unwrap_or(2);
             let total_net = if strict {
                 items.iter().try_fold(Decimal::ZERO, |acc, i| {
                     let line_ext = i
@@ -646,7 +647,7 @@ impl ODataDataset {
                                 h.ebeln, i.purchase_order_item
                             ))
                         })?
-                        .round_dp(2);
+                        .round_dp(dp);
                     acc.checked_add(line_ext).ok_or_else(|| {
                         WireError::ODataValidation(format!(
                             "S/4 EKKO '{}' total net amount sum overflow",
@@ -659,7 +660,7 @@ impl ODataDataset {
                     let line_ext = i
                         .order_quantity
                         .saturating_mul(i.net_price_amount)
-                        .round_dp(2);
+                        .round_dp(dp);
                     acc.saturating_add(line_ext)
                 })
             };
@@ -854,26 +855,45 @@ impl ODataDataset {
     }
 
     fn create_sales_order(&self, req: CreateSalesOrderRequest) -> WireResult<SalesOrderEntity> {
-        if req.sales_organization.trim().is_empty() {
+        let sales_organization = req.sales_organization.trim().to_string();
+        if sales_organization.is_empty() {
             return Err(WireError::ODataValidation(
                 "SalesOrganization is required".into(),
             ));
         }
-        if req.sold_to_party.trim().is_empty() {
+        let sold_to_party = req.sold_to_party.trim().to_string();
+        if sold_to_party.is_empty() {
             return Err(WireError::ODataValidation(
                 "SoldToParty is required".into(),
             ));
         }
+        let sales_order_type = req.sales_order_type.trim().to_string();
+        if sales_order_type.is_empty() {
+            return Err(WireError::ODataValidation(
+                "SalesOrderType cannot be empty".into(),
+            ));
+        }
+        let purchase_order_by_customer = req.purchase_order_by_customer.trim().to_string();
+        let req_plant = req.plant.trim().to_string();
         let currency = Currency::new(&req.transaction_currency)?;
         let dp = currency.minor_units();
 
         // Validate and compute all line/header monetary amounts BEFORE acquiring any write lock.
         let mut prepared_items = Vec::with_capacity(req.to_item.len());
+        let mut seen_item_nos: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut computed_total = Decimal::ZERO;
         for (idx, it) in req.to_item.into_iter().enumerate() {
-            if it.material.trim().is_empty() {
+            let material = it.material.trim().to_string();
+            if material.is_empty() {
                 return Err(WireError::ODataValidation(format!(
                     "to_Item[{idx}].Material cannot be empty"
+                )));
+            }
+            let requested_quantity_unit = it.requested_quantity_unit.trim().to_string();
+            if requested_quantity_unit.is_empty() {
+                return Err(WireError::ODataValidation(format!(
+                    "to_Item[{idx}].RequestedQuantityUnit cannot be empty"
                 )));
             }
             if it.requested_quantity <= Decimal::ZERO {
@@ -934,21 +954,35 @@ impl ODataDataset {
             computed_total = computed_total.checked_add(net_amount).ok_or_else(|| {
                 WireError::ODataValidation("TotalNetAmount overflow when summing items".into())
             })?;
-            let plant = if it.production_plant.is_empty() {
-                req.plant.clone()
+            let prod_plant = it.production_plant.trim();
+            let plant = if prod_plant.is_empty() {
+                req_plant.clone()
             } else {
-                it.production_plant
+                prod_plant.to_string()
             };
-            let item_no = it
-                .sales_order_item
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{:06}", (idx + 1) * 10));
+            let item_no = match it.sales_order_item {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(WireError::ODataValidation(format!(
+                            "to_Item[{idx}].SalesOrderItem cannot be empty or whitespace-only"
+                        )));
+                    }
+                    trimmed.to_string()
+                }
+                None => format!("{:06}", (idx + 1) * 10),
+            };
+            if !seen_item_nos.insert(item_no.clone()) {
+                return Err(WireError::ODataValidation(format!(
+                    "duplicate to_Item SalesOrderItem '{item_no}'"
+                )));
+            }
             prepared_items.push((
                 item_no,
-                it.material,
+                material,
                 it.item_text,
                 it.requested_quantity,
-                it.requested_quantity_unit,
+                requested_quantity_unit,
                 net_amount,
                 plant,
             ));
@@ -963,10 +997,7 @@ impl ODataDataset {
                     )));
                 }
                 let rounded_t = checked_round_money_scale(t, dp, "TotalNetAmount")?;
-                let diff = rounded_t.checked_sub(rounded_computed).ok_or_else(|| {
-                    WireError::ODataValidation("TotalNetAmount reconciliation overflow".into())
-                })?;
-                if diff.abs() > Decimal::new(1, dp) {
+                if rounded_t != rounded_computed {
                     return Err(WireError::ODataValidation(format!(
                         "TotalNetAmount ({rounded_t}) does not reconcile with sum(to_Item[*].NetAmount) ({rounded_computed})"
                     )));
@@ -975,8 +1006,8 @@ impl ODataDataset {
             }
             None => rounded_computed,
         };
-        let plant = if !req.plant.is_empty() {
-            req.plant
+        let plant = if !req_plant.is_empty() {
+            req_plant
         } else {
             prepared_items
                 .first()
@@ -984,10 +1015,22 @@ impl ODataDataset {
                 .unwrap_or_default()
         };
 
-        let explicit_so = req
-            .sales_order
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let explicit_so = match req.sales_order {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.chars().any(|c| c.is_control() || c == '/') {
+                        return Err(WireError::ODataValidation(format!(
+                            "SalesOrder '{trimmed}' cannot contain control characters or '/'"
+                        )));
+                    }
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
 
         let mut orders = write_lock(&self.sales_orders);
         let so_id = match explicit_so {
@@ -1033,10 +1076,10 @@ impl ODataDataset {
 
         let created = SalesOrderEntity {
             sales_order: so_id,
-            sales_order_type: req.sales_order_type,
-            sales_organization: req.sales_organization,
-            sold_to_party: req.sold_to_party,
-            purchase_order_by_customer: req.purchase_order_by_customer,
+            sales_order_type,
+            sales_organization,
+            sold_to_party,
+            purchase_order_by_customer,
             transaction_currency: currency.as_str().to_string(),
             total_net_amount,
             sales_order_date: req.sales_order_date,
@@ -1270,6 +1313,7 @@ pub enum CompareOp {
 pub enum FilterLiteral {
     String(String),
     Number(Decimal),
+    Date(NaiveDate),
     Bool(bool),
     Null,
 }
@@ -1280,6 +1324,9 @@ pub enum FilterExpr {
         field: String,
         op: CompareOp,
         value: FilterLiteral,
+    },
+    Truthy {
+        field: String,
     },
     Contains {
         field: String,
@@ -1331,6 +1378,26 @@ impl Drop for FilterExpr {
     }
 }
 
+const EDM_BOOLEAN_FIELDS: &[&str] = &["IsPhantom", "IsPhantomItem"];
+
+fn is_reserved_filter_keyword(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "and"
+            | "or"
+            | "not"
+            | "eq"
+            | "ne"
+            | "gt"
+            | "ge"
+            | "lt"
+            | "le"
+    )
+}
+
 impl FilterExpr {
     fn referenced_fields(&self) -> Vec<&str> {
         let mut fields = Vec::new();
@@ -1338,6 +1405,7 @@ impl FilterExpr {
         while let Some(node) = stack.pop() {
             match node {
                 FilterExpr::Compare { field, .. }
+                | FilterExpr::Truthy { field }
                 | FilterExpr::Contains { field, .. }
                 | FilterExpr::StartsWith { field, .. }
                 | FilterExpr::EndsWith { field, .. } => fields.push(field.as_str()),
@@ -1346,6 +1414,26 @@ impl FilterExpr {
                     stack.push(a);
                 }
                 FilterExpr::Not(inner) => stack.push(inner),
+            }
+        }
+        fields
+    }
+
+    fn truthy_fields(&self) -> Vec<&str> {
+        let mut fields = Vec::new();
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                FilterExpr::Truthy { field } => fields.push(field.as_str()),
+                FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                FilterExpr::Not(inner) => stack.push(inner),
+                FilterExpr::Compare { .. }
+                | FilterExpr::Contains { .. }
+                | FilterExpr::StartsWith { .. }
+                | FilterExpr::EndsWith { .. } => {}
             }
         }
         fields
@@ -1373,18 +1461,29 @@ impl ODataQuery {
             return Ok(q);
         }
 
+        let mut seen_system_opts: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for pair in trimmed.split('&') {
             if pair.is_empty() {
                 continue;
             }
             let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-            let k = percent_decode(raw_k)?;
+            let decoded_k = percent_decode(raw_k)?;
+            let k = decoded_k.trim();
             let v = percent_decode(raw_v)?;
-            match k.as_str() {
+            if k.starts_with('$') && !seen_system_opts.insert(k.to_string()) {
+                return Err(WireError::ODataQuery(format!(
+                    "duplicate OData system query option '{k}'"
+                )));
+            }
+            match k {
                 "$filter" => {
-                    if !v.trim().is_empty() {
-                        q.filter = Some(parse_filter_expr(&v)?);
+                    if v.trim().is_empty() {
+                        return Err(WireError::ODataQuery(
+                            "empty $filter system query option".into(),
+                        ));
                     }
+                    q.filter = Some(parse_filter_expr(&v)?);
                 }
                 "$top" => {
                     let n: usize = v.trim().parse().map_err(|_| {
@@ -1470,13 +1569,34 @@ impl ODataQuery {
         Ok(q)
     }
 
-    /// Validates that every field path referenced in `$filter` belongs to `allowed_fields`.
+    /// Validates that every `$expand` entry is either `"*"` or a valid navigation property in `nav_props`.
+    pub fn validate_expand_fields(&self, nav_props: &[&str]) -> WireResult<()> {
+        for nav in &self.expand {
+            if nav != "*" && !nav_props.contains(&nav.as_str()) {
+                return Err(WireError::ODataQuery(format!(
+                    "unknown $expand navigation property '{nav}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that every field path referenced in `$filter` belongs to `allowed_fields`,
+    /// and that standalone boolean predicates (`FilterExpr::Truthy`) reference `Edm.Boolean` fields.
     pub fn validate_filter_fields(&self, allowed_fields: &[&str]) -> WireResult<()> {
         if let Some(ref expr) = self.filter {
             for field in expr.referenced_fields() {
                 if !allowed_fields.contains(&field) {
                     return Err(WireError::ODataQuery(format!(
                         "unknown field '{field}' in $filter"
+                    )));
+                }
+            }
+            for field in expr.truthy_fields() {
+                let leaf = field.rsplit('/').next().unwrap_or(field);
+                if !EDM_BOOLEAN_FIELDS.contains(&leaf) {
+                    return Err(WireError::ODataQuery(format!(
+                        "non-boolean field '{field}' cannot be used as standalone boolean predicate in $filter"
                     )));
                 }
             }
@@ -1519,6 +1639,8 @@ impl ODataQuery {
         items: &[T],
         nav_props: &[&str],
     ) -> WireResult<(usize, Vec<Value>)> {
+        self.validate_expand_fields(nav_props)?;
+
         let serialized: Vec<Value> = items
             .iter()
             .map(serde_json::to_value)
@@ -1541,6 +1663,26 @@ impl ODataQuery {
                     if !field_exists(field) {
                         return Err(WireError::ODataQuery(format!(
                             "unknown field '{field}' in $filter"
+                        )));
+                    }
+                }
+                for field in expr.truthy_fields() {
+                    let leaf = field.rsplit('/').next().unwrap_or(field);
+                    let mut saw_bool = false;
+                    for val in &serialized {
+                        if let Some(v) = lookup_field(val, field) {
+                            if v.is_boolean() {
+                                saw_bool = true;
+                            } else if !v.is_null() {
+                                return Err(WireError::ODataQuery(format!(
+                                    "non-boolean field '{field}' cannot be used as standalone boolean predicate in $filter"
+                                )));
+                            }
+                        }
+                    }
+                    if !saw_bool && !EDM_BOOLEAN_FIELDS.contains(&leaf) {
+                        return Err(WireError::ODataQuery(format!(
+                            "non-boolean field '{field}' cannot be used as standalone boolean predicate in $filter"
                         )));
                     }
                 }
@@ -1601,6 +1743,7 @@ enum Token {
     Ident(String),
     StringLit(String),
     NumberLit(Decimal),
+    DateLit(NaiveDate),
     LParen,
     RParen,
     Comma,
@@ -1673,6 +1816,28 @@ fn tokenize_filter(input: &str) -> WireResult<Vec<Token>> {
                 tokens.push(Token::StringLit(s));
             }
             '-' | '0'..='9' => {
+                // Lex ISO Edm.Date literals `YYYY-MM-DD` before numeric literals.
+                if c.is_ascii_digit()
+                    && i + 10 <= chars.len()
+                    && chars[i..i + 4].iter().all(char::is_ascii_digit)
+                    && chars[i + 4] == '-'
+                    && chars[i + 5..i + 7].iter().all(char::is_ascii_digit)
+                    && chars[i + 7] == '-'
+                    && chars[i + 8..i + 10].iter().all(char::is_ascii_digit)
+                    && !chars
+                        .get(i + 10)
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '.')
+                {
+                    let raw: String = chars[i..i + 10].iter().collect();
+                    let date = NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(|_| {
+                        WireError::ODataQuery(format!(
+                            "invalid ISO date literal '{raw}' in $filter"
+                        ))
+                    })?;
+                    i += 10;
+                    tokens.push(Token::DateLit(date));
+                    continue;
+                }
                 let start = i;
                 if chars[i] == '-' {
                     i += 1;
@@ -1852,13 +2017,30 @@ impl FilterParser {
                     }
                 } else {
                     self.count_node()?;
-                    let op = self.parse_compare_op()?;
-                    let value = self.parse_literal()?;
-                    Ok(FilterExpr::Compare {
-                        field: ident,
-                        op,
-                        value,
-                    })
+                    if is_reserved_filter_keyword(&ident) {
+                        return Err(WireError::ODataQuery(format!(
+                            "unexpected keyword '{ident}' where property name was expected in $filter"
+                        )));
+                    }
+                    let is_standalone_bool = match self.peek() {
+                        None | Some(Token::RParen) => true,
+                        Some(Token::Ident(next_kw)) => {
+                            next_kw.eq_ignore_ascii_case("and")
+                                || next_kw.eq_ignore_ascii_case("or")
+                        }
+                        _ => false,
+                    };
+                    if is_standalone_bool {
+                        Ok(FilterExpr::Truthy { field: ident })
+                    } else {
+                        let op = self.parse_compare_op()?;
+                        let value = self.parse_literal()?;
+                        Ok(FilterExpr::Compare {
+                            field: ident,
+                            op,
+                            value,
+                        })
+                    }
                 }
             }
             other => Err(WireError::ODataQuery(format!(
@@ -1874,7 +2056,14 @@ impl FilterParser {
             )));
         }
         let field = match self.next() {
-            Some(Token::Ident(f)) => f,
+            Some(Token::Ident(f)) => {
+                if is_reserved_filter_keyword(&f) {
+                    return Err(WireError::ODataQuery(format!(
+                        "unexpected keyword '{f}' as field argument to '{func_name}'"
+                    )));
+                }
+                f
+            }
             other => {
                 return Err(WireError::ODataQuery(format!(
                     "expected field name as first argument to '{func_name}', got {other:?}"
@@ -1932,6 +2121,7 @@ impl FilterParser {
         match self.next() {
             Some(Token::StringLit(s)) => Ok(FilterLiteral::String(s)),
             Some(Token::NumberLit(d)) => Ok(FilterLiteral::Number(d)),
+            Some(Token::DateLit(d)) => Ok(FilterLiteral::Date(d)),
             Some(Token::Ident(s)) => match s.to_ascii_lowercase().as_str() {
                 "true" => Ok(FilterLiteral::Bool(true)),
                 "false" => Ok(FilterLiteral::Bool(false)),
@@ -2001,6 +2191,9 @@ fn eval_filter(expr: &FilterExpr, entity: &Value) -> bool {
             let actual = lookup_field(entity, field);
             eval_compare(actual, *op, value)
         }
+        FilterExpr::Truthy { field } => lookup_field(entity, field)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -2020,6 +2213,14 @@ fn eval_compare(actual: Option<&Value>, op: CompareOp, literal: &FilterLiteral) 
             None => matches!(op, CompareOp::Ne),
         },
         (Some(v), FilterLiteral::Number(rhs)) => match value_to_decimal(v) {
+            Some(lhs) => compare_ord(lhs.cmp(rhs), op),
+            None => matches!(op, CompareOp::Ne),
+        },
+        (Some(v), FilterLiteral::Date(rhs)) => match v
+            .as_str()
+            .and_then(|s| s.get(..10))
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        {
             Some(lhs) => compare_ord(lhs.cmp(rhs), op),
             None => matches!(op, CompareOp::Ne),
         },
@@ -2370,7 +2571,7 @@ async fn handle_create_sales_order(
 
     let location = format!(
         "{ODATA_BASE_PATH}/API_SALES_ORDER_SRV/A_SalesOrder('{}')",
-        created.sales_order
+        encode_odata_key_literal(&created.sales_order)
     );
     let mut headers = odata_json_headers();
     if let Ok(loc_val) = HeaderValue::from_str(&location) {
@@ -2541,6 +2742,9 @@ fn collection_response<T: Serialize>(
     query: &ODataQuery,
     nav_props: &[&str],
 ) -> Response {
+    if let Err(e) = query.validate_expand_fields(nav_props) {
+        return odata_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
     if let Some(allowed) = entity_set_schema_fields(entity_set)
         && let Err(e) = query.validate_schema_fields(allowed)
     {
@@ -2576,6 +2780,9 @@ fn single_entity_response<T: Serialize>(
     query: &ODataQuery,
     nav_props: &[&str],
 ) -> Response {
+    if let Err(e) = query.validate_expand_fields(nav_props) {
+        return odata_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
     if let Some(allowed) = entity_set_schema_fields(entity_set)
         && let Err(e) = query.validate_select_fields(allowed)
     {
@@ -2603,6 +2810,20 @@ fn single_entity_response<T: Serialize>(
     map.insert("@odata.context".to_string(), Value::String(context));
 
     (StatusCode::OK, odata_json_headers(), Json(Value::Object(map))).into_response()
+}
+
+fn encode_odata_key_literal(key: &str) -> String {
+    use std::fmt::Write;
+    let escaped = key.replace('\'', "''");
+    let mut out = String::with_capacity(escaped.len());
+    for &b in escaped.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'\'') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn parse_odata_quoted_key(raw: &str) -> Option<String> {

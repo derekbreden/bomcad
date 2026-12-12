@@ -346,6 +346,9 @@ fn twelve_year_old_cable_reel_3d_pick_walks_three_chained_ecos_with_adapter_kit(
                 installed_lot_id: Some(LotId::from("LOT-2026-V4-99")),
                 installed_serial_no: None,
                 firmware_version: None,
+                calibration_cert: None,
+                new_description: None,
+                new_children: None,
                 notes: "Installed 6x BRUSH-600A-V4 with KIT-BRUSH-HOLDER-V3B retrofit kit.".into(),
             },
             &admin,
@@ -435,7 +438,7 @@ fn supersession_non_interchangeable_boundary_cycle_detection_and_fx_kit_pricing(
     assert_eq!(vfd_res.resolved_part, PartId::from("CTRL-VFD-75KW-GEN1"));
     assert!(vfd_res.compatibility_summary.contains("ENGINEERING REVIEW REQUIRED"));
 
-    // 2. Cycle detection catches circular ECO rules cleanly.
+    // 2. Cycle detection catches same-date circular ECO rules cleanly.
     let mut cyclic = SupersessionMap::new();
     cyclic
         .add_rule(SupersessionRule::new(
@@ -451,10 +454,10 @@ fn supersession_non_interchangeable_boundary_cycle_detection_and_fx_kit_pricing(
         .add_rule(SupersessionRule::new(
             "P-B",
             "P-A",
-            d(2021, 1, 1),
+            d(2020, 1, 1),
             Interchangeability::DropIn,
             "ECO-2",
-            "B -> A cycle",
+            "B -> A same-date cycle",
         ))
         .unwrap();
     assert!(cyclic.resolve_chain(&PartId::from("P-A"), None).is_err());
@@ -1017,6 +1020,9 @@ fn regression_rt4_p5_p1_04_agent_and_auditor_cannot_register_or_replace_field_as
         installed_lot_id: None,
         installed_serial_no: None,
         firmware_version: None,
+        calibration_cert: None,
+        new_description: None,
+        new_children: None,
         notes: "Unauthorized mutation attempt".into(),
     };
     for blocked in [&agent, &auditor, &agent_auditor] {
@@ -1126,6 +1132,9 @@ fn regression_rt4_p5_p1_05_duplicate_serial_and_cross_company_replay_isolation()
                 installed_lot_id: Some(LotId::from("LOT-DE-V2")),
                 installed_serial_no: None,
                 firmware_version: None,
+                calibration_cert: None,
+                new_description: None,
+                new_children: None,
                 notes: "Legitimate DE01 field replacement".into(),
             },
             &de_eng,
@@ -1198,6 +1207,7 @@ fn regression_rt4_p5_p1_05_duplicate_serial_and_cross_company_replay_isolation()
         installed_lot_id: None,
         installed_serial_no: None,
         firmware_version: None,
+        calibration_cert: None,
         quote_id: None,
         notes: "Cross-company forged part replacement".into(),
     };
@@ -1214,6 +1224,7 @@ fn regression_rt4_p5_p1_05_duplicate_serial_and_cross_company_replay_isolation()
         installed_lot_id: None,
         installed_serial_no: None,
         firmware_version: None,
+        calibration_cert: None,
         quote_id: Some("SQ-FORGED".into()),
         notes: "Cross-company forged spare event".into(),
     };
@@ -1297,5 +1308,1163 @@ fn regression_rt4_p5_p1_05_duplicate_serial_and_cross_company_replay_isolation()
     )
     .unwrap();
     assert!(missing.is_none());
+}
+
+#[test]
+fn rt4_p9_p1_18_and_19_spare_uom_conversion_kit_qty_and_replacement_identity_clearing() {
+    use bomcad_erp_core::Unit;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-admin");
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+
+    // Build an asset with:
+    //  - cable_01: Qty = 1500 mm (1.5 m), superseded with RequiredAdapterKit
+    //  - bad_uom_01: Qty = 2.0 m, catalog priced per Ea (incompatible dimensions!)
+    //  - drive_controller_01: has serial, lot, firmware, calibration_cert, and child board!
+    let child_board = AsBuiltComponent::new(
+        "reel_assy/drive_controller_01/io_board",
+        vec!["io_board".into()],
+        "PCB-IO-GEN1",
+        "A",
+        "Legacy IO Board",
+        Qty::each(1),
+    )
+    .with_lot_and_serial(Some(LotId::from("LOT-PCB-14")), Some(SerialNo::from("SN-PCB-14-01")));
+
+    let vfd = AsBuiltComponent::new(
+        "reel_assy/drive_controller_01",
+        vec!["drive_controller_01".into()],
+        "CTRL-VFD-75KW-GEN1",
+        "A",
+        "VFD 75kW Gen1",
+        Qty::each(1),
+    )
+    .with_lot_and_serial(
+        Some(LotId::from("LOT-2014-VFD-11")),
+        Some(SerialNo::from("SN-VFD-14-5501")),
+    )
+    .with_firmware_and_calibration(
+        Some("FW-2.4.1-MAR".into()),
+        Some("CAL-2014-05-12-A".into()),
+    )
+    .with_children(vec![child_board]);
+
+    let cable = AsBuiltComponent::new(
+        "reel_assy/cable_01",
+        vec!["cable_01".into()],
+        "CBL-HV-GEN1",
+        "A",
+        "HV Cable 1500mm",
+        Qty::new(dec("1500"), Unit::Mm),
+    );
+    let incompatible = AsBuiltComponent::new(
+        "reel_assy/bad_uom_01",
+        vec!["bad_uom_01".into()],
+        "SEAL-BAD-UOM",
+        "A",
+        "Seal measured in meters",
+        Qty::new(dec("2"), Unit::M),
+    );
+
+    let mut asset = InstalledAsset::register(
+        RegisterAssetInput {
+            asset_id: "AST-P9-01".into(),
+            serial_no: SerialNo::from("SN-P9-ASSET-01"),
+            part_id: PartId::from("REEL-P9"),
+            revision: Revision::from("A"),
+            description: "P9 Regression Asset".into(),
+            company: company.clone(),
+            plant: plant.clone(),
+            customer_id: CustomerId::from("CUST-1"),
+            sales_order_id: None,
+            wbs_id: None,
+            site_location: SiteLocation {
+                site_name: "Dock 1".into(),
+                street: "1 Pier".into(),
+                city: "Seattle".into(),
+                state: "WA".into(),
+                country_iso2: "US".into(),
+                postal_code: "98101".into(),
+                coordinates: None,
+                operating_environment: None,
+            },
+            ship_date: d(2014, 5, 1),
+            warranty_end: d(2016, 5, 1),
+            git_commit: "aaaabbbbccccddddeeeeffff0000111122223333".into(),
+            assembly_3d_path: "reel.mesh".into(),
+            as_built_bom: vec![vfd, cable, incompatible],
+            certificates: vec![],
+        },
+        &admin,
+        &store,
+        "field-test",
+    )
+    .unwrap();
+
+    // 1. RT4-P9-P1-18: 1500 Mm cable -> converts to 1.5 M @ $14.50/M = $21.75 (NOT $21,750!)
+    //    + RequiredAdapterKit (Unit::Ea) defaults to 1 Ea @ $50.00 = $50.00 (NOT 1500 Ea or 1.5 Ea!).
+    let mut supersessions = SupersessionMap::new();
+    supersessions
+        .add_rule(SupersessionRule {
+            old_part: PartId::from("CBL-HV-GEN1"),
+            new_part: PartId::from("CBL-HV-GEN2"),
+            effective_date: d(2020, 1, 1),
+            eco_id: "ECO-CBL-2".into(),
+            interchangeability: Interchangeability::AdapterKitRequired(PartId::from("KIT-CBL-GLAND")),
+            notes: "Updated gland geometry".into(),
+        })
+        .unwrap();
+    let mut catalog = SpareCatalog::new();
+    catalog.insert(SpareCatalogPrice::new(
+        "CBL-HV-GEN2",
+        "HV Cable Gen2",
+        Unit::M,
+        Money::new(dec("14.50"), Currency::USD),
+        5,
+    ));
+    catalog.insert(SpareCatalogPrice::new(
+        "KIT-CBL-GLAND",
+        "Cable Gland Mounting Kit",
+        Unit::Ea,
+        Money::new(dec("50.00"), Currency::USD),
+        3,
+    ));
+    catalog.insert(SpareCatalogPrice::new(
+        "SEAL-BAD-UOM",
+        "Discrete Seal",
+        Unit::Ea,
+        Money::new(dec("10.00"), Currency::USD),
+        2,
+    ));
+
+    let prev = preview_spare_from_3d_pick(
+        &asset,
+        "cable_01@face:1",
+        &supersessions,
+        &catalog,
+        d(2026, 6, 1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prev.quote.lines.len(), 2);
+    assert_eq!(prev.quote.lines[0].quantity, dec("1.5"));
+    assert_eq!(prev.quote.lines[0].unit, Unit::M);
+    assert_eq!(prev.quote.lines[0].extended_price.amount, dec("21.75"));
+    assert_eq!(prev.quote.lines[1].quantity, dec("1"));
+    assert_eq!(prev.quote.lines[1].unit, Unit::Ea);
+    assert_eq!(prev.quote.lines[1].extended_price.amount, dec("50.00"));
+    assert_eq!(prev.quote.subtotal.amount, dec("71.75"));
+
+    // Incompatible dimensions (M vs Ea) MUST return Err(Validation)!
+    let bad_uom = preview_spare_from_3d_pick(
+        &asset,
+        "bad_uom_01",
+        &supersessions,
+        &catalog,
+        d(2026, 6, 1),
+        None,
+    );
+    assert!(matches!(bad_uom, Err(ErpError::Validation(_))));
+
+    // 2. RT4-P9-P1-19: Replacing drive_controller_01 with new GEN2 unit clears stale serial_no,
+    //    firmware_version, calibration_cert, and removed subassembly children both in memory and after replay!
+    asset
+        .record_part_replacement(
+            PartReplacementInput {
+                service_id: "SRV-VFD-SWAP-01".into(),
+                service_date: d(2026, 6, 10),
+                node_id: "reel_assy/drive_controller_01".into(),
+                installed_part_id: PartId::from("CTRL-VFD-75KW-GEN2"),
+                installed_revision: Revision::from("B"),
+                installed_lot_id: Some(LotId::from("LOT-2026-99")),
+                installed_serial_no: None,
+                firmware_version: None,
+                calibration_cert: None,
+                new_description: None,
+                new_children: None,
+                notes: "Swapped 2014 Gen1 VFD for Gen2".into(),
+            },
+            &admin,
+            &store,
+            "field-test",
+        )
+        .unwrap();
+
+    for twin in [&asset, &InstalledAsset::replay_from_store(&store, &asset.serial_no).unwrap()] {
+        let ctrl = twin.find_components("drive_controller_01")[0];
+        assert_eq!(ctrl.part_id, PartId::from("CTRL-VFD-75KW-GEN2"));
+        assert_eq!(ctrl.lot_id, Some(LotId::from("LOT-2026-99")));
+        assert_eq!(ctrl.serial_no, None, "stale removed serial_no must be cleared");
+        assert_eq!(ctrl.firmware_version, None, "stale removed firmware_version must be cleared");
+        assert_eq!(ctrl.calibration_cert, None, "stale removed calibration_cert must be cleared");
+        assert!(ctrl.children.is_empty(), "stale removed subassembly children must be cleared");
+        assert!(
+            twin.find_components("SN-VFD-14-5501").is_empty(),
+            "recall lookup for removed serial must return empty"
+        );
+        assert!(
+            twin.find_components("SN-PCB-14-01").is_empty(),
+            "recall lookup for removed child board serial must return empty"
+        );
+    }
+}
+
+#[test]
+fn regression_rt4_p10_p1_23_engineering_hold_discontinued_part_same_ccy_fx_tax_rounding_and_neg_price() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-eng-23");
+
+    let mut asset = InstalledAsset::register(
+        RegisterAssetInput {
+            asset_id: "AST-P10-23".into(),
+            serial_no: SerialNo::from("SN-P10-23-001"),
+            part_id: PartId::from("SKID-PUMP-01"),
+            revision: Revision::from("A"),
+            description: "Hydraulic Pump Skid".into(),
+            company: CompanyCode::from("US01"),
+            plant: PlantId::from("US-01"),
+            customer_id: CustomerId::from("CUST-US-23"),
+            sales_order_id: Some("SO-2016-23".into()),
+            wbs_id: None,
+            site_location: SiteLocation {
+                site_name: "Houston Plant".into(),
+                street: "10 Energy Way".into(),
+                city: "Houston".into(),
+                state: "TX".into(),
+                country_iso2: "US".into(),
+                postal_code: "77001".into(),
+                coordinates: None,
+                operating_environment: None,
+            },
+            ship_date: d(2016, 1, 10),
+            warranty_end: d(2018, 1, 10),
+            git_commit: "1234567890abcdef1234567890abcdef12345678".into(),
+            assembly_3d_path: "skid.mesh".into(),
+            as_built_bom: vec![AsBuiltComponent::new(
+                "skid/pump_01",
+                vec!["pump_01".into()],
+                "PUMP-V1",
+                "A",
+                "Hydraulic Pump V1",
+                Qty::each(1),
+            )],
+            certificates: vec![],
+        },
+        &admin,
+        &store,
+        "field-test",
+    )
+    .unwrap();
+
+    let mut sup = SupersessionMap::new();
+    sup.add_rule(SupersessionRule::new(
+        "PUMP-V1",
+        "PUMP-V2",
+        d(2022, 5, 1),
+        Interchangeability::NonInterchangeable,
+        "ECO-PUMP-NI-23",
+        "V2 changes shaft spline & mounting bolt circle; requires engineering sign-off.",
+    ))
+    .unwrap();
+
+    let seller = PartyTaxInfo {
+        legal_name: "VoltTrack US Inc.".into(),
+        tax_id: "12-3456789".into(),
+        country_iso2: "US".into(),
+        postal_code: "77001".into(),
+        state: "TX".into(),
+        city: "Houston".into(),
+        street: "10 Energy Way".into(),
+        tax_regime: None,
+        email: None,
+        electronic_address: None,
+        electronic_scheme: None,
+        exemption_certificate: None,
+    };
+    let buyer = seller.clone();
+
+    // 1. PUMP-V1 in catalog & buyable under NonInterchangeable ECO: quote carries engineering hold
+    //    blocking to_tax_invoice and build_revenue_journal_entry until explicit engineering sign-off.
+    let mut buyable_cat = SpareCatalog::new();
+    buyable_cat
+        .try_insert(SpareCatalogPrice::new(
+            "PUMP-V1",
+            "Legacy Hydraulic Pump V1 (Refurb Stock)",
+            Unit::Ea,
+            Money::new(dec("100.00"), Currency::USD),
+            10,
+        ))
+        .unwrap();
+
+    let mut held_res = resolve_spare_from_3d_pick(
+        &mut asset,
+        "pump_01",
+        &sup,
+        &buyable_cat,
+        d(2026, 6, 15),
+        &admin,
+        &store,
+        "field-test",
+    )
+    .expect("buyable NonInterchangeable pick returns held quote");
+    assert!(held_res.requires_engineering_review);
+    assert!(held_res.quote.requires_engineering_review);
+    assert_eq!(
+        held_res.quote.blocking_eco_id.as_deref(),
+        Some("ECO-PUMP-NI-23")
+    );
+    assert_eq!(
+        held_res.blocked_by_rule.as_ref().map(|r| r.eco_id.as_str()),
+        Some("ECO-PUMP-NI-23")
+    );
+    assert!(!held_res.quote.is_ready_for_invoicing());
+
+    assert!(matches!(
+        held_res.quote.to_tax_invoice(
+            "INV-HELD-1",
+            "SP",
+            "1",
+            d(2026, 6, 15),
+            d(2026, 7, 15),
+            seller.clone(),
+            buyer.clone(),
+            "NET30",
+            "ACH",
+            "03",
+            "S",
+            dec("0.08"),
+            Decimal::ONE,
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        held_res.quote.build_revenue_journal_entry(
+            "JE-HELD-1",
+            d(2026, 6, 15),
+            dec("8.00"),
+            Currency::USD,
+            Decimal::ONE,
+            "acct-us",
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // After explicit engineering sign-off, invoicing & GL succeed (and same-currency FX distortion is rejected!).
+    assert!(held_res.quote.approve_engineering_review("  ").is_err());
+    held_res
+        .quote
+        .approve_engineering_review("chief-eng-maya")
+        .expect("engineering sign-off releases buyable hold");
+    assert!(held_res.quote.is_ready_for_invoicing());
+
+    // 2. Same-currency FX distortion (USD -> USD at 1.15) MUST be rejected!
+    let fx_distort_err = held_res
+        .quote
+        .build_revenue_journal_entry(
+            "JE-BAD-FX",
+            d(2026, 6, 15),
+            Decimal::ZERO,
+            Currency::USD,
+            dec("1.15"),
+            "acct-us",
+        )
+        .expect_err("USD->USD with fx_rate=1.15 must fail validation");
+    assert!(matches!(fx_distort_err, ErpError::Validation(_)));
+
+    // Extreme FX rate overflow returns Err(Validation) via try_with_functional without panicking.
+    let fx_overflow_err = held_res
+        .quote
+        .build_revenue_journal_entry(
+            "JE-FX-OVERFLOW",
+            d(2026, 6, 15),
+            Decimal::ZERO,
+            Currency::EUR,
+            Decimal::MAX,
+            "acct-us",
+        )
+        .expect_err("Decimal::MAX fx_rate must return Validation error, not panic");
+    assert!(matches!(fx_overflow_err, ErpError::Validation(_)));
+
+    // 3. Unrounded sub-cent tax_amount is rounded to currency minor_units (2 dp for USD).
+    let je_rounded = held_res
+        .quote
+        .build_revenue_journal_entry(
+            "JE-TAX-ROUND",
+            d(2026, 6, 15),
+            dec("8.126"),
+            Currency::USD,
+            Decimal::ONE,
+            "acct-us",
+        )
+        .expect("approved quote with rounded tax posts cleanly");
+    je_rounded.validate_balanced().unwrap();
+    let tax_line = je_rounded
+        .lines
+        .iter()
+        .find(|l| l.account.as_str() == accounts::TAX_PAYABLE)
+        .expect("tax line present");
+    assert_eq!(tax_line.credit, dec("8.13"));
+    assert_eq!(tax_line.functional_credit, dec("8.13"));
+    let ar_line = je_rounded
+        .lines
+        .iter()
+        .find(|l| l.account.as_str() == accounts::ACCOUNTS_RECEIVABLE)
+        .expect("AR line present");
+    assert_eq!(ar_line.debit, dec("108.13"));
+    assert_eq!(ar_line.functional_debit, dec("108.13"));
+
+    let inv_ok = held_res
+        .quote
+        .to_tax_invoice(
+            "INV-OK-1",
+            "SP",
+            "1",
+            d(2026, 6, 15),
+            d(2026, 7, 15),
+            seller.clone(),
+            buyer.clone(),
+            "NET30",
+            "ACH",
+            "03",
+            "S",
+            dec("0.08"),
+            Decimal::ONE,
+        )
+        .expect("approved quote invoices cleanly");
+    assert_eq!(inv_ok.grand_total, dec("108.00"));
+
+    // 4. Discontinued (buyable=false) OR missing NonInterchangeable part returns structured
+    //    review-required resolution preserving blocking ECO (NOT Err discarding the ECO!).
+    let mut disc_cat = SpareCatalog::new();
+    disc_cat.insert(
+        SpareCatalogPrice::new(
+            "PUMP-V1",
+            "Discontinued Pump V1",
+            Unit::Ea,
+            Money::new(dec("100.00"), Currency::USD),
+            0,
+        )
+        .with_buyable(false),
+    );
+    for (label, cat_ref) in [
+        ("discontinued buyable=false", &disc_cat),
+        ("missing from catalog", &SpareCatalog::new()),
+    ] {
+        let mut disc_res = preview_spare_from_3d_pick(
+            &asset,
+            "pump_01",
+            &sup,
+            cat_ref,
+            d(2026, 6, 15),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{label} must return structured review-required Ok, got {e:?}"));
+        assert!(disc_res.requires_engineering_review);
+        assert_eq!(
+            disc_res.blocked_by_rule.as_ref().map(|r| r.eco_id.as_str()),
+            Some("ECO-PUMP-NI-23"),
+            "{label} must preserve blocking ECO"
+        );
+        assert!(disc_res.buyable_quote().is_none());
+        assert!(disc_res.unquotable_reason.is_some());
+        assert!(disc_res.quote.lines.is_empty());
+        assert!(disc_res.quote.approve_engineering_review("chief-eng").is_err());
+        assert!(disc_res
+            .quote
+            .to_tax_invoice(
+                "INV-DISC",
+                "SP",
+                "2",
+                d(2026, 6, 15),
+                d(2026, 7, 15),
+                seller.clone(),
+                buyer.clone(),
+                "NET30",
+                "ACH",
+                "03",
+                "S",
+                dec("0.08"),
+                Decimal::ONE,
+            )
+            .is_err());
+        assert!(disc_res
+            .quote
+            .build_revenue_journal_entry(
+                "JE-DISC",
+                d(2026, 6, 15),
+                Decimal::ZERO,
+                Currency::USD,
+                Decimal::ONE,
+                "acct-us",
+            )
+            .is_err());
+    }
+
+    // 5. Negative SpareCatalogPrice is rejected by try_insert AND preview_spare_from_3d_pick.
+    let mut neg_cat = SpareCatalog::new();
+    let neg_price = SpareCatalogPrice::new(
+        "PUMP-V1",
+        "Corrupt Negative Pump",
+        Unit::Ea,
+        Money::new(dec("-50.00"), Currency::USD),
+        5,
+    );
+    assert!(matches!(neg_cat.try_insert(neg_price.clone()), Err(ErpError::Validation(_))));
+    neg_cat.insert(neg_price);
+    assert!(matches!(
+        preview_spare_from_3d_pick(
+            &asset,
+            "pump_01",
+            &SupersessionMap::new(),
+            &neg_cat,
+            d(2026, 6, 15),
+            None,
+        ),
+        Err(ErpError::Validation(_))
+    ));
+}
+
+#[test]
+fn regression_rt4_p10_p1_24_consolidated_kit_rollback_eco_ambiguous_branch_and_pair_kit_qty() {
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-eng-24");
+
+    // 1. SupersessionRule::validate rejects kit == old_part and kit == new_part.
+    assert!(SupersessionRule::new(
+        "PART-A",
+        "PART-B",
+        d(2020, 1, 1),
+        Interchangeability::AdapterKitRequired(PartId::from("PART-A")),
+        "ECO-SELF-OLD",
+        "Invalid kit == old_part",
+    )
+    .validate()
+    .is_err());
+    assert!(SupersessionRule::new(
+        "PART-A",
+        "PART-B",
+        d(2020, 1, 1),
+        Interchangeability::AdapterKitRequired(PartId::from("PART-B")),
+        "ECO-SELF-NEW",
+        "Invalid kit == new_part",
+    )
+    .validate()
+    .is_err());
+
+    // Consolidated kit: PART-A -> PART-B (kit KIT-1) and KIT-1 -> PART-B must NOT double-bill PART-B!
+    let mut consol_sup = SupersessionMap::new();
+    consol_sup
+        .add_rule(SupersessionRule::new(
+            "PART-A",
+            "PART-B",
+            d(2020, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("KIT-1")),
+            "ECO-CONSOL-1",
+            "Initial retrofit requiring KIT-1",
+        ))
+        .unwrap();
+    consol_sup
+        .add_rule(SupersessionRule::new(
+            "KIT-1",
+            "PART-B",
+            d(2023, 1, 1),
+            Interchangeability::DropIn,
+            "ECO-CONSOL-2",
+            "KIT-1 hardware folded directly into PART-B assembly",
+        ))
+        .unwrap();
+
+    let consol_chain = consol_sup
+        .resolve_chain(&PartId::from("PART-A"), Some(d(2026, 6, 1)))
+        .expect("consolidated kit chain resolves cleanly");
+    assert_eq!(consol_chain.current_part, PartId::from("PART-B"));
+    assert!(
+        consol_chain.required_adapter_kits.is_empty(),
+        "consolidated kit matching final current_part must be excluded: {:?}",
+        consol_chain.required_adapter_kits
+    );
+    assert_eq!(consol_chain.overall_interchangeability, Interchangeability::DropIn);
+
+    // 2. Rollback ECO (P-V1 -> P-V2 in 2020, P-V2 -> P-V1 in 2021) terminates cleanly at P-V1!
+    let mut rollback_sup = SupersessionMap::new();
+    rollback_sup
+        .add_rule(SupersessionRule::new(
+            "P-V1",
+            "P-V2",
+            d(2020, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("KIT-V2")),
+            "ECO-2020-UP",
+            "Upgrade to V2 with kit",
+        ))
+        .unwrap();
+    rollback_sup
+        .add_rule(SupersessionRule::new(
+            "P-V2",
+            "P-V1",
+            d(2021, 1, 1),
+            Interchangeability::DropIn,
+            "ECO-2021-RECALL",
+            "Recall V2 due to seal defect; revert to proven P-V1",
+        ))
+        .unwrap();
+
+    let rb_res = rollback_sup
+        .resolve_chain(&PartId::from("P-V1"), Some(d(2026, 6, 1)))
+        .expect("chronological recall rollback must not false-cycle");
+    assert_eq!(rb_res.current_part, PartId::from("P-V1"));
+    assert_eq!(rb_res.hops.len(), 2);
+    assert!(
+        rb_res.required_adapter_kits.is_empty(),
+        "rolled-back intermediate kit must not be billed"
+    );
+
+    // Same-date cycle STILL returns Err(Validation)!
+    let mut true_cycle = SupersessionMap::new();
+    true_cycle
+        .add_rule(SupersessionRule::new(
+            "C-1",
+            "C-2",
+            d(2020, 1, 1),
+            Interchangeability::DropIn,
+            "ECO-CYC-1",
+            "C1 -> C2",
+        ))
+        .unwrap();
+    true_cycle
+        .add_rule(SupersessionRule::new(
+            "C-2",
+            "C-1",
+            d(2020, 1, 1),
+            Interchangeability::DropIn,
+            "ECO-CYC-2",
+            "C2 -> C1 same date",
+        ))
+        .unwrap();
+    assert!(true_cycle.resolve_chain(&PartId::from("C-1"), None).is_err());
+
+    // 3. Ambiguous same-date branching rules on one old_part rejected on add_rule AND on JSON replay.
+    let mut branch_sup = SupersessionMap::new();
+    branch_sup
+        .add_rule(SupersessionRule::new(
+            "OLD-X",
+            "NEW-Y",
+            d(2024, 3, 15),
+            Interchangeability::DropIn,
+            "ECO-100",
+            "Branch Y",
+        ))
+        .unwrap();
+    let dup_branch = branch_sup.add_rule(SupersessionRule::new(
+        "OLD-X",
+        "NEW-Z",
+        d(2024, 3, 15),
+        Interchangeability::DropIn,
+        "ECO-200",
+        "Branch Z same date",
+    ));
+    assert!(
+        matches!(dup_branch, Err(ErpError::Validation(_))),
+        "same-date branching rule must be rejected, got {dup_branch:?}"
+    );
+
+    // Even if deserialized from JSON with two same-date branches, resolve_chain must reject it!
+    let raw_ambiguous_json = serde_json::json!({
+        "rules_by_old": {
+            "OLD-X": [
+                {
+                    "old_part": "OLD-X",
+                    "new_part": "NEW-Y",
+                    "effective_date": "2024-03-15",
+                    "interchangeability": { "kind": "drop_in" },
+                    "eco_id": "ECO-100",
+                    "notes": "Branch Y"
+                },
+                {
+                    "old_part": "OLD-X",
+                    "new_part": "NEW-Z",
+                    "effective_date": "2024-03-15",
+                    "interchangeability": { "kind": "drop_in" },
+                    "eco_id": "ECO-200",
+                    "notes": "Branch Z"
+                }
+            ]
+        }
+    });
+    let deserialized_ambiguous: SupersessionMap = serde_json::from_value(raw_ambiguous_json).unwrap();
+    assert!(matches!(
+        deserialized_ambiguous.resolve_chain(&PartId::from("OLD-X"), Some(d(2026, 1, 1))),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 4. As-built 2 Pair (= 4 Ea) with Unit::Ea replacement and Unit::Ea kit gets kit_qty = 4 (NOT 1!),
+    //    AND consolidated kit produces only 1 quote line (no double-billing)!
+    let asset = InstalledAsset::register(
+        RegisterAssetInput {
+            asset_id: "AST-P10-24".into(),
+            serial_no: SerialNo::from("SN-P10-24-001"),
+            part_id: PartId::from("ASSY-24"),
+            revision: Revision::from("A"),
+            description: "Bearing Pair Assembly".into(),
+            company: CompanyCode::from("US01"),
+            plant: PlantId::from("US-01"),
+            customer_id: CustomerId::from("CUST-24"),
+            sales_order_id: None,
+            wbs_id: None,
+            site_location: SiteLocation {
+                site_name: "Dock 24".into(),
+                street: "24 Quay Rd".into(),
+                city: "Seattle".into(),
+                state: "WA".into(),
+                country_iso2: "US".into(),
+                postal_code: "98101".into(),
+                coordinates: None,
+                operating_environment: None,
+            },
+            ship_date: d(2018, 1, 1),
+            warranty_end: d(2020, 1, 1),
+            git_commit: "abcdefabcdefabcdefabcdefabcdefabcdef1234".into(),
+            assembly_3d_path: "assy24.mesh".into(),
+            as_built_bom: vec![
+                AsBuiltComponent::new(
+                    "assy/bearing_pairs",
+                    vec!["bearing_pairs".into()],
+                    "BRG-V1",
+                    "A",
+                    "Matched Bearing Pairs",
+                    Qty::new(dec("2"), Unit::Pair), // 2 Pair = 4 Ea!
+                ),
+                AsBuiltComponent::new(
+                    "assy/consol_part",
+                    vec!["consol_part".into()],
+                    "PART-A",
+                    "A",
+                    "Consolidated Legacy Part",
+                    Qty::each(1),
+                ),
+            ],
+            certificates: vec![],
+        },
+        &admin,
+        &store,
+        "field-test",
+    )
+    .unwrap();
+
+    let mut pair_sup = consol_sup;
+    pair_sup
+        .add_rule(SupersessionRule::new(
+            "BRG-V1",
+            "BRG-V2",
+            d(2022, 1, 1),
+            Interchangeability::AdapterKitRequired(PartId::from("KIT-SHIM")),
+            "ECO-BRG-2",
+            "Needs one shim kit per bearing",
+        ))
+        .unwrap();
+
+    let mut cat = SpareCatalog::new();
+    cat.insert(SpareCatalogPrice::new(
+        "BRG-V2",
+        "Bearing V2 (Single)",
+        Unit::Ea,
+        Money::new(dec("50.00"), Currency::USD),
+        3,
+    ));
+    cat.insert(SpareCatalogPrice::new(
+        "KIT-SHIM",
+        "Bearing Shim Adapter Kit",
+        Unit::Ea,
+        Money::new(dec("15.00"), Currency::USD),
+        2,
+    ));
+    cat.insert(SpareCatalogPrice::new(
+        "PART-B",
+        "Consolidated Part B",
+        Unit::Ea,
+        Money::new(dec("200.00"), Currency::USD),
+        4,
+    ));
+
+    let pair_pick = preview_spare_from_3d_pick(
+        &asset,
+        "bearing_pairs",
+        &pair_sup,
+        &cat,
+        d(2026, 6, 1),
+        None,
+    )
+    .expect("2 Pair pick resolves cleanly");
+    assert_eq!(pair_pick.quote.lines.len(), 2);
+    assert_eq!(pair_pick.quote.lines[0].quantity, dec("4"));
+    assert_eq!(pair_pick.quote.lines[1].role, SpareLineRole::RequiredAdapterKit);
+    assert_eq!(
+        pair_pick.quote.lines[1].quantity,
+        dec("4"),
+        "2 Pair as-built component must require 4 Ea adapter kits, not 1"
+    );
+    assert_eq!(pair_pick.quote.subtotal, Money::new(dec("260.00"), Currency::USD));
+
+    let consol_pick = preview_spare_from_3d_pick(
+        &asset,
+        "consol_part",
+        &pair_sup,
+        &cat,
+        d(2026, 6, 1),
+        None,
+    )
+    .expect("consolidated kit pick resolves cleanly");
+    assert_eq!(consol_pick.quote.lines.len(), 1);
+    assert_eq!(consol_pick.quote.lines[0].role, SpareLineRole::ReplacementPart);
+    assert_eq!(consol_pick.quote.lines[0].part_id, PartId::from("PART-B"));
+    assert_eq!(consol_pick.quote.subtotal, Money::new(dec("200.00"), Currency::USD));
+}
+
+#[test]
+fn regression_rt4_p10_p1_25_spaces_in_solid_names_occ_subassembly_children_and_plant_replay() {
+    use bomcad_erp_core::EventEnvelope;
+    use bomcad_field::{ServiceRecord, normalize_pick_selector};
+
+    // 1. normalize_pick_selector preserves internal spaces while stripping '@...' feature tags.
+    assert_eq!(normalize_pick_selector("Drive Motor 01@face:3"), "Drive Motor 01");
+    assert_eq!(
+        normalize_pick_selector("  Main Reel / Drive Motor 01 @edge:7  "),
+        "Main Reel / Drive Motor 01"
+    );
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("field-eng-25");
+
+    let mut asset = InstalledAsset::register(
+        RegisterAssetInput {
+            asset_id: "AST-P10-25".into(),
+            serial_no: SerialNo::from("SN-P10-25-001"),
+            part_id: PartId::from("CRANE-25"),
+            revision: Revision::from("A"),
+            description: "Port Crane Assembly".into(),
+            company: CompanyCode::from("DE01"),
+            plant: PlantId::from("DE-01"),
+            customer_id: CustomerId::from("CUST-DE-25"),
+            sales_order_id: None,
+            wbs_id: None,
+            site_location: SiteLocation {
+                site_name: "Hamburg Berth 9".into(),
+                street: "Hafenstr 9".into(),
+                city: "Hamburg".into(),
+                state: "HH".into(),
+                country_iso2: "DE".into(),
+                postal_code: "20457".into(),
+                coordinates: None,
+                operating_environment: None,
+            },
+            ship_date: d(2020, 1, 1),
+            warranty_end: d(2022, 1, 1),
+            git_commit: "9999888877776666555544443333222211110000".into(),
+            assembly_3d_path: "crane25.mesh".into(),
+            as_built_bom: vec![
+                AsBuiltComponent::new(
+                    "Main Reel / Drive Motor 01",
+                    vec!["Drive Motor 01".into()],
+                    "MTR-IEC132-V1",
+                    "A",
+                    "Main Drive Motor",
+                    Qty::each(1),
+                ),
+                AsBuiltComponent::new(
+                    "Main Reel / Slip Ring Assy",
+                    vec!["Slip Ring Housing".into()],
+                    "SR-ASSY-V1",
+                    "A",
+                    "Gen 1 Slip Ring Subassembly",
+                    Qty::each(1),
+                )
+                .with_children(vec![AsBuiltComponent::new(
+                    "Main Reel / Slip Ring Assy / Brush Set 01",
+                    vec!["Brush Set 01".into()],
+                    "BRUSH-V1",
+                    "A",
+                    "Gen 1 Brush Set",
+                    Qty::each(4),
+                )]),
+            ],
+            certificates: vec![],
+        },
+        &admin,
+        &store,
+        "field-test",
+    )
+    .unwrap();
+
+    let mut cat = SpareCatalog::new();
+    cat.insert(SpareCatalogPrice::new(
+        "MTR-IEC132-V1",
+        "IEC132 Drive Motor",
+        Unit::Ea,
+        Money::new(dec("1200.00"), Currency::EUR),
+        7,
+    ));
+    cat.insert(SpareCatalogPrice::new(
+        "BRUSH-V2",
+        "Gen 2 Brush Set",
+        Unit::Ea,
+        Money::new(dec("90.00"), Currency::EUR),
+        3,
+    ));
+
+    // 3D pick on solid name with spaces ("Drive Motor 01@face:3") succeeds cleanly!
+    let mut stale_copy = asset.clone();
+    let pick1 = resolve_spare_from_3d_pick(
+        &mut asset,
+        "Drive Motor 01@face:3",
+        &SupersessionMap::new(),
+        &cat,
+        d(2026, 6, 15),
+        &admin,
+        &store,
+        "field-test",
+    )
+    .expect("3D pick on solid with spaces must succeed");
+    assert_eq!(pick1.matched_component.node_id, "Main Reel / Drive Motor 01");
+    assert_eq!(pick1.quote.quote_id, "SQ-SN-P10-25-001-20260615-1");
+
+    // 2. OCC: concurrent resolve_spare_from_3d_pick on stale_copy MUST fail with ConcurrencyConflict
+    //    instead of creating colliding quote_id / service_id!
+    let occ_spare_err = resolve_spare_from_3d_pick(
+        &mut stale_copy,
+        "Drive Motor 01@face:3",
+        &SupersessionMap::new(),
+        &cat,
+        d(2026, 6, 15),
+        &admin,
+        &store,
+        "field-test",
+    )
+    .expect_err("stale copy resolve_spare_from_3d_pick must fail with ConcurrencyConflict");
+    assert!(
+        matches!(occ_spare_err, ErpError::ConcurrencyConflict { .. }),
+        "expected ConcurrencyConflict, got {occ_spare_err:?}"
+    );
+
+    // Concurrent record_part_replacement on stale_copy ALSO fails with ConcurrencyConflict!
+    let occ_repl_err = stale_copy
+        .record_part_replacement(
+            PartReplacementInput {
+                service_id: "SRV-STALE-01".into(),
+                service_date: d(2026, 6, 16),
+                node_id: "Main Reel / Drive Motor 01".into(),
+                installed_part_id: PartId::from("MTR-IEC132-V2"),
+                installed_revision: Revision::from("B"),
+                installed_lot_id: None,
+                installed_serial_no: None,
+                firmware_version: None,
+                calibration_cert: None,
+                new_description: None,
+                new_children: None,
+                notes: "Stale replacement attempt".into(),
+            },
+            &admin,
+            &store,
+            "field-test",
+        )
+        .expect_err("stale copy record_part_replacement must fail with ConcurrencyConflict");
+    assert!(
+        matches!(occ_repl_err, ErpError::ConcurrencyConflict { .. }),
+        "expected ConcurrencyConflict, got {occ_repl_err:?}"
+    );
+
+    // After reloading via replay_from_store, a second pick advances cleanly to -2 with zero collision!
+    let mut refreshed = InstalledAsset::replay_from_store(&store, &asset.serial_no).unwrap();
+    let pick2 = resolve_spare_from_3d_pick(
+        &mut refreshed,
+        "Drive Motor 01@face:3",
+        &SupersessionMap::new(),
+        &cat,
+        d(2026, 6, 15),
+        &admin,
+        &store,
+        "field-test",
+    )
+    .expect("refreshed copy succeeds with incremented quote_id");
+    assert_eq!(pick2.quote.quote_id, "SQ-SN-P10-25-001-20260615-2");
+
+    // 3. Subassembly swap with spaces in node_id + new_children & new_description preserves child 3D bindings!
+    let new_brush_child = AsBuiltComponent::new(
+        "Main Reel / Slip Ring Assy / Brush Set 01",
+        vec!["Brush Set 01".into()],
+        "BRUSH-V2",
+        "B",
+        "Gen 2 Marine Brush Set",
+        Qty::each(4),
+    )
+    .with_lot_and_serial(Some(LotId::from("LOT-BRUSH-2026")), None);
+
+    refreshed
+        .record_part_replacement(
+            PartReplacementInput {
+                service_id: "SRV-SUBASSY-SWAP-01".into(),
+                service_date: d(2026, 6, 20),
+                node_id: "Main Reel / Slip Ring Assy".into(),
+                installed_part_id: PartId::from("SR-ASSY-V2"),
+                installed_revision: Revision::from("B"),
+                installed_lot_id: Some(LotId::from("LOT-SR-V2-2026")),
+                installed_serial_no: Some(SerialNo::from("SN-SR-V2-900")),
+                firmware_version: None,
+                calibration_cert: None,
+                new_description: Some("Gen 2 Sealed Slip Ring Subassembly".into()),
+                new_children: Some(vec![new_brush_child]),
+                notes: "Swapped full slip ring subassembly with Gen 2 child brush bindings.".into(),
+            },
+            &admin,
+            &store,
+            "field-test",
+        )
+        .expect("subassembly replacement with spaces and new_children succeeds");
+
+    // Verify in-memory AND after deterministic replay: child 3D binding "Brush Set 01" is preserved!
+    for twin in [&refreshed, &InstalledAsset::replay_from_store(&store, &refreshed.serial_no).unwrap()] {
+        let parent = twin.find_by_node_id("Main Reel / Slip Ring Assy").unwrap();
+        assert_eq!(parent.part_id, PartId::from("SR-ASSY-V2"));
+        assert_eq!(parent.description, "Gen 2 Sealed Slip Ring Subassembly");
+        assert_eq!(parent.originally_shipped_part_id, Some(PartId::from("SR-ASSY-V1")));
+        assert_eq!(parent.children.len(), 1);
+
+        let brush_pick = preview_spare_from_3d_pick(
+            twin,
+            "Brush Set 01@face:2",
+            &SupersessionMap::new(),
+            &cat,
+            d(2026, 7, 1),
+            None,
+        )
+        .expect("child 3D solid binding must remain pickable after subassembly swap");
+        assert_eq!(brush_pick.as_built_part, PartId::from("BRUSH-V2"));
+        assert_eq!(brush_pick.quote.subtotal, Money::new(dec("360.00"), Currency::EUR));
+    }
+
+    // 4. replay_stream verifies ev.plant AND skips malformed payloads safely without aborting!
+    let wrong_plant_repl = ServiceRecord {
+        service_id: "SRV-WRONG-PLANT".into(),
+        service_date: d(2026, 7, 2),
+        technician: "rogue-de02".into(),
+        action: ServiceAction::PartReplaced,
+        picked_solid_or_part: Some("Main Reel / Drive Motor 01".into()),
+        node_id: Some("Main Reel / Drive Motor 01".into()),
+        old_part_id: Some(PartId::from("MTR-IEC132-V1")),
+        new_part_id: Some(PartId::from("MTR-TAMPERED")),
+        new_revision: Some(Revision::from("Z")),
+        installed_lot_id: None,
+        installed_serial_no: None,
+        firmware_version: None,
+        calibration_cert: None,
+        quote_id: None,
+        notes: "Same company DE01 but wrong plant DE-02".into(),
+    };
+    let no_plant_spare = ServiceRecord {
+        service_id: "SRV-NO-PLANT".into(),
+        service_date: d(2026, 7, 3),
+        technician: "rogue-no-plant".into(),
+        action: ServiceAction::SpareQuoteGenerated,
+        picked_solid_or_part: Some("Drive Motor 01".into()),
+        node_id: Some("Main Reel / Drive Motor 01".into()),
+        old_part_id: Some(PartId::from("MTR-IEC132-V1")),
+        new_part_id: Some(PartId::from("MTR-IEC132-V1")),
+        new_revision: None,
+        installed_lot_id: None,
+        installed_serial_no: None,
+        firmware_version: None,
+        calibration_cert: None,
+        quote_id: Some("SQ-FORGED".into()),
+        notes: "Missing plant scope".into(),
+    };
+    store
+        .append(&[
+            // Same company DE01, WRONG plant DE-02 -> must be ignored!
+            EventEnvelope::new(
+                CompanyCode::from("DE01"),
+                Some(PlantId::from("DE-02")),
+                "rogue-de02",
+                "forged-writer",
+                "field",
+                refreshed.serial_no.as_str(),
+                "field.part_replaced",
+                serde_json::to_value(&wrong_plant_repl).unwrap(),
+            ),
+            // Same company DE01, plant = None -> must be ignored!
+            EventEnvelope::new(
+                CompanyCode::from("DE01"),
+                None,
+                "rogue-no-plant",
+                "forged-writer",
+                "field",
+                refreshed.serial_no.as_str(),
+                "field.spare_resolved",
+                serde_json::to_value(&no_plant_spare).unwrap(),
+            ),
+            // Malformed JSON payloads -> must be skipped safely without aborting replay!
+            EventEnvelope::new(
+                CompanyCode::from("DE01"),
+                Some(PlantId::from("DE-01")),
+                "corrupt-writer",
+                "corrupt-writer",
+                "field",
+                refreshed.serial_no.as_str(),
+                "field.part_replaced",
+                serde_json::json!({ "corrupt_payload": 12345 }),
+            ),
+            EventEnvelope::new(
+                CompanyCode::from("DE01"),
+                Some(PlantId::from("DE-01")),
+                "corrupt-writer",
+                "corrupt-writer",
+                "field",
+                refreshed.serial_no.as_str(),
+                "field.spare_resolved",
+                serde_json::json!("not-an-object"),
+            ),
+        ])
+        .unwrap();
+
+    let mut resilient = InstalledAsset::replay_from_store(&store, &refreshed.serial_no)
+        .expect("replay_stream must skip malformed payloads and ignore wrong-plant events");
+    assert_eq!(resilient.service_history.len(), 3);
+    assert_eq!(
+        resilient.find_by_node_id("Main Reel / Drive Motor 01").unwrap().part_id,
+        PartId::from("MTR-IEC132-V1"),
+        "wrong-plant field.part_replaced must NOT mutate DE-01 asset BOM"
+    );
+    assert!(
+        !resilient
+            .service_history
+            .iter()
+            .any(|r| r.service_id == "SRV-WRONG-PLANT" || r.service_id == "SRV-NO-PLANT")
+    );
+
+    // Subsequent legitimate replacement on the replayed asset STILL succeeds cleanly under OCC!
+    resilient
+        .record_part_replacement(
+            PartReplacementInput {
+                service_id: "SRV-MOTOR-SWAP-02".into(),
+                service_date: d(2026, 7, 10),
+                node_id: "Main Reel / Drive Motor 01".into(),
+                installed_part_id: PartId::from("MTR-IEC132-V2"),
+                installed_revision: Revision::from("B"),
+                installed_lot_id: Some(LotId::from("LOT-MTR-2026")),
+                installed_serial_no: None,
+                firmware_version: None,
+                calibration_cert: None,
+                new_description: Some("Upgraded IEC132 Drive Motor".into()),
+                new_children: None,
+                notes: "Replaced motor after ignoring wrong-plant & corrupt events.".into(),
+            },
+            &admin,
+            &store,
+            "field-test",
+        )
+        .expect("legitimate replacement after skipped events must succeed under OCC");
+    assert_eq!(
+        resilient.find_by_node_id("Main Reel / Drive Motor 01").unwrap().part_id,
+        PartId::from("MTR-IEC132-V2")
+    );
 }
 

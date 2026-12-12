@@ -1658,7 +1658,10 @@ fn apply_rescue_b1_stockout(
                 .any(|m| m.werks.trim() == leg.from_plant.as_str());
             if plant_has_mb51 {
                 s4.mb51.push(Mb51Row {
-                    mblnr: format!("STO-RESCUE-{b1_doc_num}-{leg_idx}"),
+                    mblnr: format!(
+                        "STO-RESCUE-{b1_company}-{b1_doc_num}-{}-{leg_idx}",
+                        leg.canonical_part_id
+                    ),
                     bwart: "641".to_string(),
                     matnr: leg.canonical_part_id.as_str().to_string(),
                     werks: leg.from_plant.as_str().to_string(),
@@ -1694,7 +1697,10 @@ fn apply_rescue_b1_stockout(
                 .iter()
                 .any(|a| normalize_company_code(&a.rbukrs) == donor_co);
             if co_has_acdoca && val_delta > Decimal::ZERO {
-                let belnr = format!("STO-{b1_doc_num}-{leg_idx}");
+                let belnr = format!(
+                    "STO-{b1_company}-{b1_doc_num}-{}-{leg_idx}",
+                    leg.canonical_part_id
+                );
                 s4.acdoca.push(AcdocaRow {
                     rbukrs: donor_co.as_str().to_string(),
                     belnr: belnr.clone(),
@@ -1770,7 +1776,10 @@ fn apply_rescue_b1_stockout(
                 let next_gr = b1.oign.iter().map(|g| g.doc_entry).max().unwrap_or(5000) + 1;
                 b1.oign.push(OignRow {
                     doc_entry: next_gr,
-                    doc_num: format!("GR-STO-{b1_doc_num}-{leg_idx}"),
+                    doc_num: format!(
+                        "GR-STO-{b1_company}-{b1_doc_num}-{}-{leg_idx}",
+                        leg.canonical_part_id
+                    ),
                     doc_date: as_of,
                     item_code: b1_item_code.to_string(),
                     whs_code: leg.to_warehouse.as_str().to_string(),
@@ -1799,7 +1808,10 @@ fn apply_rescue_b1_stockout(
                     trans_id: next_trans,
                     ref_date: as_of,
                     memo: format!("IC STO Rescue from {}/{}", leg.from_company, leg.from_plant),
-                    base_ref: format!("STO-{b1_doc_num}"),
+                    base_ref: format!(
+                        "STO-{b1_company}-{b1_doc_num}-{}-{leg_idx}",
+                        leg.canonical_part_id
+                    ),
                 });
                 b1.jdt1.push(Jdt1Row {
                     trans_id: next_trans,

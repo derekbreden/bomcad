@@ -2824,6 +2824,28 @@ fn rt3_p2_007_mes_engine_blocks_cross_company_station_and_work_order_mismatch() 
     let store = InMemoryEventStore::new();
     let admin = Actor::system_admin("admin");
     let (mut ops, mut quality, _sub, main_rtg) = setup_ops_and_quality();
+    let cal_de = BusinessCalendar::for_country("DE", 2026);
+    ops.register_work_center(
+        WorkCenter::new(
+            "WC-ASSY-DE",
+            "DE-01",
+            "DE Assembly Cell",
+            WorkCenterKind::Assembly,
+            480,
+            Decimal::from(75),
+            Decimal::from(40),
+            cal_de,
+        )
+        .with_currency(Currency::EUR),
+    )
+    .unwrap();
+    let mut de_rtg = main_rtg.clone();
+    de_rtg.id = RoutingId::new("RTG-REEL-DE");
+    de_rtg.plant = PlantId::new("DE-01");
+    for op in &mut de_rtg.operations {
+        op.work_center_id = WorkCenterId::new("WC-ASSY-DE");
+    }
+    ops.register_routing(de_rtg.clone()).unwrap();
     let mut mes = MesEngine::new("mes-scope-guard");
 
     let stn_us = StationId::new("STN-US-SCOPE");
@@ -2837,7 +2859,7 @@ fn rt3_p2_007_mes_engine_blocks_cross_company_station_and_work_order_mismatch() 
     mes.register_station(
         &store,
         &admin,
-        MesStation::new(stn_de.clone(), "DE01", "DE-01", "WC-ASSY-01", "DE Cell", false),
+        MesStation::new(stn_de.clone(), "DE01", "DE-01", "WC-ASSY-DE", "DE Cell", false),
     )
     .unwrap();
 
@@ -2879,7 +2901,7 @@ fn rt3_p2_007_mes_engine_blocks_cross_company_station_and_work_order_mismatch() 
                 part_id: PartId::new("REEL-ASSY-500"),
                 revision: Revision::new("B"),
                 planned_qty: Qty::each(1),
-                routing_id: main_rtg.id.clone(),
+                routing_id: de_rtg.id.clone(),
                 wbs_id: None,
                 currency: Currency::EUR,
                 functional_currency: Currency::EUR,
@@ -2893,9 +2915,9 @@ fn rt3_p2_007_mes_engine_blocks_cross_company_station_and_work_order_mismatch() 
         )
         .unwrap()
         .order;
-    mes.register_work_order(&store, &admin, wo_us, Some(main_rtg.clone()))
+    mes.register_work_order(&store, &admin, wo_us, Some(main_rtg))
         .unwrap();
-    mes.register_work_order(&store, &admin, wo_de, Some(main_rtg))
+    mes.register_work_order(&store, &admin, wo_de, Some(de_rtg))
         .unwrap();
 
     let us_op = shop_operator("op-us", "US-01");

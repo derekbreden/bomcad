@@ -754,15 +754,29 @@ pub fn build_live_odata_dataset(
                 let plant_ok = if entity.plant.trim().is_empty() {
                     true
                 } else {
-                    ev.plant
-                        .as_ref()
-                        .is_some_and(|p| p.as_str() == entity.plant.trim())
+                    let hdr_pl = PlantId::new(entity.plant.trim());
+                    let owner_ok = snapshot
+                        .company_for_plant(&hdr_pl)
+                        .is_none_or(|owner_co| owner_co == ev.company);
+                    owner_ok
+                        && ev
+                            .plant
+                            .as_ref()
+                            .is_some_and(|p| p.as_str() == entity.plant.trim())
                 };
-                let items_plant_ok = ev.plant.as_ref().is_none_or(|ev_pl| {
-                    entity.to_item.iter().all(|it| {
-                        let ip = it.production_plant.trim();
-                        ip.is_empty() || ip == ev_pl.as_str()
-                    })
+                let items_plant_ok = entity.to_item.iter().all(|it| {
+                    let ip = it.production_plant.trim();
+                    if ip.is_empty() {
+                        return true;
+                    }
+                    let item_pl = PlantId::new(ip);
+                    if let Some(owner_co) = snapshot.company_for_plant(&item_pl) {
+                        owner_co == ev.company
+                    } else {
+                        ev.plant
+                            .as_ref()
+                            .is_none_or(|ev_pl| ip == ev_pl.as_str())
+                    }
                 });
                 if entity.sales_organization.trim() == ev.company.as_str()
                     && plant_ok

@@ -1164,3 +1164,360 @@ fn rt5_p5_p0_04_characteristic_and_coupon_overflow_rejected_without_panic() {
     assert!(matches!(offset_ovr, Err(ErpError::Validation(_))));
     assert!(store.query(&EventFilter::default()).unwrap().is_empty());
 }
+
+#[test]
+fn rt5_p10_p1_02_replay_guards_duplicates_lifecycle_malformed_aggregate_id_and_journal_seq() {
+    use bomcad_erp_core::EventEnvelope;
+
+    let store = InMemoryEventStore::new();
+    let inspector = qa_inspector();
+    let company = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let mut engine = QualityEngine::new("qm-rt5-p10-p1-02");
+
+    let plan = InspectionPlan {
+        id: InspectionPlanId::new("IP-REPLAY-GUARD"),
+        part_id: PartId::new("PART-RG"),
+        revision: Revision::new("A"),
+        stage: InspectionStage::Incoming,
+        title: "Replay Guard Plan".into(),
+        characteristics: vec![Characteristic::symmetric(
+            "DIM-1",
+            "Width",
+            Decimal::from(10),
+            Decimal::new(5, 1),
+            Unit::Mm,
+        )],
+        required_digital_checks: vec![],
+        atex_certificate_ref: None,
+    };
+    engine.register_plan(plan).unwrap();
+
+    // 1. Record a FAIL inspection INSP-1.
+    let insp = engine
+        .record_inspection(
+            &store,
+            &inspector,
+            RecordInspectionInput {
+                id: "INSP-1".into(),
+                company: company.clone(),
+                plant: plant.clone(),
+                plan_id: InspectionPlanId::new("IP-REPLAY-GUARD"),
+                lot_id: None,
+                serial_no: None,
+                work_order_id: None,
+                purchase_order_id: None,
+                wbs_id: None,
+                inspected_at: d(2026, 6, 1),
+                git_commit: None,
+                digital_checks: vec![],
+                measurements: vec![PhysicalMeasurement {
+                    characteristic_id: "DIM-1".into(),
+                    sample_no: 1,
+                    measured: Qty::new(Decimal::from(15), Unit::Mm),
+                    is_coupon: false,
+                    gauge_id: None,
+                    notes: None,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(insp.record.verdict, InspectionVerdict::Fail);
+
+    // 2. Open, disposition, and close NCR-1 via CAPA-1 (generates JE seq 1 & 2).
+    let ncr1 = NcrId::new("NCR-1");
+    let open1 = engine
+        .open_ncr(
+            &store,
+            &inspector,
+            OpenNcrInput {
+                id: ncr1.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                inspection_record_id: Some("INSP-1".into()),
+                part_id: PartId::new("PART-RG"),
+                revision: Revision::new("A"),
+                lot_id: None,
+                serial_no: None,
+                affected_qty: Qty::each(2),
+                unit_cost: Decimal::from(50),
+                currency: Currency::USD,
+                source_inventory_account: accounts::INVENTORY_RAW.into(),
+                severity: NcrSeverity::Major,
+                description: "Out of spec".into(),
+                defect_codes: vec!["DIM".into()],
+                opened_at: d(2026, 6, 1),
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(open1.journal_entry.unwrap().id, "JE-QRN-NCR-1-0001");
+
+    let disp1 = engine
+        .disposition_ncr(
+            &store,
+            &inspector,
+            &ncr1,
+            DispositionDecision {
+                disposition: Disposition::Scrap,
+                decided_by: "mrb".into(),
+                decided_at: d(2026, 6, 2),
+                rationale: "Scrap".into(),
+                concession_approver: None,
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                financial_impact: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(disp1.journal_entry.unwrap().id, "JE-DSP-NCR-1-0002");
+
+    // Also open NCR-2 (leaves it Open / undispositioned; JE seq 3).
+    let ncr2 = NcrId::new("NCR-2");
+    let open2 = engine
+        .open_ncr(
+            &store,
+            &inspector,
+            OpenNcrInput {
+                id: ncr2.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                inspection_record_id: None,
+                part_id: PartId::new("PART-RG"),
+                revision: Revision::new("A"),
+                lot_id: None,
+                serial_no: None,
+                affected_qty: Qty::each(1),
+                unit_cost: Decimal::from(50),
+                currency: Currency::USD,
+                source_inventory_account: accounts::INVENTORY_RAW.into(),
+                severity: NcrSeverity::Minor,
+                description: "Undispositioned NCR".into(),
+                defect_codes: vec!["VIS".into()],
+                opened_at: d(2026, 6, 2),
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(open2.journal_entry.unwrap().id, "JE-QRN-NCR-2-0003");
+
+    let capa1 = CapaId::new("CAPA-1");
+    let capa1_open = engine
+        .open_capa(
+            &store,
+            &inspector,
+            OpenCapaInput {
+                id: capa1.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                ncr_ids: vec![ncr1.clone(), ncr2.clone()],
+                root_cause: "Tool wear".into(),
+                containment_action: None,
+                corrective_actions: vec![CorrectiveAction {
+                    action_id: "ACT-1".into(),
+                    description: "Replace tool".into(),
+                    owner: "lead".into(),
+                    due_date: d(2026, 6, 10),
+                    completed_at: None,
+                    linked_eco_id: None,
+                }],
+                preventive_actions: vec![],
+                opened_at: d(2026, 6, 2),
+            },
+        )
+        .unwrap();
+    engine
+        .complete_corrective_action(&store, &inspector, &capa1, "ACT-1", d(2026, 6, 3), None)
+        .unwrap();
+    let capa1_closed = engine
+        .verify_and_close_capa(
+            &store,
+            &inspector,
+            &capa1,
+            EffectivenessVerification {
+                verified_by: "qa-mgr".into(),
+                verified_at: d(2026, 6, 4),
+                method: "Audit".into(),
+                effective: true,
+                evidence_inspection_ids: vec![],
+                notes: "Verified".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(capa1_closed.closed_ncrs, vec![ncr1.clone()]);
+
+    // 3. Inject hostile/corrupt events:
+    // (a) duplicate qm.inspection_recorded attempting to flip INSP-1 from Fail -> Pass
+    let mut forged_pass = insp.record.clone();
+    forged_pass.verdict = InspectionVerdict::Pass;
+    // (b) duplicate ncr.opened & capa.opened attempting to reset Closed NCR-1 / CAPA-1 -> Open
+    // (c) rogue ncr.dispositioned attempting to regress Closed NCR-1 -> Dispositioned
+    // (d) rogue capa.closed attempting to close undispositioned Open NCR-2 (on already-closed CAPA-1
+    //     and on a fresh CAPA-2)
+    let capa2 = CapaId::new("CAPA-2");
+    let open_capa2 = engine
+        .open_capa(
+            &store,
+            &inspector,
+            OpenCapaInput {
+                id: capa2.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                ncr_ids: vec![ncr2.clone()],
+                root_cause: "Check".into(),
+                containment_action: None,
+                corrective_actions: vec![CorrectiveAction {
+                    action_id: "ACT-2".into(),
+                    description: "Fix".into(),
+                    owner: "lead".into(),
+                    due_date: d(2026, 6, 10),
+                    completed_at: Some(d(2026, 6, 3)),
+                    linked_eco_id: None,
+                }],
+                preventive_actions: vec![],
+                opened_at: d(2026, 6, 3),
+            },
+        )
+        .unwrap();
+    let mut forged_capa2_closed = open_capa2.capa.clone();
+    forged_capa2_closed.status = CapaStatus::Closed;
+
+    // (e) mismatched aggregate_id disposition targeting NCR-2 under wrong aggregate_id
+    // (f) malformed payload `{}` on ncr.opened
+    store
+        .append(&[
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "qm",
+                "INSP-1",
+                "qm.inspection_recorded",
+                serde_json::json!({ "record": forged_pass }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "ncr",
+                "NCR-1",
+                "ncr.opened",
+                serde_json::json!({ "ncr": open1.ncr, "journal_entry_id": null }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "capa",
+                "CAPA-1",
+                "capa.opened",
+                serde_json::json!({ "capa": capa1_open.capa }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "ncr",
+                "NCR-1",
+                "ncr.dispositioned",
+                serde_json::json!({
+                    "ncr_id": "NCR-1",
+                    "decision": {
+                        "disposition": "use_as_is",
+                        "decided_by": "rogue",
+                        "decided_at": "2026-06-05",
+                        "rationale": "regress",
+                        "concession_approver": "rogue"
+                    },
+                    "journal_entry_id": null
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "capa",
+                "CAPA-2",
+                "capa.closed",
+                serde_json::json!({
+                    "capa": forged_capa2_closed,
+                    "closed_ncrs": ["NCR-2"]
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "ncr",
+                "WRONG-AGG-ID",
+                "ncr.dispositioned",
+                serde_json::json!({
+                    "ncr_id": "NCR-2",
+                    "decision": {
+                        "disposition": "scrap",
+                        "decided_by": "rogue",
+                        "decided_at": "2026-06-05",
+                        "rationale": "wrong agg"
+                    },
+                    "journal_entry_id": null
+                }),
+            ),
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                "rogue",
+                "rogue",
+                "ncr",
+                "NCR-CORRUPT",
+                "ncr.opened",
+                serde_json::json!({}),
+            ),
+        ])
+        .unwrap();
+
+    // 4. Replay MUST succeed without aborting on malformed payload and preserve all invariants.
+    let mut replayed = QualityEngine::new("qm-replay-guard");
+    replayed.replay_from_store(&store, Some(&company)).unwrap();
+    assert_eq!(replayed.inspection("INSP-1").unwrap().verdict, InspectionVerdict::Fail);
+    assert_eq!(replayed.ncr(&ncr1).unwrap().status, NcrStatus::Closed);
+    assert_eq!(replayed.capa(&capa1).unwrap().status, CapaStatus::Closed);
+    assert_eq!(
+        replayed.ncr(&ncr2).unwrap().status,
+        NcrStatus::Open,
+        "undispositioned Open NCR-2 must not be closed by forged capa.closed or wrong-aggregate disposition"
+    );
+
+    // 5. journal_seq MUST be restored past 0003 so the next NCR gets 0004 without collision.
+    let open3 = replayed
+        .open_ncr(
+            &store,
+            &inspector,
+            OpenNcrInput {
+                id: NcrId::new("NCR-3"),
+                company,
+                plant,
+                inspection_record_id: None,
+                part_id: PartId::new("PART-RG"),
+                revision: Revision::new("A"),
+                lot_id: None,
+                serial_no: None,
+                affected_qty: Qty::each(1),
+                unit_cost: Decimal::from(25),
+                currency: Currency::USD,
+                source_inventory_account: accounts::INVENTORY_RAW.into(),
+                severity: NcrSeverity::Minor,
+                description: "Post-replay NCR".into(),
+                defect_codes: vec!["DIM".into()],
+                opened_at: d(2026, 6, 6),
+                wbs_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(open3.journal_entry.unwrap().id, "JE-QRN-NCR-3-0004");
+}

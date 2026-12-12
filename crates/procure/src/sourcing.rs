@@ -465,14 +465,50 @@ impl SourcingCatalog {
             ..Default::default()
         })?;
         let mut catalog = Self::new();
+        let mut vendor_owners: BTreeMap<VendorId, (CompanyCode, Option<PlantId>)> = BTreeMap::new();
+        let mut pir_owners: BTreeMap<String, (CompanyCode, Option<PlantId>)> = BTreeMap::new();
         for ev in events {
+            if let Some(co) = company
+                && &ev.company != co
+            {
+                continue;
+            }
             match ev.event_type.as_str() {
                 "vendor.upserted" => {
-                    let v: Vendor = serde_json::from_value(ev.payload)?;
+                    let Ok(v) = serde_json::from_value::<Vendor>(ev.payload) else {
+                        continue;
+                    };
+                    if v.validate().is_err() || ev.aggregate_id != v.id.as_str() {
+                        continue;
+                    }
+                    if let Some((owner_co, owner_plant)) = vendor_owners.get(&v.id)
+                        && (*owner_co != ev.company || *owner_plant != ev.plant)
+                    {
+                        continue;
+                    }
+                    vendor_owners
+                        .entry(v.id.clone())
+                        .or_insert_with(|| (ev.company.clone(), ev.plant.clone()));
                     catalog.vendors.insert(v.id.clone(), v);
                 }
                 "pir.upserted" => {
-                    let p: PurchasingInfoRecord = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<PurchasingInfoRecord>(ev.payload) else {
+                        continue;
+                    };
+                    if p.validate().is_err() || ev.aggregate_id != p.id {
+                        continue;
+                    }
+                    if !catalog.vendors.contains_key(&p.vendor_id) {
+                        continue;
+                    }
+                    if let Some((owner_co, owner_plant)) = pir_owners.get(&p.id)
+                        && (*owner_co != ev.company || *owner_plant != ev.plant)
+                    {
+                        continue;
+                    }
+                    pir_owners
+                        .entry(p.id.clone())
+                        .or_insert_with(|| (ev.company.clone(), ev.plant.clone()));
                     catalog.pirs.insert(p.id.clone(), p);
                 }
                 _ => {}

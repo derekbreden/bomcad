@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
 
 use bomcad_ecm::{
-    BlastRadiusInput, BomDiffKind, ChainInterchangeability, DispositionAction, DraftEcoInput,
-    EcmEngine, EcoId, EcoReason, EcoStatus, ImpactSource, Interchangeability, PartRevision,
-    PoDisposition, RevisionBomLine, RevisionRegistry, RevisionStatus, SceneRef, StockDisposition,
-    WipDisposition, compare_serial, compute_bom_diff,
+    BlastRadiusInput, BlastRadiusOptions, BomDiffKind, ChainInterchangeability, DispositionAction,
+    DraftEcoInput, EcmEngine, Eco, EcoId, EcoReason, EcoStatus, ImpactSource, Interchangeability,
+    PartRevision, PoDisposition, RevisionBomLine, RevisionRegistry, RevisionStatus, SceneRef,
+    StockDisposition, WipDisposition, compare_serial, compute_bom_diff,
 };
 use bomcad_erp_core::{
     Actor, BusinessCalendar, CompanyCode, Currency, ErpError, EventEnvelope, EventFilter,
@@ -819,6 +819,7 @@ fn eto_crane_festoon_bracket_3d_erp_blast_radius_end_to_end() {
     assert_eq!(sup.status, RevisionStatus::Superseded);
     assert_eq!(sup.superseded_by, Some(rev_b.clone()));
     assert_eq!(sup.effective_to, Some(d(2026, 4, 9)));
+    assert_eq!(sup.serial_to.as_deref(), Some("CRN-2026-0099"));
 
     // Verify RevisionRegistry date & serial resolution after cutover.
     assert_eq!(
@@ -855,8 +856,12 @@ fn eto_crane_festoon_bracket_3d_erp_blast_radius_end_to_end() {
             line_no: 10,
             new_revision,
             new_unit_price,
+            currency,
             ..
-        } if po_id == "PO-2026-100" && new_revision == &rev_b && *new_unit_price == dec("140.00")
+        } if po_id == "PO-2026-100"
+            && new_revision == &rev_b
+            && *new_unit_price == dec("140.00")
+            && *currency == Currency::USD
     )));
     assert!(impl_res.disposition_actions.iter().any(|a| matches!(
         a,
@@ -886,7 +891,7 @@ fn eto_crane_festoon_bracket_3d_erp_blast_radius_end_to_end() {
         .query(&EventFilter {
             company: Some(company.clone()),
             aggregate_type: Some("eco".into()),
-            aggregate_id: Some(eco_id.as_str().into()),
+            aggregate_id: Some(EcmEngine::aggregate_id(&company, &eco_id)),
             ..Default::default()
         })
         .unwrap();
@@ -1131,7 +1136,7 @@ fn twelve_year_multi_hop_supersession_and_effectivity_resolution() {
     assert!(!dead_end.is_buyable);
     assert!(dead_end.is_non_interchangeable());
 
-    // Circular supersession detection.
+    // Circular supersession detection on register() and defensively on resolve_supersession_chain().
     reg.register(PartRevision {
         part_id: PartId::from("CYCLE-PART"),
         rev: Revision::from("A"),
@@ -1149,10 +1154,31 @@ fn twelve_year_multi_hop_supersession_and_effectivity_resolution() {
         interchangeability: Interchangeability::DropIn,
     })
     .unwrap();
+    let reg_cycle_err = reg
+        .register(PartRevision {
+            part_id: PartId::from("CYCLE-PART"),
+            rev: Revision::from("B"),
+            status: RevisionStatus::Superseded,
+            effective_from: d(2021, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("10.00"),
+            supersedes: Some(Revision::from("A")),
+            superseded_by: Some(Revision::from("A")),
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .expect_err("register() must reject circular supersession");
+    assert!(matches!(reg_cycle_err, ErpError::Validation(_)));
+
+    // Defensive check: even if a cycle were introduced directly via mutable state, resolution rejects it.
     reg.register(PartRevision {
         part_id: PartId::from("CYCLE-PART"),
         rev: Revision::from("B"),
-        status: RevisionStatus::Superseded,
+        status: RevisionStatus::Released,
         effective_from: d(2021, 1, 1),
         effective_to: None,
         serial_from: None,
@@ -1161,11 +1187,14 @@ fn twelve_year_multi_hop_supersession_and_effectivity_resolution() {
         bom_lines: vec![],
         unit_cost: dec("10.00"),
         supersedes: Some(Revision::from("A")),
-        superseded_by: Some(Revision::from("A")),
+        superseded_by: None,
         superseded_by_part: None,
         interchangeability: Interchangeability::DropIn,
     })
     .unwrap();
+    reg.get_mut(&PartId::from("CYCLE-PART"), &Revision::from("B"))
+        .unwrap()
+        .superseded_by = Some(Revision::from("A"));
     let cycle_err = reg
         .resolve_supersession_chain(&PartId::from("CYCLE-PART"), &Revision::from("A"))
         .expect_err("circular chain must fail");
@@ -1879,15 +1908,65 @@ fn parent_assembly_wip_multicurrency_po_and_customer_request_wbs_scoping() {
     assert_eq!(wo_hit.recommended_disposition, WipDisposition::ReworkInPlace);
     assert_eq!(wo_hit.rework_cost, dec("80.00"));
 
-    // Multi-currency EUR PO: 10 * 90 EUR * 1.12 = $1,008.00 USD exposure, +$150.00 amendment delta.
+    // Multi-currency EUR PO: 10 * 90 EUR * 1.12 = $1,008.00 USD exposure.
+    // Delta-based amendment preserves vendor contract pricing:
+    // 90.00 EUR + ($15.00 / 1.12) = 103.39 EUR -> 10 * 13.39 EUR * 1.12 = $149.97 USD delta.
     assert_eq!(rep.affected_po_lines.len(), 1);
     assert_eq!(rep.affected_po_lines[0].open_exposure, dec("1008.00"));
-    assert_eq!(rep.affected_po_lines[0].amendment_cost_delta, dec("150.00"));
+    assert_eq!(rep.affected_po_lines[0].amendment_cost_delta, dec("149.97"));
+    assert_eq!(rep.affected_po_lines[0].amended_unit_price, Some(dec("103.39")));
+    assert_eq!(rep.affected_po_lines[0].exposure_currency, Currency::USD);
+    assert_eq!(rep.affected_po_lines[0].fx_rate_to_functional, dec("1.12"));
 
     assert_eq!(rep.financial_impact.scrap_writeoff, dec("0.00"));
     assert_eq!(rep.financial_impact.rework_cost, dec("120.00")); // $40 stock + $80 parent WO
     assert_eq!(rep.financial_impact.po_exposure, dec("1008.00"));
-    assert_eq!(rep.financial_impact.total_transition_cost, dec("270.00")); // $120 + $150
+    assert_eq!(rep.financial_impact.total_transition_cost, dec("269.97")); // $120 + $149.97
+
+    // RT4-P8-003 + RT4-P10-P1-17: Implementing ECO-PORT-99 converts the +$15.00 USD delta into EUR
+    // at PO FX 1.12 -> 90.00 + 13.39 = 103.39 EUR (preserving negotiated price) and tags Currency::EUR!
+    let mut registry = RevisionRegistry::new();
+    registry
+        .register(PartRevision {
+            part_id: part.clone(),
+            rev: Revision::from("A"),
+            status: RevisionStatus::Released,
+            effective_from: d(2025, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("100.00"),
+            supersedes: None,
+            superseded_by: None,
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .unwrap();
+    ecm.submit_for_approval(&store, &engineer, &eco_id).unwrap();
+    ecm.approve_eco(&store, &engineer, &eco_id).unwrap();
+    let impl_res = ecm
+        .implement_eco(&store, &engineer, &eco_id, &mut registry)
+        .unwrap();
+    assert!(
+        impl_res.disposition_actions.iter().any(|a| matches!(
+            a,
+            DispositionAction::AmendPoLine {
+                po_id,
+                line_no: 10,
+                new_revision,
+                new_unit_price,
+                currency,
+                ..
+            } if po_id == "PO-EUR-2026"
+                && new_revision == &Revision::from("B")
+                && *currency == Currency::EUR
+                && *new_unit_price == dec("103.39")
+        )),
+        "expected EUR-converted AmendPoLine (103.39 EUR), got: {:?}",
+        impl_res.disposition_actions
+    );
 }
 
 #[test]
@@ -2152,7 +2231,7 @@ fn regression_rt4_p1_06_bom_cycles_self_supersession_occ_double_implement_and_se
     let impl_events: Vec<_> = store
         .query(&EventFilter {
             aggregate_type: Some("eco".into()),
-            aggregate_id: Some(eco_id.as_str().into()),
+            aggregate_id: Some(EcmEngine::aggregate_id(&company, &eco_id)),
             event_type: Some("eco.implemented".into()),
             ..Default::default()
         })
@@ -2195,13 +2274,14 @@ fn regression_rt4_p1_06_bom_cycles_self_supersession_occ_double_implement_and_se
         .unwrap();
 
     // Append eco.rejected with an earlier occurred_at (skewed clock) but higher seq.
+    let skew_agg_id = EcmEngine::aggregate_id(&company, &skew_id);
     let mut rej_env = EventEnvelope::new(
         company.clone(),
         Some(plant.clone()),
         &engineer.id,
         "ecm-skew",
         "eco",
-        skew_id.as_str(),
+        skew_agg_id.as_str(),
         "eco.rejected",
         serde_json::json!({
             "eco_id": skew_id.as_str(),
@@ -2220,7 +2300,7 @@ fn regression_rt4_p1_06_bom_cycles_self_supersession_occ_double_implement_and_se
         &engineer.id,
         "ecm-skew",
         "eco",
-        skew_id.as_str(),
+        skew_agg_id.as_str(),
         "eco.drafted",
         drafted.event.payload.clone(),
     );
@@ -2233,4 +2313,2452 @@ fn regression_rt4_p1_06_bom_cycles_self_supersession_occ_double_implement_and_se
         EcoStatus::Rejected,
         "seq-ordered replay must end in Rejected despite earlier occurred_at and duplicate eco.drafted"
     );
+}
+
+#[test]
+fn rt4_p8_003_amend_po_line_fx_conversion_jpy_mxn_and_fx_guard() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let part = PartId::from("SERVO-AMP-400V");
+    let engineer = actor_with_role("eng-fx", Role::Engineer, vec!["US01"]);
+    let buyer = actor_with_role("buyer-fx", Role::Buyer, vec!["US01"]);
+
+    let ledger = StockLedger::project(&store, &company).unwrap();
+
+    // 1. JPY PO @ 15,000 JPY (FX 0.0067 USD/JPY -> 100.50 USD) and MXN PO @ 2,000.00 MXN (FX 0.05 USD/MXN -> 100.00 USD)
+    let mut po_jpy = PurchaseOrder::draft(
+        "PO-JPY-2026",
+        company.clone(),
+        plant.clone(),
+        VendorId::from("V-TOKYO-MOTION"),
+        Currency::JPY,
+        Currency::USD,
+        dec("0.0067"),
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "Servo amplifier JPY".into(),
+            ordered_qty: dec("5"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("15000"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 15)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_jpy.approve(&buyer, &store, "procure").unwrap();
+
+    let mut po_mxn = PurchaseOrder::draft(
+        "PO-MXN-2026",
+        company.clone(),
+        plant.clone(),
+        VendorId::from("V-MTY-DRIVE"),
+        Currency::MXN,
+        Currency::USD,
+        dec("0.05"),
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "Servo amplifier MXN".into(),
+            ordered_qty: dec("4"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("2000.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 20)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_mxn.approve(&buyer, &store, "procure").unwrap();
+
+    let mut ecm = EcmEngine::new("ecm-fx");
+    let eco_id = EcoId::from("ECO-FX-JPY-MXN");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_id.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: part.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "Upgrade servo IGBT thermal rating".into(),
+            description: "Mandatory safety upgrade raising unit cost from $100 to $115 USD".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::NonInterchangeable,
+            wbs_id: None,
+            effective_date: d(2026, 6, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("115.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+
+    // 2. Non-positive fx_rate_to_functional on a crafted PO MUST be rejected during blast-radius analysis.
+    let mut bad_po = po_jpy.clone();
+    bad_po.fx_rate_to_functional = Decimal::ZERO;
+    let err_fx = ecm
+        .analyze_blast_radius(
+            &store,
+            &engineer,
+            &eco_id,
+            &BlastRadiusInput::without_scenes(&ledger, &[bad_po], &[]),
+        )
+        .expect_err("zero fx_rate_to_functional must be rejected");
+    assert!(matches!(err_fx, ErpError::Validation(_)), "{err_fx:?}");
+
+    // 3. Valid JPY + MXN POs produce exact currency-converted AmendPoLine actions on implement_eco!
+    let pos = vec![po_jpy, po_mxn];
+    ecm.analyze_blast_radius(
+        &store,
+        &engineer,
+        &eco_id,
+        &BlastRadiusInput::without_scenes(&ledger, &pos, &[]),
+    )
+    .unwrap();
+
+    let mut registry = RevisionRegistry::new();
+    registry
+        .register(PartRevision {
+            part_id: part,
+            rev: Revision::from("A"),
+            status: RevisionStatus::Released,
+            effective_from: d(2025, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("100.00"),
+            supersedes: None,
+            superseded_by: None,
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .unwrap();
+
+    ecm.submit_for_approval(&store, &engineer, &eco_id).unwrap();
+    ecm.approve_eco(&store, &engineer, &eco_id).unwrap();
+    let impl_res = ecm
+        .implement_eco(&store, &engineer, &eco_id, &mut registry)
+        .unwrap();
+
+    // 15,000 JPY + (15.00 USD / 0.0067) = 15,000 + 2,238.806... -> 17,239 JPY (0 decimal places!)
+    assert!(
+        impl_res.disposition_actions.iter().any(|a| matches!(
+            a,
+            DispositionAction::AmendPoLine {
+                po_id,
+                currency,
+                new_unit_price,
+                ..
+            } if po_id == "PO-JPY-2026"
+                && *currency == Currency::JPY
+                && *new_unit_price == dec("17239")
+        )),
+        "expected JPY-converted AmendPoLine (17239 JPY, NOT 115), got: {:?}",
+        impl_res.disposition_actions
+    );
+
+    // 115.00 USD / 0.05 = 2300.00 MXN
+    assert!(
+        impl_res.disposition_actions.iter().any(|a| matches!(
+            a,
+            DispositionAction::AmendPoLine {
+                po_id,
+                currency,
+                new_unit_price,
+                ..
+            } if po_id == "PO-MXN-2026"
+                && *currency == Currency::MXN
+                && *new_unit_price == dec("2300.00")
+        )),
+        "expected MXN-converted AmendPoLine (2300.00 MXN), got: {:?}",
+        impl_res.disposition_actions
+    );
+}
+
+#[test]
+fn rt4_p9_p1_13_14_15_and_rt3_p9_p0_01_ecm_multiccy_scoping_parent_wo_and_replay_guards() {
+    use bomcad_ops::WorkOrderStatus;
+
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let other_plant = PlantId::from("US-02");
+    let part = PartId::from("BRK-P9");
+    let conn = PartId::from("CONN-4PIN");
+    let engineer = actor_with_role("eng-p9", Role::Engineer, vec!["US01"]);
+    let buyer = actor_with_role("buyer-p9", Role::Buyer, vec!["US01"]);
+    let admin = Actor::system_admin("admin-p9");
+
+    // 1. RT4-P9-P1-13: USD ECO with PO(currency=USD, functional=MXN, fx=20) uses open_value_tx ($1,000 USD),
+    //    NOT 20,000 MXN; and rejects mismatched StockPosition.currency / WorkOrder.currency.
+    {
+        let po_usd_mxn = PurchaseOrder::draft(
+            "PO-USD-MXN",
+            company.clone(),
+            plant.clone(),
+            VendorId::from("V-1"),
+            Currency::USD,
+            Currency::MXN,
+            dec("20.00"),
+            None,
+            vec![PoLine {
+                line_no: 10,
+                part_id: part.clone(),
+                description: "Bracket".into(),
+                ordered_qty: dec("10"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: None,
+            }],
+            &buyer,
+            &store,
+            "procure",
+        )
+        .unwrap();
+        let ledger_usd = StockLedger::project(&store, &company).unwrap();
+        let mut ecm = EcmEngine::new("ecm-p9");
+        let eco_id = EcoId::from("ECO-P9-CCY");
+        ecm.draft_eco(
+            &store,
+            &engineer,
+            DraftEcoInput {
+                id: eco_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: part.clone(),
+                from_rev: Revision::from("A"),
+                to_rev: Revision::from("B"),
+                title: "Safety bracket".into(),
+                description: "Mandatory safety".into(),
+                reason: EcoReason::Safety,
+                interchangeability: Interchangeability::NonInterchangeable,
+                wbs_id: None,
+                effective_date: d(2026, 5, 1),
+                serial_from: None,
+                git_commit: None,
+                currency: Currency::USD,
+                before_bom: vec![],
+                after_bom: vec![],
+                before_unit_cost: Some(dec("100.00")),
+                after_unit_cost: Some(dec("100.00")),
+                before_scene: None,
+                after_scene: None,
+                rework_cost_per_unit: None,
+            },
+        )
+        .unwrap();
+        let res = ecm
+            .analyze_blast_radius(
+                &store,
+                &engineer,
+                &eco_id,
+                &BlastRadiusInput::without_scenes(&ledger_usd, &[po_usd_mxn], &[]),
+            )
+            .unwrap();
+        let rep = res.eco.blast_radius.as_ref().unwrap();
+        assert_eq!(rep.affected_po_lines[0].open_exposure, dec("1000.00"));
+        assert_eq!(rep.affected_po_lines[0].exposure_currency, Currency::USD);
+        assert_eq!(rep.financial_impact.po_exposure, dec("1000.00"));
+
+        // Mismatched StockPosition currency (MXN vs USD ECO) must return Err(Validation).
+        let store_mxn = InMemoryEventStore::new();
+        let policy_mxn = LedgerPolicy::new(Currency::MXN);
+        LedgerService::post_movement(
+            &store_mxn,
+            &admin,
+            &policy_mxn,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                StorageLocation::from("FG01"),
+                part.clone(),
+                Qty::each(5),
+                dec("2000.00"),
+                d(2026, 4, 1),
+                "GR-MXN",
+            ),
+        )
+        .unwrap();
+        let ledger_mxn = StockLedger::project(&store_mxn, &company).unwrap();
+        let err = ecm
+            .analyze_blast_radius(
+                &store,
+                &engineer,
+                &eco_id,
+                &BlastRadiusInput::without_scenes(&ledger_mxn, &[], &[]),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ErpError::Validation(_)));
+    }
+
+    // 2. RT4-P9-P1-14 & RT4-P9-P1-15:
+    //    - Unrelated-WBS WO & PO under CustomerRequest ECO get ContinueOldRev / Keep.
+    //    - Non-mandatory AdapterRequired with est_rework >= inventory_value gets UseAsIs (NOT Scrap).
+    //    - Parent WO (ConsumesChangedPart) with issued_qty == 0 gets ReworkInPlace @ $0 and preserves parent revision!
+    //    - Multi-line BOM removing 1 of 2 lines for CONN-4PIN does NOT treat CONN-4PIN as removed.
+    {
+        let store2 = InMemoryEventStore::new();
+        let policy_usd = LedgerPolicy::new(Currency::USD);
+        LedgerService::post_movement(
+            &store2,
+            &admin,
+            &policy_usd,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                StorageLocation::from("FG01"),
+                part.clone(),
+                Qty::each(2),
+                dec("100.00"),
+                d(2026, 4, 1),
+                "GR-PART",
+            ),
+        )
+        .unwrap();
+        LedgerService::post_movement(
+            &store2,
+            &admin,
+            &policy_usd,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                StorageLocation::from("Q01"),
+                conn.clone(),
+                Qty::each(10),
+                dec("10.00"),
+                d(2026, 4, 1),
+                "GR-CONN",
+            )
+            .with_bucket(StockBucket::ProjectQStock(WbsId::from("WBS-PRJ-A"))),
+        )
+        .unwrap();
+        let ledger2 = StockLedger::project(&store2, &company).unwrap();
+
+        let po_other_wbs = PurchaseOrder::draft(
+            "PO-WBS-B",
+            company.clone(),
+            plant.clone(),
+            VendorId::from("V-1"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 10,
+                part_id: part.clone(),
+                description: "Bracket for WBS-B".into(),
+                ordered_qty: dec("5"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                weight_kg_per_unit: None,
+                wbs_id: Some(WbsId::from("WBS-PRJ-B")),
+                expected_delivery: None,
+            }],
+            &buyer,
+            &store2,
+            "procure",
+        )
+        .unwrap();
+
+        let mut ops = OpsEngine::new("ops-p9");
+        ops.register_work_center(WorkCenter::new(
+            "WC-1",
+            plant.clone(),
+            "Bay 1",
+            WorkCenterKind::Assembly,
+            480,
+            dec("50.00"),
+            dec("50.00"),
+            BusinessCalendar::standard_mon_fri("US-01"),
+        ))
+        .unwrap();
+        ops.register_routing(Routing {
+            id: RoutingId::from("RTG-1"),
+            part_id: part.clone(),
+            revision: Revision::from("A"),
+            plant: plant.clone(),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::from("WC-1"),
+                description: "Build".into(),
+                setup_minutes: dec("10"),
+                run_minutes_per_unit: dec("10"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .unwrap();
+        ops.register_routing(Routing {
+            id: RoutingId::from("RTG-PARENT"),
+            part_id: PartId::from("TROLLEY-ASM"),
+            revision: Revision::from("G"),
+            plant: plant.clone(),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::from("WC-1"),
+                description: "Assemble".into(),
+                setup_minutes: dec("10"),
+                run_minutes_per_unit: dec("10"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .unwrap();
+        // Unrelated WBS-B WO (Planned, zero WIP)
+        ops.create_work_order(
+            &store2,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::from("WO-WBS-B"),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: part.clone(),
+                revision: Revision::from("A"),
+                planned_qty: Qty::each(10),
+                routing_id: RoutingId::from("RTG-1"),
+                wbs_id: Some(WbsId::from("WBS-PRJ-B")),
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(dec("100.00")),
+                planned_start: d(2026, 4, 1),
+                planned_due: d(2026, 4, 20),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap();
+        // Parent assembly WO on WBS-A with $500,000 sunk WIP but 0 issued qty of changed child part!
+        ops.create_work_order(
+            &store2,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::from("WO-PARENT-G"),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: PartId::from("TROLLEY-ASM"),
+                revision: Revision::from("G"),
+                planned_qty: Qty::each(1),
+                routing_id: RoutingId::from("RTG-PARENT"),
+                wbs_id: Some(WbsId::from("WBS-PRJ-A")),
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(dec("500000.00")),
+                planned_start: d(2026, 4, 1),
+                planned_due: d(2026, 4, 20),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: part.clone(),
+                    required_qty: Qty::each(1),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: dec("50.00"),
+                    storage_location: StorageLocation::from("FG01"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+        let mut wos: Vec<_> = ops.work_orders().values().cloned().collect();
+        for w in &mut wos {
+            if w.id == WorkOrderId::from("WO-PARENT-G") {
+                w.status = WorkOrderStatus::InProgress;
+                w.wip_functional_balance = dec("500000.00");
+            }
+        }
+
+        let mut ecm = EcmEngine::new("ecm-p9-b");
+        let eco_id = EcoId::from("ECO-P9-WBS-A");
+        ecm.draft_eco(
+            &store2,
+            &engineer,
+            DraftEcoInput {
+                id: eco_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: part.clone(),
+                from_rev: Revision::from("A"),
+                to_rev: Revision::from("B"),
+                title: "Customer WBS-A change".into(),
+                description: "Remove line 20 of CONN-4PIN (keep line 10)".into(),
+                reason: EcoReason::CustomerRequest,
+                interchangeability: Interchangeability::NonInterchangeable,
+                wbs_id: Some(WbsId::from("WBS-PRJ-A")),
+                effective_date: d(2026, 5, 1),
+                serial_from: None,
+                git_commit: None,
+                currency: Currency::USD,
+                before_bom: vec![
+                    RevisionBomLine {
+                        line_no: 10,
+                        component_part_id: conn.clone(),
+                        component_rev: None,
+                        qty: Qty::each(1),
+                        unit_cost: dec("10.00"),
+                        reference_designator: Some("J1".into()),
+                        notes: None,
+                    },
+                    RevisionBomLine {
+                        line_no: 20,
+                        component_part_id: conn.clone(),
+                        component_rev: None,
+                        qty: Qty::each(1),
+                        unit_cost: dec("10.00"),
+                        reference_designator: Some("J2".into()),
+                        notes: None,
+                    },
+                ],
+                after_bom: vec![RevisionBomLine {
+                    line_no: 10,
+                    component_part_id: conn.clone(),
+                    component_rev: None,
+                    qty: Qty::each(1),
+                    unit_cost: dec("10.00"),
+                    reference_designator: Some("J1".into()),
+                    notes: None,
+                }],
+                before_unit_cost: Some(dec("100.00")),
+                after_unit_cost: Some(dec("90.00")),
+                before_scene: None,
+                after_scene: None,
+                rework_cost_per_unit: None,
+            },
+        )
+        .unwrap();
+        let rep = ecm
+            .analyze_blast_radius(
+                &store2,
+                &engineer,
+                &eco_id,
+                &BlastRadiusInput::without_scenes(&ledger2, &[po_other_wbs], &wos),
+            )
+            .unwrap()
+            .eco
+            .blast_radius
+            .unwrap();
+
+        // CONN-4PIN is still in after_bom line 10 -> MUST NOT be in removed_or_replaced_parts or affected_stock!
+        assert!(!rep.bom_diff.removed_or_replaced_parts().contains(&conn));
+        assert!(!rep.affected_stock.iter().any(|s| s.part_id == conn));
+
+        // Unrelated WBS-B PO -> Keep!
+        assert_eq!(rep.affected_po_lines[0].recommended_disposition, PoDisposition::Keep);
+
+        // Unrelated WBS-B WO -> ContinueOldRev!
+        let wo_b = rep
+            .affected_work_orders
+            .iter()
+            .find(|w| w.work_order_id == WorkOrderId::from("WO-WBS-B"))
+            .unwrap();
+        assert_eq!(wo_b.recommended_disposition, WipDisposition::ContinueOldRev);
+
+        // Parent WO with issued_qty == 0 -> ReworkInPlace @ $0 (NOT $500k ScrapWip!) and target_revision == "G"!
+        let wo_parent = rep
+            .affected_work_orders
+            .iter()
+            .find(|w| w.work_order_id == WorkOrderId::from("WO-PARENT-G"))
+            .unwrap();
+        assert_eq!(wo_parent.recommended_disposition, WipDisposition::ReworkInPlace);
+        assert_eq!(wo_parent.rework_cost, Decimal::ZERO);
+        assert_eq!(wo_parent.scrap_writeoff, Decimal::ZERO);
+        let actions = rep.build_disposition_actions(
+            &Revision::from("B"),
+            dec("90.00"),
+            &Interchangeability::NonInterchangeable,
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            DispositionAction::ReworkWorkOrderInPlace {
+                work_order_id,
+                part_id,
+                target_revision,
+                ..
+            } if work_order_id == &WorkOrderId::from("WO-PARENT-G")
+                && part_id == &PartId::from("TROLLEY-ASM")
+                && target_revision == &Revision::from("G")
+        )));
+
+        // Non-mandatory AdapterRequired with est_rework >= inventory_value -> UseAsIs (NOT Scrap).
+        let eco_opt = EcoId::from("ECO-P9-OPT-ADAPT");
+        ecm.draft_eco(
+            &store2,
+            &engineer,
+            DraftEcoInput {
+                id: eco_opt.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: part.clone(),
+                from_rev: Revision::from("A"),
+                to_rev: Revision::from("B"),
+                title: "Optional improvement".into(),
+                description: "Design improvement with expensive adapter".into(),
+                reason: EcoReason::DesignImprovement,
+                interchangeability: Interchangeability::AdapterRequired(PartId::from("KIT-1")),
+                wbs_id: None,
+                effective_date: d(2026, 5, 1),
+                serial_from: None,
+                git_commit: None,
+                currency: Currency::USD,
+                before_bom: vec![],
+                after_bom: vec![RevisionBomLine {
+                    line_no: 10,
+                    component_part_id: conn.clone(),
+                    component_rev: None,
+                    qty: Qty::each(1),
+                    unit_cost: dec("10.00"),
+                    reference_designator: Some("J1".into()),
+                    notes: None,
+                }],
+                before_unit_cost: Some(dec("100.00")),
+                after_unit_cost: Some(dec("100.00")),
+                before_scene: None,
+                after_scene: None,
+                rework_cost_per_unit: Some(dec("500.00")),
+            },
+        )
+        .unwrap();
+        let rep_opt = ecm
+            .analyze_blast_radius(
+                &store2,
+                &engineer,
+                &eco_opt,
+                &BlastRadiusInput::without_scenes(&ledger2, &[], &[]),
+            )
+            .unwrap()
+            .eco
+            .blast_radius
+            .unwrap();
+        assert_eq!(rep_opt.affected_stock[0].recommended_disposition, StockDisposition::UseAsIs);
+        assert_eq!(rep_opt.affected_stock[0].scrap_writeoff, Decimal::ZERO);
+
+        // 3. RT3-P9-P0-01: EcoEngine::replay_from_store ignores cross-plant and invalid-state eco.approved/implemented.
+        let eco_opt_agg_id = EcmEngine::aggregate_id(&company, &eco_opt);
+        store2
+            .append(&[
+                EventEnvelope::new(
+                    company.clone(),
+                    Some(other_plant),
+                    "rogue",
+                    "rogue",
+                    "eco",
+                    eco_opt_agg_id.as_str(),
+                    "eco.approved",
+                    serde_json::json!({
+                        "eco_id": eco_opt.as_str(),
+                        "approved_by": "rogue",
+                        "approved_at": "2026-05-02T00:00:00Z"
+                    }),
+                ),
+                EventEnvelope::new(
+                    company.clone(),
+                    Some(plant.clone()),
+                    "rogue",
+                    "rogue",
+                    "eco",
+                    eco_opt_agg_id.as_str(),
+                    "eco.implemented",
+                    serde_json::json!({
+                        "eco_id": eco_opt.as_str(),
+                        "implemented_by": "rogue",
+                        "implemented_at": "2026-05-03T00:00:00Z"
+                    }),
+                ),
+            ])
+            .unwrap();
+        let replayed_ecm = EcmEngine::replay_from_store(&store2, &company, "ecm-replay").unwrap();
+        assert_eq!(replayed_ecm.eco(&eco_opt).unwrap().status, EcoStatus::Analyzed);
+    }
+}
+
+#[test]
+fn regression_rt4_p10_p0_11_cross_plant_rbac_scoping_and_multi_plant_auth() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant_1 = PlantId::from("US-01");
+    let plant_2 = PlantId::from("US-02");
+    let part = PartId::from("BRK-CROSS-PLANT");
+
+    let admin = Actor::system_admin("admin-p10");
+    let eng_us01 = Actor {
+        id: "eng_us01".into(),
+        display_name: "US-01 Engineer".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![company.clone()],
+        allowed_plants: vec![plant_1.clone()],
+    };
+    let eng_all_us = actor_with_role("eng_all_us", Role::Engineer, vec!["US01"]);
+    let buyer = actor_with_role("buyer-us", Role::Buyer, vec!["US01"]);
+
+    // Seed stock in BOTH US-01 ($200) and restricted US-02 ($50,000).
+    let policy = LedgerPolicy::new(Currency::USD);
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "FG01",
+            part.clone(),
+            Qty::each(2),
+            dec("100.00"),
+            d(2026, 4, 1),
+            "GR-US01",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-02",
+            "FG02",
+            part.clone(),
+            Qty::each(500),
+            dec("100.00"),
+            d(2026, 4, 1),
+            "GR-US02-SECRET",
+        ),
+    )
+    .unwrap();
+    let stock_ledger = StockLedger::project(&store, &company).unwrap();
+
+    // Seed open POs in US-01 ($300) and restricted US-02 ($40,000).
+    let mut po_us01 = PurchaseOrder::draft(
+        "PO-US01-01",
+        company.clone(),
+        plant_1.clone(),
+        VendorId::from("V-1"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "US-01 bracket".into(),
+            ordered_qty: dec("3"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("100.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 1)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_us01.approve(&buyer, &store, "procure").unwrap();
+
+    let mut po_us02 = PurchaseOrder::draft(
+        "PO-US02-SECRET",
+        company.clone(),
+        plant_2.clone(),
+        VendorId::from("V-SECRET"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "US-02 secret bracket".into(),
+            ordered_qty: dec("400"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("100.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 1)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_us02.approve(&buyer, &store, "procure").unwrap();
+
+    // Seed in-flight WorkOrders in US-01 ($160 WIP) and restricted US-02 ($80,000 WIP).
+    let mut ops = OpsEngine::new("ops-p10");
+    for (wc_id, pl) in [("WC-US01", &plant_1), ("WC-US02", &plant_2)] {
+        ops.register_work_center(WorkCenter::new(
+            wc_id,
+            pl.clone(),
+            "Mill",
+            WorkCenterKind::Cnc,
+            480,
+            dec("50.00"),
+            dec("50.00"),
+            BusinessCalendar::standard_mon_fri(pl.as_str()),
+        ))
+        .unwrap();
+        ops.register_routing(Routing {
+            id: RoutingId::from(format!("RTG-{pl}")),
+            part_id: part.clone(),
+            revision: Revision::from("A"),
+            plant: pl.clone(),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::from(wc_id),
+                description: "Machine".into(),
+                setup_minutes: dec("10"),
+                run_minutes_per_unit: dec("10"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .unwrap();
+    }
+    for (wo_id, pl, qty, unit_cost) in [
+        ("WO-US01-1", &plant_1, 2i64, dec("80.00")),
+        ("WO-US02-SECRET", &plant_2, 1000i64, dec("80.00")),
+    ] {
+        ops.create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::from(wo_id),
+                company: company.clone(),
+                plant: pl.clone(),
+                part_id: part.clone(),
+                revision: Revision::from("A"),
+                planned_qty: Qty::each(qty),
+                routing_id: RoutingId::from(format!("RTG-{pl}")),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(dec("100.00")),
+                planned_start: d(2026, 4, 1),
+                planned_due: d(2026, 5, 1),
+                git_commit: None,
+                reservations: vec![ComponentReservation {
+                    part_id: PartId::from("RAW-BLANK"),
+                    required_qty: Qty::each(qty),
+                    issued_qty: Decimal::ZERO,
+                    unit_standard_cost: unit_cost,
+                    storage_location: StorageLocation::from("RAW"),
+                    backflush: false,
+                }],
+            },
+        )
+        .unwrap();
+        ops.release_work_order(&store, &admin, &WorkOrderId::from(wo_id), d(2026, 4, 1))
+            .unwrap();
+        ops.issue_kit(&store, &admin, &WorkOrderId::from(wo_id), d(2026, 4, 2), None)
+            .unwrap();
+    }
+
+    let pos = vec![po_us01, po_us02];
+    let wos: Vec<_> = ops.work_orders().values().cloned().collect();
+
+    let mut reg = RevisionRegistry::new();
+    reg.register(PartRevision {
+        part_id: part.clone(),
+        rev: Revision::from("A"),
+        status: RevisionStatus::Released,
+        effective_from: d(2025, 1, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![],
+        unit_cost: dec("100.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .unwrap();
+
+    // 1. Plant-scoped ECO drafted, analyzed, approved, and implemented by eng_us01 ONLY touches US-01!
+    let mut ecm = EcmEngine::new("ecm-p10-rbac");
+    let eco_id = EcoId::from("ECO-US01-SCOPED");
+    ecm.draft_eco(
+        &store,
+        &eng_us01,
+        DraftEcoInput {
+            id: eco_id.clone(),
+            company: company.clone(),
+            plant: plant_1.clone(),
+            part_id: part.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "US-01 safety cutover".into(),
+            description: "Must not disclose or scrap US-02".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::NonInterchangeable,
+            wbs_id: None,
+            effective_date: d(2026, 5, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("120.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+
+    let mut plant_scoped_input = BlastRadiusInput::without_scenes(&stock_ledger, &pos, &wos);
+    plant_scoped_input.options.cancel_open_pos_for_resourcing = true;
+    let analyzed = ecm
+        .analyze_blast_radius(&store, &eng_us01, &eco_id, &plant_scoped_input)
+        .unwrap();
+    let rep = analyzed.eco.blast_radius.as_ref().unwrap();
+    assert_eq!(rep.affected_stock.len(), 1);
+    assert_eq!(rep.affected_stock[0].plant, plant_1);
+    assert_eq!(rep.affected_po_lines.len(), 1);
+    assert_eq!(rep.affected_po_lines[0].po_id, "PO-US01-01");
+    assert_eq!(rep.affected_po_lines[0].plant, Some(plant_1.clone()));
+    assert_eq!(rep.affected_work_orders.len(), 1);
+    assert_eq!(
+        rep.affected_work_orders[0].work_order_id,
+        WorkOrderId::from("WO-US01-1")
+    );
+    // Financials reflect ONLY US-01: $200 stock + $160 WIP = $360 scrap; $300 PO exposure.
+    assert_eq!(rep.financial_impact.scrap_writeoff, dec("360.00"));
+    assert_eq!(rep.financial_impact.po_exposure, dec("300.00"));
+
+    ecm.submit_for_approval(&store, &eng_us01, &eco_id).unwrap();
+    ecm.approve_eco(&store, &eng_us01, &eco_id).unwrap();
+    let mut reg_scoped = reg.clone();
+    let impl_res = ecm
+        .implement_eco(&store, &eng_us01, &eco_id, &mut reg_scoped)
+        .unwrap();
+    assert_eq!(impl_res.disposition_actions.len(), 3);
+    assert!(!impl_res.disposition_actions.iter().any(|a| match a {
+        DispositionAction::ScrapStock { stock_key, .. } => stock_key.plant == plant_2,
+        DispositionAction::CancelPoLine { po_id, .. }
+        | DispositionAction::AmendPoLine { po_id, .. } => po_id == "PO-US02-SECRET",
+        DispositionAction::ScrapWorkOrderWip { work_order_id, .. } => {
+            work_order_id == &WorkOrderId::from("WO-US02-SECRET")
+        }
+        _ => false,
+    }));
+
+    // 2. Company-wide opt-in (`include_all_company_plants = true`) enforces Authorizer::check on EVERY affected plant!
+    let eco_co_id = EcoId::from("ECO-US01-COMPANYWIDE");
+    ecm.draft_eco(
+        &store,
+        &eng_us01,
+        DraftEcoInput {
+            id: eco_co_id.clone(),
+            company: company.clone(),
+            plant: plant_1.clone(),
+            part_id: part.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "Company-wide cutover".into(),
+            description: "Requires cross-plant authorization".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::NonInterchangeable,
+            wbs_id: None,
+            effective_date: d(2026, 5, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("120.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+
+    let mut all_plants_input = BlastRadiusInput::without_scenes(&stock_ledger, &pos, &wos);
+    all_plants_input.options.include_all_company_plants = true;
+
+    // Restricted actor eng_us01 cannot analyze company-wide ECO touching US-02!
+    let err_analyze = ecm
+        .analyze_blast_radius(&store, &eng_us01, &eco_co_id, &all_plants_input)
+        .expect_err("eng_us01 must be rejected before disclosing US-02 financials");
+    assert!(matches!(err_analyze, ErpError::Unauthorized { .. }));
+
+    // Company-wide engineer succeeds and sees both plants.
+    let co_analyzed = ecm
+        .analyze_blast_radius(&store, &eng_all_us, &eco_co_id, &all_plants_input)
+        .unwrap();
+    let co_rep = co_analyzed.eco.blast_radius.as_ref().unwrap();
+    assert_eq!(co_rep.affected_stock.len(), 2);
+    assert_eq!(co_rep.affected_po_lines.len(), 2);
+    assert_eq!(co_rep.affected_work_orders.len(), 2);
+    assert!(co_rep.affected_plants().contains(&plant_1));
+    assert!(co_rep.affected_plants().contains(&plant_2));
+
+    // Restricted actor eng_us01 cannot submit, reject, approve, or implement an ECO whose blast radius affects US-02!
+    assert!(matches!(
+        ecm.submit_for_approval(&store, &eng_us01, &eco_co_id),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(matches!(
+        ecm.reject_eco(&store, &eng_us01, &eco_co_id, "blocked"),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    ecm.submit_for_approval(&store, &eng_all_us, &eco_co_id)
+        .unwrap();
+    assert!(matches!(
+        ecm.approve_eco(&store, &eng_us01, &eco_co_id),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    ecm.approve_eco(&store, &eng_all_us, &eco_co_id).unwrap();
+    let mut reg_co = reg.clone();
+    assert!(matches!(
+        ecm.implement_eco(&store, &eng_us01, &eco_co_id, &mut reg_co),
+        Err(ErpError::Unauthorized { .. })
+    ));
+    assert!(
+        reg_co.get(&part, &Revision::from("B")).is_none(),
+        "rejected cross-plant implement_eco must not mutate revision registry"
+    );
+
+    // Company-wide engineer can implement across both plants.
+    let co_impl = ecm
+        .implement_eco(&store, &eng_all_us, &eco_co_id, &mut reg_co)
+        .unwrap();
+    assert_eq!(co_impl.disposition_actions.len(), 6);
+}
+
+#[test]
+fn regression_rt4_p10_p1_17_po_amendment_reconciliation_uom_and_exposure_currency() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let part = PartId::from("VALVE-P17");
+    let engineer = actor_with_role("eng-p17", Role::Engineer, vec!["US01"]);
+    let buyer = actor_with_role("buyer-p17", Role::Buyer, vec!["US01"]);
+    let ledger = StockLedger::project(&store, &company).unwrap();
+
+    let mut base_reg = RevisionRegistry::new();
+    base_reg
+        .register(PartRevision {
+            part_id: part.clone(),
+            rev: Revision::from("A"),
+            status: RevisionStatus::Released,
+            effective_from: d(2025, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("100.00"),
+            supersedes: None,
+            superseded_by: None,
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .unwrap();
+
+    // 1. Negotiated vendor discount ($80 vs $100 standard) + ECO cost increase ($100 -> $120 = +$20/Ea):
+    //    FinancialImpact.po_amendment_cost_delta == +$2,000 AND AmendPoLine.new_unit_price == $100.00!
+    let mut po_disc = PurchaseOrder::draft(
+        "PO-DISC-100",
+        company.clone(),
+        plant.clone(),
+        VendorId::from("V-DISC"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "Negotiated discount valve".into(),
+            ordered_qty: dec("100"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("80.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 1)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_disc.approve(&buyer, &store, "procure").unwrap();
+
+    // 2. PO line in Pair UoM (50 Pair = 100 Ea @ $160/Pair = $8,000):
+    //    +$20/Ea = +$40/Pair -> new_unit_price == $200.00/Pair, amendment_cost_delta == +$2,000.00!
+    let mut po_pair = PurchaseOrder::draft(
+        "PO-PAIR-50",
+        company.clone(),
+        plant.clone(),
+        VendorId::from("V-PAIR"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "Valve sold in pairs".into(),
+            ordered_qty: dec("50"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Pair,
+            unit_price: dec("160.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 1)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_pair.approve(&buyer, &store, "procure").unwrap();
+
+    // 3. PO where po.currency == eco.currency (USD) != po.functional_currency (EUR):
+    //    open_exposure MUST be USD ($800.00) AND exposure_currency MUST be USD (NOT EUR)!
+    let mut po_usd_eur = PurchaseOrder::draft(
+        "PO-USD-FUNC-EUR",
+        company.clone(),
+        plant.clone(),
+        VendorId::from("V-EU-SUB"),
+        Currency::USD,
+        Currency::EUR,
+        dec("0.90"),
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "USD PO on EUR entity".into(),
+            ordered_qty: dec("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("80.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: Some(d(2026, 6, 1)),
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_usd_eur.approve(&buyer, &store, "procure").unwrap();
+
+    let mut ecm = EcmEngine::new("ecm-p17");
+    let eco_id = EcoId::from("ECO-P17-PRICE");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_id.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: part.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "Valve seat upgrade (+$20/ea)".into(),
+            description: "Standard cost $100 -> $120".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::NonInterchangeable,
+            wbs_id: None,
+            effective_date: d(2026, 6, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("120.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+
+    let pos = vec![po_disc, po_pair, po_usd_eur];
+    let analyzed = ecm
+        .analyze_blast_radius(
+            &store,
+            &engineer,
+            &eco_id,
+            &BlastRadiusInput::without_scenes(&ledger, &pos, &[]),
+        )
+        .unwrap();
+    let rep = analyzed.eco.blast_radius.as_ref().unwrap();
+
+    let line_disc = rep
+        .affected_po_lines
+        .iter()
+        .find(|p| p.po_id == "PO-DISC-100")
+        .unwrap();
+    assert_eq!(line_disc.open_exposure, dec("8000.00"));
+    assert_eq!(line_disc.amendment_cost_delta, dec("2000.00"));
+    assert_eq!(line_disc.amended_unit_price, Some(dec("100.00")));
+    assert_eq!(line_disc.exposure_currency, Currency::USD);
+
+    let line_pair = rep
+        .affected_po_lines
+        .iter()
+        .find(|p| p.po_id == "PO-PAIR-50")
+        .unwrap();
+    assert_eq!(line_pair.open_exposure, dec("8000.00"));
+    assert_eq!(line_pair.amendment_cost_delta, dec("2000.00"));
+    assert_eq!(line_pair.amended_unit_price, Some(dec("200.00")));
+    assert_eq!(line_pair.exposure_currency, Currency::USD);
+
+    let line_usd_eur = rep
+        .affected_po_lines
+        .iter()
+        .find(|p| p.po_id == "PO-USD-FUNC-EUR")
+        .unwrap();
+    assert_eq!(line_usd_eur.open_exposure, dec("800.00"));
+    assert_eq!(line_usd_eur.exposure_currency, Currency::USD);
+    assert_eq!(line_usd_eur.functional_currency, Currency::EUR);
+    assert_eq!(line_usd_eur.amendment_cost_delta, dec("200.00"));
+    assert_eq!(line_usd_eur.amended_unit_price, Some(dec("100.00")));
+
+    // Total PO amendment delta = $2,000 + $2,000 + $200 = $4,200.00.
+    assert_eq!(rep.financial_impact.po_amendment_cost_delta, dec("4200.00"));
+
+    ecm.submit_for_approval(&store, &engineer, &eco_id).unwrap();
+    ecm.approve_eco(&store, &engineer, &eco_id).unwrap();
+    let mut reg = base_reg.clone();
+    let impl_res = ecm
+        .implement_eco(&store, &engineer, &eco_id, &mut reg)
+        .unwrap();
+
+    // Verify AmendPoLine.new_unit_price reconciles EXACTLY with FinancialImpact for all 3 POs!
+    assert!(impl_res.disposition_actions.iter().any(|a| matches!(
+        a,
+        DispositionAction::AmendPoLine {
+            po_id,
+            new_unit_price,
+            currency,
+            ..
+        } if po_id == "PO-DISC-100" && *new_unit_price == dec("100.00") && *currency == Currency::USD
+    )));
+    assert!(impl_res.disposition_actions.iter().any(|a| matches!(
+        a,
+        DispositionAction::AmendPoLine {
+            po_id,
+            new_unit_price,
+            currency,
+            ..
+        } if po_id == "PO-PAIR-50" && *new_unit_price == dec("200.00") && *currency == Currency::USD
+    )));
+    assert!(impl_res.disposition_actions.iter().any(|a| matches!(
+        a,
+        DispositionAction::AmendPoLine {
+            po_id,
+            new_unit_price,
+            currency,
+            ..
+        } if po_id == "PO-USD-FUNC-EUR" && *new_unit_price == dec("100.00") && *currency == Currency::USD
+    )));
+
+    // 4. Incompatible (Kg vs Ea) and ambiguous (Pack vs Ea) PO line UoMs are rejected!
+    for (bad_po_id, bad_unit) in [("PO-BAD-KG", Unit::Kg), ("PO-BAD-PACK", Unit::Pack)] {
+        let bad_po = PurchaseOrder::draft(
+            bad_po_id,
+            company.clone(),
+            plant.clone(),
+            VendorId::from("V-BAD"),
+            Currency::USD,
+            Currency::USD,
+            Decimal::ONE,
+            None,
+            vec![PoLine {
+                line_no: 10,
+                part_id: part.clone(),
+                description: "Bad UoM PO".into(),
+                ordered_qty: dec("5"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: bad_unit,
+                unit_price: dec("100.00"),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: None,
+            }],
+            &buyer,
+            &store,
+            "procure",
+        )
+        .unwrap();
+        let eco_uom_id = EcoId::from(format!("ECO-UOM-{bad_po_id}"));
+        ecm.draft_eco(
+            &store,
+            &engineer,
+            DraftEcoInput {
+                id: eco_uom_id.clone(),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: part.clone(),
+                from_rev: Revision::from("A"),
+                to_rev: Revision::from("B"),
+                title: "UoM validation".into(),
+                description: "Reject incompatible PO UoM".into(),
+                reason: EcoReason::Safety,
+                interchangeability: Interchangeability::DropIn,
+                wbs_id: None,
+                effective_date: d(2026, 6, 1),
+                serial_from: None,
+                git_commit: None,
+                currency: Currency::USD,
+                before_bom: vec![],
+                after_bom: vec![],
+                before_unit_cost: Some(dec("100.00")),
+                after_unit_cost: Some(dec("120.00")),
+                before_scene: None,
+                after_scene: None,
+                rework_cost_per_unit: None,
+            },
+        )
+        .unwrap();
+        let err = ecm
+            .analyze_blast_radius(
+                &store,
+                &engineer,
+                &eco_uom_id,
+                &BlastRadiusInput::without_scenes(&ledger, &[bad_po], &[]),
+            )
+            .expect_err("incompatible or ambiguous PO line UoM must fail validation");
+        assert!(matches!(err, ErpError::Validation(_)), "{err:?}");
+    }
+
+    // 5. Large cost reduction clamping at $0 reconciles amendment_cost_delta with clamped $0 price!
+    let mut po_clamp = PurchaseOrder::draft(
+        "PO-CLAMP-0",
+        company.clone(),
+        plant.clone(),
+        VendorId::from("V-CLAMP"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![PoLine {
+            line_no: 10,
+            part_id: part.clone(),
+            description: "Clamped price line".into(),
+            ordered_qty: dec("10"),
+            received_qty: Decimal::ZERO,
+            invoiced_qty: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("80.00"),
+            weight_kg_per_unit: None,
+            wbs_id: None,
+            expected_delivery: None,
+        }],
+        &buyer,
+        &store,
+        "procure",
+    )
+    .unwrap();
+    po_clamp.approve(&buyer, &store, "procure").unwrap();
+    let eco_clamp = EcoId::from("ECO-CLAMP-0");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_clamp.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: part.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "Huge cost down".into(),
+            description: "Price clamps at $0".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::DropIn,
+            wbs_id: None,
+            effective_date: d(2026, 6, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("10.00")), // -$90 delta on $80 PO -> clamps to $0 (-$80/ea)
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+    let rep_clamp = ecm
+        .analyze_blast_radius(
+            &store,
+            &engineer,
+            &eco_clamp,
+            &BlastRadiusInput::without_scenes(&ledger, &[po_clamp], &[]),
+        )
+        .unwrap()
+        .eco
+        .blast_radius
+        .unwrap();
+    assert_eq!(rep_clamp.affected_po_lines[0].amended_unit_price, Some(dec("0.00")));
+    assert_eq!(rep_clamp.affected_po_lines[0].amendment_cost_delta, dec("-800.00"));
+}
+
+#[test]
+fn regression_rt4_p10_p1_18_supersession_status_serial_bounds_and_date_overlaps() {
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let engineer = actor_with_role("eng-p18", Role::Engineer, vec!["US01"]);
+    let ledger = StockLedger::project(&store, &company).unwrap();
+    let part = PartId::from("GEARBOX-P18");
+
+    let mut reg = RevisionRegistry::new();
+    reg.register(PartRevision {
+        part_id: part.clone(),
+        rev: Revision::from("A"),
+        status: RevisionStatus::Released,
+        effective_from: d(2026, 1, 1),
+        effective_to: Some(d(2026, 12, 31)),
+        serial_from: Some("SN-001".into()),
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![],
+        unit_cost: dec("500.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .unwrap();
+    reg.register(PartRevision {
+        part_id: part.clone(),
+        rev: Revision::from("D-DRAFT"),
+        status: RevisionStatus::Draft,
+        effective_from: d(2026, 2, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![],
+        unit_cost: dec("510.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .unwrap();
+    reg.register(PartRevision {
+        part_id: part.clone(),
+        rev: Revision::from("0-OBS"),
+        status: RevisionStatus::Obsolete,
+        effective_from: d(2024, 1, 1),
+        effective_to: Some(d(2025, 12, 31)),
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![],
+        unit_cost: dec("450.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .unwrap();
+
+    let make_candidate = |rev: &str, eff: NaiveDate, sf: Option<&str>| PartRevision {
+        part_id: part.clone(),
+        rev: Revision::from(rev),
+        status: RevisionStatus::Released,
+        effective_from: eff,
+        effective_to: None,
+        serial_from: sf.map(str::to_string),
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![],
+        unit_cost: dec("520.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    };
+
+    // 1. Typo/unregistered from_rev='Z' when Rev A is Released MUST fail (no dual Released!).
+    assert!(matches!(
+        reg.release_superseding_revision(
+            &Revision::from("Z"),
+            make_candidate("B", d(2026, 6, 1), Some("SN-100"))
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(reg.get(&part, &Revision::from("B")).is_none());
+    assert_eq!(reg.current_released(&part).unwrap().rev, Revision::from("A"));
+
+    // Also verify through EcmEngine::implement_eco with typo from_rev='Z'!
+    let mut ecm = EcmEngine::new("ecm-p18");
+    let eco_typo = EcoId::from("ECO-TYPO-Z");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_typo.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: part.clone(),
+            from_rev: Revision::from("Z"),
+            to_rev: Revision::from("B"),
+            title: "Typo from_rev".into(),
+            description: "Must fail implement_eco".into(),
+            reason: EcoReason::DesignImprovement,
+            interchangeability: Interchangeability::DropIn,
+            wbs_id: None,
+            effective_date: d(2026, 6, 1),
+            serial_from: Some("SN-100".into()),
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("500.00")),
+            after_unit_cost: Some(dec("520.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+    ecm.analyze_blast_radius(
+        &store,
+        &engineer,
+        &eco_typo,
+        &BlastRadiusInput::without_scenes(&ledger, &[], &[]),
+    )
+    .unwrap();
+    ecm.submit_for_approval(&store, &engineer, &eco_typo).unwrap();
+    ecm.approve_eco(&store, &engineer, &eco_typo).unwrap();
+    assert!(matches!(
+        ecm.implement_eco(&store, &engineer, &eco_typo, &mut reg),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(reg.get(&part, &Revision::from("B")).is_none());
+
+    // 2. Superseding a Draft or Obsolete from_rev MUST fail!
+    assert!(matches!(
+        reg.release_superseding_revision(
+            &Revision::from("D-DRAFT"),
+            make_candidate("B", d(2026, 6, 1), None)
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        reg.release_superseding_revision(
+            &Revision::from("0-OBS"),
+            make_candidate("B", d(2026, 6, 1), None)
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 3. Inverted effective_from (< old.effective_from) and inverted/equal serial_from MUST fail!
+    assert!(matches!(
+        reg.release_superseding_revision(
+            &Revision::from("A"),
+            make_candidate("B", d(2025, 12, 31), Some("SN-100"))
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        reg.release_superseding_revision(
+            &Revision::from("A"),
+            make_candidate("B", d(2026, 6, 1), Some("SN-001"))
+        ),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 4. Valid cutover clamps pre-existing effective_to (2026-12-31 -> 2026-05-31) AND bounds serial_to (SN-099)!
+    let (released_b, sup_a) = reg
+        .release_superseding_revision(
+            &Revision::from("A"),
+            make_candidate("B", d(2026, 6, 1), Some("SN-100")),
+        )
+        .unwrap();
+    let sup_a = sup_a.expect("Rev A superseded");
+    assert_eq!(released_b.status, RevisionStatus::Released);
+    assert_eq!(sup_a.status, RevisionStatus::Superseded);
+    assert_eq!(sup_a.effective_to, Some(d(2026, 5, 31)));
+    assert_eq!(sup_a.serial_to.as_deref(), Some("SN-099"));
+
+    // Rev A is NO LONGER effective for SN-100 or SN-200, and NO LONGER overlaps on 2026-06-01!
+    let rev_a_stored = reg.get(&part, &Revision::from("A")).unwrap();
+    assert!(rev_a_stored.is_effective_for_serial("SN-001"));
+    assert!(rev_a_stored.is_effective_for_serial("SN-099"));
+    assert!(!rev_a_stored.is_effective_for_serial("SN-100"));
+    assert!(!rev_a_stored.is_effective_for_serial("SN-200"));
+    assert!(rev_a_stored.is_effective_on(d(2026, 5, 31)));
+    assert!(!rev_a_stored.is_effective_on(d(2026, 6, 1)));
+    assert_eq!(reg.resolve_by_serial(&part, "SN-050").unwrap().rev, Revision::from("A"));
+    assert_eq!(reg.resolve_by_serial(&part, "SN-100").unwrap().rev, Revision::from("B"));
+    assert_eq!(reg.resolve_by_serial(&part, "SN-200").unwrap().rev, Revision::from("B"));
+    assert_eq!(reg.resolve_by_date(&part, d(2026, 5, 31)).unwrap().rev, Revision::from("A"));
+    assert_eq!(reg.resolve_by_date(&part, d(2026, 6, 1)).unwrap().rev, Revision::from("B"));
+}
+
+#[test]
+fn regression_rt4_p10_p1_19_parent_wo_component_scrap_rev_filter_proration_and_negative_wip() {
+    use bomcad_ops::WorkOrderStatus;
+
+    let store = InMemoryEventStore::new();
+    let company = CompanyCode::from("US01");
+    let plant = PlantId::from("US-01");
+    let bracket = PartId::from("BRK-P19");
+    let crane = PartId::from("CRANE-200K");
+    let admin = Actor::system_admin("admin-p19");
+    let engineer = actor_with_role("eng-p19", Role::Engineer, vec!["US01"]);
+
+    // Seed a negative ledger WIP balance (-$500) on WO-NEG-LEDGER via GR from order without prior GI.
+    let policy = LedgerPolicy::new(Currency::USD);
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_from_order(
+            "US01",
+            "US-01",
+            "FG01",
+            bracket.clone(),
+            Qty::each(5),
+            dec("100.00"),
+            d(2026, 4, 2),
+            "WO-NEG-LEDGER",
+        ),
+    )
+    .unwrap();
+    let ledger = StockLedger::project(&store, &company).unwrap();
+    assert_eq!(ledger.wip_balance_for_order("WO-NEG-LEDGER"), dec("-500.00"));
+
+    let mut ops = OpsEngine::new("ops-p19");
+    ops.register_work_center(WorkCenter::new(
+        "WC-P19",
+        plant.clone(),
+        "Crane Bay",
+        WorkCenterKind::Assembly,
+        480,
+        dec("100.00"),
+        dec("100.00"),
+        BusinessCalendar::standard_mon_fri("US-01"),
+    ))
+    .unwrap();
+    for (rtg_id, p, r) in [
+        ("RTG-BRK-A", &bracket, "A"),
+        ("RTG-BRK-B", &bracket, "B"),
+        ("RTG-BRK-C", &bracket, "C"),
+        ("RTG-CRANE", &crane, "A"),
+    ] {
+        ops.register_routing(Routing {
+            id: RoutingId::from(rtg_id),
+            part_id: p.clone(),
+            revision: Revision::from(r),
+            plant: plant.clone(),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::from("WC-P19"),
+                description: "Build".into(),
+                setup_minutes: dec("10"),
+                run_minutes_per_unit: dec("10"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .unwrap();
+    }
+
+    // 1. Parent WO for $200k crane with 2x $100 brackets issued (mandatory ECO, rework_cost_per_unit=None).
+    ops.create_work_order(
+        &store,
+        &admin,
+        CreateWorkOrderInput {
+            id: WorkOrderId::from("WO-CRANE-200K"),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: crane.clone(),
+            revision: Revision::from("A"),
+            planned_qty: Qty::each(1),
+            routing_id: RoutingId::from("RTG-CRANE"),
+            wbs_id: None,
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: Some(dec("200000.00")),
+            planned_start: d(2026, 4, 1),
+            planned_due: d(2026, 6, 1),
+            git_commit: None,
+            reservations: vec![ComponentReservation {
+                part_id: bracket.clone(),
+                required_qty: Qty::each(2),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: dec("100.00"),
+                storage_location: StorageLocation::from("FG01"),
+                backflush: false,
+            }],
+        },
+    )
+    .unwrap();
+
+    // 2. PrimaryPart WOs at Rev A (affected), Rev B (target -> excluded), and Rev C (newer -> MUST NOT be swept!).
+    for (wo_id, rev, rtg_id) in [
+        ("WO-BRK-A", "A", "RTG-BRK-A"),
+        ("WO-BRK-B", "B", "RTG-BRK-B"),
+        ("WO-BRK-C", "C", "RTG-BRK-C"),
+        ("WO-NEG-LEDGER", "A", "RTG-BRK-A"),
+    ] {
+        ops.create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::from(wo_id),
+                company: company.clone(),
+                plant: plant.clone(),
+                part_id: bracket.clone(),
+                revision: Revision::from(rev),
+                planned_qty: Qty::each(5),
+                routing_id: RoutingId::from(rtg_id),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(dec("100.00")),
+                planned_start: d(2026, 4, 1),
+                planned_due: d(2026, 5, 1),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap();
+    }
+
+    // 3. Partially completed parent WO: planned_qty=10, completed_qty=6 (remaining=4), 20 brackets issued upfront.
+    ops.create_work_order(
+        &store,
+        &admin,
+        CreateWorkOrderInput {
+            id: WorkOrderId::from("WO-CRANE-PARTIAL"),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: crane.clone(),
+            revision: Revision::from("A"),
+            planned_qty: Qty::each(10),
+            routing_id: RoutingId::from("RTG-CRANE"),
+            wbs_id: None,
+            currency: Currency::USD,
+            functional_currency: Currency::USD,
+            fx_rate: Decimal::ONE,
+            standard_unit_cost: Some(dec("10000.00")),
+            planned_start: d(2026, 4, 1),
+            planned_due: d(2026, 6, 1),
+            git_commit: None,
+            reservations: vec![ComponentReservation {
+                part_id: bracket.clone(),
+                required_qty: Qty::each(20),
+                issued_qty: Decimal::ZERO,
+                unit_standard_cost: dec("100.00"),
+                storage_location: StorageLocation::from("FG01"),
+                backflush: false,
+            }],
+        },
+    )
+    .unwrap();
+
+    let mut wos: Vec<_> = ops.work_orders().values().cloned().collect();
+    for w in &mut wos {
+        match w.id.as_str() {
+            "WO-CRANE-200K" => {
+                w.status = WorkOrderStatus::InProgress;
+                w.wip_functional_balance = dec("200000.00");
+                w.reservations[0].issued_qty = dec("2");
+            }
+            "WO-CRANE-PARTIAL" => {
+                w.status = WorkOrderStatus::InProgress;
+                w.completed_qty = dec("6");
+                w.wip_functional_balance = dec("50000.00");
+                w.reservations[0].issued_qty = dec("20");
+            }
+            "WO-BRK-A" | "WO-BRK-C" => {
+                w.status = WorkOrderStatus::InProgress;
+                w.wip_functional_balance = dec("400.00");
+            }
+            "WO-NEG-LEDGER" => {
+                w.status = WorkOrderStatus::InProgress;
+                w.wip_functional_balance = Decimal::ZERO;
+            }
+            _ => {}
+        }
+    }
+
+    // Run mandatory A -> B ECO with rework_cost_per_unit = None.
+    let mut ecm = EcmEngine::new("ecm-p19");
+    let eco_no_rework = EcoId::from("ECO-P19-NO-REWORK");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_no_rework.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: bracket.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "Mandatory bracket upgrade".into(),
+            description: "Non-reworkable bracket change".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::NonInterchangeable,
+            wbs_id: None,
+            effective_date: d(2026, 5, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("120.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+
+    let rep = ecm
+        .analyze_blast_radius(
+            &store,
+            &engineer,
+            &eco_no_rework,
+            &BlastRadiusInput::without_scenes(&ledger, &[], &wos),
+        )
+        .unwrap()
+        .eco
+        .blast_radius
+        .unwrap();
+
+    // Newer Rev C and target Rev B WOs MUST NOT be swept!
+    assert!(
+        !rep.affected_work_orders
+            .iter()
+            .any(|w| w.work_order_id == WorkOrderId::from("WO-BRK-C")),
+        "newer Rev C WO must not be swept by A -> B ECO"
+    );
+    assert!(
+        !rep.affected_work_orders
+            .iter()
+            .any(|w| w.work_order_id == WorkOrderId::from("WO-BRK-B")),
+        "target Rev B WO must not be swept"
+    );
+
+    // $200k crane WO: ReworkInPlace with $200 component scrap write-off (NOT $200,000 ScrapWip!).
+    let wo_crane = rep
+        .affected_work_orders
+        .iter()
+        .find(|w| w.work_order_id == WorkOrderId::from("WO-CRANE-200K"))
+        .unwrap();
+    assert_eq!(wo_crane.recommended_disposition, WipDisposition::ReworkInPlace);
+    assert_eq!(wo_crane.scrap_writeoff, dec("200.00"));
+    assert_eq!(wo_crane.rework_cost, dec("0.00"));
+
+    // Partially completed parent WO (6/10 done -> 4/10 remaining -> 8 of 20 brackets): $800 component scrap!
+    let wo_partial = rep
+        .affected_work_orders
+        .iter()
+        .find(|w| w.work_order_id == WorkOrderId::from("WO-CRANE-PARTIAL"))
+        .unwrap();
+    assert_eq!(wo_partial.recommended_disposition, WipDisposition::ReworkInPlace);
+    assert_eq!(wo_partial.scrap_writeoff, dec("800.00"));
+
+    // Negative WIP ledger balance (-$500) clamped to $0.00 (NEVER negative scrap_writeoff!).
+    let wo_neg = rep
+        .affected_work_orders
+        .iter()
+        .find(|w| w.work_order_id == WorkOrderId::from("WO-NEG-LEDGER"))
+        .unwrap();
+    assert_eq!(wo_neg.wip_balance, dec("0.00"));
+    assert_eq!(wo_neg.scrap_writeoff, dec("0.00"));
+
+    // PrimaryPart Rev A WO still scraps its own $400 WIP.
+    let wo_brk_a = rep
+        .affected_work_orders
+        .iter()
+        .find(|w| w.work_order_id == WorkOrderId::from("WO-BRK-A"))
+        .unwrap();
+    assert_eq!(wo_brk_a.recommended_disposition, WipDisposition::ScrapWip);
+    assert_eq!(wo_brk_a.scrap_writeoff, dec("400.00"));
+
+    // Total WIP scrap = $200 (crane brackets) + $800 (partial crane brackets) + $400 (WO-BRK-A) + $0 (neg) = $1,400.
+    // Stock scrap = 5 * $100 = $500 (from the GR-from-order stock). Total = $1,900.00!
+    assert_eq!(rep.financial_impact.scrap_writeoff, dec("1900.00"));
+
+    // Disposition actions MUST NOT emit ScrapWorkOrderWip for the $200k crane!
+    let actions = rep.build_disposition_actions(
+        &Revision::from("B"),
+        dec("120.00"),
+        &Interchangeability::NonInterchangeable,
+    );
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        DispositionAction::ScrapWorkOrderWip { work_order_id, .. }
+            if work_order_id == &WorkOrderId::from("WO-CRANE-200K")
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        DispositionAction::ReworkWorkOrderInPlace {
+            work_order_id,
+            target_revision,
+            ..
+        } if work_order_id == &WorkOrderId::from("WO-CRANE-200K")
+            && target_revision == &Revision::from("A")
+    )));
+
+    // 4. Proration under rework_cost_per_unit = $25: 20 issued * (4 remaining / 10 planned) = 8 brackets -> $200 rework!
+    let eco_rework = EcoId::from("ECO-P19-REWORK");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_rework.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: bracket.clone(),
+            from_rev: Revision::from("A"),
+            to_rev: Revision::from("B"),
+            title: "Reworkable bracket upgrade".into(),
+            description: "Prorate rework across uncompleted parent units only".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::AdapterRequired(PartId::from("KIT-P19")),
+            wbs_id: None,
+            effective_date: d(2026, 5, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("100.00")),
+            after_unit_cost: Some(dec("110.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: Some(dec("25.00")),
+        },
+    )
+    .unwrap();
+    let rep_rw = ecm
+        .analyze_blast_radius(
+            &store,
+            &engineer,
+            &eco_rework,
+            &BlastRadiusInput::without_scenes(&ledger, &[], &wos),
+        )
+        .unwrap()
+        .eco
+        .blast_radius
+        .unwrap();
+    let wo_partial_rw = rep_rw
+        .affected_work_orders
+        .iter()
+        .find(|w| w.work_order_id == WorkOrderId::from("WO-CRANE-PARTIAL"))
+        .unwrap();
+    assert_eq!(wo_partial_rw.recommended_disposition, WipDisposition::ReworkInPlace);
+    assert_eq!(wo_partial_rw.rework_cost, dec("200.00")); // 8 * $25, NOT 20 * $25 = $500!
+    assert_eq!(wo_partial_rw.scrap_writeoff, dec("0.00"));
+
+    // 5. Optional revision_registry enables sweeping older ancestor revisions (Rev A during B -> C) without sweeping Rev C!
+    let mut rev_reg = RevisionRegistry::new();
+    rev_reg
+        .register(PartRevision {
+            part_id: bracket.clone(),
+            rev: Revision::from("A"),
+            status: RevisionStatus::Superseded,
+            effective_from: d(2024, 1, 1),
+            effective_to: Some(d(2025, 12, 31)),
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("100.00"),
+            supersedes: None,
+            superseded_by: Some(Revision::from("B")),
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .unwrap();
+    rev_reg
+        .register(PartRevision {
+            part_id: bracket.clone(),
+            rev: Revision::from("B"),
+            status: RevisionStatus::Released,
+            effective_from: d(2026, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("110.00"),
+            supersedes: Some(Revision::from("A")),
+            superseded_by: None,
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        })
+        .unwrap();
+    let eco_bc = EcoId::from("ECO-P19-B-TO-C");
+    ecm.draft_eco(
+        &store,
+        &engineer,
+        DraftEcoInput {
+            id: eco_bc.clone(),
+            company: company.clone(),
+            plant: plant.clone(),
+            part_id: bracket.clone(),
+            from_rev: Revision::from("B"),
+            to_rev: Revision::from("C"),
+            title: "B to C cutover".into(),
+            description: "Sweeps Rev A and B via registry, excludes Rev C".into(),
+            reason: EcoReason::Safety,
+            interchangeability: Interchangeability::NonInterchangeable,
+            wbs_id: None,
+            effective_date: d(2026, 6, 1),
+            serial_from: None,
+            git_commit: None,
+            currency: Currency::USD,
+            before_bom: vec![],
+            after_bom: vec![],
+            before_unit_cost: Some(dec("110.00")),
+            after_unit_cost: Some(dec("130.00")),
+            before_scene: None,
+            after_scene: None,
+            rework_cost_per_unit: None,
+        },
+    )
+    .unwrap();
+    let mut input_with_reg = BlastRadiusInput::without_scenes(&ledger, &[], &wos);
+    input_with_reg.options = BlastRadiusOptions {
+        revision_registry: Some(rev_reg),
+        ..BlastRadiusOptions::default()
+    };
+    let rep_bc = ecm
+        .analyze_blast_radius(&store, &engineer, &eco_bc, &input_with_reg)
+        .unwrap()
+        .eco
+        .blast_radius
+        .unwrap();
+    assert!(rep_bc
+        .affected_work_orders
+        .iter()
+        .any(|w| w.work_order_id == WorkOrderId::from("WO-BRK-A")));
+    assert!(rep_bc
+        .affected_work_orders
+        .iter()
+        .any(|w| w.work_order_id == WorkOrderId::from("WO-BRK-B")));
+    assert!(!rep_bc
+        .affected_work_orders
+        .iter()
+        .any(|w| w.work_order_id == WorkOrderId::from("WO-BRK-C")));
+}
+
+#[test]
+fn regression_rt4_p10_p1_20_multicompany_occ_forged_draft_obsolete_bom_cycle_diff_and_adapter_rework()
+{
+    let store = InMemoryEventStore::new();
+    let us01 = CompanyCode::from("US01");
+    let de01 = CompanyCode::from("DE01");
+    let plant_us = PlantId::from("US-01");
+    let plant_de = PlantId::from("DE-01");
+    let eng_us = actor_with_role("eng-us-20", Role::Engineer, vec!["US01"]);
+    let eng_de = actor_with_role("eng-de-20", Role::Engineer, vec!["DE01"]);
+    let admin = Actor::system_admin("admin-20");
+
+    // 1a. Cross-company identical EcoId("ECO-2026-0001") MUST NOT collide in OCC or desync replay!
+    let shared_eco_id = EcoId::from("ECO-2026-0001");
+    let mut ecm_us = EcmEngine::new("ecm-us");
+    let mut ecm_de = EcmEngine::new("ecm-de");
+
+    let draft_input = |co: &CompanyCode, pl: &PlantId, ccy: Currency| DraftEcoInput {
+        id: shared_eco_id.clone(),
+        company: co.clone(),
+        plant: pl.clone(),
+        part_id: PartId::from("P-SHARED-20"),
+        from_rev: Revision::from("A"),
+        to_rev: Revision::from("B"),
+        title: format!("ECO for {co}"),
+        description: "Multi-company isolation test".into(),
+        reason: EcoReason::CostReduction,
+        interchangeability: Interchangeability::DropIn,
+        wbs_id: None,
+        effective_date: d(2026, 6, 1),
+        serial_from: None,
+        git_commit: None,
+        currency: ccy,
+        before_bom: vec![],
+        after_bom: vec![],
+        before_unit_cost: Some(dec("100.00")),
+        after_unit_cost: Some(dec("95.00")),
+        before_scene: None,
+        after_scene: None,
+        rework_cost_per_unit: None,
+    };
+
+    ecm_us
+        .draft_eco(&store, &eng_us, draft_input(&us01, &plant_us, Currency::USD))
+        .expect("US01 draft succeeds");
+    ecm_de
+        .draft_eco(&store, &eng_de, draft_input(&de01, &plant_de, Currency::EUR))
+        .expect("DE01 draft with identical EcoId must NOT collide in OCC");
+
+    let ledger_us = StockLedger::project(&store, &us01).unwrap();
+    let ledger_de = StockLedger::project(&store, &de01).unwrap();
+    ecm_de
+        .analyze_blast_radius(
+            &store,
+            &eng_de,
+            &shared_eco_id,
+            &BlastRadiusInput::without_scenes(&ledger_de, &[], &[]),
+        )
+        .unwrap();
+    ecm_de
+        .submit_for_approval(&store, &eng_de, &shared_eco_id)
+        .unwrap();
+    ecm_de
+        .approve_eco(&store, &eng_de, &shared_eco_id)
+        .unwrap();
+
+    // Replay US01 from shared store: eco_versions MUST stay synced to US01's scoped stream (version 1)!
+    let mut replayed_us = EcmEngine::replay_from_store(&store, &us01, "ecm-us-replay").unwrap();
+    assert_eq!(
+        replayed_us.eco(&shared_eco_id).unwrap().status,
+        EcoStatus::Draft
+    );
+    replayed_us
+        .analyze_blast_radius(
+            &store,
+            &eng_us,
+            &shared_eco_id,
+            &BlastRadiusInput::without_scenes(&ledger_us, &[], &[]),
+        )
+        .expect("US01 analyze after replay must succeed with zero OCC version desync");
+
+    // 1b. Forged eco.drafted with status=Approved MUST be rejected on replay (cannot skip approval)!
+    let forged_id = EcoId::from("ECO-FORGED-APPROVED");
+    let forged_agg = EcmEngine::aggregate_id(&us01, &forged_id);
+    let forged_eco = Eco {
+        id: forged_id.clone(),
+        company: us01.clone(),
+        plant: plant_us.clone(),
+        part_id: PartId::from("P-FORGED"),
+        from_rev: Revision::from("A"),
+        to_rev: Revision::from("B"),
+        title: "Forged approved draft".into(),
+        description: "Attempt to skip CCB approval".into(),
+        reason: EcoReason::Safety,
+        interchangeability: Interchangeability::DropIn,
+        status: EcoStatus::Approved,
+        wbs_id: None,
+        effective_date: d(2026, 6, 1),
+        serial_from: None,
+        git_commit: None,
+        currency: Currency::USD,
+        before_bom: vec![],
+        after_bom: vec![],
+        before_unit_cost: dec("10.00"),
+        after_unit_cost: dec("10.00"),
+        before_scene: None,
+        after_scene: None,
+        rework_cost_per_unit: None,
+        blast_radius: None,
+        drafted_by: "attacker".into(),
+        drafted_at: chrono::Utc::now(),
+        analyzed_by: None,
+        analyzed_at: None,
+        submitted_by: None,
+        submitted_at: None,
+        approved_by: Some("attacker".into()),
+        approved_at: Some(chrono::Utc::now()),
+        implemented_by: None,
+        implemented_at: None,
+        rejected_by: None,
+        rejected_at: None,
+        rejection_reason: None,
+    };
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(plant_us.clone()),
+            "attacker",
+            "attacker",
+            "eco",
+            forged_agg.as_str(),
+            "eco.drafted",
+            serde_json::json!({ "eco": forged_eco }),
+        )])
+        .unwrap();
+    let replayed_after_forge =
+        EcmEngine::replay_from_store(&store, &us01, "ecm-us-verify").unwrap();
+    assert!(
+        replayed_after_forge.eco(&forged_id).is_none(),
+        "forged eco.drafted with status=Approved must be ignored on replay"
+    );
+
+    // 2a. Obsolete/Superseded revision BOM MUST NOT trigger false BOM cycle on active refactor!
+    let mut reg = RevisionRegistry::new();
+    reg.register(PartRevision {
+        part_id: PartId::from("MOD-B"),
+        rev: Revision::from("A"),
+        status: RevisionStatus::Obsolete,
+        effective_from: d(2023, 1, 1),
+        effective_to: Some(d(2024, 12, 31)),
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![RevisionBomLine::new(10, "MOD-A", Qty::each(1), dec("10.00"))],
+        unit_cost: dec("10.00"),
+        supersedes: None,
+        superseded_by: Some(Revision::from("B")),
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .unwrap();
+    reg.register(PartRevision {
+        part_id: PartId::from("MOD-B"),
+        rev: Revision::from("B"),
+        status: RevisionStatus::Released,
+        effective_from: d(2025, 1, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![], // refactored: MOD-B Rev B no longer depends on MOD-A
+        unit_cost: dec("12.00"),
+        supersedes: Some(Revision::from("A")),
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .unwrap();
+    reg.register(PartRevision {
+        part_id: PartId::from("MOD-A"),
+        rev: Revision::from("B"),
+        status: RevisionStatus::Released,
+        effective_from: d(2026, 1, 1),
+        effective_to: None,
+        serial_from: None,
+        serial_to: None,
+        git_commit: None,
+        bom_lines: vec![RevisionBomLine::new(10, "MOD-B", Qty::each(1), dec("12.00"))],
+        unit_cost: dec("15.00"),
+        supersedes: None,
+        superseded_by: None,
+        superseded_by_part: None,
+        interchangeability: Interchangeability::DropIn,
+    })
+    .expect("active MOD-A -> MOD-B (unpinned) must NOT falsely cycle through Obsolete MOD-B Rev A");
+
+    // Explicitly pinning the obsolete revision (component_rev = Some("A")) STILL catches the exact cycle!
+    assert!(matches!(
+        reg.register(PartRevision {
+            part_id: PartId::from("MOD-A"),
+            rev: Revision::from("C"),
+            status: RevisionStatus::Draft,
+            effective_from: d(2026, 2, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![
+                RevisionBomLine::new(10, "MOD-B", Qty::each(1), dec("10.00")).with_rev("A")
+            ],
+            unit_cost: dec("15.00"),
+            supersedes: None,
+            superseded_by: None,
+            superseded_by_part: None,
+            interchangeability: Interchangeability::DropIn,
+        }),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 2b. Circular supersessions (same-part and multi-hop cross-part) rejected on register() AND upsert()!
+    let make_sup = |part: &str, rev: &str, next_part: Option<&str>, next_rev: Option<&str>| {
+        PartRevision {
+            part_id: PartId::from(part),
+            rev: Revision::from(rev),
+            status: RevisionStatus::Superseded,
+            effective_from: d(2025, 1, 1),
+            effective_to: None,
+            serial_from: None,
+            serial_to: None,
+            git_commit: None,
+            bom_lines: vec![],
+            unit_cost: dec("5.00"),
+            supersedes: None,
+            superseded_by: next_rev.map(Revision::from),
+            superseded_by_part: next_part.map(PartId::from),
+            interchangeability: Interchangeability::DropIn,
+        }
+    };
+    reg.register(make_sup("SUP-1", "A", Some("SUP-2"), Some("A")))
+        .unwrap();
+    reg.register(make_sup("SUP-2", "A", Some("SUP-3"), Some("A")))
+        .unwrap();
+    assert!(matches!(
+        reg.register(make_sup("SUP-3", "A", Some("SUP-1"), Some("A"))),
+        Err(ErpError::Validation(_))
+    ));
+    assert!(matches!(
+        reg.upsert(make_sup("SUP-3", "A", Some("SUP-1"), Some("A"))),
+        Err(ErpError::Validation(_))
+    ));
+    reg.register(make_sup("SUP-3", "A", None, None)).unwrap();
+    assert!(matches!(
+        reg.upsert(make_sup("SUP-3", "A", Some("SUP-1"), Some("A"))),
+        Err(ErpError::Validation(_))
+    ));
+
+    // 3. BOM diff Pass 3 prioritizes reference_designator match over line_no match!
+    let bom_before = vec![
+        RevisionBomLine::new(10, "MCU-OLD", Qty::each(1), dec("15.00")).with_designator("U1"),
+    ];
+    let bom_after = vec![
+        RevisionBomLine::new(10, "RES-10K", Qty::each(1), dec("0.10")).with_designator("R1"),
+        RevisionBomLine::new(20, "MCU-NEW", Qty::each(1), dec("18.00")).with_designator("U1"),
+    ];
+    let diff = compute_bom_diff(&bom_before, &bom_after);
+    assert_eq!(diff.substituted_count, 1);
+    assert_eq!(diff.added_count, 1);
+    assert_eq!(diff.removed_count, 0);
+    assert!(diff.diffs.iter().any(|x| {
+        x.kind == BomDiffKind::Substituted
+            && x.reference_designator.as_deref() == Some("U1")
+            && x.old_part_id == Some(PartId::from("MCU-OLD"))
+            && x.new_part_id == Some(PartId::from("MCU-NEW"))
+    }));
+    assert!(diff.diffs.iter().any(|x| {
+        x.kind == BomDiffKind::Added
+            && x.reference_designator.as_deref() == Some("R1")
+            && x.new_part_id == Some(PartId::from("RES-10K"))
+    }));
+
+    // 4. Non-mandatory CostReduction AdapterRequired has zero discontinuity between $49, $50, and None rework!
+    let store_ad = InMemoryEventStore::new();
+    let part_ad = PartId::from("HOUSING-ADAPT-20");
+    let policy_usd = LedgerPolicy::new(Currency::USD);
+    LedgerService::post_movement(
+        &store_ad,
+        &admin,
+        &policy_usd,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "FG01",
+            part_ad.clone(),
+            Qty::each(1),
+            dec("50.00"),
+            d(2026, 4, 1),
+            "GR-AD-50",
+        ),
+    )
+    .unwrap();
+    let ledger_ad = StockLedger::project(&store_ad, &us01).unwrap();
+    let mut ecm_ad = EcmEngine::new("ecm-ad");
+
+    for (label, rc) in [
+        ("49", Some(dec("49.00"))),
+        ("50", Some(dec("50.00"))),
+        ("none", None),
+    ] {
+        let id = EcoId::from(format!("ECO-COST-ADAPT-{label}"));
+        ecm_ad
+            .draft_eco(
+                &store_ad,
+                &eng_us,
+                DraftEcoInput {
+                    id: id.clone(),
+                    company: us01.clone(),
+                    plant: plant_us.clone(),
+                    part_id: part_ad.clone(),
+                    from_rev: Revision::from("A"),
+                    to_rev: Revision::from("B"),
+                    title: "Non-mandatory cost reduction".into(),
+                    description: "Must not recommend costly rework over $0 UseAsIs".into(),
+                    reason: EcoReason::CostReduction,
+                    interchangeability: Interchangeability::AdapterRequired(PartId::from("KIT-AD")),
+                    wbs_id: None,
+                    effective_date: d(2026, 6, 1),
+                    serial_from: None,
+                    git_commit: None,
+                    currency: Currency::USD,
+                    before_bom: vec![],
+                    after_bom: vec![RevisionBomLine::new(
+                        10,
+                        "RIB-INSERT",
+                        Qty::each(1),
+                        dec("2.00"),
+                    )],
+                    before_unit_cost: Some(dec("50.00")),
+                    after_unit_cost: Some(dec("45.00")),
+                    before_scene: None,
+                    after_scene: None,
+                    rework_cost_per_unit: rc,
+                },
+            )
+            .unwrap();
+        let rep = ecm_ad
+            .analyze_blast_radius(
+                &store_ad,
+                &eng_us,
+                &id,
+                &BlastRadiusInput::without_scenes(&ledger_ad, &[], &[]),
+            )
+            .unwrap()
+            .eco
+            .blast_radius
+            .unwrap();
+        assert_eq!(
+            rep.affected_stock[0].recommended_disposition,
+            StockDisposition::UseAsIs,
+            "rework_cost_per_unit={rc:?} must recommend UseAsIs for non-mandatory CostReduction"
+        );
+        assert_eq!(rep.affected_stock[0].rework_cost, dec("0.00"));
+        assert_eq!(rep.affected_stock[0].scrap_writeoff, dec("0.00"));
+        assert_eq!(rep.financial_impact.total_transition_cost, dec("0.00"));
+    }
 }

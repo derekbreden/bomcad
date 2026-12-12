@@ -826,6 +826,18 @@ impl PurchaseOrder {
         if id.trim().is_empty() {
             return Err(ErpError::Validation("PO id cannot be empty".into()));
         }
+        let existing_drafts = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("po".to_string()),
+            aggregate_id: Some(id.clone()),
+            event_type: Some("po.drafted".to_string()),
+            ..Default::default()
+        })?;
+        if !existing_drafts.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "duplicate PO id '{id}' for company '{company}'"
+            )));
+        }
         if fx_rate_to_functional <= Decimal::ZERO {
             return Err(ErpError::Validation(format!(
                 "PO '{id}' fx_rate_to_functional must be positive, got {fx_rate_to_functional}"
@@ -1343,6 +1355,9 @@ impl PurchaseOrder {
         let mut meta = PoGrIrMetadata::default();
         let mut cum_received_by_line: BTreeMap<u32, Decimal> = BTreeMap::new();
         for ev in events {
+            if ev.company != self.company || ev.plant.as_ref() != Some(&self.plant) {
+                continue;
+            }
             match ev.event_type.as_str() {
                 "po.received" => {
                     let p: PoReceivedPayload = serde_json::from_value(ev.payload)?;

@@ -505,6 +505,7 @@ impl ItFatturaPaPack {
             xml.push_str("      </DettaglioLinee>\n");
         }
 
+        let mut split_payment_iva = Decimal::ZERO;
         for ((pct, natura_opt), (imponibile, imposta)) in &riepilogo {
             xml.push_str("      <DatiRiepilogo>\n");
             let _ = writeln!(
@@ -533,6 +534,7 @@ impl ItFatturaPaPack {
                 );
             } else {
                 let esigibilita = if format == FatturaPaFormat::Fpa12 {
+                    split_payment_iva += *imposta;
                     "S" // Scissione dei pagamenti (split payment PA)
                 } else {
                     "I" // Esigibilità immediata
@@ -544,6 +546,10 @@ impl ItFatturaPaPack {
         xml.push_str("    </DatiBeniServizi>\n");
 
         // 3. DatiPagamento
+        // Under PA Split Payment (Art. 17-ter DPR 633/1972, EsigibilitaIVA="S"), the PA remits
+        // IVA directly to the Treasury, so ImportoPagamento is net of split-payment IVA while
+        // ImportoTotaleDocumento remains the gross invoice total.
+        let importo_pagamento = round_tax(invoice.grand_total - split_payment_iva, 2);
         xml.push_str("    <DatiPagamento>\n");
         xml.push_str("      <CondizioniPagamento>TP02</CondizioniPagamento>\n");
         xml.push_str("      <DettaglioPagamento>\n");
@@ -563,7 +569,7 @@ impl ItFatturaPaPack {
         let _ = writeln!(
             xml,
             "        <ImportoPagamento>{}</ImportoPagamento>",
-            format_tax_fixed(invoice.grand_total, 2)
+            format_tax_fixed(importo_pagamento, 2)
         );
         let istituto = truncate_latin(&self.config.istituto_finanziario, 80);
         if !istituto.is_empty() {
@@ -1272,6 +1278,7 @@ struct ParsedFatturaRiepilogo {
     natura: Option<String>,
     imponibile: Option<Decimal>,
     imposta: Option<Decimal>,
+    esigibilita_iva: Option<String>,
     riferimento_normativo: Option<String>,
 }
 
@@ -1454,6 +1461,11 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
                                 }
                             }
                         }
+                        "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/EsigibilitaIVA" => {
+                            if let Some(r) = current_riep.as_mut() {
+                                r.esigibilita_iva = Some(text);
+                            }
+                        }
                         "FatturaElettronica/FatturaElettronicaBody/DatiBeniServizi/DatiRiepilogo/RiferimentoNormativo" => {
                             if let Some(r) = current_riep.as_mut() {
                                 r.riferimento_normativo = Some(text);
@@ -1607,6 +1619,7 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
 
         let mut sum_imponibile = Decimal::ZERO;
         let mut sum_imposta = Decimal::ZERO;
+        let mut split_payment_iva = Decimal::ZERO;
         let mut riep_groups: BTreeMap<(Decimal, Option<String>), Decimal> = BTreeMap::new();
         for (idx, r) in body.riepiloghi.iter().enumerate() {
             let rate = r.aliquota_iva.unwrap_or(Decimal::ZERO);
@@ -1614,6 +1627,9 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
             let tax = r.imposta.unwrap_or(Decimal::ZERO);
             sum_imponibile += imp;
             sum_imposta += tax;
+            if r.esigibilita_iva.as_deref() == Some("S") {
+                split_payment_iva += tax;
+            }
 
             let expected_tax = round_tax(imp * (rate / Decimal::from(100)), 2);
             if round_tax(tax, 2) != expected_tax {
@@ -1667,10 +1683,11 @@ fn validate_fatturapa_semantics(xml: &str, errors: &mut Vec<String>) -> Result<(
         }
         if !body.payment_amounts.is_empty() {
             let target_total = body.importo_totale_doc.unwrap_or(expected_total);
+            let expected_payable = round_tax(target_total - split_payment_iva, 2);
             let pay_sum: Decimal = body.payment_amounts.iter().copied().sum();
-            if round_tax(pay_sum, 2) != round_tax(target_total, 2) {
+            if round_tax(pay_sum, 2) != expected_payable {
                 errors.push(format!(
-                    "[SDI-Math] {body_tag}sum(ImportoPagamento) ({pay_sum}) != expected total ({target_total})"
+                    "[SDI-Math] {body_tag}sum(ImportoPagamento) ({pay_sum}) != expected payable total ({expected_payable})"
                 ));
             }
         }

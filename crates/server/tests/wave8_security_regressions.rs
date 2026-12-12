@@ -6518,8 +6518,8 @@ async fn regression_rt3_p4_p0_01_post_events_blocks_smuggling_protected_events_a
         );
     }
 
-    // Even Admin cannot submit mismatched (aggregate_type, event_type) namespaces -> 400!
-    let (st_mismatch, body_mismatch) = http_json(
+    // Smuggling protected `wo.released` under `master` is blocked with 403 (RT3-P9-P0-01).
+    let (st_wo_smuggle, body_wo_smuggle) = http_json(
         addr,
         "POST",
         "/api/events",
@@ -6530,6 +6530,27 @@ async fn regression_rt3_p4_p0_01_post_events_blocks_smuggling_protected_events_a
             "aggregate_type": "master",
             "aggregate_id": "MISMATCH-1",
             "event_type": "wo.released",
+            "payload": {}
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_wo_smuggle, 403,
+        "smuggling protected wo.released under master must return 403: {body_wo_smuggle}"
+    );
+
+    // Even Admin cannot submit mismatched (aggregate_type, event_type) namespaces -> 400!
+    let (st_mismatch, body_mismatch) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &admin_hdrs,
+        Some(&json!({
+            "company": "US01",
+            "plant": "US-01",
+            "aggregate_type": "master",
+            "aggregate_id": "MISMATCH-2",
+            "event_type": "telemetry.ping",
             "payload": {}
         })),
     )
@@ -6619,8 +6640,8 @@ async fn regression_rt3_p4_p0_01_post_events_blocks_smuggling_protected_events_a
         );
     }
 
-    // Legitimate in-scope matching event WITH authorized plant succeeds -> 200 OK!
-    let (st_ok, body_ok) = http_json(
+    // Raw wo.* injection via POST /api/events is blocked even with matching plant (RT3-P9-P0-01).
+    let (st_wo_blocked, body_wo_blocked) = http_json(
         addr,
         "POST",
         "/api/events",
@@ -6635,7 +6656,28 @@ async fn regression_rt3_p4_p0_01_post_events_blocks_smuggling_protected_events_a
         })),
     )
     .await;
-    assert_eq!(st_ok, 200, "authorized matching plant-scoped wo event must succeed: {body_ok}");
+    assert_eq!(
+        st_wo_blocked, 403,
+        "raw wo.released via POST /api/events must return 403: {body_wo_blocked}"
+    );
+
+    // Legitimate in-scope matching benign telemetry event WITH authorized plant succeeds -> 200 OK!
+    let (st_ok, body_ok) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &scoped_admin_hdrs,
+        Some(&json!({
+            "company": "US01",
+            "plant": "US-01",
+            "aggregate_type": "master",
+            "aggregate_id": "part:VT-US01-LEGIT",
+            "event_type": "master.part_created",
+            "payload": { "part_id": "VT-US01-LEGIT" }
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "authorized matching plant-scoped master telemetry event must succeed: {body_ok}");
 
     // CopilotOperationsProjection must contain ZERO smuggled swaps/STOs/blocks/SAP repairs!
     let proj = CopilotOperationsProjection::replay(&*state.store()).unwrap();
@@ -9401,6 +9443,7 @@ async fn rt3_p7_p0_01_and_02_block_raw_domain_events_and_enforce_replay_tenant_i
         installed_lot_id: None,
         installed_serial_no: None,
         firmware_version: None,
+        calibration_cert: None,
         quote_id: None,
         notes: "cross-company forged swap".into(),
     };
@@ -9456,4 +9499,210 @@ async fn rt3_p7_p0_01_and_02_block_raw_domain_events_and_enforce_replay_tenant_i
     );
 
     task.abort();
+}
+
+#[tokio::test]
+async fn regression_rt3_p9_p0_01_blocks_raw_wo_eco_wbs_vendor_master_catalog_event_injection() {
+    let ws = TempDir::new().unwrap();
+    let state = AppState::open(ServerConfig::new(ws.path())).unwrap();
+    let (addr, task) = spawn_server(state).await;
+
+    let planner_us01 = [
+        ("X-Bomcad-Actor", "planner-us01"),
+        ("X-Bomcad-Role", "planner"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+    let eng_us01 = [
+        ("X-Bomcad-Actor", "eng-us01"),
+        ("X-Bomcad-Role", "engineer"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+    let buyer_us01 = [
+        ("X-Bomcad-Actor", "buyer-us01"),
+        ("X-Bomcad-Role", "buyer"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+    let admin_us01 = [
+        ("X-Bomcad-Actor", "admin-us01"),
+        ("X-Bomcad-Role", "admin"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01"),
+    ];
+
+    for (hdrs, agg, id, ev_type) in [
+        (&planner_us01[..], "wo", "WO-US02-001", "wo.created"),
+        (&planner_us01[..], "wo", "WO-US02-001", "wo.kitted"),
+        (&planner_us01[..], "wo", "WO-US02-001", "wo.completed"),
+        (&planner_us01[..], "wo", "WO-US02-001", "wo.closed"),
+        (&planner_us01[..], "routing", "RTG-US02", "routing.updated"),
+        (&eng_us01[..], "eco", "ECO-US02-001", "eco.approved"),
+        (&eng_us01[..], "eco", "ECO-US02-001", "eco.implemented"),
+        (&admin_us01[..], "wbs", "WBS-DE-001", "wbs.created"),
+        (&buyer_us01[..], "vendor", "V-001", "vendor.upserted"),
+        (&buyer_us01[..], "vendor", "PIR-001", "pir.upserted"),
+        (&buyer_us01[..], "rfq", "RFQ-001", "rfq.created"),
+        (&admin_us01[..], "invoice", "INV-001", "invoice.posted"),
+        (&buyer_us01[..], "master", "customer:CUST-1", "master.customer_upserted"),
+        (&admin_us01[..], "master", "price_list:PL-1", "master.price_list_upserted"),
+    ] {
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/events",
+            hdrs,
+            Some(&json!({
+                "company": "US01",
+                "plant": "US-01",
+                "aggregate_type": agg,
+                "aggregate_id": id,
+                "event_type": ev_type,
+                "payload": {}
+            })),
+        )
+        .await;
+        assert_eq!(
+            st, 403,
+            "raw {agg}/{ev_type} injection via POST /api/events MUST return 403, got {st}: {body}"
+        );
+    }
+
+    // Benign admin telemetry (master.part_created) used by SSE tests remains permitted.
+    let (st_ok, body_ok) = http_json(
+        addr,
+        "POST",
+        "/api/events",
+        &admin_us01,
+        Some(&json!({
+            "company": "US01",
+            "plant": "US-01",
+            "aggregate_type": "master",
+            "aggregate_id": "part:VT-TELEM-01",
+            "event_type": "master.part_created",
+            "payload": { "part_id": "VT-TELEM-01" }
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "benign master.part_created telemetry must still return 200: {body_ok}");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn regression_rt3_p10_p1_01_multi_plant_odata_sales_order_persists_across_restart() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("state")).unwrap();
+    let _store = SqliteWalServerStore::open(tmp.path().join("server.sqlite")).unwrap();
+
+    // Workspace where US01 owns BOTH US-01 and US-02, while DE01 owns DE-01.
+    let mut snap = make_multi_company_snapshot("RT3 P10 Multi-Plant OData SO Persistence");
+    if !snap.plants.iter().any(|p| p.id == PlantId::new("US-02")) {
+        let mut us02 = snap
+            .plants
+            .iter()
+            .find(|p| p.id == PlantId::new("US-01"))
+            .cloned()
+            .unwrap();
+        us02.id = PlantId::new("US-02");
+        us02.name = "US Plant 2".into();
+        snap.plants.push(us02);
+    }
+    fs::write(
+        tmp.path().join("state/erp_state.json"),
+        serde_json::to_string_pretty(&snap).unwrap(),
+    )
+    .unwrap();
+
+    let state1 = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let (addr1, task1) = spawn_server(state1).await;
+    let multi_plant_hdrs = [
+        ("X-Bomcad-Role", "sales"),
+        ("X-Bomcad-Companies", "US01"),
+        ("X-Bomcad-Plants", "US-01,US-02"),
+    ];
+
+    // 1. Cross-company item ProductionPlant (DE-01 under US01 SalesOrganization) MUST be rejected on POST.
+    let (st_bad_co, _) = http_json(
+        addr1,
+        "POST",
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder",
+        &[("X-Bomcad-Role", "admin")],
+        Some(&json!({
+            "SalesOrder": "SO-CROSS-CO-ITEM",
+            "SalesOrganization": "US01",
+            "SoldToParty": "CUST-1",
+            "TransactionCurrency": "USD",
+            "Plant": "US-01",
+            "to_Item": [{
+                "Material": "P1",
+                "RequestedQuantity": "1",
+                "UnitPrice": "100.00",
+                "ProductionPlant": "DE-01"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_co, 400, "cross-company item ProductionPlant must be rejected with 400");
+
+    // 2. Valid multi-plant US01 Sales Order (header US-01, lines in US-01 and US-02) returns 201.
+    let (st_post, res_post) = http_json(
+        addr1,
+        "POST",
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder",
+        &multi_plant_hdrs,
+        Some(&json!({
+            "SalesOrder": "SO-MULTI-01",
+            "SalesOrganization": "US01",
+            "SoldToParty": "CUST-1",
+            "TransactionCurrency": "USD",
+            "Plant": "US-01",
+            "to_Item": [
+                {
+                    "Material": "P1",
+                    "RequestedQuantity": "1",
+                    "UnitPrice": "100.00",
+                    "ProductionPlant": "US-01"
+                },
+                {
+                    "Material": "P2",
+                    "RequestedQuantity": "2",
+                    "UnitPrice": "50.00",
+                    "ProductionPlant": "US-02"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_post, 201, "multi-plant POST A_SalesOrder failed: {res_post}");
+    assert_eq!(res_post["SalesOrder"], "SO-MULTI-01");
+    assert_eq!(res_post["TotalNetAmount"], "200.00");
+
+    task1.abort();
+
+    // 3. Restart server -> SO-MULTI-01 with both US-01 and US-02 items MUST survive replay!
+    let state2 = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let (addr2, task2) = spawn_server(state2).await;
+
+    let (st_get, res_get) = http_json(
+        addr2,
+        "GET",
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder(%27SO-MULTI-01%27)?$expand=to_Item",
+        &multi_plant_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_get, 200,
+        "multi-plant OData Sales Order must survive server restart replay: {res_get}"
+    );
+    assert_eq!(res_get["SalesOrder"], "SO-MULTI-01");
+    assert_eq!(res_get["TotalNetAmount"], "200.00");
+    let items = res_get["to_Item"].as_array().expect("to_Item array");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["ProductionPlant"], "US-01");
+    assert_eq!(items[1]["ProductionPlant"], "US-02");
+
+    task2.abort();
 }

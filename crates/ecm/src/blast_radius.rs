@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_compare::{Change, Options as CompareOptions, SolidChange};
 use bomcad_erp_core::{
-    Currency, ErpError, ErpResult, LotId, PartId, PlantId, Qty, Revision, SerialNo,
-    StorageLocation, Unit, WbsId,
+    Actor, Authorizer, Currency, ErpError, ErpResult, LotId, PartId, Permission, PlantId, Qty,
+    Revision, SerialNo, StorageLocation, Unit, WbsId,
 };
 use bomcad_ledger::{StockBucket, StockKey, StockLedger, StockPosition};
 use bomcad_ops::{WorkOrder, WorkOrderId, WorkOrderStatus};
@@ -20,7 +20,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use crate::eco::{Eco, EcoReason};
-use crate::revisions::{Interchangeability, RevisionBomLine};
+use crate::revisions::{Interchangeability, RevisionBomLine, RevisionRegistry};
 
 // ============================================================================
 // 1. 3D Geometric Comparison Delta (Real `bomcad_compare`)
@@ -163,6 +163,8 @@ pub struct BomDiffSummary {
     pub after_bom_cost: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub bom_cost_delta: Decimal,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    active_after_parts: BTreeSet<PartId>,
 }
 
 impl BomDiffSummary {
@@ -170,12 +172,14 @@ impl BomDiffSummary {
         !self.diffs.is_empty()
     }
 
-    /// Component part IDs removed or substituted out of the BOM.
+    /// Component part IDs completely removed or substituted out of the BOM (excluding any part
+    /// still present on another line of `after_bom`).
     pub fn removed_or_replaced_parts(&self) -> BTreeSet<PartId> {
         self.diffs
             .iter()
             .filter(|d| matches!(d.kind, BomDiffKind::Removed | BomDiffKind::Substituted))
             .filter_map(|d| d.old_part_id.clone())
+            .filter(|p| !self.active_after_parts.contains(p))
             .collect()
     }
 }
@@ -237,20 +241,60 @@ pub fn compute_bom_diff(
         }
     }
 
-    // Pass 3: Substitutions — unmatched before/after sharing reference_designator or line_no.
+    // Pass 3a: Substitutions — unmatched before/after sharing a non-empty reference_designator
+    // (takes priority over line_no so inserting a new line at an existing line_no never mis-pairs
+    // an unrelated component ahead of the true designator match).
     for (bi, b) in before.iter().enumerate() {
         if matched_before[bi] {
             continue;
         }
+        let Some(b_desig) = b
+            .reference_designator
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        else {
+            continue;
+        };
         let candidate = after.iter().enumerate().find(|(ai, a)| {
-            if matched_after[*ai] {
-                return false;
-            }
-            let same_desig = b.reference_designator.is_some()
-                && b.reference_designator == a.reference_designator;
-            let same_line = b.line_no == a.line_no;
-            same_desig || same_line
+            !matched_after[*ai]
+                && a.reference_designator
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|ad| ad == b_desig)
         });
+        if let Some((ai, a)) = candidate {
+            matched_before[bi] = true;
+            matched_after[ai] = true;
+            diffs.push(BomLineDiff {
+                kind: BomDiffKind::Substituted,
+                line_no: Some(a.line_no),
+                reference_designator: a
+                    .reference_designator
+                    .clone()
+                    .or_else(|| b.reference_designator.clone()),
+                old_part_id: Some(b.component_part_id.clone()),
+                new_part_id: Some(a.component_part_id.clone()),
+                old_rev: b.component_rev.clone(),
+                new_rev: a.component_rev.clone(),
+                old_qty: Some(b.qty),
+                new_qty: Some(a.qty),
+                old_unit_cost: Some(b.unit_cost),
+                new_unit_cost: Some(a.unit_cost),
+                extended_cost_delta: a.extended_cost() - b.extended_cost(),
+            });
+        }
+    }
+
+    // Pass 3b: Substitutions — remaining unmatched before/after sharing line_no.
+    for (bi, b) in before.iter().enumerate() {
+        if matched_before[bi] {
+            continue;
+        }
+        let candidate = after
+            .iter()
+            .enumerate()
+            .find(|(ai, a)| !matched_after[*ai] && b.line_no == a.line_no);
         if let Some((ai, a)) = candidate {
             matched_before[bi] = true;
             matched_after[ai] = true;
@@ -336,6 +380,9 @@ pub fn compute_bom_diff(
         .filter(|d| d.kind == BomDiffKind::CostOrRevChanged)
         .count();
 
+    let active_after_parts: BTreeSet<PartId> =
+        after.iter().map(|l| l.component_part_id.clone()).collect();
+
     BomDiffSummary {
         diffs,
         added_count,
@@ -347,6 +394,7 @@ pub fn compute_bom_diff(
         before_bom_cost,
         after_bom_cost,
         bom_cost_delta: after_bom_cost - before_bom_cost,
+        active_after_parts,
     }
 }
 
@@ -462,11 +510,21 @@ pub struct AffectedStockItem {
     pub rationale: String,
 }
 
+fn default_fx_rate_one() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_currency_usd() -> Currency {
+    Currency::USD
+}
+
 /// One affected open Purchase Order line enumerated from live [`PurchaseOrder`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedPoLine {
     pub po_id: String,
     pub line_no: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant: Option<PlantId>,
     pub vendor_id: bomcad_erp_core::VendorId,
     pub po_status: PoStatus,
     pub part_id: PartId,
@@ -483,12 +541,26 @@ pub struct AffectedPoLine {
     #[serde(with = "rust_decimal::serde::str")]
     pub unit_price: Decimal,
     pub po_currency: Currency,
-    /// Open unreceived commitment converted to functional currency.
+    /// FX rate converting 1 unit of `po_currency` into `functional_currency`.
+    #[serde(default = "default_fx_rate_one", with = "rust_decimal::serde::str")]
+    pub fx_rate_to_functional: Decimal,
+    /// Open unreceived commitment expressed in `exposure_currency` (the ECO currency).
     #[serde(with = "rust_decimal::serde::str")]
     pub open_exposure: Decimal,
-    /// Incremental spend if amended to the new revision (`open_qty * unit_cost_delta`).
+    /// Signed incremental spend in `exposure_currency` if amended to the new revision.
     #[serde(with = "rust_decimal::serde::str")]
     pub amendment_cost_delta: Decimal,
+    /// Amended PO line unit price in `po_currency` when `recommended_disposition == AmendRevision`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub amended_unit_price: Option<Decimal>,
+    /// Currency in which `open_exposure` and `amendment_cost_delta` are denominated (`eco.currency`).
+    #[serde(default = "default_currency_usd")]
+    pub exposure_currency: Currency,
+    /// Purchase order's functional currency (target currency of `fx_rate_to_functional`).
     pub functional_currency: Currency,
     pub recommended_disposition: PoDisposition,
     pub rationale: String,
@@ -590,6 +662,8 @@ pub enum DispositionAction {
         open_qty: Decimal,
         #[serde(with = "rust_decimal::serde::str")]
         new_unit_price: Decimal,
+        #[serde(default = "default_currency_usd")]
+        currency: Currency,
         reason: String,
     },
     ReducePoLine {
@@ -681,6 +755,23 @@ impl BlastRadiusReport {
         self.affected_work_orders.len()
     }
 
+    /// Returns the distinct set of plants touched by any stock, PO, or work-order record in this report.
+    pub fn affected_plants(&self) -> BTreeSet<PlantId> {
+        let mut plants = BTreeSet::new();
+        for item in &self.affected_stock {
+            plants.insert(item.plant.clone());
+        }
+        for po in &self.affected_po_lines {
+            if let Some(plant) = &po.plant {
+                plants.insert(plant.clone());
+            }
+        }
+        for wo in &self.affected_work_orders {
+            plants.insert(wo.plant.clone());
+        }
+        plants
+    }
+
     /// Translates every enumerated stock, PO, and WIP item into concrete executable actions.
     pub fn build_disposition_actions(
         &self,
@@ -727,17 +818,47 @@ impl BlastRadiusReport {
             }
         }
 
+        let eco_currency = self.financial_impact.currency;
         for po in &self.affected_po_lines {
             match po.recommended_disposition {
-                PoDisposition::AmendRevision => actions.push(DispositionAction::AmendPoLine {
-                    po_id: po.po_id.clone(),
-                    line_no: po.line_no,
-                    part_id: po.part_id.clone(),
-                    new_revision: to_rev.clone(),
-                    open_qty: po.open_qty,
-                    new_unit_price: after_unit_cost,
-                    reason: po.rationale.clone(),
-                }),
+                PoDisposition::AmendRevision => {
+                    let new_unit_price = if let Some(price) = po.amended_unit_price {
+                        price
+                    } else if po.open_qty > Decimal::ZERO {
+                        let delta_per_po_unit_eco = po.amendment_cost_delta / po.open_qty;
+                        let delta_po_ccy = if po.po_currency == eco_currency {
+                            delta_per_po_unit_eco
+                        } else if po.fx_rate_to_functional > Decimal::ZERO
+                            && po.functional_currency == eco_currency
+                        {
+                            delta_per_po_unit_eco / po.fx_rate_to_functional
+                        } else {
+                            delta_per_po_unit_eco
+                        };
+                        round_ccy(
+                            (po.unit_price + delta_po_ccy).max(Decimal::ZERO),
+                            po.po_currency,
+                        )
+                    } else if po.po_currency == eco_currency {
+                        round_ccy(after_unit_cost, po.po_currency)
+                    } else if po.fx_rate_to_functional > Decimal::ZERO
+                        && po.functional_currency == eco_currency
+                    {
+                        round_ccy(after_unit_cost / po.fx_rate_to_functional, po.po_currency)
+                    } else {
+                        round_ccy(after_unit_cost, po.po_currency)
+                    };
+                    actions.push(DispositionAction::AmendPoLine {
+                        po_id: po.po_id.clone(),
+                        line_no: po.line_no,
+                        part_id: po.part_id.clone(),
+                        new_revision: to_rev.clone(),
+                        open_qty: po.open_qty,
+                        new_unit_price,
+                        currency: po.po_currency,
+                        reason: po.rationale.clone(),
+                    });
+                }
                 PoDisposition::ReduceQty => actions.push(DispositionAction::ReducePoLine {
                     po_id: po.po_id.clone(),
                     line_no: po.line_no,
@@ -771,10 +892,16 @@ impl BlastRadiusReport {
                     reason: wo.rationale.clone(),
                 }),
                 WipDisposition::ReworkInPlace => {
+                    let target_revision = match wo.impact_source {
+                        ImpactSource::ConsumesChangedPart => wo.current_revision.clone(),
+                        ImpactSource::PrimaryPart | ImpactSource::RemovedBomComponent => {
+                            to_rev.clone()
+                        }
+                    };
                     actions.push(DispositionAction::ReworkWorkOrderInPlace {
                         work_order_id: wo.work_order_id.clone(),
                         part_id: wo.part_id.clone(),
-                        target_revision: to_rev.clone(),
+                        target_revision,
                         estimated_rework_cost: wo.rework_cost,
                         adapter_kit: adapter_kit.clone(),
                         reason: wo.rationale.clone(),
@@ -806,6 +933,18 @@ pub struct BlastRadiusOptions {
     /// When true, open unreceived PO lines for the changed part recommend `Cancel` instead of
     /// `AmendRevision` (e.g. when re-sourcing to a new supplier for the new revision).
     pub cancel_open_pos_for_resourcing: bool,
+    /// When true, scan ERP records across all plants in `eco.company` rather than restricting to
+    /// `eco.plant`. Defaults to `false` (plant-scoped). Through [`crate::EcmEngine`], callers must
+    /// be authorized for every affected plant.
+    pub include_all_company_plants: bool,
+    /// Explicit base unit of measure for `eco.part_id` used to validate and convert PO line and
+    /// work-order reservation quantities. When `None`, inferred from scoped stock/WO records or
+    /// defaulted to [`Unit::Ea`].
+    pub part_base_unit: Option<Unit>,
+    /// Optional revision registry used to determine whether an in-flight work order's revision
+    /// precedes or equals `eco.from_rev` in the supersession chain. When `None`, only work orders
+    /// at `wo.revision == eco.from_rev` are matched as `PrimaryPart`.
+    pub revision_registry: Option<RevisionRegistry>,
 }
 
 /// Live 3D CAD + ERP inputs supplied to the blast-radius analyzer.
@@ -856,10 +995,88 @@ fn round_ccy(amount: Decimal, currency: Currency) -> Decimal {
     amount.round_dp_with_strategy(currency.minor_units(), RoundingStrategy::MidpointNearestEven)
 }
 
+fn infer_part_base_unit(eco: &Eco, input: &BlastRadiusInput<'_>) -> Unit {
+    if let Some(unit) = input.options.part_base_unit {
+        return unit;
+    }
+    let include_all = input.options.include_all_company_plants;
+    if let Some(pos) = input.stock_ledger.positions().find(|p| {
+        p.key.company == eco.company
+            && (include_all || p.key.plant == eco.plant)
+            && p.key.part_id == eco.part_id
+    }) {
+        return pos.base_unit;
+    }
+    for wo in input.work_orders {
+        if wo.company != eco.company || (!include_all && wo.plant != eco.plant) {
+            continue;
+        }
+        if wo.part_id == eco.part_id {
+            return wo.planned_qty.unit;
+        }
+        if let Some(res) = wo.reservations.iter().find(|r| r.part_id == eco.part_id) {
+            return res.required_qty.unit;
+        }
+    }
+    Unit::Ea
+}
+
+fn is_wo_revision_affected(
+    part_id: &PartId,
+    wo_rev: &Revision,
+    eco_from_rev: &Revision,
+    registry: Option<&RevisionRegistry>,
+) -> bool {
+    if wo_rev == eco_from_rev {
+        return true;
+    }
+    let Some(reg) = registry else {
+        return false;
+    };
+    let mut visited: BTreeSet<(PartId, Revision)> = BTreeSet::new();
+    let mut cur_part = part_id.clone();
+    let mut cur_rev = wo_rev.clone();
+    while visited.insert((cur_part.clone(), cur_rev.clone())) {
+        let Some(node) = reg.get(&cur_part, &cur_rev) else {
+            return false;
+        };
+        let Some(next_rev) = &node.superseded_by else {
+            return false;
+        };
+        let next_part = node
+            .superseded_by_part
+            .clone()
+            .unwrap_or_else(|| node.part_id.clone());
+        if &next_part == part_id && next_rev == eco_from_rev {
+            return true;
+        }
+        cur_part = next_part;
+        cur_rev = next_rev.clone();
+    }
+    false
+}
+
 /// Executes the full 3D CAD + BOM + Live ERP blast-radius analysis for `eco`.
 pub fn compute_blast_radius(
     eco: &Eco,
     input: &BlastRadiusInput<'_>,
+) -> ErpResult<BlastRadiusReport> {
+    compute_blast_radius_inner(eco, input, None)
+}
+
+pub(crate) fn compute_blast_radius_authorized(
+    eco: &Eco,
+    input: &BlastRadiusInput<'_>,
+    actor: &Actor,
+    permission: Permission,
+) -> ErpResult<BlastRadiusReport> {
+    compute_blast_radius_inner(eco, input, Some((actor, permission)))
+}
+
+fn compute_blast_radius_inner(
+    eco: &Eco,
+    input: &BlastRadiusInput<'_>,
+    actor_auth: Option<(&Actor, Permission)>,
 ) -> ErpResult<BlastRadiusReport> {
     // 1. Real 3D geometric comparison (when both before and after scenes are provided).
     let geometry = match (input.before_scene, input.after_scene) {
@@ -876,6 +1093,8 @@ pub fn compute_blast_radius(
     };
 
     let shape_changed = geometry.as_ref().is_some_and(|g| g.shape_changed);
+    let include_all_plants = input.options.include_all_company_plants;
+    let part_base_unit = infer_part_base_unit(eco, input);
 
     // 2. Exact BOM diff & unit cost delta.
     let bom_diff = compute_bom_diff(&eco.before_bom, &eco.after_bom);
@@ -886,7 +1105,10 @@ pub fn compute_blast_radius(
     // 3. Scan live StockLedger positions (ProjectQStock, Unrestricted, Quarantine, InTransit, Blocked).
     let mut affected_stock = Vec::new();
     for pos in input.stock_ledger.non_zero_positions() {
-        if pos.key.company != eco.company || pos.on_hand <= Decimal::ZERO {
+        if pos.key.company != eco.company
+            || (!include_all_plants && pos.key.plant != eco.plant)
+            || pos.on_hand <= Decimal::ZERO
+        {
             continue;
         }
         let impact_source = if pos.key.part_id == eco.part_id {
@@ -908,6 +1130,20 @@ pub fn compute_blast_radius(
         let Some(impact_source) = impact_source else {
             continue;
         };
+        if let Some((actor, perm)) = actor_auth {
+            Authorizer::check(actor, perm, &eco.company, Some(&pos.key.plant))?;
+        }
+        if pos.currency != eco.currency {
+            return Err(ErpError::Validation(format!(
+                "stock position '{}' at {}/{} currency ({}) does not match ECO '{}' currency ({})",
+                pos.key.part_id,
+                pos.key.plant,
+                pos.key.storage_location,
+                pos.currency,
+                eco.id,
+                eco.currency
+            )));
+        }
 
         affected_stock.push(evaluate_stock_position(
             eco,
@@ -921,7 +1157,7 @@ pub fn compute_blast_radius(
     // 4. Scan open Purchase Orders.
     let mut affected_po_lines = Vec::new();
     for po in input.purchase_orders {
-        if po.company != eco.company {
+        if po.company != eco.company || (!include_all_plants && po.plant != eco.plant) {
             continue;
         }
         if !matches!(
@@ -950,6 +1186,22 @@ pub fn compute_blast_radius(
             let Some(impact_source) = impact_source else {
                 continue;
             };
+            if let Some((actor, perm)) = actor_auth {
+                Authorizer::check(actor, perm, &eco.company, Some(&po.plant))?;
+            }
+
+            if po.fx_rate_to_functional <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' fx_rate_to_functional must be positive, got {}",
+                    po.id, po.fx_rate_to_functional
+                )));
+            }
+            if po.currency != eco.currency && po.functional_currency != eco.currency {
+                return Err(ErpError::Validation(format!(
+                    "PO '{}' currency ({}) and functional_currency ({}) do not match ECO currency ({})",
+                    po.id, po.currency, po.functional_currency, eco.currency
+                )));
+            }
 
             affected_po_lines.push(evaluate_po_line(
                 eco,
@@ -959,20 +1211,30 @@ pub fn compute_blast_radius(
                 shape_changed,
                 bom_changed,
                 unit_cost_delta,
+                part_base_unit,
                 input.options.cancel_open_pos_for_resourcing,
-            ));
+            )?);
         }
     }
 
-    // 5. Scan open WIP WorkOrders (both orders producing `eco.part_id` at an older revision
-    //    and parent-assembly orders reserving `eco.part_id`).
+    // 5. Scan open WIP WorkOrders (both orders producing `eco.part_id` at `from_rev` or an
+    //    ancestor revision via registry, and parent-assembly orders reserving `eco.part_id`).
     let mut affected_work_orders = Vec::new();
     let mut seen_wo_ids: BTreeMap<WorkOrderId, ()> = BTreeMap::new();
     for wo in input.work_orders {
-        if wo.company != eco.company || !wo.status.is_open_for_scheduling() {
+        if wo.company != eco.company
+            || (!include_all_plants && wo.plant != eco.plant)
+            || !wo.status.is_open_for_scheduling()
+        {
             continue;
         }
-        let impact_source = if wo.part_id == eco.part_id && wo.revision != eco.to_rev {
+        let impact_source = if wo.part_id == eco.part_id
+            && is_wo_revision_affected(
+                &eco.part_id,
+                &wo.revision,
+                &eco.from_rev,
+                input.options.revision_registry.as_ref(),
+            ) {
             Some(ImpactSource::PrimaryPart)
         } else if wo.part_id != eco.part_id
             && wo.reservations.iter().any(|r| r.part_id == eco.part_id)
@@ -988,6 +1250,21 @@ pub fn compute_blast_radius(
         if seen_wo_ids.insert(wo.id.clone(), ()).is_some() {
             continue;
         }
+        if let Some((actor, perm)) = actor_auth {
+            Authorizer::check(actor, perm, &eco.company, Some(&wo.plant))?;
+        }
+        if wo.fx_rate <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' fx_rate must be positive, got {}",
+                wo.id, wo.fx_rate
+            )));
+        }
+        if wo.functional_currency != eco.currency && wo.currency != eco.currency {
+            return Err(ErpError::Validation(format!(
+                "work order '{}' currency ({}) and functional_currency ({}) do not match ECO '{}' currency ({})",
+                wo.id, wo.currency, wo.functional_currency, eco.id, eco.currency
+            )));
+        }
 
         affected_work_orders.push(evaluate_work_order(
             eco,
@@ -996,6 +1273,7 @@ pub fn compute_blast_radius(
             impact_source,
             shape_changed,
             bom_changed,
+            part_base_unit,
         ));
     }
 
@@ -1069,7 +1347,7 @@ fn evaluate_stock_position(
     shape_changed: bool,
     bom_changed: bool,
 ) -> AffectedStockItem {
-    let inventory_value = round_ccy(pos.total_value(), eco.currency);
+    let inventory_value = round_ccy(pos.total_value(), eco.currency).max(Decimal::ZERO);
     let is_eco_wbs = match (&pos.key.bucket, &eco.wbs_id) {
         (StockBucket::ProjectQStock(w), Some(ew)) => w == ew,
         _ => false,
@@ -1128,7 +1406,17 @@ fn evaluate_stock_position(
                         ),
                     ),
                     Interchangeability::AdapterRequired(kit) => {
-                        if let Some(rc) = eco.rework_cost_per_unit {
+                        if !mandatory_for_pos {
+                            (
+                                StockDisposition::UseAsIs,
+                                Decimal::ZERO,
+                                Decimal::ZERO,
+                                format!(
+                                    "Non-mandatory ECO; use existing stock as-is for legacy assemblies or pair with adapter '{}' during phase-in",
+                                    kit
+                                ),
+                            )
+                        } else if let Some(rc) = eco.rework_cost_per_unit {
                             let est_rework = round_ccy(rc * pos.on_hand, eco.currency);
                             if est_rework < inventory_value {
                                 (
@@ -1151,23 +1439,13 @@ fn evaluate_stock_position(
                                     ),
                                 )
                             }
-                        } else if mandatory_for_pos {
+                        } else {
                             (
                                 StockDisposition::Scrap,
                                 inventory_value,
                                 Decimal::ZERO,
                                 format!(
                                     "Mandatory ECO requires adapter '{}' with no rework routing; scrap stock",
-                                    kit
-                                ),
-                            )
-                        } else {
-                            (
-                                StockDisposition::UseAsIs,
-                                Decimal::ZERO,
-                                Decimal::ZERO,
-                                format!(
-                                    "Use existing stock as-is for legacy assemblies or pair with adapter '{}'",
                                     kit
                                 ),
                             )
@@ -1253,11 +1531,30 @@ fn evaluate_po_line(
     shape_changed: bool,
     bom_changed: bool,
     unit_cost_delta: Decimal,
+    part_base_unit: Unit,
     cancel_open_pos_for_resourcing: bool,
-) -> AffectedPoLine {
+) -> ErpResult<AffectedPoLine> {
+    let base_units_per_po_unit = if impact_source == ImpactSource::PrimaryPart {
+        Qty::new(Decimal::ONE, line.unit)
+            .convert_to(part_base_unit)
+            .map_err(|err| {
+                ErpError::Validation(format!(
+                    "PO '{}' line {} UoM ({}) cannot be converted to part '{}' base unit ({}): {err}",
+                    po.id, line.line_no, line.unit, eco.part_id, part_base_unit
+                ))
+            })?
+            .value
+    } else {
+        Decimal::ONE
+    };
+
     let open_qty = line.open_qty();
     let open_value_tx = round_ccy(open_qty * line.unit_price, po.currency);
-    let open_exposure = round_ccy(open_value_tx * po.fx_rate_to_functional, po.functional_currency);
+    let open_exposure = if po.currency == eco.currency {
+        open_value_tx
+    } else {
+        round_ccy(open_value_tx * po.fx_rate_to_functional, eco.currency)
+    };
 
     let (disposition, rationale) = match impact_source {
         ImpactSource::RemovedBomComponent => {
@@ -1284,6 +1581,17 @@ fn evaluate_po_line(
                 (
                     PoDisposition::Keep,
                     "No geometric or BOM change; keep open PO line unchanged".into(),
+                )
+            } else if eco.wbs_id.is_some()
+                && !eco.reason.is_mandatory()
+                && line.wbs_id != eco.wbs_id
+            {
+                (
+                    PoDisposition::Keep,
+                    format!(
+                        "Non-mandatory ECO '{}' is scoped to WBS {:?}; keep unrelated PO '{}' line {} (WBS {:?})",
+                        eco.id, eco.wbs_id, po.id, line.line_no, line.wbs_id
+                    ),
                 )
             } else if cancel_open_pos_for_resourcing && line.received_qty.is_zero() {
                 (
@@ -1333,15 +1641,35 @@ fn evaluate_po_line(
         }
     };
 
-    let amendment_cost_delta = if disposition == PoDisposition::AmendRevision {
-        round_ccy(open_qty * unit_cost_delta, eco.currency)
+    let (amended_unit_price, amendment_cost_delta) = if disposition == PoDisposition::AmendRevision {
+        let delta_per_po_unit_eco = unit_cost_delta * base_units_per_po_unit;
+        let delta_per_po_unit_po_ccy = if po.currency == eco.currency {
+            delta_per_po_unit_eco
+        } else {
+            delta_per_po_unit_eco / po.fx_rate_to_functional
+        };
+        let new_price = round_ccy(
+            (line.unit_price + delta_per_po_unit_po_ccy).max(Decimal::ZERO),
+            po.currency,
+        );
+        let actual_price_delta_po_ccy = new_price - line.unit_price;
+        let delta_eco = if po.currency == eco.currency {
+            round_ccy(open_qty * actual_price_delta_po_ccy, eco.currency)
+        } else {
+            round_ccy(
+                open_qty * actual_price_delta_po_ccy * po.fx_rate_to_functional,
+                eco.currency,
+            )
+        };
+        (Some(new_price), delta_eco)
     } else {
-        Decimal::ZERO
+        (None, Decimal::ZERO)
     };
 
-    AffectedPoLine {
+    Ok(AffectedPoLine {
         po_id: po.id.clone(),
         line_no: line.line_no,
+        plant: Some(po.plant.clone()),
         vendor_id: po.vendor_id.clone(),
         po_status: po.status,
         part_id: line.part_id.clone(),
@@ -1353,12 +1681,15 @@ fn evaluate_po_line(
         unit: line.unit,
         unit_price: line.unit_price,
         po_currency: po.currency,
+        fx_rate_to_functional: po.fx_rate_to_functional,
         open_exposure,
         amendment_cost_delta,
+        amended_unit_price,
+        exposure_currency: eco.currency,
         functional_currency: po.functional_currency,
         recommended_disposition: disposition,
         rationale,
-    }
+    })
 }
 
 fn evaluate_work_order(
@@ -1368,25 +1699,76 @@ fn evaluate_work_order(
     impact_source: ImpactSource,
     shape_changed: bool,
     bom_changed: bool,
+    part_base_unit: Unit,
 ) -> AffectedWorkOrder {
     let remaining_qty = wo.remaining_qty_to_produce();
+    let open_fraction = if wo.planned_qty.value > Decimal::ZERO {
+        (remaining_qty / wo.planned_qty.value).clamp(Decimal::ZERO, Decimal::ONE)
+    } else {
+        Decimal::ZERO
+    };
+    let wo_to_eco_fx = if wo.currency == eco.currency {
+        Decimal::ONE
+    } else {
+        wo.fx_rate
+    };
+    let (issued_changed_qty, issued_component_value) =
+        if impact_source == ImpactSource::ConsumesChangedPart {
+            let mut raw_qty = Decimal::ZERO;
+            let mut raw_val = Decimal::ZERO;
+            for r in wo.reservations.iter().filter(|r| r.part_id == eco.part_id) {
+                let issued = r.issued_qty.max(Decimal::ZERO);
+                let qty_in_base = Qty::new(issued, r.required_qty.unit)
+                    .convert_to(part_base_unit)
+                    .map(|q| q.value)
+                    .unwrap_or(issued);
+                raw_qty += qty_in_base;
+                let line_val_eco = if r.unit_standard_cost > Decimal::ZERO {
+                    issued * r.unit_standard_cost * wo_to_eco_fx
+                } else {
+                    qty_in_base * eco.before_unit_cost
+                };
+                raw_val += line_val_eco;
+            }
+            let prorated_qty = (raw_qty * open_fraction).normalize();
+            let prorated_val =
+                round_ccy(raw_val * open_fraction, eco.currency).max(Decimal::ZERO);
+            (prorated_qty, prorated_val)
+        } else {
+            (Decimal::ZERO, Decimal::ZERO)
+        };
     let affected_units_for_rework = match impact_source {
-        ImpactSource::ConsumesChangedPart => wo
-            .reservations
-            .iter()
-            .filter(|r| r.part_id == eco.part_id)
-            .fold(Decimal::ZERO, |acc, r| acc + r.required_qty.value),
+        ImpactSource::ConsumesChangedPart => issued_changed_qty,
         ImpactSource::PrimaryPart | ImpactSource::RemovedBomComponent => remaining_qty,
     };
-    let wip_balance = if wo.wip_functional_balance > Decimal::ZERO {
-        round_ccy(wo.wip_functional_balance, eco.currency)
-    } else if wo.current_wip_balance() > Decimal::ZERO {
-        round_ccy(wo.current_wip_balance() * wo.fx_rate, eco.currency)
+    let raw_wip_balance = if wo.functional_currency == eco.currency {
+        if wo.wip_functional_balance > Decimal::ZERO {
+            round_ccy(wo.wip_functional_balance, eco.currency)
+        } else if wo.current_wip_balance() > Decimal::ZERO {
+            round_ccy(wo.current_wip_balance() * wo.fx_rate, eco.currency)
+        } else {
+            round_ccy(
+                stock_ledger.wip_balance_for_order(wo.id.as_str()),
+                eco.currency,
+            )
+        }
     } else {
-        round_ccy(
-            stock_ledger.wip_balance_for_order(wo.id.as_str()),
-            eco.currency,
-        )
+        // wo.currency == eco.currency && wo.functional_currency != eco.currency
+        if wo.current_wip_balance() > Decimal::ZERO {
+            round_ccy(wo.current_wip_balance(), eco.currency)
+        } else if wo.wip_functional_balance > Decimal::ZERO {
+            round_ccy(wo.wip_functional_balance / wo.fx_rate, eco.currency)
+        } else {
+            round_ccy(
+                stock_ledger.wip_balance_for_order(wo.id.as_str()) / wo.fx_rate,
+                eco.currency,
+            )
+        }
+    };
+    let wip_balance = raw_wip_balance.max(Decimal::ZERO);
+    let scrap_basis = match impact_source {
+        ImpactSource::ConsumesChangedPart => issued_component_value.min(wip_balance),
+        ImpactSource::PrimaryPart | ImpactSource::RemovedBomComponent => wip_balance,
     };
 
     let is_eco_wbs = match (&wo.wbs_id, &eco.wbs_id) {
@@ -1406,14 +1788,14 @@ fn evaluate_work_order(
                 Decimal::ZERO,
                 "No geometric or BOM shape change; continue work order on current revision".into(),
             )
-        } else if !must_cutover && matches!(eco.interchangeability, Interchangeability::DropIn) {
+        } else if !must_cutover {
             (
                 WipDisposition::ContinueOldRev,
                 Decimal::ZERO,
                 Decimal::ZERO,
                 format!(
-                    "Drop-in rev '{}'; allow in-flight WO '{}' to complete on rev '{}'",
-                    eco.to_rev, wo.id, wo.revision
+                    "Non-mandatory or out-of-scope ECO for WO '{}'; continue current rev '{}'",
+                    wo.id, wo.revision
                 ),
             )
         } else if matches!(wo.status, WorkOrderStatus::Planned | WorkOrderStatus::Released)
@@ -1428,47 +1810,69 @@ fn evaluate_work_order(
                     wo.id, wo.status, eco.to_rev
                 ),
             )
+        } else if impact_source == ImpactSource::ConsumesChangedPart
+            && issued_changed_qty <= Decimal::ZERO
+        {
+            (
+                WipDisposition::ReworkInPlace,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                format!(
+                    "Parent WO '{}' has zero uncompleted issued qty of changed component '{}'; re-peg component reservation to rev '{}' at $0 cost",
+                    wo.id, eco.part_id, eco.to_rev
+                ),
+            )
         } else if let Some(rc) = eco.rework_cost_per_unit {
             let est_rework = round_ccy(rc * affected_units_for_rework, eco.currency);
-            if wip_balance.is_zero() || est_rework < wip_balance {
+            if scrap_basis.is_zero() || est_rework < scrap_basis {
                 (
                     WipDisposition::ReworkInPlace,
                     Decimal::ZERO,
                     est_rework,
                     format!(
-                        "Rework in-flight WO '{}' in place to rev '{}' (rework {} < WIP {})",
-                        wo.id, eco.to_rev, est_rework, wip_balance
+                        "Rework in-flight WO '{}' in place to rev '{}' (rework {} < WIP basis {})",
+                        wo.id, eco.to_rev, est_rework, scrap_basis
+                    ),
+                )
+            } else if impact_source == ImpactSource::ConsumesChangedPart {
+                (
+                    WipDisposition::ReworkInPlace,
+                    scrap_basis,
+                    Decimal::ZERO,
+                    format!(
+                        "Component rework cost ({}) >= issued component value ({}); replace issued '{}' in parent WO '{}' in place without scrapping parent WIP ({})",
+                        est_rework, scrap_basis, eco.part_id, wo.id, wip_balance
                     ),
                 )
             } else {
                 (
                     WipDisposition::ScrapWip,
-                    wip_balance,
+                    scrap_basis,
                     Decimal::ZERO,
                     format!(
                         "WIP rework cost ({}) >= sunk WIP balance ({}); scrap WO '{}' WIP",
-                        est_rework, wip_balance, wo.id
+                        est_rework, scrap_basis, wo.id
                     ),
                 )
             }
-        } else if must_cutover {
+        } else if impact_source == ImpactSource::ConsumesChangedPart {
             (
-                WipDisposition::ScrapWip,
-                wip_balance,
+                WipDisposition::ReworkInPlace,
+                scrap_basis,
                 Decimal::ZERO,
                 format!(
-                    "In-flight WO '{}' ({:?}) cannot be reworked to rev '{}'; scrap WIP balance {}",
-                    wo.id, wo.status, eco.to_rev, wip_balance
+                    "Parent WO '{}' ({:?}) replaces non-reworkable issued component '{}' in place; component scrap write-off {} (parent WIP {} preserved)",
+                    wo.id, wo.status, eco.part_id, scrap_basis, wip_balance
                 ),
             )
         } else {
             (
-                WipDisposition::ContinueOldRev,
-                Decimal::ZERO,
+                WipDisposition::ScrapWip,
+                scrap_basis,
                 Decimal::ZERO,
                 format!(
-                    "Non-mandatory change on unlinked WO '{}'; continue current rev '{}'",
-                    wo.id, wo.revision
+                    "In-flight WO '{}' ({:?}) cannot be reworked to rev '{}'; scrap WIP balance {}",
+                    wo.id, wo.status, eco.to_rev, scrap_basis
                 ),
             )
         };

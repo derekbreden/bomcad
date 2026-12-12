@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{AccountCode, CompanyCode, Currency, PlantId};
 
 use crate::error::SapBridgeResult;
-use crate::s4::map_sap_account_code;
+use crate::s4::{map_sap_account_code, normalize_company_code};
 use crate::serde_helpers::{
     default_one_decimal, parse_csv_rows, parse_json_rows, sap_date, sap_decimal, sap_decimal_one,
     sap_decimal_zero, sap_opt_date, sap_opt_decimal, sap_u32_zero, write_csv_rows, write_json_rows,
@@ -369,8 +369,9 @@ impl B1Extract {
         plant_id: impl Into<PlantId>,
         functional_currency: Currency,
     ) -> Self {
+        let co = company_code.into();
         Self {
-            company_code: company_code.into(),
+            company_code: normalize_company_code(co.as_str()),
             plant_id: plant_id.into(),
             functional_currency,
             account_map: BTreeMap::new(),
@@ -515,7 +516,10 @@ impl B1Extract {
     }
 
     pub fn from_json(json_str: &str) -> SapBridgeResult<Self> {
-        Ok(serde_json::from_str(json_str)?)
+        let cleaned = json_str.strip_prefix('\u{feff}').unwrap_or(json_str);
+        let mut ext: Self = serde_json::from_str(cleaned)?;
+        ext.company_code = normalize_company_code(ext.company_code.as_str());
+        Ok(ext)
     }
 }
 

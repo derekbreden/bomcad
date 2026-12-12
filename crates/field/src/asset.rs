@@ -192,6 +192,19 @@ impl AsBuiltComponent {
         false
     }
 
+    fn find_by_node_id(&self, node_id: &str) -> Option<&AsBuiltComponent> {
+        if self.node_id == node_id {
+            return Some(self);
+        }
+        for child in &self.children {
+            if let Some(found) = child.find_by_node_id(node_id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn replace_node_mut(
         &mut self,
         node_id: &str,
@@ -200,6 +213,9 @@ impl AsBuiltComponent {
         new_lot: Option<LotId>,
         new_serial: Option<SerialNo>,
         new_firmware: Option<String>,
+        new_calibration_cert: Option<String>,
+        new_description: Option<String>,
+        new_children: Option<Vec<AsBuiltComponent>>,
     ) -> bool {
         if self.node_id == node_id {
             if self.originally_shipped_part_id.is_none() {
@@ -207,14 +223,18 @@ impl AsBuiltComponent {
             }
             self.part_id = new_part_id.clone();
             self.revision = new_revision.clone();
-            if new_lot.is_some() {
-                self.lot_id = new_lot;
+            self.lot_id = new_lot;
+            self.serial_no = new_serial;
+            self.firmware_version = new_firmware;
+            self.calibration_cert = new_calibration_cert;
+            if let Some(desc) = new_description
+                && !desc.trim().is_empty()
+            {
+                self.description = desc;
             }
-            if new_serial.is_some() {
-                self.serial_no = new_serial;
-            }
-            if new_firmware.is_some() {
-                self.firmware_version = new_firmware;
+            match new_children {
+                Some(children) => self.children = children,
+                None => self.children.clear(),
             }
             return true;
         }
@@ -226,6 +246,9 @@ impl AsBuiltComponent {
                 new_lot.clone(),
                 new_serial.clone(),
                 new_firmware.clone(),
+                new_calibration_cert.clone(),
+                new_description.clone(),
+                new_children.clone(),
             ) {
                 return true;
             }
@@ -234,15 +257,12 @@ impl AsBuiltComponent {
     }
 }
 
-/// Normalizes `<bomcad-viewer>` / `bomcad-pick` strings such as `"slip_ring_brush_01@face:3"`
-/// or `"reel_assy/slip_ring_assy/slip_ring_brush_01@edge:12"` into the solid/path token.
+/// Normalizes `<bomcad-viewer>` / `bomcad-pick` strings such as `"slip_ring_brush_01@face:3"`,
+/// `"Drive Motor 01@face:3"`, or `"reel_assy/slip_ring_assy/slip_ring_brush_01@edge:12"` into the
+/// solid/path token while preserving internal spaces in solid and node names.
 pub fn normalize_pick_selector(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let without_feature = trimmed.split('@').next().unwrap_or(trimmed).trim();
-    without_feature
-        .split_whitespace()
-        .next()
-        .unwrap_or(without_feature)
+    trimmed.split('@').next().unwrap_or(trimmed).trim()
 }
 
 /// Category of field service event logged over an asset's 20-year lifecycle.
@@ -280,6 +300,8 @@ pub struct ServiceRecord {
     pub installed_serial_no: Option<SerialNo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<String>,
     pub notes: String,
@@ -349,7 +371,40 @@ pub struct PartReplacementInput {
     pub installed_serial_no: Option<SerialNo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_cert: Option<String>,
+    /// Optional updated description for the replaced component / subassembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_description: Option<String>,
+    /// Optional replacement child tree for subassembly swaps so child 3D solid bindings are preserved.
+    /// When `None`, stale removed subassembly children are cleared to prevent recall contamination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_children: Option<Vec<AsBuiltComponent>>,
     pub notes: String,
+}
+
+impl PartReplacementInput {
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.new_description = Some(description.into());
+        self
+    }
+
+    pub fn with_children(mut self, children: Vec<AsBuiltComponent>) -> Self {
+        self.new_children = Some(children);
+        self
+    }
+}
+
+/// Wire payload for `field.part_replaced` events preserving flat [`ServiceRecord`] compatibility
+/// while carrying optional subassembly `new_description` and `new_children` bindings for replay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PartReplacedEventPayload {
+    #[serde(flatten)]
+    record: ServiceRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_children: Option<Vec<AsBuiltComponent>>,
 }
 
 impl InstalledAsset {
@@ -478,8 +533,69 @@ impl InstalledAsset {
         matches
     }
 
+    /// Looks up a component by its exact `node_id` without selector normalization.
+    pub fn find_by_node_id(&self, node_id: &str) -> Option<&AsBuiltComponent> {
+        self.as_built_bom
+            .iter()
+            .find_map(|root| root.find_by_node_id(node_id))
+    }
+
+    /// Computes the expected `EventStore` stream version for optimistic concurrency control (`OCC`),
+    /// returning `ErpError::ConcurrencyConflict` if the in-memory `service_history` is stale or
+    /// diverged from the persisted `(company, plant)` stream.
+    pub(crate) fn expected_stream_version(&self, store: &dyn EventStore) -> ErpResult<u64> {
+        let agg_id = self.serial_no.as_str().trim();
+        let mut events = store.query(&EventFilter {
+            aggregate_type: Some("field".to_string()),
+            aggregate_id: Some(agg_id.to_string()),
+            ..Default::default()
+        })?;
+        events.sort_by_key(|ev| ev.seq.unwrap_or(u64::MAX));
+        let total = events.len() as u64;
+
+        let mut store_ids: Vec<String> = Vec::new();
+        for ev in &events {
+            if ev.company != self.company || ev.plant.as_ref() != Some(&self.plant) {
+                continue;
+            }
+            let rec_opt = match ev.event_type.as_str() {
+                "field.spare_resolved" | "field.service_recorded" => {
+                    serde_json::from_value::<ServiceRecord>(ev.payload.clone()).ok()
+                }
+                "field.part_replaced" => {
+                    serde_json::from_value::<PartReplacedEventPayload>(ev.payload.clone())
+                        .ok()
+                        .map(|p| p.record)
+                }
+                _ => None,
+            };
+            if let Some(rec) = rec_opt
+                && !store_ids.contains(&rec.service_id)
+            {
+                store_ids.push(rec.service_id);
+            }
+        }
+
+        let local_ids: Vec<&str> = self
+            .service_history
+            .iter()
+            .map(|r| r.service_id.as_str())
+            .collect();
+        let store_id_refs: Vec<&str> = store_ids.iter().map(String::as_str).collect();
+        if local_ids != store_id_refs {
+            let base = total.saturating_sub(store_ids.len() as u64);
+            return Err(ErpError::ConcurrencyConflict {
+                aggregate: format!("field:{agg_id}"),
+                expected: base + (self.service_history.len() as u64),
+                actual: total,
+            });
+        }
+        Ok(total)
+    }
+
     /// Records a field service replacement, updating the live As-Built BOM slot while preserving
-    /// `originally_shipped_part_id` and persisting `field.part_replaced` to `EventStore`.
+    /// `originally_shipped_part_id` and persisting `field.part_replaced` to `EventStore` under
+    /// optimistic concurrency control (`append_expected`).
     pub fn record_part_replacement(
         &mut self,
         input: PartReplacementInput,
@@ -505,10 +621,28 @@ impl InstalledAsset {
             &self.company,
             Some(&self.plant),
         )?;
+        if input.service_id.trim().is_empty() {
+            return Err(ErpError::Validation(
+                "part replacement service_id cannot be empty".into(),
+            ));
+        }
+        if self
+            .service_history
+            .iter()
+            .any(|r| r.service_id == input.service_id)
+        {
+            return Err(ErpError::Validation(format!(
+                "service_id '{}' already exists on asset '{}'",
+                input.service_id, self.serial_no
+            )));
+        }
+        if let Some(children) = &input.new_children {
+            for child in children {
+                child.validate()?;
+            }
+        }
         let old_part_id = self
-            .find_components(&input.node_id)
-            .into_iter()
-            .find(|c| c.node_id == input.node_id)
+            .find_by_node_id(&input.node_id)
             .map(|c| c.part_id.clone())
             .ok_or_else(|| {
                 ErpError::NotFound(format!(
@@ -516,6 +650,8 @@ impl InstalledAsset {
                     input.node_id, self.serial_no
                 ))
             })?;
+
+        let expected_version = self.expected_stream_version(store)?;
 
         let rec = ServiceRecord {
             service_id: input.service_id,
@@ -530,23 +666,31 @@ impl InstalledAsset {
             installed_lot_id: input.installed_lot_id.clone(),
             installed_serial_no: input.installed_serial_no.clone(),
             firmware_version: input.firmware_version.clone(),
+            calibration_cert: input.calibration_cert.clone(),
             quote_id: None,
             notes: input.notes,
         };
 
+        let payload = PartReplacedEventPayload {
+            record: rec.clone(),
+            new_description: input.new_description.clone(),
+            new_children: input.new_children.clone(),
+        };
+
+        let agg_id = self.serial_no.as_str().trim().to_string();
         let env = EventEnvelope::new(
             self.company.clone(),
             Some(self.plant.clone()),
             &actor.id,
             writer_id,
             "field",
-            self.serial_no.as_str(),
+            &agg_id,
             "field.part_replaced",
-            serde_json::to_value(&rec)?,
+            serde_json::to_value(&payload)?,
         )
         .with_git_commit(self.git_commit.clone());
 
-        let appended = store.append(&[env])?;
+        let appended = store.append_expected("field", &agg_id, expected_version, &[env])?;
         let ev = appended
             .into_iter()
             .next()
@@ -560,6 +704,9 @@ impl InstalledAsset {
                 input.installed_lot_id.clone(),
                 input.installed_serial_no.clone(),
                 input.firmware_version.clone(),
+                input.calibration_cert.clone(),
+                input.new_description.clone(),
+                input.new_children.clone(),
             ) {
                 break;
             }
@@ -579,26 +726,39 @@ impl InstalledAsset {
         for ev in events {
             match ev.event_type.as_str() {
                 "field.asset_registered" => {
-                    if asset_opt.is_none() {
-                        let reg: Self = serde_json::from_value(ev.payload)?;
-                        if ev.company == reg.company {
-                            asset_opt = Some(reg);
-                        }
+                    if asset_opt.is_none()
+                        && let Ok(reg) = serde_json::from_value::<Self>(ev.payload)
+                        && ev.company == reg.company
+                        && ev.plant.as_ref() == Some(&reg.plant)
+                    {
+                        asset_opt = Some(reg);
                     }
                 }
                 "field.spare_resolved" | "field.service_recorded" => {
                     if let Some(asset) = asset_opt.as_mut()
                         && ev.company == asset.company
+                        && ev.plant.as_ref() == Some(&asset.plant)
+                        && let Ok(rec) = serde_json::from_value::<ServiceRecord>(ev.payload)
+                        && !asset
+                            .service_history
+                            .iter()
+                            .any(|existing| existing.service_id == rec.service_id)
                     {
-                        let rec: ServiceRecord = serde_json::from_value(ev.payload)?;
                         asset.service_history.push(rec);
                     }
                 }
                 "field.part_replaced" => {
                     if let Some(asset) = asset_opt.as_mut()
                         && ev.company == asset.company
+                        && ev.plant.as_ref() == Some(&asset.plant)
+                        && let Ok(payload) =
+                            serde_json::from_value::<PartReplacedEventPayload>(ev.payload)
+                        && !asset
+                            .service_history
+                            .iter()
+                            .any(|existing| existing.service_id == payload.record.service_id)
                     {
-                        let rec: ServiceRecord = serde_json::from_value(ev.payload)?;
+                        let rec = payload.record;
                         if let (Some(node_id), Some(new_part), Some(new_rev)) =
                             (&rec.node_id, &rec.new_part_id, &rec.new_revision)
                         {
@@ -610,6 +770,9 @@ impl InstalledAsset {
                                     rec.installed_lot_id.clone(),
                                     rec.installed_serial_no.clone(),
                                     rec.firmware_version.clone(),
+                                    rec.calibration_cert.clone(),
+                                    payload.new_description.clone(),
+                                    payload.new_children.clone(),
                                 ) {
                                     break;
                                 }

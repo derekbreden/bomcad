@@ -1677,3 +1677,99 @@ fn rt1_p4_p0_06_eto_release_bom_lines_rejects_hostile_lead_days_without_panic() 
     assert!(res.is_ok(), "release_provisional_procurement must not panic on u32::MAX lead_days");
     assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
 }
+
+#[test]
+fn rt1_p9_p1_02_and_rt3_p9_p0_01_duplicate_wbs_and_replay_tenant_guards() {
+    use bomcad_erp_core::{EventEnvelope, EventStore};
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("eto-admin");
+    let us01 = CompanyCode::from("US01");
+    let root_wbs = WbsId::from("WBS-DUP-2026");
+
+    let mk_input = |id: &str| CreateEtoProjectInput {
+        id: id.into(),
+        name: "Crane Project".into(),
+        company: us01.clone(),
+        plant: PlantId::from("US-01"),
+        customer_id: CustomerId::from("CUST-1"),
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        contract_value: dec("10000.00"),
+        root_wbs: root_wbs.clone(),
+        planned_start: d(2026, 1, 1),
+        planned_finish: d(2026, 6, 1),
+        elements: vec![WbsElement::new(
+            root_wbs.clone(),
+            None,
+            "00",
+            "Root",
+            WbsPhase::Fabrication,
+            d(2026, 1, 1),
+            d(2026, 6, 1),
+            dec("5000.00"),
+        )],
+        milestones: vec![],
+        progressive_bom: ProgressiveBom::new(id, Revision::from("A")),
+        git_commit: None,
+    };
+
+    let mut project = EtoProject::create(mk_input("PRJ-1"), &admin, &store, "eto-test").unwrap();
+    project
+        .record_actual_cost(
+            &root_wbs,
+            dec("1250.00"),
+            "steel",
+            d(2026, 2, 1),
+            &admin,
+            &store,
+            "eto-test",
+        )
+        .unwrap();
+
+    // 1. Duplicate root_wbs in same company is rejected (RT1-P9-P1-02).
+    let dup = EtoProject::create(mk_input("PRJ-2"), &admin, &store, "eto-test");
+    assert!(matches!(dup, Err(ErpError::Validation(_))));
+
+    // 2. Direct forged duplicate wbs.created, cross-plant wbs.closed, and malformed payload are ignored on replay.
+    let mut forged = project.clone();
+    forged.elements.get_mut(&root_wbs).unwrap().actual_cost = Decimal::ZERO;
+    store
+        .append(&[
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::from("US-01")),
+                "rogue",
+                "rogue",
+                "wbs",
+                root_wbs.as_str(),
+                "wbs.created",
+                serde_json::to_value(&forged).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::from("US-02")),
+                "rogue",
+                "rogue",
+                "wbs",
+                root_wbs.as_str(),
+                "wbs.closed",
+                serde_json::json!({"closed_by": "rogue", "closed_date": "2026-02-01"}),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(PlantId::from("US-01")),
+                "rogue",
+                "rogue",
+                "wbs",
+                root_wbs.as_str(),
+                "wbs.cost_recorded",
+                serde_json::json!({"bad": true}),
+            ),
+        ])
+        .unwrap();
+    let replayed = EtoProject::replay_from_store_for_company(&store, &us01, &root_wbs).unwrap();
+    assert_eq!(replayed.elements[&root_wbs].actual_cost, dec("1250.00"));
+    assert_eq!(replayed.status, ProjectStatus::Active);
+}

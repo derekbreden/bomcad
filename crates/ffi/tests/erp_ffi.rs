@@ -2109,3 +2109,314 @@ fn rt3_p2_006_ffi_export_pdf_default_out_path_sanitizes_and_confines_document_id
 
     unsafe { bc_engine_free(engine) };
 }
+
+#[test]
+fn rt3_p8_p1_01_ffi_mx_acuse_validator_accepts_default_ns_and_rejects_malformed_self_signed() {
+    use bomcad_compliance::{CsdCredentials, xml_util::canonicalize_xml_c14n};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let sha256_b64 = |data: &[u8]| -> String {
+        let mut dgst = Command::new("openssl")
+            .args(["dgst", "-sha256", "-binary"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn openssl dgst");
+        dgst.stdin.as_mut().unwrap().write_all(data).unwrap();
+        let digest_out = dgst.wait_with_output().unwrap();
+        assert!(digest_out.status.success());
+
+        let mut b64 = Command::new("openssl")
+            .args(["base64", "-A"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn openssl base64");
+        b64.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&digest_out.stdout)
+            .unwrap();
+        let b64_out = b64.wait_with_output().unwrap();
+        assert!(b64_out.status.success());
+        String::from_utf8(b64_out.stdout).unwrap().trim().to_string()
+    };
+
+    let csd = CsdCredentials::generate_rsa2048("BMM200101AB1", "TEST", "30001000000500003416")
+        .expect("generate test CSD");
+
+    let sign_acuse = |unsigned: &str, default_ns: bool| -> String {
+        let c14n = canonicalize_xml_c14n(unsigned).expect("c14n unsigned");
+        let digest = sha256_b64(&c14n);
+        let sig_xml = if default_ns {
+            let si = format!(
+                "<SignedInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><Reference URI=\"\"><Transforms><Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/></Transforms><DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><DigestValue>{digest}</DigestValue></Reference></SignedInfo>"
+            );
+            let si_inner = si.replacen(
+                "<SignedInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\">",
+                "<SignedInfo>",
+                1,
+            );
+            let c14n_si = canonicalize_xml_c14n(&si).unwrap();
+            let sig_val = csd
+                .sign_sha256_base64(std::str::from_utf8(&c14n_si).unwrap())
+                .unwrap();
+            format!(
+                "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\">{si_inner}<SignatureValue>{sig_val}</SignatureValue><KeyInfo><X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></Signature>",
+                csd.cert_der_b64
+            )
+        } else {
+            let si = format!(
+                "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>{digest}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
+            );
+            let si_inner = si.replacen(
+                "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">",
+                "<ds:SignedInfo>",
+                1,
+            );
+            let c14n_si = canonicalize_xml_c14n(&si).unwrap();
+            let sig_val = csd
+                .sign_sha256_base64(std::str::from_utf8(&c14n_si).unwrap())
+                .unwrap();
+            format!(
+                "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{si_inner}<ds:SignatureValue>{sig_val}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>",
+                csd.cert_der_b64
+            )
+        };
+        let pos = unsigned.rfind("</Acuse>").unwrap();
+        format!("{}{}{}", &unsigned[..pos], sig_xml, &unsigned[pos..])
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws-acuse");
+    let cache = tmp.path().join("cache-acuse");
+    let comp_dir = ws.join("compliance");
+    fs::create_dir_all(&comp_dir).unwrap();
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(ws.join("state/erp_state.json"), "{}").unwrap();
+    let _ = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    // 1. Valid default-namespace <Signature xmlns="http://www.w3.org/2000/09/xmldsig#"> Acuse
+    //    with a decoy comment MUST pass in bomcad-ffi (`erp.audit` & `erp.overview`).
+    let valid_default_ns = sign_acuse(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse xmlns=\"http://cancelacfd.sat.gob.mx\" RfcEmisor=\"BMM200101AB1\" Fecha=\"2026-07-15T10:00:00\"><!-- <ds:Signature>decoy</ds:Signature> --><Folios><UUID>11111111-2222-4333-8444-555555555555</UUID><EstatusUUID>201</EstatusUUID></Folios></Acuse>\n",
+        true,
+    );
+    fs::write(comp_dir.join("mx-cancel-acuse-valid.xml"), &valid_default_ns).unwrap();
+
+    // 2. Malformed self-signed Acuse missing xmlns, with invalid RfcEmisor, garbage fractional
+    //    Fecha, decoy comment UUID/EstatusUUID, and invalid real Folios MUST fail!
+    let malformed_self_signed = sign_acuse(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Acuse RfcEmisor=\"!!!!!!!!!!!!\" Fecha=\"2026-07-15T10:00:00.GARBAGE\"><!-- <UUID>11111111-2222-4333-8444-555555555555</UUID><EstatusUUID>201</EstatusUUID> --><Folios><UUID>INVALID</UUID><EstatusUUID>999</EstatusUUID></Folios></Acuse>\n",
+        false,
+    );
+    fs::write(comp_dir.join("mx-cancel-acuse-bad.xml"), &malformed_self_signed).unwrap();
+
+    let engine = new_engine(&cache);
+    let audit = call(engine, json!({ "op": "erp.audit", "workspace": ws }));
+    assert_eq!(audit["ok"], true, "{audit}");
+    let comp = &audit["result"]["compliance"];
+    assert_eq!(comp["total_count"], 2, "{comp}");
+    assert_eq!(comp["passed_count"], 1, "{comp}");
+    assert_eq!(comp["failed_count"], 1, "{comp}");
+
+    let artifacts = comp["artifacts"].as_array().unwrap();
+    let valid_art = artifacts
+        .iter()
+        .find(|a| a["filename"] == "mx-cancel-acuse-valid.xml")
+        .expect("valid default-ns acuse present");
+    assert_eq!(
+        valid_art["valid"], true,
+        "valid default-namespace <Signature> Acuse must pass in FFI: {valid_art}"
+    );
+
+    let bad_art = artifacts
+        .iter()
+        .find(|a| a["filename"] == "mx-cancel-acuse-bad.xml")
+        .expect("malformed self-signed acuse present");
+    assert_eq!(
+        bad_art["valid"], false,
+        "malformed self-signed Acuse must be rejected in FFI: {bad_art}"
+    );
+    let errs: Vec<&str> = bad_art["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(errs.iter().any(|e| e.contains("xmlns")), "missing xmlns error: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("RfcEmisor")), "missing RfcEmisor error: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("Fecha")), "missing Fecha error: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("INVALID")), "missing UUID error: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("999")), "missing EstatusUUID error: {errs:?}");
+
+    // Verify `erp.overview` reports the exact same pass/fail counts.
+    let overview = call(engine, json!({ "op": "erp.overview", "workspace": ws }));
+    assert_eq!(overview["ok"], true, "{overview}");
+    assert_eq!(overview["result"]["compliance"]["passed"], 1, "{overview}");
+    assert_eq!(overview["result"]["compliance"]["failed"], 1, "{overview}");
+    assert_eq!(overview["result"]["compliance"]["total"], 2, "{overview}");
+
+    unsafe { bc_engine_free(engine) };
+}
+
+#[test]
+fn rt3_p9_p1_01_ffi_compliance_honors_metadata_root_element_and_fails_missing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws-rt3-p9-p1-01");
+    let cache = tmp.path().join("cache-rt3-p9-p1-01");
+    let comp_dir = ws.join("compliance");
+    fs::create_dir_all(&comp_dir).unwrap();
+    fs::create_dir_all(ws.join("state")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let _ = SqliteWalServerStore::open(ws.join("server.sqlite")).unwrap();
+
+    // Generate a REAL valid German XRechnung 3.0 UBL 2.1 invoice whose line description contains
+    // decoy strings ("CrossIndustryInvoice" and "FatturaElettronica") AND save it under filename
+    // `fr-export-2026-001.xml` (which starts with `fr-`!).
+    let de_pack = DeEuCompliancePack::default();
+    let mut de_inv = TaxInvoice {
+        invoice_id: "DE-XR-2026-P9".into(),
+        company: CompanyCode::new("DE01"),
+        series: "XR".into(),
+        folio: "P9".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: Utc.with_ymd_and_hms(2026, 7, 15, 10, 0, 0).unwrap(),
+        due_date: d(2026, 8, 14),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: PartyTaxInfo {
+            legal_name: "VoltTrack Motion GmbH".into(),
+            tax_id: "DE123456789".into(),
+            country_iso2: "DE".into(),
+            postal_code: "20457".into(),
+            state: "HH".into(),
+            city: "Hamburg".into(),
+            street: "Am Sandtorkai 10".into(),
+            tax_regime: None,
+            email: Some("rechnungen@volttrack.example".into()),
+            electronic_address: Some("rechnungen@volttrack.example".into()),
+            electronic_scheme: Some("EM".into()),
+            exemption_certificate: None,
+        },
+        buyer: PartyTaxInfo {
+            legal_name: "Nordsee Kranbau GmbH".into(),
+            tax_id: "DE987654321".into(),
+            country_iso2: "DE".into(),
+            postal_code: "28195".into(),
+            state: "HB".into(),
+            city: "Bremen".into(),
+            street: "Hafenstr 22".into(),
+            tax_regime: None,
+            email: Some("ap@nordsee-kran.example".into()),
+            electronic_address: Some("ap@nordsee-kran.example".into()),
+            electronic_scheme: Some("EM".into()),
+            exemption_certificate: None,
+        },
+        payment_terms: "Net 30".into(),
+        payment_method: "SEPA".into(),
+        payment_form: "58".into(),
+        buyer_reference: Some("991-12345-67".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("VT-CBL-1"),
+            description: "Adapter compatible with CrossIndustryInvoice and FatturaElettronica".into(),
+            quantity: dec(1),
+            unit: Unit::Ea,
+            unit_price: dec(1000),
+            line_total: Decimal::ZERO,
+            commodity_code: Some("85030099".into()),
+            tax_category: "S".into(),
+            tax_rate: Decimal::new(19, 2),
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: Some("PO-DE-1".into()),
+        reference_so: Some("SO-DE-1".into()),
+        wbs_id: None,
+        partner_company: None,
+    };
+    de_pack.calculate_tax(&mut de_inv).unwrap();
+    let de_art = de_pack.generate_einvoice(&de_inv).unwrap();
+    // Write 1) with explicit metadata in erp_state.json AND `fr-` prefix; 2) without metadata AND `fr-` prefix!
+    fs::write(comp_dir.join("fr-export-2026-001.xml"), &de_art.content).unwrap();
+    fs::write(comp_dir.join("fr-export-no-meta.xml"), &de_art.content).unwrap();
+
+    // State declares explicit DE metadata for fr-export-2026-001.xml AND a ghost record for a missing file marked valid=true!
+    let state_json = json!({
+        "compliance_records": [
+            {
+                "id": "COMP-DE-1",
+                "jurisdiction": "DE",
+                "format": "xrechnung-3.0-ubl-2.1",
+                "filename": "fr-export-2026-001.xml",
+                "company": "DE01",
+                "invoice_id": "DE-XR-2026-P9",
+                "valid": true,
+                "validator": "xmllint",
+                "errors": [],
+                "warnings": [],
+                "summary": "DE XRechnung"
+            },
+            {
+                "id": "COMP-MISSING-1",
+                "jurisdiction": "DE",
+                "format": "xrechnung-3.0-ubl-2.1",
+                "filename": "does-not-exist-on-disk.xml",
+                "company": "DE01",
+                "invoice_id": "DE-MISSING",
+                "valid": true,
+                "validator": "xmllint",
+                "errors": [],
+                "warnings": [],
+                "summary": "Previously valid"
+            }
+        ]
+    });
+    fs::write(ws.join("state/erp_state.json"), serde_json::to_string_pretty(&state_json).unwrap()).unwrap();
+
+    let engine = new_engine(&cache);
+    let audit = call(engine, json!({ "op": "erp.audit", "workspace": ws }));
+    assert_eq!(audit["ok"], true, "{audit}");
+    let comp = &audit["result"]["compliance"];
+    let artifacts = comp["artifacts"].as_array().unwrap();
+    assert_eq!(comp["total_count"], 3, "{comp}");
+    assert_eq!(comp["passed_count"], 2, "{comp}");
+    assert_eq!(comp["failed_count"], 1, "{comp}");
+
+    for fname in ["fr-export-2026-001.xml", "fr-export-no-meta.xml"] {
+        let art = artifacts
+            .iter()
+            .find(|a| a["filename"] == fname)
+            .expect("DE UBL artifact must be audited");
+        assert_eq!(art["jurisdiction"], "DE", "must route to DE, got {art}");
+        assert_eq!(art["valid"], true, "valid DE UBL must pass despite fr- prefix and body substrings: {art}");
+    }
+
+    let missing_art = artifacts
+        .iter()
+        .find(|a| a["filename"] == "does-not-exist-on-disk.xml")
+        .expect("missing compliance record must appear");
+    assert_eq!(
+        missing_art["valid"], false,
+        "missing compliance file MUST fail validation instead of copying valid=true: {missing_art}"
+    );
+    assert!(
+        missing_art["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("file missing or unreadable")),
+        "missing compliance file must report file missing or unreadable: {missing_art}"
+    );
+
+    unsafe { bc_engine_free(engine) };
+}

@@ -25,18 +25,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use bomcad_compliance::xml_util::{schemas_dir as compliance_schemas_dir, validate_xsd};
 use bomcad_compliance::{
-    AcuseCancelacion, DeEuCompliancePack, FacturXProfile, FrFacturXPack, FrSellerConfig,
-    ItFatturaPaPack, MockPacTransport, MxCfdiPack, NexusConfig, UsSalesTaxArtifact,
-    UsSalesTaxPack, UsSalesTaxReturn, compute_fr_vat_id_from_siren, validate_fec_export,
+    DeEuCompliancePack, FacturXProfile, FrFacturXPack, FrSellerConfig, ItFatturaPaPack,
+    MxCfdiPack, NexusConfig, UsSalesTaxArtifact, UsSalesTaxPack, UsSalesTaxReturn,
+    compute_fr_vat_id_from_siren, validate_acuse_cancelacion_xml, validate_fec_export,
     validate_fr_vat_id, verify_cancellation_xml,
 };
 use bomcad_compliance_global::{BrNfePack, InGstPack};
@@ -2044,6 +2041,335 @@ fn summarize_compliance_by_jurisdiction(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct XmlRootInfo {
+    raw_name: String,
+    local_name: String,
+    namespaces: Vec<String>,
+}
+
+fn detect_xml_root_element(bytes: &[u8]) -> Option<XmlRootInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut s = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    loop {
+        if !s.starts_with('<') {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix("<?") {
+            let end = rest.find("?>")?;
+            s = rest[end + 2..].trim_start();
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            let end = rest.find("-->")?;
+            s = rest[end + 3..].trim_start();
+        } else if let Some(rest) = s.strip_prefix("<!") {
+            // Skip DOCTYPE or other markup declaration, honoring optional internal subset `[...]`.
+            let b = rest.as_bytes();
+            let mut i = 0usize;
+            let mut in_bracket = false;
+            let mut quote: Option<u8> = None;
+            while i < b.len() {
+                let c = b[i];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'[' {
+                    in_bracket = true;
+                } else if c == b']' {
+                    in_bracket = false;
+                } else if c == b'>' && !in_bracket {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            s = rest[i + 1..].trim_start();
+        } else if s.starts_with("</") {
+            return None;
+        } else {
+            // Root element start tag: find unquoted closing `>`
+            let tag_body = &s[1..];
+            let b = tag_body.as_bytes();
+            let mut end = 0usize;
+            let mut quote: Option<u8> = None;
+            while end < b.len() {
+                let c = b[end];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'>' {
+                    break;
+                }
+                end += 1;
+            }
+            if end >= b.len() {
+                return None;
+            }
+            let inner = tag_body[..end].trim_end_matches('/').trim();
+            let name_end = inner
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(inner.len());
+            let raw_name = inner[..name_end].to_string();
+            if raw_name.is_empty() {
+                return None;
+            }
+            let local_name = raw_name
+                .rsplit_once(':')
+                .map(|(_, l)| l.to_string())
+                .unwrap_or_else(|| raw_name.clone());
+
+            let mut namespaces = Vec::new();
+            let mut rest = inner[name_end..].trim_start();
+            while !rest.is_empty() {
+                let Some(eq_idx) = rest.find('=') else {
+                    break;
+                };
+                let attr_name = rest[..eq_idx].trim();
+                let after_eq = rest[eq_idx + 1..].trim_start();
+                let Some(q) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                    break;
+                };
+                let val_rest = &after_eq[q.len_utf8()..];
+                let Some(close_q) = val_rest.find(q) else {
+                    break;
+                };
+                let attr_val = &val_rest[..close_q];
+                if attr_name == "xmlns" || attr_name.starts_with("xmlns:") {
+                    namespaces.push(attr_val.to_string());
+                }
+                rest = val_rest[close_q + q.len_utf8()..].trim_start();
+            }
+
+            return Some(XmlRootInfo {
+                raw_name,
+                local_name,
+                namespaces,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComplianceRoute {
+    DeGobd,
+    DeUbl,
+    FrPdf,
+    FrFec,
+    FrCii,
+    MxAcuse,
+    MxCancel,
+    MxCfdi,
+    ItFatturaPa,
+    BrNfe,
+    InGst,
+    UsJson,
+}
+
+fn resolve_compliance_route(
+    meta: Option<&StateComplianceRecord>,
+    lower_name: &str,
+    bytes: &[u8],
+    root: Option<&XmlRootInfo>,
+    parsed_json: Option<&Value>,
+) -> Option<ComplianceRoute> {
+    let meta_jur = meta
+        .map(|m| m.jurisdiction.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let base_jur = meta_jur.split('-').next().unwrap_or("");
+    let meta_fmt = meta
+        .map(|m| m.format.trim().trim_matches('"').to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_pdf = bytes.starts_with(b"%PDF-") || lower_name.ends_with(".pdf");
+
+    let pick_de = || {
+        if meta_fmt.contains("gobd")
+            || meta_fmt.contains("gdpdu")
+            || lower_name == "index.xml"
+            || root.is_some_and(|r| r.local_name == "DataSet")
+        {
+            ComplianceRoute::DeGobd
+        } else {
+            ComplianceRoute::DeUbl
+        }
+    };
+    let pick_fr = || {
+        if is_pdf {
+            ComplianceRoute::FrPdf
+        } else if lower_name.ends_with(".txt")
+            || meta_fmt == "fec"
+            || meta_fmt.contains("dgfip")
+            || meta_fmt.contains("-fec")
+            || meta_fmt.contains(" fec")
+        {
+            ComplianceRoute::FrFec
+        } else {
+            ComplianceRoute::FrCii
+        }
+    };
+    let pick_mx = || {
+        if root.is_some_and(|r| r.local_name == "Acuse") || meta_fmt.contains("acuse") {
+            ComplianceRoute::MxAcuse
+        } else if root.is_some_and(|r| r.local_name == "Cancelacion")
+            || (meta_fmt.contains("cancel") && !meta_fmt.contains("acuse"))
+        {
+            ComplianceRoute::MxCancel
+        } else {
+            ComplianceRoute::MxCfdi
+        }
+    };
+
+    // Phase 1: Explicit non-empty metadata jurisdiction ALWAYS takes precedence.
+    if !base_jur.is_empty() {
+        return match base_jur {
+            "BR" => Some(ComplianceRoute::BrNfe),
+            "IN" => Some(ComplianceRoute::InGst),
+            "FR" => Some(pick_fr()),
+            "IT" => Some(ComplianceRoute::ItFatturaPa),
+            "MX" => Some(pick_mx()),
+            "DE" | "EU" => Some(pick_de()),
+            "US" => Some(ComplianceRoute::UsJson),
+            _ => None,
+        };
+    }
+
+    // Phase 2: Explicit metadata format tokens when jurisdiction is empty.
+    if meta_fmt.starts_with("br-") || meta_fmt.contains("br-nfe") {
+        return Some(ComplianceRoute::BrNfe);
+    }
+    if meta_fmt.starts_with("in-") || meta_fmt.contains("gst-einvoice") || meta_fmt.contains("nic") {
+        return Some(ComplianceRoute::InGst);
+    }
+    if meta_fmt.contains("factur")
+        || meta_fmt.contains("cii")
+        || meta_fmt == "fec"
+        || meta_fmt.contains("dgfip")
+        || meta_fmt.contains("-fec")
+        || meta_fmt.contains(" fec")
+    {
+        return Some(pick_fr());
+    }
+    if meta_fmt.contains("fatturapa") || meta_fmt.contains("fpr12") || meta_fmt.contains("fpa12") {
+        return Some(ComplianceRoute::ItFatturaPa);
+    }
+    if meta_fmt.contains("cfdi")
+        || meta_fmt.contains("pagos")
+        || meta_fmt.contains("acuse")
+        || meta_fmt.contains("cancel")
+    {
+        return Some(pick_mx());
+    }
+    if meta_fmt.contains("gobd")
+        || meta_fmt.contains("gdpdu")
+        || meta_fmt.contains("xrechnung")
+        || meta_fmt.contains("peppol")
+        || meta_fmt.contains("ubl")
+    {
+        return Some(pick_de());
+    }
+    if meta_fmt.starts_with("us-") || meta_fmt.contains("ussalestax") {
+        return Some(ComplianceRoute::UsJson);
+    }
+
+    // Phase 3: Binary magic / exact XML root element & namespace detection (never body substrings
+    // or filename prefixes before UBL/root inspection).
+    if is_pdf {
+        return Some(ComplianceRoute::FrPdf);
+    }
+    if let Some(r) = root {
+        let has_ns = |needle: &str| r.namespaces.iter().any(|n| n.contains(needle));
+        if r.local_name == "DataSet" {
+            return Some(ComplianceRoute::DeGobd);
+        }
+        if r.local_name == "Acuse" {
+            return Some(ComplianceRoute::MxAcuse);
+        }
+        if r.local_name == "Cancelacion" {
+            return Some(ComplianceRoute::MxCancel);
+        }
+        if r.local_name == "nfeProc"
+            || r.local_name == "NFe"
+            || has_ns("portalfiscal.inf.br/nfe")
+        {
+            return Some(ComplianceRoute::BrNfe);
+        }
+        if r.local_name == "CrossIndustryInvoice"
+            || r.raw_name == "rsm:CrossIndustryInvoice"
+            || has_ns("CrossIndustryInvoice")
+        {
+            return Some(ComplianceRoute::FrCii);
+        }
+        if r.local_name == "FatturaElettronica"
+            || r.raw_name == "p:FatturaElettronica"
+            || has_ns("fatturapa")
+            || has_ns("ivaservizi.agenziaentrate.gov.it")
+        {
+            return Some(ComplianceRoute::ItFatturaPa);
+        }
+        if r.local_name == "Comprobante"
+            || r.raw_name == "cfdi:Comprobante"
+            || has_ns("sat.gob.mx")
+        {
+            return Some(ComplianceRoute::MxCfdi);
+        }
+        if r.local_name == "Invoice"
+            || r.local_name == "CreditNote"
+            || has_ns("oasis:names:specification:ubl")
+        {
+            return Some(ComplianceRoute::DeUbl);
+        }
+    }
+
+    if lower_name.ends_with(".json") {
+        let looks_like_in_gst = lower_name.starts_with("in-")
+            || parsed_json.is_some_and(|v| {
+                (v.get("SignedInvoice").is_some() && v.get("Invoice").is_some())
+                    || (v.get("DocDtls").is_some() && v.get("SellerDtls").is_some())
+            });
+        if looks_like_in_gst {
+            return Some(ComplianceRoute::InGst);
+        }
+        if serde_json::from_slice::<UsSalesTaxArtifact>(bytes).is_ok()
+            || serde_json::from_slice::<UsSalesTaxReturn>(bytes).is_ok()
+        {
+            return Some(ComplianceRoute::UsJson);
+        }
+        return None;
+    }
+    if lower_name.ends_with(".txt") && lower_name.contains("fec") {
+        return Some(ComplianceRoute::FrFec);
+    }
+
+    // Fallback for malformed XML whose root could not be parsed.
+    if lower_name.ends_with(".xml") {
+        if lower_name == "index.xml" {
+            return Some(ComplianceRoute::DeGobd);
+        }
+        if lower_name.starts_with("mx-") {
+            return Some(ComplianceRoute::MxCfdi);
+        }
+        if lower_name.starts_with("fr-") {
+            return Some(ComplianceRoute::FrCii);
+        }
+        if lower_name.starts_with("it-") {
+            return Some(ComplianceRoute::ItFatturaPa);
+        }
+        if lower_name.starts_with("br-") {
+            return Some(ComplianceRoute::BrNfe);
+        }
+        if lower_name.starts_with("de-") {
+            return Some(ComplianceRoute::DeUbl);
+        }
+    }
+    None
+}
+
 fn validate_workspace_compliance(
     ws_path: &Path,
     state_records: &[StateComplianceRecord],
@@ -2093,13 +2419,41 @@ fn validate_workspace_compliance(
             .or_else(|| state_by_filename.get(&lower_name))
             .copied();
 
-        let Ok(bytes) = fs::read(&file_path) else {
-            continue;
+        let bytes = match fs::read(&file_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let report = failed_validation(
+                    "disk-presence-check",
+                    format!("file missing or unreadable: {e}"),
+                );
+                seen_filenames.insert(lower_rel);
+                seen_filenames.insert(lower_name);
+                out.push(build_verified_artifact(
+                    meta, &rel, &file_path, "UNKNOWN", "unknown", "UNKNOWN", None, report,
+                ));
+                continue;
+            }
         };
         let text = String::from_utf8_lossy(&bytes);
+        let root = detect_xml_root_element(&bytes);
+        let parsed_json = if lower_name.ends_with(".json") {
+            serde_json::from_slice::<Value>(&bytes).ok()
+        } else {
+            None
+        };
 
-        let verified = if lower_name.ends_with(".xml") {
-            if lower_name == "index.xml" || text.contains("<DataSet") {
+        let Some(route) = resolve_compliance_route(
+            meta,
+            &lower_name,
+            &bytes,
+            root.as_ref(),
+            parsed_json.as_ref(),
+        ) else {
+            continue;
+        };
+
+        let verified = match route {
+            ComplianceRoute::DeGobd => {
                 let report = de_pack
                     .validate_gobd_index_xml(&bytes)
                     .unwrap_or_else(|e| {
@@ -2115,11 +2469,15 @@ fn validate_workspace_compliance(
                     None,
                     report,
                 )
-            } else if text.contains("<Acuse")
-                || (lower_name.starts_with("mx-cancel") && text.contains("EstatusUUID"))
-            {
+            }
+            ComplianceRoute::MxAcuse => {
                 let uuid = extract_xml_tag_text(&text, "UUID");
-                let report = validate_mx_cancellation_acuse(&text);
+                let report = validate_acuse_cancelacion_xml(&text).unwrap_or_else(|e| {
+                    failed_validation(
+                        "xmllint-wellformed+quick-xml+xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256",
+                        e.to_string(),
+                    )
+                });
                 build_verified_artifact(
                     meta,
                     &rel,
@@ -2130,7 +2488,8 @@ fn validate_workspace_compliance(
                     uuid,
                     report,
                 )
-            } else if text.contains("<Cancelacion") {
+            }
+            ComplianceRoute::MxCancel => {
                 let uuid = extract_xml_attr(&text, "UUID");
                 let report = verify_cancellation_xml(&text).unwrap_or_else(|e| {
                     failed_validation("xmllint-xsd:xmldsig-core-schema.xsd", e.to_string())
@@ -2145,11 +2504,13 @@ fn validate_workspace_compliance(
                     uuid,
                     report,
                 )
-            } else if text.contains("cfdi:Comprobante") || lower_name.starts_with("mx-") {
+            }
+            ComplianceRoute::MxCfdi => {
                 let uuid = extract_xml_attr(&text, "UUID");
                 let is_pagos = text.contains("pago20:Pagos")
                     || text.contains("http://www.sat.gob.mx/Pagos20")
-                    || lower_name.contains("pagos");
+                    || lower_name.contains("pagos")
+                    || meta.is_some_and(|m| m.format.to_ascii_lowercase().contains("pagos"));
                 let fmt = if is_pagos {
                     "SAT CFDI 4.0 Pagos 2.0 XML"
                 } else {
@@ -2181,10 +2542,8 @@ fn validate_workspace_compliance(
                     uuid,
                     report,
                 )
-            } else if text.contains("CrossIndustryInvoice")
-                || text.contains("urn:un:unece:uncefact:data:standard:CrossIndustryInvoice")
-                || lower_name.starts_with("fr-")
-            {
+            }
+            ComplianceRoute::FrCii => {
                 let artifact = ComplianceArtifact {
                     format: "factur-x-en16931-cii-xml".into(),
                     filename: filename.clone(),
@@ -2210,10 +2569,8 @@ fn validate_workspace_compliance(
                     None,
                     report,
                 )
-            } else if text.contains("FatturaElettronica")
-                || text.contains("ivaservizi.agenziaentrate.gov.it")
-                || lower_name.starts_with("it-")
-            {
+            }
+            ComplianceRoute::ItFatturaPa => {
                 let artifact = ComplianceArtifact {
                     format: "it-fatturapa-1.2.2-xml".into(),
                     filename: filename.clone(),
@@ -2239,11 +2596,8 @@ fn validate_workspace_compliance(
                     None,
                     report,
                 )
-            } else if text.contains("<nfeProc")
-                || text.contains("<NFe")
-                || text.contains("portalfiscal.inf.br/nfe")
-                || lower_name.starts_with("br-")
-            {
+            }
+            ComplianceRoute::BrNfe => {
                 let chave = extract_xml_tag_text(&text, "chNFe").or_else(|| {
                     extract_xml_attr(&text, "Id")
                         .and_then(|id| id.strip_prefix("NFe").map(str::to_owned))
@@ -2270,10 +2624,15 @@ fn validate_workspace_compliance(
                     chave,
                     report,
                 )
-            } else if lower_name.starts_with("de-")
-                || text.contains("oasis:names:specification:ubl")
-            {
-                let format = if lower_name.contains("peppol") || text.contains("peppol") {
+            }
+            ComplianceRoute::DeUbl => {
+                let meta_fmt_lower = meta
+                    .map(|m| m.format.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let format = if meta_fmt_lower.contains("peppol")
+                    || (meta_fmt_lower.is_empty()
+                        && (lower_name.contains("peppol") || text.contains("peppol")))
+                {
                     "Peppol BIS 3.0 (UBL 2.1)"
                 } else {
                     "XRechnung 3.0 (UBL 2.1)"
@@ -2302,17 +2661,8 @@ fn validate_workspace_compliance(
                     None,
                     report,
                 )
-            } else {
-                continue;
             }
-        } else if lower_name.ends_with(".json") {
-            let parsed_json = serde_json::from_slice::<Value>(&bytes).ok();
-            let looks_like_in_gst = lower_name.starts_with("in-")
-                || parsed_json.as_ref().is_some_and(|v| {
-                    (v.get("SignedInvoice").is_some() && v.get("Invoice").is_some())
-                        || (v.get("DocDtls").is_some() && v.get("SellerDtls").is_some())
-                });
-            if looks_like_in_gst {
+            ComplianceRoute::InGst => {
                 let irn = parsed_json.as_ref().and_then(|v| {
                     v.get("Irn")
                         .or_else(|| v.pointer("/Invoice/Irn"))
@@ -2341,86 +2691,87 @@ fn validate_workspace_compliance(
                     irn,
                     report,
                 )
-            } else if serde_json::from_slice::<UsSalesTaxArtifact>(&bytes).is_ok() {
-                let artifact = ComplianceArtifact {
-                    format: "us-sales-tax-json-v1".into(),
-                    filename: filename.clone(),
-                    mime_type: "application/json".into(),
-                    content: bytes,
-                    fiscal_uuid: None,
-                    digital_signature: None,
-                    validation: None,
-                };
-                let report = us_pack
-                    .validate_artifact(&artifact)
-                    .unwrap_or_else(|e| failed_validation("us-sales-tax-v1", e.to_string()));
-                build_verified_artifact(
-                    meta,
-                    &rel,
-                    &file_path,
-                    "US",
-                    "US Sales Tax Invoice JSON",
-                    "US01",
-                    None,
-                    report,
-                )
-            } else if let Ok(ret) = serde_json::from_slice::<UsSalesTaxReturn>(&bytes) {
-                let report = validate_us_sales_tax_return(&ret);
-                build_verified_artifact(
-                    meta,
-                    &rel,
-                    &file_path,
-                    "US",
-                    "US Sales Tax Return JSON",
-                    ret.company.as_str(),
-                    None,
-                    report,
-                )
-            } else {
-                continue;
             }
-        } else if lower_name.ends_with(".txt") && lower_name.contains("fec") {
-            let report = validate_fec_export(&filename, &text);
-            build_verified_artifact(
-                meta,
-                &rel,
-                &file_path,
-                "FR",
-                "FR DGFiP FEC (18-Column)",
-                "FR01",
-                None,
-                report,
-            )
-        } else if lower_name.ends_with(".pdf") {
-            let report = match extract_embedded_xml(&bytes) {
-                Ok((xml_name, xml_bytes)) => {
+            ComplianceRoute::UsJson => {
+                if let Ok(ret) = serde_json::from_slice::<UsSalesTaxReturn>(&bytes) {
+                    let report = validate_us_sales_tax_return(&ret);
+                    build_verified_artifact(
+                        meta,
+                        &rel,
+                        &file_path,
+                        "US",
+                        "US Sales Tax Return JSON",
+                        ret.company.as_str(),
+                        None,
+                        report,
+                    )
+                } else {
                     let artifact = ComplianceArtifact {
-                        format: "factur-x-en16931-cii-xml".into(),
-                        filename: xml_name,
-                        mime_type: "application/xml".into(),
-                        content: xml_bytes,
+                        format: "us-sales-tax-json-v1".into(),
+                        filename: filename.clone(),
+                        mime_type: "application/json".into(),
+                        content: bytes,
                         fiscal_uuid: None,
                         digital_signature: None,
                         validation: None,
                     };
-                    fr_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
-                        failed_validation("pdfa3-facturx+xmllint", e.to_string())
-                    })
+                    let report = us_pack
+                        .validate_artifact(&artifact)
+                        .unwrap_or_else(|e| failed_validation("us-sales-tax-v1", e.to_string()));
+                    build_verified_artifact(
+                        meta,
+                        &rel,
+                        &file_path,
+                        "US",
+                        "US Sales Tax Invoice JSON",
+                        "US01",
+                        None,
+                        report,
+                    )
                 }
-                Err(e) => failed_validation("pdfa3-facturx", e.to_string()),
-            };
-            build_verified_artifact(
-                meta,
-                &rel,
-                &file_path,
-                "FR",
-                "Factur-X PDF/A-3b Hybrid",
-                "FR01",
-                None,
-                report,
-            )
-        } else {
-            continue;
+            }
+            ComplianceRoute::FrFec => {
+                let report = validate_fec_export(&filename, &text);
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "FR",
+                    "FR DGFiP FEC (18-Column)",
+                    "FR01",
+                    None,
+                    report,
+                )
+            }
+            ComplianceRoute::FrPdf => {
+                let report = match extract_embedded_xml(&bytes) {
+                    Ok((xml_name, xml_bytes)) => {
+                        let artifact = ComplianceArtifact {
+                            format: "factur-x-en16931-cii-xml".into(),
+                            filename: xml_name,
+                            mime_type: "application/xml".into(),
+                            content: xml_bytes,
+                            fiscal_uuid: None,
+                            digital_signature: None,
+                            validation: None,
+                        };
+                        fr_pack.validate_artifact(&artifact).unwrap_or_else(|e| {
+                            failed_validation("pdfa3-facturx+xmllint", e.to_string())
+                        })
+                    }
+                    Err(e) => failed_validation("pdfa3-facturx", e.to_string()),
+                };
+                build_verified_artifact(
+                    meta,
+                    &rel,
+                    &file_path,
+                    "FR",
+                    "Factur-X PDF/A-3b Hybrid",
+                    "FR01",
+                    None,
+                    report,
+                )
+            }
         };
 
         seen_filenames.insert(lower_rel);
@@ -2428,7 +2779,8 @@ fn validate_workspace_compliance(
         out.push(verified);
     }
 
-    // Include any state compliance records whose files were not on disk (preserving transparency).
+    // Any state compliance record whose file is missing on disk MUST fail validation (`valid: false`)
+    // rather than blindly trusting a cached `rec.valid: true`.
     for rec in state_records {
         let norm_key = normalize_compliance_rel(&rec.filename);
         let base_key = Path::new(&norm_key)
@@ -2439,6 +2791,11 @@ fn validate_workspace_compliance(
         if seen_filenames.contains(&norm_key) || seen_filenames.contains(&base_key) {
             continue;
         }
+        let mut errors = rec.errors.clone();
+        let missing_err = format!("file missing or unreadable: '{}'", rec.filename);
+        if !errors.iter().any(|e| e.contains("file missing or unreadable")) {
+            errors.push(missing_err.clone());
+        }
         out.push(VerifiedComplianceArtifact {
             id: rec.id.clone(),
             jurisdiction: rec.jurisdiction.clone(),
@@ -2448,160 +2805,19 @@ fn validate_workspace_compliance(
             company: rec.company.clone(),
             invoice_id: rec.invoice_id.clone(),
             fiscal_uuid: rec.fiscal_uuid.clone(),
-            valid: rec.valid,
-            validator: rec.validator.clone(),
-            errors: rec.errors.clone(),
+            valid: false,
+            validator: if rec.validator.is_empty() {
+                "disk-presence-check".to_string()
+            } else {
+                rec.validator.clone()
+            },
+            errors,
             warnings: rec.warnings.clone(),
-            summary: rec.summary.clone(),
+            summary: missing_err,
         });
     }
 
     out
-}
-
-fn validate_mx_cancellation_acuse(xml: &str) -> ValidationReport {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    // 1. Reject unsafe DOCTYPE/ENTITY declarations BEFORE invoking libxml2, then enforce strict
-    //    whole-document XML well-formedness via `xmllint --nonet --noout -`.
-    if let Err(msg) = bomcad_compliance::xml_util::reject_unsafe_xml_declarations(xml.as_bytes(), None) {
-        errors.push(format!("[MX-Acuse-XML] {msg}"));
-        return ValidationReport {
-            valid: false,
-            validator: "xmllint+sat-acuse-cancelacion".into(),
-            errors,
-            warnings,
-        };
-    }
-    match Command::new("xmllint")
-        .args(["--nonet", "--noout", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(xml.as_bytes());
-            }
-            match child.wait_with_output() {
-                Ok(out) if !out.status.success() => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let mut pushed = false;
-                    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        errors.push(format!("[MX-Acuse-XML] {line}"));
-                        pushed = true;
-                    }
-                    if !pushed {
-                        errors.push("[MX-Acuse-XML] document is not well-formed XML".into());
-                    }
-                }
-                Err(e) => errors.push(format!("[MX-Acuse-XML] xmllint error: {e}")),
-                Ok(_) => {}
-            }
-        }
-        Err(e) => errors.push(format!("[MX-Acuse-XML] failed spawning xmllint: {e}")),
-    }
-
-    if !xml.contains("<Acuse") || !xml.contains("</Acuse>") {
-        errors.push("[MX-Acuse] missing <Acuse> root element".into());
-    }
-    let rfc_emisor = extract_xml_attr(xml, "RfcEmisor").unwrap_or_default();
-    if rfc_emisor.trim().len() < 12 || rfc_emisor.trim().len() > 13 {
-        errors.push(format!("[MX-Acuse] invalid or missing RfcEmisor '{rfc_emisor}'"));
-    }
-    let fecha = extract_xml_attr(xml, "Fecha").unwrap_or_default();
-    if fecha.trim().is_empty()
-        || (chrono::DateTime::parse_from_rfc3339(fecha.trim()).is_err()
-            && chrono::NaiveDateTime::parse_from_str(
-                fecha.trim().split('.').next().unwrap_or(""),
-                "%Y-%m-%dT%H:%M:%S",
-            )
-            .is_err())
-    {
-        errors.push(format!("[MX-Acuse] invalid or missing Fecha '{fecha}'"));
-    }
-    match extract_xml_tag_text(xml, "UUID") {
-        Some(u) if u.len() == 36 && u.chars().filter(|c| *c == '-').count() == 4 => {}
-        Some(u) => errors.push(format!("[MX-Acuse] invalid <UUID> '{u}' inside <Folios>")),
-        None => errors.push("[MX-Acuse] missing <UUID> inside <Folios>".into()),
-    }
-    match extract_xml_tag_text(xml, "EstatusUUID") {
-        Some(code)
-            if matches!(
-                code.trim(),
-                "201" | "202" | "203" | "204" | "205" | "206" | "207" | "208" | "209" | "210"
-                    | "211" | "212" | "300" | "301" | "302" | "303" | "304" | "305" | "306"
-                    | "307" | "308"
-            ) => {}
-        Some(code) => errors.push(format!(
-            "[MX-Acuse] invalid <EstatusUUID> '{code}' inside <Folios>"
-        )),
-        None => errors.push("[MX-Acuse] missing <EstatusUUID> inside <Folios>".into()),
-    }
-
-    // 2. Validate embedded <ds:Signature> via offline xmllint against W3C xmldsig-core-schema.xsd
-    if let (Some(start), Some(end_rel)) = (xml.find("<ds:Signature"), xml.find("</ds:Signature>"))
-        && end_rel >= start
-    {
-        let end = end_rel + "</ds:Signature>".len();
-        let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}\n", &xml[start..end]);
-        let it_dir = compliance_schemas_dir().join("it");
-        match validate_xsd(
-            sig_doc.as_bytes(),
-            &it_dir.join("xmldsig-core-schema.xsd"),
-            &it_dir.join("catalog.xml"),
-        ) {
-            Ok(outcome) if !outcome.valid => {
-                for e in outcome.errors {
-                    errors.push(format!("[XMLDSig-XSD] {e}"));
-                }
-            }
-            Err(e) => errors.push(format!("[XMLDSig-XSD] {e}")),
-            Ok(_) => {}
-        }
-    } else {
-        errors.push("[MX-Acuse] missing <ds:Signature> block".into());
-    }
-
-    // 3. Cryptographically verify the PAC's RSA-SHA256 enveloped XMLDSig signature via OpenSSL
-    let acuse = AcuseCancelacion {
-        rfc_emisor,
-        fecha,
-        folios: Vec::new(),
-        xml: xml.to_string(),
-        digital_signature: String::new(),
-    };
-    let pac = MockPacTransport::new();
-    match pac.verify_acuse_signature(&acuse) {
-        Ok(true) => {
-            if let (Some(cert_b64), Ok(trusted_b64)) = (
-                extract_xml_tag_text(xml, "ds:X509Certificate"),
-                pac.pac_cert_der_b64(),
-            ) {
-                let norm_emb: String = cert_b64.chars().filter(|c| !c.is_whitespace()).collect();
-                let norm_tru: String = trusted_b64.chars().filter(|c| !c.is_whitespace()).collect();
-                if norm_emb != norm_tru {
-                    warnings.push(
-                        "[XMLDSig-Trust] self-contained RSA-SHA256 integrity verified, \
-                         but embedded certificate is not pinned to active trusted PAC authority"
-                            .into(),
-                    );
-                }
-            }
-        }
-        Ok(false) => errors.push("[MX-Acuse] OpenSSL RSA-SHA256 XMLDSig signature invalid".into()),
-        Err(e) => errors.push(format!("[MX-Acuse] signature verification error: {e}")),
-    }
-
-    ValidationReport {
-        valid: errors.is_empty(),
-        validator: "xmllint-wellformed+xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256"
-            .into(),
-        errors,
-        warnings,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

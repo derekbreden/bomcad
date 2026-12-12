@@ -176,6 +176,12 @@ impl Routing {
                     op.work_center_id, self.id, op.seq
                 ))
             })?;
+            if wc.currency != currency {
+                return Err(ErpError::CurrencyMismatch {
+                    expected: currency,
+                    actual: wc.currency,
+                });
+            }
             let active = op.checked_active_minutes(qty)?;
             let op_labor =
                 WorkCenter::checked_cost_for_minutes(active, wc.labor_rate_per_hr, currency)?;

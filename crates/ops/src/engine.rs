@@ -425,6 +425,20 @@ impl OpsEngine {
         let routing = self.routings.get(&input.routing_id).ok_or_else(|| {
             ErpError::NotFound(format!("routing '{}' not found", input.routing_id))
         })?;
+        for op in &routing.operations {
+            let wc = self.work_centers.get(&op.work_center_id).ok_or_else(|| {
+                ErpError::NotFound(format!(
+                    "work center '{}' not found for routing '{}' op {}",
+                    op.work_center_id, routing.id, op.seq
+                ))
+            })?;
+            if wc.currency != input.currency {
+                return Err(ErpError::CurrencyMismatch {
+                    expected: input.currency,
+                    actual: wc.currency,
+                });
+            }
+        }
 
         let mut seen_parts = BTreeSet::new();
         for r in &input.reservations {
@@ -762,6 +776,12 @@ impl OpsEngine {
         let wc = self.work_centers.get(&op.work_center_id).ok_or_else(|| {
             ErpError::NotFound(format!("work center '{}' not found", op.work_center_id))
         })?;
+        if wc.currency != order.currency {
+            return Err(ErpError::CurrencyMismatch {
+                expected: order.currency,
+                actual: wc.currency,
+            });
+        }
 
         let labor_cost = WorkCenter::checked_cost_for_minutes(
             input.actual_labor_minutes,
@@ -1366,24 +1386,59 @@ impl OpsEngine {
         let mut replayed_journal_seq: u64 = 0;
 
         for ev in &events {
+            if let Some(co) = company
+                && &ev.company != co
+            {
+                continue;
+            }
             match ev.event_type.as_str() {
                 "wo.created" => {
-                    let p: WoCreatedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Ok(p) = serde_json::from_value::<WoCreatedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.order.id.as_str() != ev.aggregate_id
+                        || p.order.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.order.plant)
+                    {
+                        continue;
+                    }
+                    if replayed_orders.contains_key(&p.order.id) {
+                        continue;
+                    }
                     replayed_orders.insert(p.order.id.clone(), p.order);
                 }
                 "wo.released" => {
-                    let p: WoReleasedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Ok(p) = serde_json::from_value::<WoReleasedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
                     if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
                         o.status = WorkOrderStatus::Released;
                     }
                 }
                 "wo.kitted" => {
-                    let p: WoKittedPayload = serde_json::from_value(ev.payload.clone())?;
-                    Self::observe_journal_id(
-                        &mut replayed_journal_seq,
-                        p.journal_entry_id.as_deref(),
-                    );
+                    let Ok(p) = serde_json::from_value::<WoKittedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
                     if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.journal_entry_id.as_deref(),
+                        );
                         for line in p.issued_lines {
                             if let Some(res) =
                                 o.reservations.iter_mut().find(|r| r.part_id == line.part_id)
@@ -1418,16 +1473,30 @@ impl OpsEngine {
                                     o.id
                                 ))
                             })?;
+                    } else {
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.journal_entry_id.as_deref(),
+                        );
                     }
                 }
                 "wo.operation_confirmed" => {
-                    let p: WoOperationConfirmedPayload =
-                        serde_json::from_value(ev.payload.clone())?;
-                    Self::observe_journal_id(
-                        &mut replayed_journal_seq,
-                        p.journal_entry_id.as_deref(),
-                    );
+                    let Ok(p) =
+                        serde_json::from_value::<WoOperationConfirmedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
                     if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.journal_entry_id.as_deref(),
+                        );
                         o.status = WorkOrderStatus::InProgress;
                         if o.actual_start.is_none() {
                             o.actual_start = Some(p.confirmation.confirmed_at);
@@ -1484,12 +1553,21 @@ impl OpsEngine {
                     // Scrap accounting is applied on wo.operation_confirmed; wo.scrapped is the audit/analytics event.
                 }
                 "wo.completed" => {
-                    let p: WoCompletedPayload = serde_json::from_value(ev.payload.clone())?;
-                    Self::observe_journal_id(
-                        &mut replayed_journal_seq,
-                        p.journal_entry_id.as_deref(),
-                    );
+                    let Ok(p) = serde_json::from_value::<WoCompletedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
                     if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        Self::observe_journal_id(
+                            &mut replayed_journal_seq,
+                            p.journal_entry_id.as_deref(),
+                        );
                         o.completed_qty = o.completed_qty.checked_add(p.good_qty).ok_or_else(
                             || {
                                 ErpError::Validation(format!(
@@ -1522,8 +1600,17 @@ impl OpsEngine {
                     }
                 }
                 "wo.closed" => {
-                    let p: WoClosedPayload = serde_json::from_value(ev.payload.clone())?;
+                    let Ok(p) = serde_json::from_value::<WoClosedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
                     if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
                         o.status = WorkOrderStatus::Closed;
                     }
                 }

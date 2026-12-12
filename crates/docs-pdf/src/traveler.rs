@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use bomcad_ops::{OperationConfirmation, Routing, WorkCenterId, WorkOrder, WorkOrderStatus};
+use bomcad_ops::{Routing, WorkCenterId, WorkOrder, WorkOrderStatus};
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -274,11 +275,43 @@ pub fn render_shop_floor_traveler_pdf(
 
     // 2. Routing Step Execution Grid.
     doc.draw_section_heading("Routing Step Execution Grid");
-    let conf_by_seq: BTreeMap<u32, &OperationConfirmation> = work_order
-        .confirmations
-        .iter()
-        .map(|c| (c.seq, c))
-        .collect();
+    struct SeqConfirmationAgg {
+        actual_setup_minutes: Decimal,
+        actual_run_minutes: Decimal,
+        good_qty: Decimal,
+        scrap_qty: Decimal,
+        operators: Vec<String>,
+        latest_confirmed_at: NaiveDate,
+    }
+    let mut conf_by_seq: BTreeMap<u32, SeqConfirmationAgg> = BTreeMap::new();
+    for c in &work_order.confirmations {
+        conf_by_seq
+            .entry(c.seq)
+            .and_modify(|agg| {
+                agg.actual_setup_minutes += c.actual_setup_minutes;
+                agg.actual_run_minutes += c.actual_run_minutes;
+                agg.good_qty += c.good_qty;
+                agg.scrap_qty += c.scrap_qty;
+                if !c.operator_id.trim().is_empty() && !agg.operators.contains(&c.operator_id) {
+                    agg.operators.push(c.operator_id.clone());
+                }
+                if c.confirmed_at > agg.latest_confirmed_at {
+                    agg.latest_confirmed_at = c.confirmed_at;
+                }
+            })
+            .or_insert_with(|| SeqConfirmationAgg {
+                actual_setup_minutes: c.actual_setup_minutes,
+                actual_run_minutes: c.actual_run_minutes,
+                good_qty: c.good_qty,
+                scrap_qty: c.scrap_qty,
+                operators: if c.operator_id.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![c.operator_id.clone()]
+                },
+                latest_confirmed_at: c.confirmed_at,
+            });
+    }
 
     let op_cols = vec![
         TableColumn::new("Seq", 28.0, Align::Center),
@@ -286,8 +319,8 @@ pub fn render_shop_floor_traveler_pdf(
         TableColumn::new("Operation & Program / Plate Ref", 142.0, Align::Left),
         TableColumn::new("Target (S/R)", 64.0, Align::Right),
         TableColumn::new("Actual Mins", 64.0, Align::Left),
-        TableColumn::new("QA", 34.0, Align::Center),
-        TableColumn::new("Operator Sign-Off", 132.0, Align::Left),
+        TableColumn::new("QA", 46.0, Align::Center),
+        TableColumn::new("Operator Sign-Off", 120.0, Align::Left),
     ];
 
     let mut op_rows = Vec::with_capacity(routing.operations.len());
@@ -308,15 +341,32 @@ pub fn render_shop_floor_traveler_pdf(
         );
 
         let (actual_cell, qa_cell, signoff_cell) = match conf_by_seq.get(&op.seq) {
-            Some(conf) => (
-                CellContent::Monospace(format!(
-                    "{} / {} m",
-                    format_fixed(conf.actual_setup_minutes, 0),
-                    format_fixed(conf.actual_run_minutes, 0)
-                )),
-                CellContent::Badge("OK".into(), BadgeStyle::Pass),
-                CellContent::Monospace(format!("{} ({})", conf.operator_id, conf.confirmed_at)),
-            ),
+            Some(agg) => {
+                let total_processed = agg.good_qty + agg.scrap_qty;
+                let qa_badge = if agg.good_qty == Decimal::ZERO && agg.scrap_qty > Decimal::ZERO {
+                    CellContent::Badge("SCRAP".into(), BadgeStyle::Fail)
+                } else if total_processed >= work_order.planned_qty.value
+                    && agg.good_qty > Decimal::ZERO
+                {
+                    CellContent::Badge("OK".into(), BadgeStyle::Pass)
+                } else {
+                    CellContent::Badge("PARTIAL".into(), BadgeStyle::Warn)
+                };
+                let ops_str = if agg.operators.is_empty() {
+                    "-".to_string()
+                } else {
+                    agg.operators.join(", ")
+                };
+                (
+                    CellContent::Monospace(format!(
+                        "{} / {} m",
+                        format_fixed(agg.actual_setup_minutes, 0),
+                        format_fixed(agg.actual_run_minutes, 0)
+                    )),
+                    qa_badge,
+                    CellContent::Monospace(format!("{} ({})", ops_str, agg.latest_confirmed_at)),
+                )
+            }
             None => (
                 CellContent::WriteBox {
                     label: String::new(),

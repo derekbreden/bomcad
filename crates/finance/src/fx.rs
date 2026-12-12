@@ -611,17 +611,56 @@ impl FinanceEngine {
         Ok(())
     }
 
-    /// Returns `(latest_date, any_reval_cleared)` across all unreversed settlements and credit-note
-    /// applications on `(kind, invoice_id)` so backdated partial settlements cannot double-clear
-    /// or misalign active FX revaluation deltas.
+    /// Rejects reversing a settlement or credit-note application on `date` when any `fx.revalued`
+    /// event covering `(kind, invoice_id)` with a non-zero delta on or after `date` has not been
+    /// reversed on or before `date`, which would retroactively invalidate the revaluation basis.
+    pub(crate) fn ensure_no_fx_revaluation_on_or_after(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        kind: SubledgerKind,
+        invoice_id: &str,
+        date: NaiveDate,
+        action: &str,
+    ) -> ErpResult<()> {
+        let reversed_as_of = self.reversed_entry_ids_as_of(store, company, date)?;
+        let events = store.query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("fx.revalued".to_string()),
+            ..Default::default()
+        })?;
+        for ev in events {
+            let p: FxRevaluedEventPayload = serde_json::from_value(ev.payload)?;
+            if reversed_as_of.contains(&p.journal_entry_id) {
+                continue;
+            }
+            let covers_invoice = p.items.iter().any(|item| {
+                item.subledger == kind
+                    && item.invoice_id == invoice_id
+                    && !item.balance_delta.is_zero()
+            });
+            if covers_invoice && date <= p.period_end {
+                return Err(ErpError::Validation(format!(
+                    "cannot {action} for '{invoice_id}' on {date}: FX revaluation '{}' on {} has not been reversed on or before {date}",
+                    p.journal_entry_id, p.period_end
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(latest_unreversed_date, any_reval_cleared, latest_reversal_date)` across all
+    /// settlements and credit-note applications on `(kind, invoice_id)` so backdated settlements
+    /// cannot precede later-dated reversals or double-clear active FX revaluation deltas.
     pub(crate) fn latest_unreversed_settlement_info(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,
         kind: SubledgerKind,
         invoice_id: &str,
-    ) -> ErpResult<(Option<NaiveDate>, bool)> {
-        let reversed_all = self.reversed_entry_ids_as_of(store, company, NaiveDate::MAX)?;
+    ) -> ErpResult<(Option<NaiveDate>, bool, Option<NaiveDate>)> {
+        let rev_dates = self.reversed_entry_dates(store, company)?;
         let (agg, settle_ev, cn_ev) = match kind {
             SubledgerKind::Ap => ("ap", "ap.payment_posted", "ap.credit_note_applied"),
             SubledgerKind::Ar => ("ar", "ar.receipt_posted", "ar.credit_note_applied"),
@@ -632,26 +671,41 @@ impl FinanceEngine {
             ..Default::default()
         })?;
         let mut latest: Option<NaiveDate> = None;
+        let mut latest_reversal: Option<NaiveDate> = None;
         let mut any_reval_cleared = false;
         for ev in events {
             if ev.event_type == settle_ev {
                 let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
-                if s.invoice_id == invoice_id && !reversed_all.contains(&s.journal_entry_id) {
-                    latest = Some(match latest {
-                        Some(prev) => prev.max(s.settlement_date),
-                        None => s.settlement_date,
-                    });
-                    if !s.revaluation_delta_cleared.is_zero() {
-                        any_reval_cleared = true;
+                if s.invoice_id == invoice_id {
+                    if let Some(&rev_date) = rev_dates.get(&s.journal_entry_id) {
+                        latest_reversal = Some(match latest_reversal {
+                            Some(prev) => prev.max(rev_date),
+                            None => rev_date,
+                        });
+                    } else {
+                        latest = Some(match latest {
+                            Some(prev) => prev.max(s.settlement_date),
+                            None => s.settlement_date,
+                        });
+                        if !s.revaluation_delta_cleared.is_zero() {
+                            any_reval_cleared = true;
+                        }
                     }
                 }
             } else if ev.event_type == cn_ev {
                 let app: CreditNoteAppliedPayload = serde_json::from_value(ev.payload)?;
-                let app_active = !app
+                let rev_date = app
                     .journal_entry_id
                     .as_ref()
-                    .is_some_and(|je| reversed_all.contains(je));
-                if app_active {
+                    .and_then(|je| rev_dates.get(je).copied());
+                if let Some(rdate) = rev_date {
+                    if app.target_invoice_id == invoice_id || app.credit_note_id == invoice_id {
+                        latest_reversal = Some(match latest_reversal {
+                            Some(prev) => prev.max(rdate),
+                            None => rdate,
+                        });
+                    }
+                } else {
                     if app.target_invoice_id == invoice_id {
                         latest = Some(match latest {
                             Some(prev) => prev.max(app.apply_date),
@@ -673,7 +727,7 @@ impl FinanceEngine {
                 }
             }
         }
-        Ok((latest, any_reval_cleared))
+        Ok((latest, any_reval_cleared, latest_reversal))
     }
 
     /// Rejects posting a non-reversing (`auto_reverse_next_period == false`) FX revaluation when
@@ -864,9 +918,9 @@ impl FinanceEngine {
         }
 
         // 2. Reject if any revalued item has a subsequent settlement or CN application not
-        //    reversed on or before `reversal_date`, unless reversal_date <= settlement/apply date
-        //    AND revaluation_delta_cleared == 0 (an immediate reversal that completely cancels
-        //    the revaluation before the settlement).
+        //    reversed on or before `reversal_date`, except for an immediate pre-commit
+        //    auto-reversal (`!already_persisted`) whose `reversal_date <= settlement/apply date`
+        //    and `revaluation_delta_cleared == 0` (which cancels completely before the settlement).
         for (kind, agg, settle_ev, cn_ev) in [
             (SubledgerKind::Ap, "ap", "ap.payment_posted", "ap.credit_note_applied"),
             (SubledgerKind::Ar, "ar", "ar.receipt_posted", "ar.credit_note_applied"),
@@ -882,8 +936,9 @@ impl FinanceEngine {
                     if revalued_items.contains(&(kind, s.invoice_id.clone()))
                         && !is_reversed_by_reversal_date(&s.journal_entry_id)
                     {
-                        let cancelled_before_settlement =
-                            s.revaluation_delta_cleared.is_zero() && reversal_date <= s.settlement_date;
+                        let cancelled_before_settlement = !already_persisted
+                            && s.revaluation_delta_cleared.is_zero()
+                            && reversal_date <= s.settlement_date;
                         if !cancelled_before_settlement
                             && (s.settlement_date > p.period_end
                                 || !s.revaluation_delta_cleared.is_zero())
@@ -902,8 +957,9 @@ impl FinanceEngine {
                         .is_some_and(|je| is_reversed_by_reversal_date(je));
                     if !app_reversed_by_reversal_date {
                         if revalued_items.contains(&(kind, app.target_invoice_id.clone())) {
-                            let cancelled_before_apply =
-                                app.revaluation_delta_cleared.is_zero() && reversal_date <= app.apply_date;
+                            let cancelled_before_apply = !already_persisted
+                                && app.revaluation_delta_cleared.is_zero()
+                                && reversal_date <= app.apply_date;
                             if !cancelled_before_apply
                                 && (app.apply_date > p.period_end
                                     || !app.revaluation_delta_cleared.is_zero())
@@ -915,9 +971,8 @@ impl FinanceEngine {
                             }
                         }
                         if revalued_items.contains(&(kind, app.credit_note_id.clone())) {
-                            let cancelled_before_apply = app
-                                .credit_note_revaluation_delta_cleared
-                                .is_zero()
+                            let cancelled_before_apply = !already_persisted
+                                && app.credit_note_revaluation_delta_cleared.is_zero()
                                 && reversal_date <= app.apply_date;
                             if !cancelled_before_apply
                                 && (app.apply_date > p.period_end

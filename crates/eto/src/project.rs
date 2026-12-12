@@ -249,6 +249,19 @@ impl EtoProject {
         if input.id.trim().is_empty() {
             return Err(ErpError::Validation("project id cannot be empty".into()));
         }
+        let existing_wbs = store.query(&EventFilter {
+            company: Some(input.company.clone()),
+            aggregate_type: Some("wbs".to_string()),
+            aggregate_id: Some(input.root_wbs.as_str().to_string()),
+            event_type: Some("wbs.created".to_string()),
+            ..Default::default()
+        })?;
+        if !existing_wbs.is_empty() {
+            return Err(ErpError::Validation(format!(
+                "duplicate ETO project root_wbs '{}' for company '{}'",
+                input.root_wbs, input.company
+            )));
+        }
         if input.contract_value < Decimal::ZERO {
             return Err(ErpError::Validation(
                 "contract_value cannot be negative".into(),
@@ -640,12 +653,29 @@ impl EtoProject {
         for ev in events {
             match ev.event_type.as_str() {
                 "wbs.created" => {
-                    let created: Self = serde_json::from_value(ev.payload)?;
+                    if project_opt.is_some() {
+                        continue;
+                    }
+                    let Ok(created) = serde_json::from_value::<Self>(ev.payload) else {
+                        continue;
+                    };
+                    if created.root_wbs.as_str() != ev.aggregate_id
+                        || created.company != ev.company
+                        || ev.plant.as_ref() != Some(&created.plant)
+                    {
+                        continue;
+                    }
                     project_opt = Some(created);
                 }
                 "wbs.provisional_bom_released" => {
-                    let p: ProvisionalBomReleasedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<ProvisionalBomReleasedPayload>(ev.payload)
+                    else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut() {
+                        if ev.company != proj.company || ev.plant.as_ref() != Some(&proj.plant) {
+                            continue;
+                        }
                         for snap in p.released_lines {
                             if let Some(line) = proj.progressive_bom.line_mut(snap.line_no) {
                                 line.vendor_id = Some(snap.vendor_id);
@@ -662,8 +692,13 @@ impl EtoProject {
                     }
                 }
                 "wbs.q_stock_received" => {
-                    let p: QStockReceivedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<QStockReceivedPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut() {
+                        if ev.company != proj.company || ev.plant.as_ref() != Some(&proj.plant) {
+                            continue;
+                        }
                         if let Some(line_no) = p.bom_line_no
                             && let Some(line) = proj.progressive_bom.line_mut(line_no)
                         {
@@ -677,8 +712,13 @@ impl EtoProject {
                     }
                 }
                 "wbs.bom_frozen" => {
-                    let p: BomFrozenPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<BomFrozenPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut() {
+                        if ev.company != proj.company || ev.plant.as_ref() != Some(&proj.plant) {
+                            continue;
+                        }
                         for old_no in &p.superseded_line_nos {
                             if let Some(old) = proj.progressive_bom.line_mut(*old_no) {
                                 old.maturity = BomLineMaturity::Superseded;
@@ -703,8 +743,13 @@ impl EtoProject {
                     }
                 }
                 "wbs.progress_updated" => {
-                    let p: WbsProgressUpdatedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<WbsProgressUpdatedPayload>(ev.payload)
+                    else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut()
+                        && ev.company == proj.company
+                        && ev.plant.as_ref() == Some(&proj.plant)
                         && let Some(el) = proj.elements.get_mut(&p.wbs_id)
                     {
                         el.percent_complete = p.percent_complete;
@@ -720,16 +765,25 @@ impl EtoProject {
                     }
                 }
                 "wbs.cost_recorded" => {
-                    let p: WbsCostRecordedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<WbsCostRecordedPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut()
+                        && ev.company == proj.company
+                        && ev.plant.as_ref() == Some(&proj.plant)
                         && let Some(el) = proj.elements.get_mut(&p.wbs_id)
                     {
                         el.actual_cost += p.cost_delta;
                     }
                 }
                 "wbs.milestone_billed" => {
-                    let p: MilestoneBilledPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<MilestoneBilledPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut() {
+                        if ev.company != proj.company || ev.plant.as_ref() != Some(&proj.plant) {
+                            continue;
+                        }
                         if let Some(ms) = proj
                             .milestones
                             .iter_mut()
@@ -786,8 +840,13 @@ impl EtoProject {
                     }
                 }
                 "wbs.deferred_revenue_released" => {
-                    let p: DeferredReleasedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<DeferredReleasedPayload>(ev.payload)
+                    else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut()
+                        && ev.company == proj.company
+                        && ev.plant.as_ref() == Some(&proj.plant)
                         && let Some(el) = proj.elements.get_mut(&p.wbs_id)
                     {
                         el.deferred_revenue_balance -= p.amount;
@@ -798,8 +857,13 @@ impl EtoProject {
                     }
                 }
                 "wbs.closed" => {
-                    let _p: WbsClosedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(_p) = serde_json::from_value::<WbsClosedPayload>(ev.payload) else {
+                        continue;
+                    };
                     if let Some(proj) = project_opt.as_mut() {
+                        if ev.company != proj.company || ev.plant.as_ref() != Some(&proj.plant) {
+                            continue;
+                        }
                         proj.status = ProjectStatus::Closed;
                         for el in proj.elements.values_mut() {
                             el.status = WbsStatus::Closed;

@@ -451,14 +451,55 @@ impl SalesMasterCatalog {
             ..Default::default()
         })?;
         let mut cat = Self::new();
+        let mut customer_owners: BTreeMap<CustomerId, (CompanyCode, PlantId)> = BTreeMap::new();
+        let mut price_list_owners: BTreeMap<String, (CompanyCode, Option<PlantId>)> =
+            BTreeMap::new();
         for ev in events {
+            if let Some(co) = company
+                && &ev.company != co
+            {
+                continue;
+            }
             match ev.event_type.as_str() {
                 "master.customer_upserted" => {
-                    let c: CustomerMaster = serde_json::from_value(ev.payload)?;
+                    let Ok(c) = serde_json::from_value::<CustomerMaster>(ev.payload) else {
+                        continue;
+                    };
+                    if c.validate().is_err()
+                        || c.company != ev.company
+                        || ev.plant.as_ref() != Some(&c.default_plant)
+                        || ev.aggregate_id != format!("customer:{}", c.id)
+                    {
+                        continue;
+                    }
+                    if let Some((owner_co, owner_plant)) = customer_owners.get(&c.id)
+                        && (*owner_co != ev.company || Some(owner_plant) != ev.plant.as_ref())
+                    {
+                        continue;
+                    }
+                    customer_owners
+                        .entry(c.id.clone())
+                        .or_insert_with(|| (ev.company.clone(), c.default_plant.clone()));
                     cat.customers.insert(c.id.clone(), c);
                 }
                 "master.price_list_upserted" => {
-                    let pl: PriceList = serde_json::from_value(ev.payload)?;
+                    let Ok(pl) = serde_json::from_value::<PriceList>(ev.payload) else {
+                        continue;
+                    };
+                    if pl.id.trim().is_empty()
+                        || ev.aggregate_id != format!("price_list:{}", pl.id)
+                        || pl.entries.values().any(|e| e.validate().is_err())
+                    {
+                        continue;
+                    }
+                    if let Some((owner_co, owner_plant)) = price_list_owners.get(&pl.id)
+                        && (*owner_co != ev.company || *owner_plant != ev.plant)
+                    {
+                        continue;
+                    }
+                    price_list_owners
+                        .entry(pl.id.clone())
+                        .or_insert_with(|| (ev.company.clone(), ev.plant.clone()));
                     cat.price_lists.insert(pl.id.clone(), pl);
                 }
                 _ => {}

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use bomcad_erp_core::{
-    CompanyCode, ComplianceArtifact, CompliancePack, Currency, ErpError, ErpResult,
+    CompanyCode, ComplianceArtifact, CompliancePack, Currency, ErpError, ErpResult, InvoiceKind,
     TaxBreakdownLine, TaxCalculationResult, TaxInvoice, ValidationReport,
 };
 use chrono::NaiveDate;
@@ -314,11 +314,24 @@ pub struct UsSalesTaxReturn {
     pub total_tax_due: Decimal,
 }
 
+fn default_invoice_kind() -> InvoiceKind {
+    InvoiceKind::Standard
+}
+
+fn is_standard_invoice_kind(kind: &InvoiceKind) -> bool {
+    *kind == InvoiceKind::Standard
+}
+
 /// JSON artifact emitted by [`UsSalesTaxPack::generate_einvoice`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsSalesTaxArtifact {
     pub schema_version: String,
     pub invoice_id: String,
+    #[serde(
+        default = "default_invoice_kind",
+        skip_serializing_if = "is_standard_invoice_kind"
+    )]
+    pub invoice_kind: InvoiceKind,
     pub company: CompanyCode,
     pub issue_date: NaiveDate,
     pub currency: Currency,
@@ -417,8 +430,17 @@ impl UsSalesTaxPack {
                     actual: inv.currency,
                 });
             }
-            let subtotal = round_tax(inv.subtotal, 2);
-            let tax_total = round_tax(inv.tax_total, 2);
+            let is_credit_note = inv.kind == InvoiceKind::CreditNote;
+            let subtotal = if is_credit_note {
+                -round_tax(inv.subtotal.abs(), 2)
+            } else {
+                round_tax(inv.subtotal, 2)
+            };
+            let tax_total = if is_credit_note {
+                -round_tax(inv.tax_total.abs(), 2)
+            } else {
+                round_tax(inv.tax_total, 2)
+            };
             total_gross += subtotal;
 
             let country = inv.buyer.country_iso2.trim().to_ascii_uppercase();
@@ -465,12 +487,24 @@ impl UsSalesTaxPack {
                 row.exempt_sales += subtotal;
                 total_exempt += subtotal;
             } else {
-                let line_taxable: Decimal = inv
+                let raw_line_taxable: Decimal = inv
                     .lines
                     .iter()
                     .filter(|l| l.tax_rate > Decimal::ZERO)
-                    .map(|l| round_tax(l.line_total, 2))
+                    .map(|l| {
+                        let lt = if is_credit_note {
+                            l.line_total.abs()
+                        } else {
+                            l.line_total
+                        };
+                        round_tax(lt, 2)
+                    })
                     .sum();
+                let line_taxable = if is_credit_note {
+                    -raw_line_taxable
+                } else {
+                    raw_line_taxable
+                };
                 let line_exempt = subtotal - line_taxable;
                 row.taxable_sales += line_taxable;
                 row.exempt_sales += line_exempt;
@@ -522,6 +556,17 @@ impl UsSalesTaxPack {
 
         let issue_date = invoice.issue_datetime.date_naive();
         let buyer_country = invoice.buyer.country_iso2.trim().to_ascii_uppercase();
+
+        // Normalize negative CreditNote line quantities to canonical positive magnitude
+        // (consistent with IT/EU/MX packs) so CreditNotes round-trip cleanly through both
+        // generate_einvoice/validate_artifact and build_filing_return.
+        if invoice.kind == InvoiceKind::CreditNote {
+            for line in &mut invoice.lines {
+                if line.quantity.is_sign_negative() {
+                    line.quantity = line.quantity.abs();
+                }
+            }
+        }
 
         // Recalculate exact line totals first.
         let mut subtotal = Decimal::ZERO;
@@ -778,6 +823,7 @@ impl CompliancePack for UsSalesTaxPack {
         let mut payload = UsSalesTaxArtifact {
             schema_version: "bomcad.us_sales_tax.v1".into(),
             invoice_id: calculated.invoice_id.clone(),
+            invoice_kind: calculated.kind,
             company: calculated.company.clone(),
             issue_date,
             currency: calculated.currency,

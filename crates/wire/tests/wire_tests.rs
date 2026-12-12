@@ -4041,3 +4041,2437 @@ fn regression_rt4_p7_003_x12_810_multi_jurisdiction_summary_txi_and_nonpositive_
     assert_eq!(mixed.lines[1].tax_amount, Decimal::new(6000, 2));
 }
 
+#[test]
+fn regression_rt4_p8_002_summary_only_tax_allocation_never_negative_on_multi_rate_or_exempt() {
+    let co = CompanyCode::new("DE01");
+
+    // 1a. X12 810 EU multi-rate summary VAT (100 EUR @ 19% = 19.00 + 50 EUR @ 7% = 3.50 -> tax = 22.50)
+    let x12_eu_multirate = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000010*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*10*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-EU-MR*20260525*PO-EU-1***DI~\
+        CUR*SE*EUR*1.00~\
+        N1*SE*Munich Sensors GmbH*92*DE123456789~\
+        N1*BT*Berlin Robotics AG*92*DE987654321~\
+        IT1*1*1*EA*100.00**VP*PART-STD-19~\
+        IT1*2*1*EA*50.00**VP*PART-RED-07~\
+        TDS*17250~\
+        TXI*VA*19.00*19~\
+        TXI*VA*3.50*7~\
+        SE*11*0001~\
+        GE*1*10~\
+        IEA*1*000000010~";
+    let (_, docs) = Edi810::parse(x12_eu_multirate).expect("parse X12 810 EU multi-rate VAT");
+    let inv_eu = docs[0]
+        .to_tax_invoice(co.clone())
+        .expect("convert X12 810 EU multi-rate VAT");
+    assert_eq!(inv_eu.subtotal, Decimal::new(15000, 2));
+    assert_eq!(inv_eu.tax_total, Decimal::new(2250, 2));
+    assert_eq!(inv_eu.grand_total, Decimal::new(17250, 2));
+    assert_eq!(inv_eu.lines.len(), 2);
+    assert!(
+        inv_eu.lines.iter().all(|l| l.tax_amount >= Decimal::ZERO),
+        "X12 810 EU multi-rate summary VAT must never produce negative line tax: {:?}",
+        inv_eu.lines
+    );
+    assert_eq!(inv_eu.lines[0].tax_amount, Decimal::new(1500, 2));
+    assert_eq!(inv_eu.lines[1].tax_amount, Decimal::new(750, 2));
+    assert_eq!(inv_eu.lines[0].tax_rate, Decimal::new(15, 2));
+    assert_eq!(inv_eu.lines[1].tax_rate, Decimal::new(15, 2));
+    assert_eq!(
+        inv_eu.lines.iter().map(|l| l.tax_amount).sum::<Decimal>(),
+        inv_eu.tax_total
+    );
+
+    // 1b. X12 810 US mixed exempt + taxable (150 USD exempt + 50 USD @ 8% = 4.00)
+    let x12_us_mixed = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000011*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*11*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-US-EX*20260525*PO-US-1***DI~\
+        CUR*SE*USD*1.00~\
+        N1*SE*Omaha Parts Inc*92*47-1234567~\
+        N1*BT*Midwest Mfg LLC*92*47-7654321~\
+        IT1*1*1*EA*150.00**VP*EXEMPT-MAT~\
+        IT1*2*1*EA*50.00**VP*TAXABLE-TOOL~\
+        TDS*20400~\
+        TXI*ST*4.00*8~\
+        SE*10*0001~\
+        GE*1*11~\
+        IEA*1*000000011~";
+    let (_, docs_us) = Edi810::parse(x12_us_mixed).expect("parse X12 810 US mixed exempt");
+    let inv_us = docs_us[0]
+        .to_tax_invoice(CompanyCode::new("US01"))
+        .expect("convert X12 810 US mixed exempt");
+    assert_eq!(inv_us.subtotal, Decimal::new(20000, 2));
+    assert_eq!(inv_us.tax_total, Decimal::new(400, 2));
+    assert!(
+        inv_us.lines.iter().all(|l| l.tax_amount >= Decimal::ZERO),
+        "X12 810 US mixed exempt/taxable must never produce negative line tax: {:?}",
+        inv_us.lines
+    );
+    assert_eq!(inv_us.lines[0].tax_amount, Decimal::new(300, 2));
+    assert_eq!(inv_us.lines[1].tax_amount, Decimal::new(100, 2));
+    assert_eq!(inv_us.lines[0].tax_rate, Decimal::new(2, 2));
+
+    // 1c. X12 810 with 4 positive lines including a tiny last line (10, 10, 10, 0.01; tax=0.05)
+    //     must stay strictly non-negative across all lines via cumulative proportional rounding.
+    let x12_tiny_tail = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000012*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*12*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-TINY-TAIL*20260525*PO-TT-1***DI~\
+        CUR*SE*USD*1.00~\
+        N1*SE*Omaha Parts Inc*92*47-1234567~\
+        N1*BT*Midwest Mfg LLC*92*47-7654321~\
+        IT1*1*1*EA*10.00**VP*P1~\
+        IT1*2*1*EA*10.00**VP*P2~\
+        IT1*3*1*EA*10.00**VP*P3~\
+        IT1*4*1*EA*0.01**VP*P4~\
+        TDS*3006~\
+        TXI*ST*0.05*8~\
+        SE*12*0001~\
+        GE*1*12~\
+        IEA*1*000000012~";
+    let (_, docs_tt) = Edi810::parse(x12_tiny_tail).expect("parse tiny-tail 810");
+    let inv_tt = docs_tt[0]
+        .to_tax_invoice(CompanyCode::new("US01"))
+        .expect("convert tiny-tail 810");
+    assert!(
+        inv_tt.lines.iter().all(|l| l.tax_amount >= Decimal::ZERO),
+        "tiny-tail 810 must never produce negative line tax: {:?}",
+        inv_tt.lines
+    );
+    assert_eq!(
+        inv_tt.lines.iter().map(|l| l.tax_amount).sum::<Decimal>(),
+        Decimal::new(5, 2)
+    );
+
+    // 2a. SAP INVOIC02 EU multi-rate header-only VAT (19% = 19.00 + 7% = 3.50 on 100 + 50 EUR)
+    let idoc_eu_multirate = "\
+EDI_DC40|DOCNUM=0000000000900001|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=DE-VENDOR|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=EUR|BELNR=INV-IDOC-MR|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDK04|MWSKZ=V1|MSATZ=19|MWSBT=19.00
+E1EDK04|MWSKZ=V2|MSATZ=7|MWSBT=3.50
+E1EDKA1|PARVW=RS|PARTN=V-DE|NAME1=Munich Sensors GmbH|LAND1=DE|STRAS=Ring 1|ORT01=Munich|PSTLZ=80331
+E1EDKA1|PARVW=RE|PARTN=B-DE|NAME1=Berlin Robotics AG|LAND1=DE|STRAS=Allee 2|ORT01=Berlin|PSTLZ=10115
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=100.00|NETWR=100.00
+E1EDP19|QUALF=002|IDTNR=PART-STD-19|KTEXT=Standard VAT 19% item
+E1EDP01|POSEX=000020|MENGE=1|MENEE=EA|VPREI=50.00|NETWR=50.00
+E1EDP19|QUALF=002|IDTNR=PART-RED-07|KTEXT=Reduced VAT 7% item
+E1EDS01|SUMID=010|SUMME=150.00
+E1EDS01|SUMID=005|SUMME=22.50
+E1EDS01|SUMID=011|SUMME=172.50";
+    let SapIdoc::Invoic02(idoc_eu) = SapIdoc::parse_auto(idoc_eu_multirate).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let tax_idoc_eu = idoc_eu
+        .to_tax_invoice(co)
+        .expect("convert INVOIC02 EU multi-rate VAT");
+    assert_eq!(tax_idoc_eu.subtotal, Decimal::new(15000, 2));
+    assert_eq!(tax_idoc_eu.tax_total, Decimal::new(2250, 2));
+    assert!(
+        tax_idoc_eu.lines.iter().all(|l| l.tax_amount >= Decimal::ZERO),
+        "INVOIC02 EU multi-rate header VAT must never produce negative line tax: {:?}",
+        tax_idoc_eu.lines
+    );
+    assert_eq!(tax_idoc_eu.lines[0].tax_amount, Decimal::new(1500, 2));
+    assert_eq!(tax_idoc_eu.lines[1].tax_amount, Decimal::new(750, 2));
+    assert_eq!(tax_idoc_eu.lines[0].tax_rate, Decimal::new(15, 2));
+    assert_eq!(tax_idoc_eu.lines[1].tax_rate, Decimal::new(15, 2));
+
+    // 2b. SAP INVOIC02 US mixed exempt + taxable (150 USD exempt + 50 USD @ 8% = 4.00)
+    let idoc_us_mixed = "\
+EDI_DC40|DOCNUM=0000000000900002|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=US-VENDOR|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-IDOC-EX|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDK04|MWSKZ=ST|MSATZ=8|MWSBT=4.00
+E1EDKA1|PARVW=RS|PARTN=V-US|NAME1=Omaha Parts Inc|LAND1=US|STRAS=100 Main|ORT01=Omaha|PSTLZ=68102
+E1EDKA1|PARVW=RE|PARTN=B-US|NAME1=Midwest Mfg LLC|LAND1=US|STRAS=200 Dodge|ORT01=Omaha|PSTLZ=68114
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=150.00|NETWR=150.00
+E1EDP19|QUALF=002|IDTNR=EXEMPT-MAT|KTEXT=Exempt item
+E1EDP01|POSEX=000020|MENGE=1|MENEE=EA|VPREI=50.00|NETWR=50.00
+E1EDP19|QUALF=002|IDTNR=TAXABLE-TOOL|KTEXT=Taxable item
+E1EDS01|SUMID=010|SUMME=200.00
+E1EDS01|SUMID=005|SUMME=4.00
+E1EDS01|SUMID=011|SUMME=204.00";
+    let SapIdoc::Invoic02(idoc_us) = SapIdoc::parse_auto(idoc_us_mixed).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let tax_idoc_us = idoc_us
+        .to_tax_invoice(CompanyCode::new("US01"))
+        .expect("convert INVOIC02 US mixed exempt");
+    assert_eq!(tax_idoc_us.subtotal, Decimal::new(20000, 2));
+    assert_eq!(tax_idoc_us.tax_total, Decimal::new(400, 2));
+    assert!(
+        tax_idoc_us.lines.iter().all(|l| l.tax_amount >= Decimal::ZERO),
+        "INVOIC02 US mixed exempt/taxable must never produce negative line tax: {:?}",
+        tax_idoc_us.lines
+    );
+    assert_eq!(tax_idoc_us.lines[0].tax_amount, Decimal::new(300, 2));
+    assert_eq!(tax_idoc_us.lines[1].tax_amount, Decimal::new(100, 2));
+    assert_eq!(tax_idoc_us.lines[0].tax_rate, Decimal::new(2, 2));
+}
+
+#[test]
+fn regression_rt4_p9_p0_01_orders05_to_sales_order_netwr_math_sign_and_overflow_checks() {
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("edi-so");
+    let defaults = SoImportDefaults {
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        customer_id: CustomerId::new("CUST-1"),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+    };
+
+    // 1. Subtotal Decimal::MAX overflow must return Err (never panic).
+    let overflow_idoc = "\
+EDI_DC40|DOCNUM=0000000000910001|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=CUST1|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=SO-OVF-1|WKURS=1.00|BSART=OR
+E1EDKA1|PARVW=AG|PARTN=CUST-1|NAME1=Acme Corp
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=79228162514264337593543950335|NETWR=79228162514264337593543950335
+E1EDP19|QUALF=002|IDTNR=PART-A
+E1EDP01|POSEX=000020|MENGE=1|MENEE=EA|VPREI=1|NETWR=1
+E1EDP19|QUALF=002|IDTNR=PART-B";
+    let SapIdoc::Orders05(o_ovf) = SapIdoc::parse_auto(overflow_idoc).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert!(
+        o_ovf
+            .to_sales_order(&defaults, &actor, &store, "wire-test")
+            .is_err(),
+        "subtotal overflow in ORDERS05 must return Err without panicking"
+    );
+
+    // 2. Negative NETWR rejected.
+    let neg_netwr = "\
+EDI_DC40|DOCNUM=0000000000910002|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=CUST1|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=SO-NEG-1|WKURS=1.00|BSART=OR
+E1EDKA1|PARVW=AG|PARTN=CUST-1|NAME1=Acme Corp
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=100.00|NETWR=-50000.00
+E1EDP19|QUALF=002|IDTNR=PART-A";
+    let SapIdoc::Orders05(o_neg) = SapIdoc::parse_auto(neg_netwr).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert!(
+        o_neg
+            .to_sales_order(&defaults, &actor, &store, "wire-test")
+            .is_err(),
+        "negative NETWR must be rejected"
+    );
+
+    // 3. Forged NETWR inconsistent with MENGE * VPREI rejected.
+    let forged_netwr = "\
+EDI_DC40|DOCNUM=0000000000910003|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=CUST1|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=SO-FORGED-1|WKURS=1.00|BSART=OR
+E1EDKA1|PARVW=AG|PARTN=CUST-1|NAME1=Acme Corp
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=0|NETWR=50000.00
+E1EDP19|QUALF=002|IDTNR=PART-A";
+    let SapIdoc::Orders05(o_forged) = SapIdoc::parse_auto(forged_netwr).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert!(
+        o_forged
+            .to_sales_order(&defaults, &actor, &store, "wire-test")
+            .is_err(),
+        "forged NETWR inconsistent with qty * unit_price must be rejected"
+    );
+
+    // 4. Non-positive MENGE or negative VPREI rejected.
+    let bad_qty = "\
+EDI_DC40|DOCNUM=0000000000910004|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=CUST1|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=SO-BADQ-1|WKURS=1.00|BSART=OR
+E1EDKA1|PARVW=AG|PARTN=CUST-1|NAME1=Acme Corp
+E1EDP01|POSEX=000010|MENGE=0|MENEE=EA|VPREI=100.00|NETWR=0
+E1EDP19|QUALF=002|IDTNR=PART-A";
+    let SapIdoc::Orders05(o_badq) = SapIdoc::parse_auto(bad_qty).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert!(
+        o_badq
+            .to_sales_order(&defaults, &actor, &store, "wire-test")
+            .is_err(),
+        "zero MENGE must be rejected"
+    );
+}
+
+#[test]
+fn regression_rt4_p9_p1_01_omitted_wkurs_uses_defaults_and_nonpositive_wkurs_peinh_cur03_rejected() {
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("edi-fx");
+
+    // 1. Omitted WKURS in ORDERS05 falls back to defaults.fx_rate_to_functional (1.10) for both PO and SO.
+    let omitted_wkurs_po = "\
+EDI_DC40|DOCNUM=0000000000910101|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=BOMCAD|RCVPRN=VEND1|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=EUR|BELNR=PO-FX-DEF|BSART=NB
+E1EDKA1|PARVW=LF|PARTN=VEND-EU|NAME1=Euro Supplier
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=50.00|NETWR=500.00
+E1EDP19|QUALF=002|IDTNR=PART-EU";
+    let SapIdoc::Orders05(idoc_po) = SapIdoc::parse_auto(omitted_wkurs_po).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert_eq!(idoc_po.header.wkurs, None);
+    let po_defaults = PoImportDefaults {
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        vendor_id: VendorId::new("VEND-EU"),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: dec("1.10"),
+    };
+    let po = idoc_po
+        .to_purchase_order(&po_defaults, &actor, &store, "wire-test")
+        .unwrap();
+    assert_eq!(po.fx_rate_to_functional, dec("1.10"));
+
+    let omitted_wkurs_so = "\
+EDI_DC40|DOCNUM=0000000000910102|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=CUST1|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=EUR|BELNR=SO-FX-DEF|BSART=OR
+E1EDKA1|PARVW=AG|PARTN=CUST-EU|NAME1=Euro Customer
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=50.00|NETWR=500.00
+E1EDP19|QUALF=002|IDTNR=PART-EU";
+    let SapIdoc::Orders05(idoc_so) = SapIdoc::parse_auto(omitted_wkurs_so).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert_eq!(idoc_so.header.wkurs, None);
+    let so_defaults = SoImportDefaults {
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        customer_id: CustomerId::new("CUST-EU"),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: dec("1.10"),
+    };
+    let so = idoc_so
+        .to_sales_order(&so_defaults, &actor, &store, "wire-test")
+        .unwrap();
+    assert_eq!(so.fx_rate_to_functional, dec("1.10"));
+
+    // 2. Explicit negative (SAP indirect quote -150.00) or zero WKURS rejected at parse.
+    for bad_wkurs in ["-150.00", "0"] {
+        let raw = format!(
+            "EDI_DC40|DOCNUM=0000000000910103|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=A|RCVPRN=B|CREDAT=20260601|CRETIM=120000\n\
+             E1EDK01|CURCY=JPY|BELNR=PO-BADFX|WKURS={bad_wkurs}|BSART=NB\n\
+             E1EDKA1|PARVW=LF|PARTN=V1|NAME1=V\n\
+             E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=100|NETWR=100\n\
+             E1EDP19|QUALF=002|IDTNR=P1"
+        );
+        assert!(
+            SapIdoc::parse_auto(&raw).is_err(),
+            "WKURS={bad_wkurs} must be rejected"
+        );
+    }
+
+    // 3. Explicit non-positive PEINH rejected at parse.
+    for bad_peinh in ["-100", "0"] {
+        let raw = format!(
+            "EDI_DC40|DOCNUM=0000000000910104|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=A|RCVPRN=B|CREDAT=20260601|CRETIM=120000\n\
+             E1EDK01|CURCY=USD|BELNR=PO-BADPE|WKURS=1.00|BSART=NB\n\
+             E1EDKA1|PARVW=LF|PARTN=V1|NAME1=V\n\
+             E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=500.00|PEINH={bad_peinh}|NETWR=50.00\n\
+             E1EDP19|QUALF=002|IDTNR=P1"
+        );
+        assert!(
+            SapIdoc::parse_auto(&raw).is_err(),
+            "PEINH={bad_peinh} must be rejected"
+        );
+    }
+
+    // 4. X12 850 CUR03 <= 0 rejected.
+    for bad_cur in ["CUR*BY*USD*-5", "CUR*BY*EUR*0"] {
+        let raw = format!(
+            "ISA*00*          *00*          *ZZ*BUYER          *ZZ*SELLER         *260601*1200*U*00401*000000101*0*P*:~\
+             GS*PO*BUYER*SELLER*20260601*1200*101*X*004010~\
+             ST*850*0001~\
+             BEG*00*NE*PO-BADCUR**20260601~\
+             {bad_cur}~\
+             PO1*1*5*EA*10.00*PE*BP*PART-1~\
+             CTT*1~\
+             SE*6*0001~\
+             GE*1*101~\
+             IEA*1*000000101~"
+        );
+        assert!(
+            Edi850::parse(&raw).is_err(),
+            "X12 850 with {bad_cur} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn regression_rt4_p9_p1_02_withholding_roundtrip_summary_allocation_and_mixed_rate_summary_tax() {
+    let co = CompanyCode::new("MX01");
+    let issue_dt = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+
+    // 1. Edi810 round-trip preserves line-level withholding via TXI*WT.
+    let inv = TaxInvoice {
+        invoice_id: "INV-MX-WT-1".into(),
+        company: co.clone(),
+        series: "A".into(),
+        folio: "1".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: issue_dt,
+        due_date: d(2026, 7, 1),
+        currency: Currency::MXN,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: sample_party("Proveedor MX SA", "PMX010101AAA", "MX", "Monterrey", "NL"),
+        buyer: sample_party("BOMCAD MX SA", "BMX020202BBB", "MX", "Monterrey", "NL"),
+        payment_terms: "NET30".into(),
+        payment_method: "EDI810".into(),
+        payment_form: "30".into(),
+        buyer_reference: Some("PO-MX-1".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("SERV-ENG-01"),
+            description: "Engineering Service".into(),
+            quantity: dec("1"),
+            unit: Unit::Ea,
+            unit_price: dec("1000.00"),
+            line_total: dec("1000.00"),
+            commodity_code: None,
+            tax_rate: dec("0.16"),
+            tax_amount: dec("160.00"),
+            tax_category: "S".into(),
+            withholding_rate: dec("0.10"),
+            withholding_amount: dec("100.00"),
+        }],
+        subtotal: dec("1000.00"),
+        tax_total: dec("160.00"),
+        withholding_total: dec("100.00"),
+        grand_total: dec("1060.00"),
+        reference_po: Some("PO-MX-1".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let edi = Edi810::from_tax_invoice(&inv, None);
+    let raw = edi.serialize(&X12EnvelopeConfig::default()).unwrap();
+    let (_, parsed) = Edi810::parse(&raw).unwrap();
+    let rt = parsed[0].to_tax_invoice(co.clone()).unwrap();
+    assert_eq!(rt.withholding_total, dec("100.00"));
+    assert_eq!(rt.lines[0].withholding_amount, dec("100.00"));
+    assert_eq!(rt.lines[0].withholding_rate, dec("0.10"));
+
+    // 2. Inbound X12 810 with summary-only TXI*WT allocates proportionally onto lines.
+    let summary_wt_810 = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000102*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*102*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-WT-SUM*20260525*PO-WT-1***DI~\
+        CUR*SE*MXN*1.00~\
+        N1*SE*Proveedor MX SA*92*PMX010101AAA~\
+        N1*BT*BOMCAD MX SA*92*BMX020202BBB~\
+        IT1*1*1*EA*600.00**BP*PART-1~\
+        IT1*2*1*EA*400.00**BP*PART-2~\
+        TDS*106000~\
+        TXI*VA*160.00*16~\
+        TXI*WT*100.00*10~\
+        SE*11*0001~\
+        GE*1*102~\
+        IEA*1*000000102~";
+    let (_, wt_docs) = Edi810::parse(summary_wt_810).unwrap();
+    let wt_inv = wt_docs[0].to_tax_invoice(co.clone()).unwrap();
+    assert_eq!(wt_inv.withholding_total, dec("100.00"));
+    assert_eq!(wt_inv.lines[0].withholding_amount, dec("60.00"));
+    assert_eq!(wt_inv.lines[1].withholding_amount, dec("40.00"));
+
+    // 3. Inbound SAP INVOIC02 with summary-only E1EDS01(012) allocates withholding onto lines.
+    let idoc_wt = "\
+EDI_DC40|DOCNUM=0000000000910201|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=MX-V|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=MXN|BELNR=INV-IDOC-WT|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDK04|MWSKZ=V1|MSATZ=16|MWSBT=160.00
+E1EDKA1|PARVW=RS|PARTN=V1|NAME1=Proveedor MX SA|LAND1=MX|STRAS=Av 1|ORT01=Monterrey|PSTLZ=64000
+E1EDKA1|PARVW=RE|PARTN=B1|NAME1=BOMCAD MX SA|LAND1=MX|STRAS=Av 2|ORT01=Monterrey|PSTLZ=64000
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=600.00|NETWR=600.00
+E1EDP19|QUALF=002|IDTNR=PART-1
+E1EDP01|POSEX=000020|MENGE=1|MENEE=EA|VPREI=400.00|NETWR=400.00
+E1EDP19|QUALF=002|IDTNR=PART-2
+E1EDS01|SUMID=010|SUMME=1000.00
+E1EDS01|SUMID=005|SUMME=160.00
+E1EDS01|SUMID=012|SUMME=100.00
+E1EDS01|SUMID=011|SUMME=1060.00";
+    let SapIdoc::Invoic02(idoc_wt_doc) = SapIdoc::parse_auto(idoc_wt).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let idoc_wt_inv = idoc_wt_doc.to_tax_invoice(co).unwrap();
+    assert_eq!(idoc_wt_inv.withholding_total, dec("100.00"));
+    assert_eq!(idoc_wt_inv.lines[0].withholding_amount, dec("60.00"));
+    assert_eq!(idoc_wt_inv.lines[1].withholding_amount, dec("40.00"));
+
+    // 4. Mixed-rate invoice (Line 1: 0% exempt "E", Line 2: 19% VAT "S" $19) must NOT emit 0% Exempt summary tax.
+    let mixed_inv = TaxInvoice {
+        invoice_id: "INV-MIX-TAX".into(),
+        company: CompanyCode::new("DE01"),
+        series: "RE".into(),
+        folio: "1".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: issue_dt,
+        due_date: d(2026, 7, 1),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: sample_party("DE Supplier GmbH", "DE123456789", "DE", "Munich", "BY"),
+        buyer: sample_party("DE Buyer AG", "DE987654321", "DE", "Berlin", "BE"),
+        payment_terms: "NET30".into(),
+        payment_method: "SEPA".into(),
+        payment_form: "30".into(),
+        buyer_reference: Some("PO-DE-1".into()),
+        export_code: None,
+        lines: vec![
+            TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::new("EXEMPT-ITEM"),
+                description: "Exempt".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                line_total: dec("100.00"),
+                commodity_code: None,
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                tax_category: "E".into(),
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 2,
+                part_id: PartId::new("VAT-ITEM"),
+                description: "Taxable 19%".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                line_total: dec("100.00"),
+                commodity_code: None,
+                tax_rate: dec("0.19"),
+                tax_amount: dec("19.00"),
+                tax_category: "S".into(),
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+        ],
+        subtotal: dec("200.00"),
+        tax_total: dec("19.00"),
+        withholding_total: Decimal::ZERO,
+        grand_total: dec("219.00"),
+        reference_po: Some("PO-DE-1".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let edi_mix = Edi810::from_tax_invoice(&mixed_inv, None);
+    assert_eq!(edi_mix.summary_taxes.len(), 1);
+    assert_eq!(edi_mix.summary_taxes[0].percent, Some(dec("19")));
+    assert_eq!(edi_mix.summary_taxes[0].amount, dec("19.00"));
+    assert_ne!(edi_mix.summary_taxes[0].tax_category.as_deref(), Some("E"));
+
+    let idoc_mix = Invoic02Idoc::from_tax_invoice(
+        &mixed_inv,
+        EdiDc40::new("910202", "INVOIC02", "INVOIC", d(2026, 6, 1)),
+    );
+    assert_eq!(idoc_mix.taxes.len(), 1);
+    assert_eq!(idoc_mix.taxes[0].msatz, dec("19"));
+    assert_eq!(idoc_mix.taxes[0].mwsbt, dec("19.00"));
+}
+
+#[tokio::test]
+async fn regression_rt4_p9_p1_03_multicurrency_minor_units_kwd_jpy_and_odata() {
+    let issue_dt = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let kwd = Currency::new("KWD").unwrap();
+
+    // 1. KWD (3dp) Edi810 round-trips 100.125 and 100.121 without 2dp truncation.
+    for amt_str in ["100.125", "100.121"] {
+        let amt = dec(amt_str);
+        let inv = TaxInvoice {
+            invoice_id: format!("INV-KWD-{amt_str}"),
+            company: CompanyCode::new("KW01"),
+            series: "A".into(),
+            folio: "1".into(),
+            kind: InvoiceKind::Standard,
+            issue_datetime: issue_dt,
+            due_date: d(2026, 7, 1),
+            currency: kwd,
+            fx_rate_to_functional: Decimal::ONE,
+            seller: sample_party("Kuwait Parts", "KW12345", "KW", "Kuwait City", ""),
+            buyer: sample_party("BOMCAD KW", "KW99999", "KW", "Kuwait City", ""),
+            payment_terms: "NET30".into(),
+            payment_method: "EDI810".into(),
+            payment_form: "30".into(),
+            buyer_reference: Some("PO-KW-1".into()),
+            export_code: None,
+            lines: vec![TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::new("VALVE-KW"),
+                description: "Valve".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: amt,
+                line_total: amt,
+                commodity_code: None,
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                tax_category: "Z".into(),
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            }],
+            subtotal: amt,
+            tax_total: Decimal::ZERO,
+            withholding_total: Decimal::ZERO,
+            grand_total: amt,
+            reference_po: Some("PO-KW-1".into()),
+            reference_so: None,
+            wbs_id: None,
+            partner_company: None,
+        };
+        let raw = Edi810::from_tax_invoice(&inv, None)
+            .serialize(&X12EnvelopeConfig::default())
+            .unwrap();
+        let (_, docs) = Edi810::parse(&raw).unwrap();
+        let rt = docs[0].to_tax_invoice(CompanyCode::new("KW01")).unwrap();
+        assert_eq!(rt.grand_total, amt, "KWD grand_total must round-trip exactly");
+        assert_eq!(rt.subtotal, amt);
+    }
+
+    // 2. 3-line JPY (0dp) INVOIC02 (333+333+334=1000, line tax 33+33+33=99, header tax 100) succeeds.
+    let jpy_idoc = "\
+EDI_DC40|DOCNUM=0000000000910301|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=JP-V|RCVPRN=BOMCAD|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=JPY|BELNR=INV-JPY-1|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDK04|MWSKZ=V1|MSATZ=10|MWSBT=100
+E1EDKA1|PARVW=RS|PARTN=V-JP|NAME1=Tokyo Servo KK|LAND1=JP|STRAS=1-1|ORT01=Tokyo|PSTLZ=100-0001
+E1EDKA1|PARVW=RE|PARTN=B-JP|NAME1=BOMCAD JP|LAND1=JP|STRAS=2-2|ORT01=Osaka|PSTLZ=530-0001
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=333|NETWR=333
+E1EDP04|MWSKZ=V1|MSATZ=10|MWSBT=33
+E1EDP19|QUALF=002|IDTNR=JP-1
+E1EDP01|POSEX=000020|MENGE=1|MENEE=EA|VPREI=333|NETWR=333
+E1EDP04|MWSKZ=V1|MSATZ=10|MWSBT=33
+E1EDP19|QUALF=002|IDTNR=JP-2
+E1EDP01|POSEX=000030|MENGE=1|MENEE=EA|VPREI=334|NETWR=334
+E1EDP04|MWSKZ=V1|MSATZ=10|MWSBT=33
+E1EDP19|QUALF=002|IDTNR=JP-3
+E1EDS01|SUMID=010|SUMME=1000
+E1EDS01|SUMID=005|SUMME=100
+E1EDS01|SUMID=011|SUMME=1100";
+    let SapIdoc::Invoic02(jpy_doc) = SapIdoc::parse_auto(jpy_idoc).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let jpy_inv = jpy_doc
+        .to_tax_invoice(CompanyCode::new("JP01"))
+        .expect("valid JPY 1-yen tax rounding must succeed");
+    assert_eq!(jpy_inv.subtotal, dec("1000"));
+    assert_eq!(jpy_inv.tax_total, dec("100"));
+    assert_eq!(
+        jpy_inv.lines.iter().map(|l| l.tax_amount).sum::<Decimal>(),
+        dec("100")
+    );
+    assert_eq!(jpy_inv.grand_total, dec("1100"));
+    assert_eq!(
+        jpy_inv.subtotal + jpy_inv.tax_total - jpy_inv.withholding_total,
+        jpy_inv.grand_total
+    );
+
+    // 3. ODataDataset::from_s4_extract preserves KWD (3dp) and JPY (0dp) EKPO net amounts.
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana);
+    s4.ekko.push(EkkoRow {
+        ebeln: "PO-KWD-1".into(),
+        bukrs: "KW01".into(),
+        lifnr: "V-KW".into(),
+        waers: "KWD".into(),
+        bedat: Some(d(2026, 6, 1)),
+    });
+    s4.ekpo.push(EkpoRow {
+        ebeln: "PO-KWD-1".into(),
+        ebelp: "00010".into(),
+        matnr: "VALVE-KW".into(),
+        werks: "KW-01".into(),
+        menge: dec("1"),
+        netpr: dec("100.125"),
+        knttp: String::new(),
+        ps_psp_pnr: String::new(),
+        meins: "EA".into(),
+    });
+    s4.ekko.push(EkkoRow {
+        ebeln: "PO-JPY-1".into(),
+        bukrs: "JP01".into(),
+        lifnr: "V-JP".into(),
+        waers: "JPY".into(),
+        bedat: Some(d(2026, 6, 1)),
+    });
+    s4.ekpo.push(EkpoRow {
+        ebeln: "PO-JPY-1".into(),
+        ebelp: "00010".into(),
+        matnr: "SERVO-JP".into(),
+        werks: "JP-01".into(),
+        menge: dec("3"),
+        netpr: dec("333.4"),
+        knttp: String::new(),
+        ps_psp_pnr: String::new(),
+        meins: "EA".into(),
+    });
+    let app = odata_router(Arc::new(ODataDataset::from_s4_extract(&s4)));
+    let (st, _, body) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder?$expand=to_PurchaseOrderItem",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let arr = v["value"].as_array().unwrap();
+    let po_kwd = arr.iter().find(|p| p["PurchaseOrder"] == "PO-KWD-1").unwrap();
+    assert_eq!(po_kwd["TotalNetAmount"].as_str(), Some("100.125"));
+    assert_eq!(
+        po_kwd["to_PurchaseOrderItem"][0]["NetPriceAmount"].as_str(),
+        Some("100.125")
+    );
+    let po_jpy = arr.iter().find(|p| p["PurchaseOrder"] == "PO-JPY-1").unwrap();
+    assert_eq!(po_jpy["TotalNetAmount"].as_str(), Some("1000"));
+}
+
+#[test]
+fn regression_rt4_p9_p1_04_x12_delimiter_injection_and_duplicate_or_misordered_segments_rejected() {
+    let issue_dt = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+
+    // 1. Delimiter injection in element values (invoice_number / description) rejected on serialize.
+    let inv = TaxInvoice {
+        invoice_id: "INV-1*20260401*PO-1***CR".into(),
+        company: CompanyCode::new("US01"),
+        series: "A".into(),
+        folio: "1".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: issue_dt,
+        due_date: d(2026, 7, 1),
+        currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: sample_party("Seller Inc", "11-1111111", "US", "Austin", "TX"),
+        buyer: sample_party("Buyer Inc", "22-2222222", "US", "Austin", "TX"),
+        payment_terms: "NET30".into(),
+        payment_method: "EDI810".into(),
+        payment_form: "30".into(),
+        buyer_reference: Some("PO-1".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("P-1"),
+            description: "M6*20 Screw".into(),
+            quantity: dec("1"),
+            unit: Unit::Ea,
+            unit_price: dec("10.00"),
+            line_total: dec("10.00"),
+            commodity_code: None,
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            tax_category: "Z".into(),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: dec("10.00"),
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: dec("10.00"),
+        reference_po: Some("PO-1".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let err = Edi810::from_tax_invoice(&inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap_err();
+    assert!(matches!(err, WireError::X12Envelope(_)), "unexpected error: {err:?}");
+
+    // 2. Duplicate BIG, duplicate TDS, and IT1 after TDS rejected.
+    let dup_big = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000104*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*104*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-1*20260525*PO-1***DI~\
+        BIG*20260601*INV-1*20260525*PO-1***CR~\
+        IT1*1*1*EA*10.00**BP*P1~\
+        TDS*1000~\
+        SE*6*0001~\
+        GE*1*104~\
+        IEA*1*000000104~";
+    assert!(Edi810::parse(dup_big).is_err(), "duplicate BIG must be rejected");
+
+    let dup_tds = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000105*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*105*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-1*20260525*PO-1***DI~\
+        IT1*1*1*EA*10.00**BP*P1~\
+        TDS*1000~\
+        TDS*500~\
+        SE*6*0001~\
+        GE*1*105~\
+        IEA*1*000000105~";
+    assert!(Edi810::parse(dup_tds).is_err(), "duplicate TDS must be rejected");
+
+    let it1_after_tds = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000106*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*106*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-1*20260525*PO-1***DI~\
+        IT1*1*1*EA*10.00**BP*P1~\
+        TDS*2000~\
+        IT1*2*1*EA*10.00**BP*P2~\
+        SE*6*0001~\
+        GE*1*106~\
+        IEA*1*000000106~";
+    assert!(Edi810::parse(it1_after_tds).is_err(), "IT1 after TDS must be rejected");
+
+    let dup_beg = "\
+        ISA*00*          *00*          *ZZ*BUYER          *ZZ*SELLER         *260601*1200*U*00401*000000107*0*P*:~\
+        GS*PO*BUYER*SELLER*20260601*1200*107*X*004010~\
+        ST*850*0001~\
+        BEG*00*NE*PO-1**20260601~\
+        BEG*00*NE*PO-2**20260601~\
+        PO1*1*1*EA*10.00*PE*BP*P1~\
+        CTT*1~\
+        SE*6*0001~\
+        GE*1*107~\
+        IEA*1*000000107~";
+    assert!(Edi850::parse(dup_beg).is_err(), "duplicate BEG must be rejected");
+}
+
+#[test]
+fn regression_rt4_p9_p1_05_x12_vp_before_bp_crlf_unit_sec_and_sotpi_856() {
+    let issue_dt = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+
+    // 1. VP before BP in IT1 selects buyer part ID (BP).
+    let vp_then_bp = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000108*0*P*:~\
+        GS*IN*SELLER*BUYER*20260601*1200*108*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-VPBP*20260525*PO-1***DI~\
+        CUR*SE*USD*1.00~\
+        N1*SE*Supplier Inc*92*11-111~\
+        N1*BT*Buyer Inc*92*22-222~\
+        IT1*1*10*EA*25.00*PE*VP*SUP-SKU-99*BP*VT-BOLT-M6~\
+        TDS*25000~\
+        SE*8*0001~\
+        GE*1*108~\
+        IEA*1*000000108~";
+    let (_, docs) = Edi810::parse(vp_then_bp).unwrap();
+    assert_eq!(docs[0].lines[0].part_id, PartId::new("VT-BOLT-M6"));
+
+    // 2. CRLF X12 (segment: '\r', line_breaks: true) self-roundtrips cleanly.
+    let mut cfg = X12EnvelopeConfig::default();
+    cfg.delimiters = X12Delimiters {
+        element: '*',
+        component: ':',
+        segment: '\r',
+        repetition: '^',
+        line_breaks: true,
+    };
+    let crlf_raw = docs[0].serialize(&cfg).unwrap();
+    let (_, crlf_parsed) = Edi810::parse(&crlf_raw).expect("CRLF X12 must round-trip");
+    assert_eq!(crlf_parsed[0].invoice_number, "INV-VPBP");
+
+    // 3. Unit::Sec round-trips cleanly via X12 code "03".
+    let sec_inv = TaxInvoice {
+        invoice_id: "INV-SEC-1".into(),
+        company: CompanyCode::new("US01"),
+        series: "A".into(),
+        folio: "1".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: issue_dt,
+        due_date: d(2026, 7, 1),
+        currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: sample_party("Seller", "11-1", "US", "Austin", "TX"),
+        buyer: sample_party("Buyer", "22-2", "US", "Austin", "TX"),
+        payment_terms: "NET30".into(),
+        payment_method: "EDI810".into(),
+        payment_form: "30".into(),
+        buyer_reference: Some("PO-SEC".into()),
+        export_code: None,
+        lines: vec![TaxInvoiceLine {
+            line_no: 1,
+            part_id: PartId::new("CYCLE-TIME"),
+            description: "Machine seconds".into(),
+            quantity: dec("120"),
+            unit: Unit::Sec,
+            unit_price: dec("0.50"),
+            line_total: dec("60.00"),
+            commodity_code: None,
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            tax_category: "Z".into(),
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        }],
+        subtotal: dec("60.00"),
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: dec("60.00"),
+        reference_po: Some("PO-SEC".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+    let sec_raw = Edi810::from_tax_invoice(&sec_inv, None)
+        .serialize(&X12EnvelopeConfig::default())
+        .unwrap();
+    let (_, sec_parsed) = Edi810::parse(&sec_raw).expect("Unit::Sec must round-trip");
+    assert_eq!(sec_parsed[0].lines[0].unit, Unit::Sec);
+
+    // 4. Standard SOTPI 856 (S -> O -> T -> P -> I) parses cleanly and selects BP over VP in LIN.
+    let sotpi_856 = "\
+        ISA*00*          *00*          *ZZ*SELLER         *ZZ*BUYER          *260601*1200*U*00401*000000109*0*P*:~\
+        GS*SH*SELLER*BUYER*20260601*1200*109*X*004010~\
+        ST*856*0001~\
+        BSN*00*ASN-SOTPI-1*20260601*1200~\
+        HL*1**S*1~\
+        HL*2*1*O*1~\
+        PRF*PO-SOTPI-1***20260525~\
+        HL*3*2*T*1~\
+        MAN*GM*00000000000000000111~\
+        HL*4*3*P*1~\
+        MAN*GM*00000000000000000222~\
+        HL*5*4*I*0~\
+        LIN*1*VP*SUP-SKU-99*BP*VT-BOLT-M6~\
+        SN1**10*EA~\
+        CTT*5~\
+        SE*14*0001~\
+        GE*1*109~\
+        IEA*1*000000109~";
+    let (_, asns) = Edi856::parse(sotpi_856).expect("SOTPI 856 must parse cleanly");
+    assert_eq!(asns[0].shipment.orders.len(), 1);
+    assert_eq!(asns[0].shipment.orders[0].packs.len(), 2);
+    assert_eq!(asns[0].shipment.orders[0].packs[1].items.len(), 1);
+    assert_eq!(
+        asns[0].shipment.orders[0].packs[1].items[0].part_id,
+        PartId::new("VT-BOLT-M6")
+    );
+}
+
+#[tokio::test]
+async fn regression_rt4_p9_p1_06_odata_iso_date_boolean_predicates_dup_options_and_expand() {
+    let ds = build_s4_dataset();
+    let app = odata_router(ds);
+
+    // 1. ISO Edm.Date literal filter on PostingDate works.
+    let (st, _, body) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader?$filter=PostingDate%20ge%202026-04-01&$count=true",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ISO Edm.Date filter must succeed: {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["@odata.count"].as_u64().unwrap() >= 1);
+
+    // 2. Standalone Edm.Boolean predicate ($filter=IsPhantom and $filter=not IsPhantom).
+    let (st_t, _, body_t) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product?$filter=IsPhantom",
+    )
+    .await;
+    assert_eq!(st_t, StatusCode::OK, "standalone boolean filter must succeed: {body_t}");
+    let (st_f, _, body_f) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product?$filter=not%20IsPhantom",
+    )
+    .await;
+    assert_eq!(st_f, StatusCode::OK, "negated boolean filter must succeed: {body_f}");
+
+    // 3. Duplicate system query options & empty $filter= return Err / HTTP 400.
+    assert!(
+        ODataQuery::parse("$filter=SalesOrganization eq 'US01'&$filter=SalesOrganization ne ''")
+            .is_err(),
+        "duplicate $filter must be rejected"
+    );
+    assert!(ODataQuery::parse("$top=1&$top=5").is_err(), "duplicate $top must be rejected");
+    assert!(ODataQuery::parse("$filter=").is_err(), "empty $filter= must be rejected");
+
+    let (st_dup, _, _) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder?$filter=SalesOrganization%20eq%20%27US01%27&$filter=SalesOrganization%20ne%20%27%27",
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::BAD_REQUEST);
+
+    // 4. Unknown $expand target returns HTTP 400 on both collection and single entity.
+    let (st_exp_col, _, _) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder?$expand=NoSuchNav",
+    )
+    .await;
+    assert_eq!(st_exp_col, StatusCode::BAD_REQUEST);
+
+    let (st_exp_one, _, _) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product(%27VT-INV-400V%27)?$expand=NoSuchNav",
+    )
+    .await;
+    assert_eq!(st_exp_one, StatusCode::BAD_REQUEST);
+}
+
+// ============================================================================
+// Pass 10 Regressions (RT4-P10-P0-01 .. RT4-P10-P1-09)
+// ============================================================================
+
+#[test]
+fn regression_rt4_p10_p0_01_tax_invoice_to_vendor_invoice_rejects_credit_notes_and_bad_fx() {
+    let cfg = X12EnvelopeConfig::default();
+
+    // 1. X12 810 Credit Note (BIG07='CR' and 'CN') -> tax_invoice_to_vendor_invoice MUST fail.
+    for code in ["CR", "CN"] {
+        let raw_cn = X12Interchange::single_transaction(
+            &cfg,
+            "IN",
+            "810",
+            vec![
+                bomcad_wire::X12Segment::new(
+                    "BIG",
+                    vec![
+                        "20260601".into(),
+                        format!("CN-X12-{code}"),
+                        "20260520".into(),
+                        "PO-CN-1".into(),
+                        String::new(),
+                        String::new(),
+                        code.into(),
+                    ],
+                ),
+                bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "EUR".into()]),
+                bomcad_wire::X12Segment::new(
+                    "IT1",
+                    vec![
+                        "1".into(),
+                        "5".into(),
+                        "EA".into(),
+                        "100.00".into(),
+                        "PE".into(),
+                        "BP".into(),
+                        "PART-CN".into(),
+                    ],
+                ),
+                bomcad_wire::X12Segment::new("TDS", vec!["50000".into()]),
+            ],
+        )
+        .serialize()
+        .unwrap();
+        let (_, docs) = Edi810::parse(&raw_cn).unwrap();
+        let cn_tax = docs[0].to_tax_invoice(CompanyCode::new("DE01")).unwrap();
+        assert_eq!(cn_tax.kind, InvoiceKind::CreditNote);
+        let err = tax_invoice_to_vendor_invoice(
+            &cn_tax,
+            VendorId::new("V-EU"),
+            Currency::EUR,
+            d(2026, 6, 2),
+        )
+        .expect_err("CreditNote must not convert to payable VendorInvoice");
+        assert!(matches!(err, WireError::X12Parse(_)), "{err:?}");
+    }
+
+    // 2. SAP INVOIC02 Credit Memo (BSART='CRME') -> tax_invoice_to_vendor_invoice MUST fail.
+    let idoc_cn_flat = "\
+EDI_DC40|DOCNUM=0000000000920001|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V-EU|RCVPRN=DE01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=EUR|BELNR=CN-IDOC-1|WKURS=1.00|BSART=CRME
+E1EDK02|QUALF=001|BELNR=PO-CN-1
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDP01|POSEX=000010|MENGE=5|MENEE=EA|VPREI=100.00|NETWR=500.00
+E1EDP19|QUALF=001|IDTNR=PART-CN|KTEXT=Credit Item
+E1EDS01|SUMID=011|SUMME=500.00";
+    let SapIdoc::Invoic02(idoc_cn) = SapIdoc::parse_auto(idoc_cn_flat).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let cn_tax_idoc = idoc_cn.to_tax_invoice(CompanyCode::new("DE01")).unwrap();
+    assert_eq!(cn_tax_idoc.kind, InvoiceKind::CreditNote);
+    assert!(matches!(
+        tax_invoice_to_vendor_invoice(
+            &cn_tax_idoc,
+            VendorId::new("V-EU"),
+            Currency::EUR,
+            d(2026, 6, 2),
+        ),
+        Err(WireError::X12Parse(_))
+    ));
+
+    // 3. Standard invoice with non-positive FX or same-currency non-1.0 FX MUST fail.
+    let mut std_inv = cn_tax_idoc;
+    std_inv.kind = InvoiceKind::Standard;
+    std_inv.currency = Currency::EUR;
+
+    for bad_fx in [Decimal::ZERO, dec("-1.10")] {
+        std_inv.fx_rate_to_functional = bad_fx;
+        assert!(
+            matches!(
+                tax_invoice_to_vendor_invoice(
+                    &std_inv,
+                    VendorId::new("V-EU"),
+                    Currency::USD,
+                    d(2026, 6, 2),
+                ),
+                Err(WireError::X12Parse(_))
+            ),
+            "fx_rate_to_functional={bad_fx} must be rejected"
+        );
+    }
+
+    std_inv.fx_rate_to_functional = dec("1.25");
+    assert!(
+        matches!(
+            tax_invoice_to_vendor_invoice(
+                &std_inv,
+                VendorId::new("V-EU"),
+                Currency::EUR,
+                d(2026, 6, 2),
+            ),
+            Err(WireError::X12Parse(_))
+        ),
+        "same-currency EUR with fx_rate=1.25 must be rejected"
+    );
+
+    // 4. Valid standard invoice with matching FX (1.00 same-currency, 1.10 foreign) succeeds.
+    let foreign_vi = tax_invoice_to_vendor_invoice(
+        &std_inv,
+        VendorId::new("V-EU"),
+        Currency::USD,
+        d(2026, 6, 2),
+    )
+    .expect("valid EUR->USD fx=1.25 must succeed");
+    assert_eq!(foreign_vi.fx_rate_to_functional, dec("1.25"));
+
+    std_inv.fx_rate_to_functional = Decimal::ONE;
+    let same_ccy_vi = tax_invoice_to_vendor_invoice(
+        &std_inv,
+        VendorId::new("V-EU"),
+        Currency::EUR,
+        d(2026, 6, 2),
+    )
+    .expect("valid EUR->EUR fx=1 must succeed");
+    assert_eq!(same_ccy_vi.fx_rate_to_functional, Decimal::ONE);
+}
+
+#[test]
+fn regression_rt4_p10_p0_02_invoic02_and_x12_810_balanced_totals_and_minor_unit_tax_rounding() {
+    let cfg = X12EnvelopeConfig::default();
+
+    // 1. X12 810 3-line USD (33.33*3=99.99, line TXI 0.33*3=0.99, summary TXI 1.00, TDS*10100)
+    //    MUST be rejected (99.99 + 1.00 != 101.00; no stacked grand_total tolerance).
+    let build_3line_810 = |tds: &str| {
+        X12Interchange::single_transaction(
+            &cfg,
+            "IN",
+            "810",
+            vec![
+                bomcad_wire::X12Segment::new(
+                    "BIG",
+                    vec!["20260601".into(), "INV-RND-810".into(), "20260525".into(), "PO-RND".into()],
+                ),
+                bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+                bomcad_wire::X12Segment::new(
+                    "IT1",
+                    vec!["1".into(), "1".into(), "EA".into(), "33.33".into(), "PE".into(), "BP".into(), "P1".into()],
+                ),
+                bomcad_wire::X12Segment::new("TXI", vec!["TX".into(), "0.33".into(), "1".into()]),
+                bomcad_wire::X12Segment::new(
+                    "IT1",
+                    vec!["2".into(), "1".into(), "EA".into(), "33.33".into(), "PE".into(), "BP".into(), "P2".into()],
+                ),
+                bomcad_wire::X12Segment::new("TXI", vec!["TX".into(), "0.33".into(), "1".into()]),
+                bomcad_wire::X12Segment::new(
+                    "IT1",
+                    vec!["3".into(), "1".into(), "EA".into(), "33.33".into(), "PE".into(), "BP".into(), "P3".into()],
+                ),
+                bomcad_wire::X12Segment::new("TXI", vec!["TX".into(), "0.33".into(), "1".into()]),
+                bomcad_wire::X12Segment::new("TDS", vec![tds.into()]),
+                bomcad_wire::X12Segment::new("TXI", vec!["TX".into(), "1.00".into(), "1".into()]),
+            ],
+        )
+        .serialize()
+        .unwrap()
+    };
+
+    let (_, docs_unbal) = Edi810::parse(&build_3line_810("10100")).unwrap();
+    assert!(
+        matches!(
+            docs_unbal[0].to_tax_invoice(CompanyCode::new("US01")),
+            Err(WireError::X12Parse(_))
+        ),
+        "stacked 1-cent grand_total drift (99.99 + 1.00 != 101.00) must be rejected"
+    );
+
+    // Balanced TDS*10099 accepts the 1-cent tax rounding delta AND adjusts line 3 so lines sum to 1.00.
+    let (_, docs_bal) = Edi810::parse(&build_3line_810("10099")).unwrap();
+    let inv_bal = docs_bal[0]
+        .to_tax_invoice(CompanyCode::new("US01"))
+        .expect("balanced 1-cent tax rounding must succeed");
+    assert_eq!(inv_bal.subtotal, dec("99.99"));
+    assert_eq!(inv_bal.tax_total, dec("1.00"));
+    assert_eq!(inv_bal.grand_total, dec("100.99"));
+    assert_eq!(
+        inv_bal.lines.iter().map(|l| l.tax_amount).sum::<Decimal>(),
+        dec("1.00")
+    );
+    assert_eq!(inv_bal.lines[2].tax_amount, dec("0.34"));
+    assert_eq!(
+        inv_bal.subtotal + inv_bal.tax_total - inv_bal.withholding_total,
+        inv_bal.grand_total
+    );
+
+    // 2. Unrounded E1EDK04(MWSBT=100.4) on JPY (0dp) rounds cleanly to 100, keeping TaxInvoice balanced;
+    //    MWSBT=100.6 rounds to 101 and fails against E1EDS01(011)=1100.
+    let jpy_unrounded_base = "\
+EDI_DC40|DOCNUM=0000000000920002|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=JP-V|RCVPRN=JP01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=JPY|BELNR=INV-JPY-RND|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDK04|MWSKZ=V1|MSATZ=10|MWSBT=100.4
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=1000|NETWR=1000
+E1EDP19|QUALF=001|IDTNR=JP-PART|KTEXT=Servo
+E1EDS01|SUMID=010|SUMME=1000
+E1EDS01|SUMID=011|SUMME=1100";
+    let SapIdoc::Invoic02(jpy_doc_4) = SapIdoc::parse_auto(jpy_unrounded_base).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let jpy_inv_4 = jpy_doc_4
+        .to_tax_invoice(CompanyCode::new("JP01"))
+        .expect("JPY 100.4 rounds to 100 and balances with 1100");
+    assert_eq!(jpy_inv_4.subtotal, dec("1000"));
+    assert_eq!(jpy_inv_4.tax_total, dec("100"));
+    assert_eq!(jpy_inv_4.lines[0].tax_amount, dec("100"));
+    assert_eq!(jpy_inv_4.grand_total, dec("1100"));
+    assert_eq!(
+        jpy_inv_4.subtotal + jpy_inv_4.tax_total - jpy_inv_4.withholding_total,
+        jpy_inv_4.grand_total
+    );
+
+    let jpy_unrounded_6 = jpy_unrounded_base.replace("MWSBT=100.4", "MWSBT=100.6");
+    let SapIdoc::Invoic02(jpy_doc_6) = SapIdoc::parse_auto(&jpy_unrounded_6).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    assert!(
+        matches!(
+            jpy_doc_6.to_tax_invoice(CompanyCode::new("JP01")),
+            Err(WireError::IdocParse(_))
+        ),
+        "JPY 100.6 rounds to 101 which must not balance with grand_total=1100"
+    );
+
+    // 3. IDoc INVOIC02 1-cent line-vs-summary withholding rounding delta adjusts line withholding so sums match.
+    let wh_round_idoc = "\
+EDI_DC40|DOCNUM=0000000000920003|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=MX-V|RCVPRN=MX01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=MXN|BELNR=INV-WH-RND|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=33.33|NETWR=33.33
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item 1
+E1EDP26|QUALF=005|BETRG=0.33
+E1EDP01|POSEX=000020|MENGE=1|MENEE=EA|VPREI=33.33|NETWR=33.33
+E1EDP19|QUALF=001|IDTNR=P2|KTEXT=Item 2
+E1EDP26|QUALF=005|BETRG=0.33
+E1EDP01|POSEX=000030|MENGE=1|MENEE=EA|VPREI=33.34|NETWR=33.34
+E1EDP19|QUALF=001|IDTNR=P3|KTEXT=Item 3
+E1EDP26|QUALF=005|BETRG=0.33
+E1EDS01|SUMID=010|SUMME=100.00
+E1EDS01|SUMID=012|SUMME=1.00
+E1EDS01|SUMID=011|SUMME=99.00";
+    let SapIdoc::Invoic02(wh_doc) = SapIdoc::parse_auto(wh_round_idoc).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let wh_inv = wh_doc.to_tax_invoice(CompanyCode::new("MX01")).unwrap();
+    assert_eq!(wh_inv.withholding_total, dec("1.00"));
+    assert_eq!(
+        wh_inv
+            .lines
+            .iter()
+            .map(|l| l.withholding_amount)
+            .sum::<Decimal>(),
+        dec("1.00")
+    );
+    assert_eq!(wh_inv.lines[2].withholding_amount, dec("0.34"));
+    assert_eq!(
+        wh_inv.subtotal + wh_inv.tax_total - wh_inv.withholding_total,
+        wh_inv.grand_total
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p0_03_orders05_to_purchase_order_validates_netwr_sign_and_reconciliation() {
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("edi-po");
+    let defaults = PoImportDefaults {
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        vendor_id: VendorId::new("VEND-1"),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+    };
+
+    let build_po_idoc = |belnr: &str, vprei: &str, netwr: &str| {
+        format!(
+            "EDI_DC40|DOCNUM=0000000000920010|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=BOMCAD|RCVPRN=VEND-1|CREDAT=20260601|CRETIM=120000\n\
+             E1EDK01|CURCY=USD|BELNR={belnr}|WKURS=1.00|BSART=NB\n\
+             E1EDKA1|PARVW=LF|PARTN=VEND-1|NAME1=Acme Supply\n\
+             E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI={vprei}|NETWR={netwr}\n\
+             E1EDP19|QUALF=001|IDTNR=PART-PO-1|KTEXT=Widget"
+        )
+    };
+
+    // 1. VPREI=0 with NETWR=50000.00 -> rejected
+    let SapIdoc::Orders05(zero_price_forged) =
+        SapIdoc::parse_auto(&build_po_idoc("PO-BAD-1", "0", "50000.00")).unwrap()
+    else {
+        panic!("expected ORDERS05");
+    };
+    assert!(matches!(
+        zero_price_forged.to_purchase_order(&defaults, &actor, &store, "wire-test"),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 2. Negative NETWR=-50000.00 -> rejected
+    let SapIdoc::Orders05(neg_netwr) =
+        SapIdoc::parse_auto(&build_po_idoc("PO-BAD-2", "100", "-50000.00")).unwrap()
+    else {
+        panic!("expected ORDERS05");
+    };
+    assert!(matches!(
+        neg_netwr.to_purchase_order(&defaults, &actor, &store, "wire-test"),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 3. Mismatched NETWR=500.00 vs 10*100=1000.00 -> rejected
+    let SapIdoc::Orders05(mismatch_netwr) =
+        SapIdoc::parse_auto(&build_po_idoc("PO-BAD-3", "100", "500.00")).unwrap()
+    else {
+        panic!("expected ORDERS05");
+    };
+    assert!(matches!(
+        mismatch_netwr.to_purchase_order(&defaults, &actor, &store, "wire-test"),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 4. Reconciled NETWR=1000.00 and omitted NETWR=0 succeed.
+    let SapIdoc::Orders05(ok_exact) =
+        SapIdoc::parse_auto(&build_po_idoc("PO-OK-1", "100", "1000.00")).unwrap()
+    else {
+        panic!("expected ORDERS05");
+    };
+    let po_ok = ok_exact
+        .to_purchase_order(&defaults, &actor, &store, "wire-test")
+        .expect("reconciled ORDERS05 PO must succeed");
+    assert_eq!(po_ok.lines[0].unit_price, dec("100"));
+
+    let SapIdoc::Orders05(ok_omitted) =
+        SapIdoc::parse_auto(&build_po_idoc("PO-OK-2", "100", "0")).unwrap()
+    else {
+        panic!("expected ORDERS05");
+    };
+    ok_omitted
+        .to_purchase_order(&defaults, &actor, &store, "wire-test")
+        .expect("ORDERS05 PO with omitted NETWR=0 must succeed");
+}
+
+#[test]
+fn regression_rt4_p10_p1_01_odata_query_apply_validates_expand_fields() {
+    let app_q = ODataQuery::parse("$expand=NoSuchNav").unwrap();
+    let empty_items: Vec<Value> = Vec::new();
+
+    // Direct ODataQuery::apply MUST reject unknown $expand targets on both empty and non-empty slices.
+    assert!(matches!(
+        app_q.apply(&empty_items, &["to_Plant"]),
+        Err(WireError::ODataQuery(_))
+    ));
+
+    let sample_products = vec![json!({ "Product": "P-1", "to_Plant": [] })];
+    assert!(matches!(
+        app_q.apply(&sample_products, &["to_Plant"]),
+        Err(WireError::ODataQuery(_))
+    ));
+
+    // Valid $expand target and wildcard $expand=* succeed.
+    let valid_q = ODataQuery::parse("$expand=to_Plant").unwrap();
+    let (cnt, vals) = valid_q.apply(&sample_products, &["to_Plant"]).unwrap();
+    assert_eq!(cnt, 1);
+    assert!(vals[0].get("to_Plant").is_some());
+
+    let star_q = ODataQuery::parse("$expand=*").unwrap();
+    assert!(star_q.apply(&sample_products, &["to_Plant"]).is_ok());
+}
+
+#[tokio::test]
+async fn regression_rt4_p10_p1_02_odata_filter_smuggling_non_bool_truthy_and_keyword_field_names() {
+    let ds = build_s4_dataset();
+    let app = odata_router(ds);
+
+    // 1. Whitespace-prefixed duplicate/unsupported system options rejected.
+    assert!(
+        matches!(
+            ODataQuery::parse(
+                "$filter=SalesOrganization eq 'US01'&%20$filter=SalesOrganization eq 'DE01'"
+            ),
+            Err(WireError::ODataQuery(_))
+        ),
+        "whitespace-prefixed duplicate %20$filter must be rejected"
+    );
+    assert!(
+        matches!(
+            ODataQuery::parse("$top=1&%20$top=5"),
+            Err(WireError::ODataQuery(_))
+        ),
+        "whitespace-prefixed duplicate %20$top must be rejected"
+    );
+    assert!(
+        matches!(
+            ODataQuery::parse("%20$bogus=1"),
+            Err(WireError::ODataQuery(_))
+        ),
+        "whitespace-prefixed unsupported $ option must be rejected"
+    );
+
+    // 2. Non-boolean standalone/negated Truthy predicates rejected by HTTP, validate_schema_fields, and apply.
+    let q_not_str = ODataQuery::parse("$filter=not SalesOrganization").unwrap();
+    assert!(
+        matches!(
+            q_not_str.validate_schema_fields(&["SalesOrder", "SalesOrganization"]),
+            Err(WireError::ODataQuery(_))
+        ),
+        "non-boolean Truthy predicate on SalesOrganization must fail schema validation"
+    );
+    let sample_so = vec![json!({ "SalesOrder": "SO-1", "SalesOrganization": "US01" })];
+    assert!(
+        matches!(
+            q_not_str.apply(&sample_so, &["to_Item"]),
+            Err(WireError::ODataQuery(_))
+        ),
+        "non-boolean Truthy predicate on SalesOrganization must fail ODataQuery::apply"
+    );
+    let (st_non_bool, _, _) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder?$filter=not%20SalesOrganization",
+    )
+    .await;
+    assert_eq!(st_non_bool, StatusCode::BAD_REQUEST);
+
+    // 3. Comparison operator keywords cannot be parsed as field names.
+    for bad_filter in [
+        "$filter=eq",
+        "$filter=ne",
+        "$filter=gt",
+        "$filter=ge",
+        "$filter=lt",
+        "$filter=le",
+        "$filter=not eq",
+        "$filter=eq eq 'US01'",
+        "$filter=contains(eq,'x')",
+    ] {
+        assert!(
+            matches!(ODataQuery::parse(bad_filter), Err(WireError::ODataQuery(_))),
+            "{bad_filter} must be rejected"
+        );
+    }
+
+    // 4. Genuine Edm.Boolean field (IsPhantom) still succeeds.
+    let (st_ok, _, _) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_PRODUCT_SRV/A_Product?$filter=not%20IsPhantom",
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn regression_rt4_p10_p1_03_odata_post_sales_order_trims_keys_checks_items_total_and_location() {
+    let ds = Arc::new(ODataDataset::new());
+    let app = odata_router(ds);
+
+    let post_so = |payload: Value| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            (status, loc, String::from_utf8_lossy(&bytes).to_string())
+        }
+    };
+
+    // 1. Padded identifier fields are trimmed on storage so $filter matches cleanly.
+    let (st1, _, body1) = post_so(json!({
+        "SalesOrder": " SO-TRIM-1 ",
+        "SalesOrganization": " US01 ",
+        "SoldToParty": " CUST-TRIM ",
+        "Plant": " US-01 ",
+        "TransactionCurrency": "USD",
+        "to_Item": [{
+            "SalesOrderItem": " 000010 ",
+            "Material": " PART-1 ",
+            "RequestedQuantity": 2,
+            "RequestedQuantityUnit": " EA ",
+            "UnitPrice": 50.00
+        }]
+    }))
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "{body1}");
+    let v1: Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(v1["SalesOrder"], "SO-TRIM-1");
+    assert_eq!(v1["SalesOrganization"], "US01");
+    assert_eq!(v1["SoldToParty"], "CUST-TRIM");
+    assert_eq!(v1["Plant"], "US-01");
+    assert_eq!(v1["to_Item"][0]["SalesOrderItem"], "000010");
+    assert_eq!(v1["to_Item"][0]["Material"], "PART-1");
+
+    let (st_flt, _, body_flt) = send_get(
+        &app,
+        "/sap/opu/odata4/bomcad/API_SALES_ORDER_SRV/A_SalesOrder?$filter=SalesOrganization%20eq%20%27US01%27",
+    )
+    .await;
+    assert_eq!(st_flt, StatusCode::OK);
+    let vf: Value = serde_json::from_str(&body_flt).unwrap();
+    assert_eq!(vf["value"].as_array().unwrap().len(), 1);
+
+    // 2. Duplicate SalesOrderItem and whitespace-only SalesOrderItem return 400.
+    let (st_dup, _, _) = post_so(json!({
+        "SalesOrganization": "US01",
+        "SoldToParty": "CUST-1",
+        "to_Item": [
+            { "SalesOrderItem": "000010", "Material": "P1", "RequestedQuantity": 1, "NetAmount": 10.00 },
+            { "SalesOrderItem": "000010", "Material": "P2", "RequestedQuantity": 1, "NetAmount": 10.00 }
+        ]
+    }))
+    .await;
+    assert_eq!(st_dup, StatusCode::BAD_REQUEST);
+
+    let (st_ws_item, _, _) = post_so(json!({
+        "SalesOrganization": "US01",
+        "SoldToParty": "CUST-1",
+        "to_Item": [
+            { "SalesOrderItem": "   ", "Material": "P1", "RequestedQuantity": 1, "NetAmount": 10.00 }
+        ]
+    }))
+    .await;
+    assert_eq!(st_ws_item, StatusCode::BAD_REQUEST);
+
+    // 3. TotalNetAmount 1-cent drift (100.01 vs 100.00, and 0.01 on 0 lines) returns 400.
+    let (st_drift, _, _) = post_so(json!({
+        "SalesOrganization": "US01",
+        "SoldToParty": "CUST-1",
+        "TotalNetAmount": "100.01",
+        "to_Item": [
+            { "Material": "P1", "RequestedQuantity": 1, "NetAmount": "100.00" }
+        ]
+    }))
+    .await;
+    assert_eq!(st_drift, StatusCode::BAD_REQUEST);
+
+    let (st_zero_drift, _, _) = post_so(json!({
+        "SalesOrganization": "US01",
+        "SoldToParty": "CUST-1",
+        "TotalNetAmount": "0.01",
+        "to_Item": []
+    }))
+    .await;
+    assert_eq!(st_zero_drift, StatusCode::BAD_REQUEST);
+
+    // 4. Explicit SalesOrder with '/' or control char returns 400; single-quote/reserved/non-ASCII
+    //    emits valid Location that resolves with 200 OK when followed.
+    for bad_id in ["SO'2026/1", "SO/2026", "SO\n2026", "SO\r\n1"] {
+        let (st_bad_id, _, _) = post_so(json!({
+            "SalesOrder": bad_id,
+            "SalesOrganization": "US01",
+            "SoldToParty": "CUST-1",
+            "to_Item": []
+        }))
+        .await;
+        assert_eq!(st_bad_id, StatusCode::BAD_REQUEST, "id={bad_id:?} must fail");
+    }
+
+    let special_id = "SO'2026 #1 café";
+    let (st_sp, loc_sp, body_sp) = post_so(json!({
+        "SalesOrder": special_id,
+        "SalesOrganization": "US01",
+        "SoldToParty": "CUST-1",
+        "to_Item": []
+    }))
+    .await;
+    assert_eq!(st_sp, StatusCode::CREATED, "{body_sp}");
+    let loc_uri = loc_sp.expect("Location header must be set");
+    assert!(
+        loc_uri.contains("SO''2026%20%231%20caf%C3%A9"),
+        "Location must escape single quotes and percent-encode reserved/non-ASCII bytes: {loc_uri}"
+    );
+    let (st_follow, _, body_follow) = send_get(&app, &loc_uri).await;
+    assert_eq!(st_follow, StatusCode::OK, "following Location {loc_uri} must return 200: {body_follow}");
+    let followed: Value = serde_json::from_str(&body_follow).unwrap();
+    assert_eq!(followed["SalesOrder"], special_id);
+}
+
+#[test]
+fn regression_rt4_p10_p1_04_pricing_unit_divisor_x12_po1_it1_and_idoc_e1edp26_001() {
+    let cfg = X12EnvelopeConfig::default();
+
+    // 1. X12 850 PO105='TP' ($12.50 per 1,000 -> $0.0125/EA, 5000 EA = $62.50), plus HP/CP/TE and invalid QT.
+    let raw_850 = X12Interchange::single_transaction(
+        &cfg,
+        "PO",
+        "850",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BEG",
+                vec!["00".into(), "NE".into(), "PO-BASIS-1".into(), String::new(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["BY".into(), "USD".into()]),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "5000".into(), "EA".into(), "12.50".into(), "TP".into(), "BP".into(), "M3-SCREW".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["2".into(), "200".into(), "EA".into(), "25.00".into(), "HP".into(), "BP".into(), "M3-NUT".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["3".into(), "100".into(), "EA".into(), "15.00".into(), "CP".into(), "BP".into(), "M3-WASHER".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["4".into(), "50".into(), "EA".into(), "20.00".into(), "TE".into(), "BP".into(), "M3-STUD".into()],
+            ),
+            bomcad_wire::X12Segment::new("CTT", vec!["4".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, docs_850) = Edi850::parse(&raw_850).unwrap();
+    assert_eq!(docs_850[0].lines[0].unit_price, dec("0.0125"));
+    assert_eq!(docs_850[0].lines[1].unit_price, dec("0.25"));
+    assert_eq!(docs_850[0].lines[2].unit_price, dec("0.15"));
+    assert_eq!(docs_850[0].lines[3].unit_price, dec("2"));
+
+    let bad_basis_850 = raw_850.replace("*TP*", "*QT*");
+    assert!(matches!(Edi850::parse(&bad_basis_850), Err(WireError::X12Parse(_))));
+
+    // 2. X12 855 PO105='TP' also divides by 1000 and rejects unsupported codes.
+    let raw_855 = X12Interchange::single_transaction(
+        &cfg,
+        "PR",
+        "855",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BAK",
+                vec!["00".into(), "AC".into(), "PO-BASIS-1".into(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "5000".into(), "EA".into(), "12.50".into(), "TP".into(), "BP".into(), "M3-SCREW".into()],
+            ),
+            bomcad_wire::X12Segment::new("ACK", vec!["IA".into(), "5000".into(), "EA".into()]),
+            bomcad_wire::X12Segment::new("CTT", vec!["1".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, docs_855) = Edi855::parse(&raw_855).unwrap();
+    assert_eq!(docs_855[0].lines[0].unit_price, dec("0.0125"));
+    assert!(matches!(
+        Edi855::parse(&raw_855.replace("*TP*", "*QT*")),
+        Err(WireError::X12Parse(_))
+    ));
+
+    // 3. Matching X12 810 with IT105='TP' and TDS*6250 ($62.50) reconciles cleanly!
+    let raw_810 = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260602".into(), "INV-TP-1".into(), "20260601".into(), "PO-BASIS-1".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "5000".into(), "EA".into(), "12.50".into(), "TP".into(), "BP".into(), "M3-SCREW".into()],
+            ),
+            bomcad_wire::X12Segment::new("TDS", vec!["6250".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, docs_810) = Edi810::parse(&raw_810).unwrap();
+    let inv_810 = docs_810[0].to_tax_invoice(CompanyCode::new("US01")).unwrap();
+    assert_eq!(inv_810.lines[0].unit_price, dec("0.0125"));
+    assert_eq!(inv_810.subtotal, dec("62.50"));
+    assert_eq!(inv_810.grand_total, dec("62.50"));
+
+    assert!(matches!(
+        Edi810::parse(&raw_810.replace("*TP*", "*QT*")),
+        Err(WireError::X12Parse(_))
+    ));
+
+    // 4. IDoc INVOIC02 VPREI=0|PEINH=1000|NETWR=62.50 with E1EDP26(001)=12.50 divides by PEINH.
+    let idoc_peinh = "\
+EDI_DC40|DOCNUM=0000000000920020|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V1|RCVPRN=US01|CREDAT=20260602|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-PEINH-1|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260602
+E1EDP01|POSEX=000010|MENGE=5000|MENEE=EA|VPREI=0|PEINH=1000|NETWR=62.50
+E1EDP19|QUALF=001|IDTNR=M3-SCREW|KTEXT=M3 Screw
+E1EDP26|QUALF=001|BETRG=12.50
+E1EDS01|SUMID=011|SUMME=62.50";
+    let SapIdoc::Invoic02(idoc_p) = SapIdoc::parse_auto(idoc_peinh).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let inv_p = idoc_p
+        .to_tax_invoice(CompanyCode::new("US01"))
+        .expect("E1EDP26(001) fallback divided by PEINH must reconcile");
+    assert_eq!(inv_p.lines[0].unit_price, dec("0.0125"));
+    assert_eq!(inv_p.lines[0].line_total, dec("62.50"));
+    assert_eq!(inv_p.grand_total, dec("62.50"));
+}
+
+#[test]
+fn regression_rt4_p10_p1_05_idoc_xml_nested_tags_cdata_spaces_and_duplicate_fields() {
+    let base_xml = |ktext_inner: &str, extra_netwr: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1">
+      <DOCNUM>0000000000920030</DOCNUM>
+      <IDOCTYP>INVOIC02</IDOCTYP>
+      <MESTYP>INVOIC</MESTYP>
+      <SNDPRN>VEND</SNDPRN>
+      <RCVPRN>US01</RCVPRN>
+      <CREDAT>20260601</CREDAT>
+      <CRETIM>120000</CRETIM>
+    </EDI_DC40>
+    <E1EDK01 SEGMENT="1">
+      <CURCY>USD</CURCY>
+      <BELNR>INV-XML-1</BELNR>
+      <BSART>INVO</BSART>
+    </E1EDK01>
+    <E1EDP01 SEGMENT="1">
+      <POSEX>000010</POSEX>
+      <MENGE>1</MENGE>
+      <MENEE>EA</MENEE>
+      <VPREI>100.00</VPREI>
+      <NETWR>100.00</NETWR>
+      {extra_netwr}
+      <E1EDP19 SEGMENT="1">
+        <QUALF>001</QUALF>
+        <IDTNR>BOLT-M6</IDTNR>
+        <KTEXT>{ktext_inner}</KTEXT>
+      </E1EDP19>
+    </E1EDP01>
+    <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>100.00</SUMME></E1EDS01>
+  </IDOC>
+</INVOIC02>"#
+        )
+    };
+
+    // 1. Nested known segment tag inside open field MUST be rejected.
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(&base_xml("Bolt<E1EDP04>123</E1EDP04>Nut", "")),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 2. Nested empty tag inside open field MUST be rejected.
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(&base_xml("A<NETWR/>B", "")),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 3. CDATA surrounding whitespace MUST be preserved (not collapsed to "Bolt&Nut").
+    let cdata_doc = Invoic02Idoc::parse_xml(&base_xml("  Bolt <![CDATA[&]]> Nut  ", ""))
+        .expect("CDATA with spaces must parse cleanly");
+    assert_eq!(cdata_doc.items[0].object_ids[0].ktext, "Bolt & Nut");
+
+    // 4. Duplicate field in XML (<NETWR>100.00</NETWR><NETWR>99999</NETWR> or <NETWR/>) MUST fail.
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(&base_xml("Bolt", "<NETWR>99999.00</NETWR>")),
+        Err(WireError::IdocParse(_))
+    ));
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(&base_xml("Bolt", "<NETWR/>")),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 5. Duplicate field in flat-file (NETWR=100|NETWR=99999) MUST fail.
+    let dup_flat = "\
+EDI_DC40|DOCNUM=0000000000920031|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-DUP-F|BSART=INVO
+E1EDP01|POSEX=000010|MENGE=1|MENEE=EA|VPREI=100|NETWR=100|NETWR=99999
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Part
+E1EDS01|SUMID=011|SUMME=100";
+    assert!(matches!(
+        Invoic02Idoc::parse_flat(dup_flat),
+        Err(WireError::IdocParse(_))
+    ));
+}
+
+#[test]
+fn regression_rt4_p10_p1_06_invoic02_credit_memo_line_math_and_e1edp26_003_conflicts() {
+    let co = CompanyCode::new("US01");
+
+    // 1. CRME with forged NETWR=-999999.00 vs MENGE=10 * VPREI=100 MUST fail.
+    let forged_crme = "\
+EDI_DC40|DOCNUM=0000000000920040|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=CRME-FORGED|WKURS=1.00|BSART=CRME
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDP01|POSEX=1|MENGE=10|MENEE=EA|VPREI=100|NETWR=-999999.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDS01|SUMID=011|SUMME=-999999.00";
+    let SapIdoc::Invoic02(doc_forged) = SapIdoc::parse_auto(forged_crme).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    assert!(matches!(
+        doc_forged.to_tax_invoice(co.clone()),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 2. CRME with zero quantity and non-zero NETWR MUST fail.
+    let zero_qty_crme = forged_crme
+        .replace("MENGE=10", "MENGE=0")
+        .replace("-999999.00", "-0.01");
+    let SapIdoc::Invoic02(doc_zqty) = SapIdoc::parse_auto(&zero_qty_crme).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    assert!(matches!(
+        doc_zqty.to_tax_invoice(co.clone()),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 3. Valid CRME with MENGE=10|VPREI=100|NETWR=-1000.00 succeeds.
+    let ok_crme = forged_crme.replace("-999999.00", "-1000.00");
+    let SapIdoc::Invoic02(doc_ok_crme) = SapIdoc::parse_auto(&ok_crme).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    let inv_crme = doc_ok_crme.to_tax_invoice(co.clone()).unwrap();
+    assert_eq!(inv_crme.kind, InvoiceKind::CreditNote);
+    assert_eq!(inv_crme.grand_total, dec("-1000.00"));
+
+    // 4. Conflicting E1EDP01.NETWR=9999 + E1EDP26(003)=1000 MUST fail.
+    let conflict_p26 = "\
+EDI_DC40|DOCNUM=0000000000920041|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-CONFLICT-003|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDP01|POSEX=1|MENGE=10|MENEE=EA|VPREI=100|NETWR=9999.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDP26|QUALF=003|BETRG=1000.00
+E1EDS01|SUMID=011|SUMME=1000.00";
+    let SapIdoc::Invoic02(doc_conf) = SapIdoc::parse_auto(conflict_p26).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    assert!(matches!(
+        doc_conf.to_tax_invoice(co.clone()),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 5. Duplicate E1EDP26(003) segments MUST fail.
+    let dup_p26 = "\
+EDI_DC40|DOCNUM=0000000000920042|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-DUP-003|WKURS=1.00|BSART=INVO
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDP01|POSEX=1|MENGE=10|MENEE=EA|VPREI=100|NETWR=1000.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDP26|QUALF=003|BETRG=1000.00
+E1EDP26|QUALF=003|BETRG=500.00
+E1EDS01|SUMID=011|SUMME=1000.00";
+    let SapIdoc::Invoic02(doc_dup) = SapIdoc::parse_auto(dup_p26).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    assert!(matches!(
+        doc_dup.to_tax_invoice(co),
+        Err(WireError::IdocParse(_))
+    ));
+}
+
+#[test]
+fn regression_rt4_p10_p1_07_x12_dup_cur_810_line_header_pollution_and_same_ccy_fx() {
+    let cfg = X12EnvelopeConfig::default();
+
+    // 1. Duplicate header CUR segments rejected in 850, 855, and 810.
+    let dup_cur_850 = X12Interchange::single_transaction(
+        &cfg,
+        "PO",
+        "850",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BEG",
+                vec!["00".into(), "NE".into(), "PO-DUPCUR".into(), String::new(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "EUR".into(), "1.10".into()]),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "JPY".into()]),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "1".into(), "EA".into(), "100".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(Edi850::parse(&dup_cur_850), Err(WireError::X12Parse(_))));
+
+    let dup_cur_855 = X12Interchange::single_transaction(
+        &cfg,
+        "PR",
+        "855",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BAK",
+                vec!["00".into(), "AC".into(), "PO-DUPCUR".into(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "EUR".into()]),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "JPY".into()]),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "1".into(), "EA".into(), "100".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(Edi855::parse(&dup_cur_855), Err(WireError::X12Parse(_))));
+
+    let dup_cur_810 = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260601".into(), "INV-DUPCUR".into(), "20260525".into(), "PO-1".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "EUR".into(), "1.10".into()]),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "JPY".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "1".into(), "EA".into(), "100".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+            bomcad_wire::X12Segment::new("TDS", vec!["10000".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(Edi810::parse(&dup_cur_810), Err(WireError::X12Parse(_))));
+
+    // 2. Line-level REF/N1/DTM inside IT1 do NOT pollute Edi810 header fields.
+    let line_loop_810 = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260601".into(), "INV-LOOP-1".into(), "20260525".into(), "PO-1".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+            bomcad_wire::X12Segment::new("REF", vec!["SE".into(), "HDR-SERIES".into()]),
+            bomcad_wire::X12Segment::new("N1", vec!["SE".into(), "Real Vendor LLC".into(), "92".into(), "V-REAL".into()]),
+            bomcad_wire::X12Segment::new("N1", vec!["BY".into(), "Real Buyer Inc".into(), "92".into(), "B-REAL".into()]),
+            bomcad_wire::X12Segment::new("DTM", vec!["013".into(), "20260701".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "1".into(), "EA".into(), "100.00".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+            bomcad_wire::X12Segment::new("REF", vec!["SE".into(), "SN-999".into()]),
+            bomcad_wire::X12Segment::new("DTM", vec!["013".into(), "20990101".into()]),
+            bomcad_wire::X12Segment::new("N1", vec!["SE".into(), "Line ShipFrom".into(), "92".into(), "V-FAKE".into()]),
+            bomcad_wire::X12Segment::new("N3", vec!["999 Spoof St".into()]),
+            bomcad_wire::X12Segment::new("N4", vec!["Spoofville".into(), "ZZ".into(), "00000".into(), "XX".into()]),
+            bomcad_wire::X12Segment::new("TDS", vec!["10000".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, docs_loop) = Edi810::parse(&line_loop_810).unwrap();
+    let inv_loop = docs_loop[0].to_tax_invoice(CompanyCode::new("US01")).unwrap();
+    assert_eq!(inv_loop.series, "HDR-SERIES");
+    assert_eq!(inv_loop.due_date, d(2026, 7, 1));
+    assert_eq!(inv_loop.seller.legal_name, "Real Vendor LLC");
+    assert_eq!(inv_loop.buyer.legal_name, "Real Buyer Inc");
+    assert!(inv_loop.buyer.street.is_empty());
+    assert_eq!(docs_loop[0].parties.len(), 2);
+
+    // 3. Same-currency non-1.0 FX rejected in 850 to_purchase_order and ORDERS05 to_purchase_order/to_sales_order.
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("fx-guard");
+    let po_defaults = PoImportDefaults {
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        vendor_id: VendorId::new("V-1"),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+    };
+    let so_defaults = SoImportDefaults {
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        customer_id: CustomerId::new("C-1"),
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+    };
+
+    let bad_850_fx = X12Interchange::single_transaction(
+        &cfg,
+        "PO",
+        "850",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BEG",
+                vec!["00".into(), "NE".into(), "PO-SAMEFX".into(), String::new(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["BY".into(), "USD".into(), "1.15".into()]),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "2".into(), "EA".into(), "50.00".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, docs_850_fx) = Edi850::parse(&bad_850_fx).unwrap();
+    assert!(matches!(
+        docs_850_fx[0].to_purchase_order(&po_defaults, &actor, &store, "wire-test"),
+        Err(WireError::X12Parse(_))
+    ));
+
+    let bad_orders05_fx = "\
+EDI_DC40|DOCNUM=0000000000920050|IDOCTYP=ORDERS05|MESTYP=ORDERS|SNDPRN=A|RCVPRN=B|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=ORD-SAMEFX|WKURS=1.15|BSART=NB
+E1EDKA1|PARVW=LF|PARTN=V-1|NAME1=Vendor
+E1EDP01|POSEX=000010|MENGE=2|MENEE=EA|VPREI=50.00|NETWR=100.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Part";
+    let SapIdoc::Orders05(o_fx) = SapIdoc::parse_auto(bad_orders05_fx).unwrap() else {
+        panic!("expected ORDERS05");
+    };
+    assert!(matches!(
+        o_fx.to_purchase_order(&po_defaults, &actor, &store, "wire-test"),
+        Err(WireError::IdocParse(_))
+    ));
+    assert!(matches!(
+        o_fx.to_sales_order(&so_defaults, &actor, &store, "wire-test"),
+        Err(WireError::IdocParse(_))
+    ));
+}
+
+#[test]
+fn regression_rt4_p10_p1_08_statutory_zero_rate_vat_categories_roundtrip() {
+    let issue_dt = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let cfg = X12EnvelopeConfig::default();
+
+    let mixed_eu = TaxInvoice {
+        invoice_id: "INV-EU-CATS".into(),
+        company: CompanyCode::new("DE01"),
+        series: "RE".into(),
+        folio: "2026-88".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: issue_dt,
+        due_date: d(2026, 7, 1),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: sample_party("Munich Precision GmbH", "DE123456789", "DE", "Munich", "BY"),
+        buyer: sample_party("Paris Robotics SAS", "FR987654321", "FR", "Paris", "IDF"),
+        payment_terms: "NET30".into(),
+        payment_method: "EDI810".into(),
+        payment_form: "30".into(),
+        buyer_reference: Some("PO-EU-88".into()),
+        export_code: None,
+        lines: vec![
+            TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::new("EXEMPT-SVC"),
+                description: "Exempt line".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                line_total: dec("100.00"),
+                commodity_code: None,
+                tax_category: "E".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 2,
+                part_id: PartId::new("RC-SVC"),
+                description: "Reverse charge line".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("200.00"),
+                line_total: dec("200.00"),
+                commodity_code: None,
+                tax_category: "AE".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 3,
+                part_id: PartId::new("IC-GOODS"),
+                description: "Intra-EU supply".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("150.00"),
+                line_total: dec("150.00"),
+                commodity_code: None,
+                tax_category: "K".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 4,
+                part_id: PartId::new("EXPORT-GOODS"),
+                description: "Export outside EU".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("50.00"),
+                line_total: dec("50.00"),
+                commodity_code: None,
+                tax_category: "G".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 5,
+                part_id: PartId::new("STD-PART"),
+                description: "Standard 19% VAT".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                line_total: dec("100.00"),
+                commodity_code: None,
+                tax_category: "S".into(),
+                tax_rate: dec("0.19"),
+                tax_amount: dec("19.00"),
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+        ],
+        subtotal: dec("600.00"),
+        tax_total: dec("19.00"),
+        withholding_total: Decimal::ZERO,
+        grand_total: dec("619.00"),
+        reference_po: Some("PO-EU-88".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+
+    // 1. X12 810 round-trip preserves E/AE/K/G on lines while keeping summary_taxes limited to S 19%.
+    let edi = Edi810::from_tax_invoice(&mixed_eu, None);
+    assert_eq!(edi.summary_taxes.len(), 1);
+    assert_eq!(edi.summary_taxes[0].tax_category.as_deref(), Some("S"));
+    let wire = edi.serialize(&cfg).unwrap();
+    let (_, parsed_810) = Edi810::parse(&wire).unwrap();
+    let rt_810 = parsed_810[0].to_tax_invoice(CompanyCode::new("DE01")).unwrap();
+    let cats_810: Vec<&str> = rt_810.lines.iter().map(|l| l.tax_category.as_str()).collect();
+    assert_eq!(cats_810, vec!["E", "AE", "K", "G", "S"]);
+
+    // 2. SAP INVOIC02 XML + flat round-trip preserves E/AE/K/G on lines while keeping header E1EDK04 limited to S 19%.
+    let idoc = Invoic02Idoc::from_tax_invoice(
+        &mixed_eu,
+        EdiDc40::new("920060", "INVOIC02", "INVOIC", d(2026, 6, 1)),
+    );
+    assert_eq!(idoc.taxes.len(), 1);
+    assert_eq!(idoc.taxes[0].mwskz, "S");
+    let xml = idoc.to_xml().unwrap();
+    let rt_idoc = Invoic02Idoc::parse_xml(&xml)
+        .unwrap()
+        .to_tax_invoice(CompanyCode::new("DE01"))
+        .unwrap();
+    let cats_idoc: Vec<&str> = rt_idoc.lines.iter().map(|l| l.tax_category.as_str()).collect();
+    assert_eq!(cats_idoc, vec!["E", "AE", "K", "G", "S"]);
+
+    // 3. Pure Reverse Charge (tax_total=0, all lines AE) also preserves AE across both formats.
+    let mut pure_rc = mixed_eu;
+    pure_rc.lines = vec![pure_rc.lines[1].clone()];
+    pure_rc.lines[0].line_no = 1;
+    pure_rc.subtotal = dec("200.00");
+    pure_rc.tax_total = Decimal::ZERO;
+    pure_rc.grand_total = dec("200.00");
+
+    let rc_wire = Edi810::from_tax_invoice(&pure_rc, None).serialize(&cfg).unwrap();
+    let rc_810 = Edi810::parse(&rc_wire).unwrap().1[0]
+        .to_tax_invoice(CompanyCode::new("DE01"))
+        .unwrap();
+    assert_eq!(rc_810.lines[0].tax_category, "AE");
+
+    let rc_idoc_xml = Invoic02Idoc::from_tax_invoice(
+        &pure_rc,
+        EdiDc40::new("920061", "INVOIC02", "INVOIC", d(2026, 6, 1)),
+    )
+    .to_xml()
+    .unwrap();
+    let rc_idoc = Invoic02Idoc::parse_xml(&rc_idoc_xml)
+        .unwrap()
+        .to_tax_invoice(CompanyCode::new("DE01"))
+        .unwrap();
+    assert_eq!(rc_idoc.lines[0].tax_category, "AE");
+}
+
+#[test]
+fn regression_rt4_p10_p1_09_subtotal_zero_foc_810_negative_orders_and_sac_e1edk05() {
+    let cfg = X12EnvelopeConfig::default();
+
+    // 1. Standard X12 810 accepts $0.00 FOC line (matching INVOIC02 and enabling round-trip).
+    let foc_810 = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260601".into(), "INV-FOC-810".into(), "20260525".into(), "PO-FOC".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "1".into(), "EA".into(), "0.00".into(), "PE".into(), "BP".into(), "WARRANTY-PART".into()],
+            ),
+            bomcad_wire::X12Segment::new("TDS", vec!["0".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let (_, foc_docs) = Edi810::parse(&foc_810).expect("$0.00 FOC 810 must parse");
+    let foc_inv = foc_docs[0]
+        .to_tax_invoice(CompanyCode::new("US01"))
+        .expect("$0.00 FOC 810 must convert to TaxInvoice");
+    assert_eq!(foc_inv.subtotal, Decimal::ZERO);
+    assert_eq!(foc_inv.grand_total, Decimal::ZERO);
+
+    // 2. subtotal==0 with summary-only tax:
+    //    2a. Single $0 FOC customs VAT-only line allocates explicitly onto line 0 (balanced).
+    let customs_vat_810 = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260601".into(), "INV-CUSTOMS-1".into(), "20260525".into(), "PO-FOC".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "EUR".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "1".into(), "EA".into(), "0.00".into(), "PE".into(), "BP".into(), "SAMPLE".into()],
+            ),
+            bomcad_wire::X12Segment::new("TDS", vec!["1900".into()]),
+            bomcad_wire::X12Segment::new("TXI", vec!["VA".into(), "19.00".into(), "19".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let inv_customs = Edi810::parse(&customs_vat_810).unwrap().1[0]
+        .to_tax_invoice(CompanyCode::new("DE01"))
+        .unwrap();
+    assert_eq!(inv_customs.tax_total, dec("19.00"));
+    assert_eq!(inv_customs.lines[0].tax_amount, dec("19.00"));
+    assert_eq!(
+        inv_customs.subtotal + inv_customs.tax_total - inv_customs.withholding_total,
+        inv_customs.grand_total
+    );
+
+    //    2b. Multi-line subtotal==0 (offsetting credit lines +100 / -100) with summary-only tax/wh fails closed.
+    let offsetting_810 = X12Interchange::single_transaction(
+        &cfg,
+        "IN",
+        "810",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BIG",
+                vec!["20260601".into(), "CN-OFFSET-1".into(), "20260525".into(), "PO-1".into(), String::new(), String::new(), "CR".into()],
+            ),
+            bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["1".into(), "1".into(), "EA".into(), "100.00".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "IT1",
+                vec!["2".into(), "-1".into(), "EA".into(), "100.00".into(), "PE".into(), "BP".into(), "P2".into()],
+            ),
+            bomcad_wire::X12Segment::new("TDS", vec!["1000".into()]),
+            bomcad_wire::X12Segment::new("TXI", vec!["VA".into(), "10.00".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(
+        Edi810::parse(&offsetting_810).unwrap().1[0].to_tax_invoice(CompanyCode::new("US01")),
+        Err(WireError::X12Parse(_))
+    ));
+
+    let offsetting_idoc = "\
+EDI_DC40|DOCNUM=0000000000920070|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=CRME-OFF|WKURS=1.00|BSART=CRME
+E1EDK03|IDDAT=012|DATUM=20260601
+E1EDK04|MWSKZ=S|MSATZ=10|MWSBT=10.00
+E1EDP01|POSEX=1|MENGE=1|MENEE=EA|VPREI=100.00|NETWR=100.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item 1
+E1EDP01|POSEX=2|MENGE=-1|MENEE=EA|VPREI=100.00|NETWR=-100.00
+E1EDP19|QUALF=001|IDTNR=P2|KTEXT=Item 2
+E1EDS01|SUMID=011|SUMME=10.00";
+    let SapIdoc::Invoic02(off_idoc_doc) = SapIdoc::parse_auto(offsetting_idoc).unwrap() else {
+        panic!("expected INVOIC02");
+    };
+    assert!(matches!(
+        off_idoc_doc.to_tax_invoice(CompanyCode::new("US01")),
+        Err(WireError::IdocParse(_))
+    ));
+
+    // 3. Negative qty/price/weight rejected in 850, 855, and 856 parsers.
+    let neg_850_qty = X12Interchange::single_transaction(
+        &cfg,
+        "PO",
+        "850",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BEG",
+                vec!["00".into(), "NE".into(), "PO-NEG-Q".into(), String::new(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "-5".into(), "EA".into(), "10.00".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(Edi850::parse(&neg_850_qty), Err(WireError::X12Parse(_))));
+
+    let neg_850_price = neg_850_qty.replace("*-5*", "*5*").replace("*10.00*", "*-10.00*");
+    assert!(matches!(Edi850::parse(&neg_850_price), Err(WireError::X12Parse(_))));
+
+    let neg_855_ack = X12Interchange::single_transaction(
+        &cfg,
+        "PR",
+        "855",
+        vec![
+            bomcad_wire::X12Segment::new(
+                "BAK",
+                vec!["00".into(), "AC".into(), "PO-NEG-855".into(), "20260601".into()],
+            ),
+            bomcad_wire::X12Segment::new(
+                "PO1",
+                vec!["1".into(), "5".into(), "EA".into(), "10.00".into(), "PE".into(), "BP".into(), "P1".into()],
+            ),
+            bomcad_wire::X12Segment::new("ACK", vec!["IA".into(), "-5".into(), "EA".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(Edi855::parse(&neg_855_ack), Err(WireError::X12Parse(_))));
+
+    let neg_855_price = neg_855_ack.replace("*10.00*", "*-10.00*").replace("*-5*", "*5*");
+    assert!(matches!(Edi855::parse(&neg_855_price), Err(WireError::X12Parse(_))));
+
+    let neg_856_wt = X12Interchange::single_transaction(
+        &cfg,
+        "SH",
+        "856",
+        vec![
+            bomcad_wire::X12Segment::new("BSN", vec!["00".into(), "ASN-NEG-1".into(), "20260601".into(), "1200".into()]),
+            bomcad_wire::X12Segment::new("HL", vec!["1".into(), String::new(), "S".into(), "1".into()]),
+            bomcad_wire::X12Segment::new("TD1", vec!["CTN25".into(), "1".into(), String::new(), String::new(), String::new(), "G".into(), "-12.5".into(), "KG".into()]),
+            bomcad_wire::X12Segment::new("HL", vec!["2".into(), "1".into(), "O".into(), "1".into()]),
+            bomcad_wire::X12Segment::new("PRF", vec!["PO-1".into()]),
+            bomcad_wire::X12Segment::new("HL", vec!["3".into(), "2".into(), "I".into(), "0".into()]),
+            bomcad_wire::X12Segment::new("LIN", vec!["1".into(), "BP".into(), "P1".into()]),
+            bomcad_wire::X12Segment::new("SN1", vec!["1".into(), "5".into(), "EA".into()]),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    assert!(matches!(Edi856::parse(&neg_856_wt), Err(WireError::X12Parse(_))));
+
+    let neg_856_qty = neg_856_wt.replace("*-12.5*", "*12.5*").replace("SN1*1*5*EA", "SN1*1*-5*EA");
+    assert!(matches!(Edi856::parse(&neg_856_qty), Err(WireError::X12Parse(_))));
+
+    // 4. Non-zero SAC (810) and E1EDK05/E1EDP05 (INVOIC02) fail closed; zero/informational ones pass.
+    let sac_810 = |sac_elems: Vec<String>| {
+        X12Interchange::single_transaction(
+            &cfg,
+            "IN",
+            "810",
+            vec![
+                bomcad_wire::X12Segment::new(
+                    "BIG",
+                    vec!["20260601".into(), "INV-SAC-1".into(), "20260525".into(), "PO-1".into()],
+                ),
+                bomcad_wire::X12Segment::new("CUR", vec!["SE".into(), "USD".into()]),
+                bomcad_wire::X12Segment::new(
+                    "IT1",
+                    vec!["1".into(), "1".into(), "EA".into(), "100.00".into(), "PE".into(), "BP".into(), "P1".into()],
+                ),
+                bomcad_wire::X12Segment::new("TDS", vec!["10000".into()]),
+                bomcad_wire::X12Segment::new("SAC", sac_elems),
+            ],
+        )
+        .serialize()
+        .unwrap()
+    };
+    assert!(matches!(
+        Edi810::parse(&sac_810(vec!["C".into(), "D240".into(), String::new(), String::new(), "5000".into()])),
+        Err(WireError::X12Parse(_))
+    ));
+    assert!(matches!(
+        Edi810::parse(&sac_810(vec!["A".into(), "C310".into(), String::new(), String::new(), String::new(), "3".into(), "10".into()])),
+        Err(WireError::X12Parse(_))
+    ));
+    Edi810::parse(&sac_810(vec!["N".into(), "D240".into(), String::new(), String::new(), "0".into()]))
+        .expect("zero informational SAC must still parse");
+
+    let e1edk05_flat = "\
+EDI_DC40|DOCNUM=0000000000920071|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-K05|BSART=INVO
+E1EDK05|ALCKZ=+|KSCHL=ZF00|BETRG=50.00
+E1EDP01|POSEX=1|MENGE=1|MENEE=EA|VPREI=100.00|NETWR=100.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDS01|SUMID=011|SUMME=100.00";
+    assert!(matches!(
+        Invoic02Idoc::parse_flat(e1edk05_flat),
+        Err(WireError::IdocParse(_))
+    ));
+
+    let e1edp05_flat = "\
+EDI_DC40|DOCNUM=0000000000920072|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=V|RCVPRN=US01|CREDAT=20260601|CRETIM=120000
+E1EDK01|CURCY=USD|BELNR=INV-P05|BSART=INVO
+E1EDP01|POSEX=1|MENGE=1|MENEE=EA|VPREI=100.00|NETWR=100.00
+E1EDP05|ALCKZ=-|KSCHL=RB00|BETRG=25.00
+E1EDP19|QUALF=001|IDTNR=P1|KTEXT=Item
+E1EDS01|SUMID=011|SUMME=100.00";
+    assert!(matches!(
+        Invoic02Idoc::parse_flat(e1edp05_flat),
+        Err(WireError::IdocParse(_))
+    ));
+
+    let e1edk05_zero = e1edk05_flat.replace("BETRG=50.00", "BETRG=0.00");
+    Invoic02Idoc::parse_flat(&e1edk05_zero).expect("zero informational E1EDK05 must pass");
+
+    let e1edp05_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<INVOIC02>
+  <IDOC BEGIN="1">
+    <EDI_DC40 SEGMENT="1"><DOCNUM>0000000000920073</DOCNUM><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP><SNDPRN>V</SNDPRN><RCVPRN>US01</RCVPRN><CREDAT>20260601</CREDAT><CRETIM>120000</CRETIM></EDI_DC40>
+    <E1EDK01 SEGMENT="1"><CURCY>USD</CURCY><BELNR>INV-P05-XML</BELNR><BSART>INVO</BSART></E1EDK01>
+    <E1EDP01 SEGMENT="1">
+      <POSEX>1</POSEX><MENGE>1</MENGE><MENEE>EA</MENEE><VPREI>100.00</VPREI><NETWR>100.00</NETWR>
+      <E1EDP05><ALCKZ>-</ALCKZ><KSCHL>K007</KSCHL><KPERC>10</KPERC></E1EDP05>
+      <E1EDP19 SEGMENT="1"><QUALF>001</QUALF><IDTNR>P1</IDTNR><KTEXT>Item</KTEXT></E1EDP19>
+    </E1EDP01>
+    <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>100.00</SUMME></E1EDS01>
+  </IDOC>
+</INVOIC02>"#;
+    assert!(matches!(
+        Invoic02Idoc::parse_xml(e1edp05_xml),
+        Err(WireError::IdocParse(_))
+    ));
+}
+
+

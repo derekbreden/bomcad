@@ -5770,4 +5770,596 @@ fn regression_rt4_p7_001_concurrent_post_ap_invoice_po_occ_blocks_overbilling_an
     }
 }
 
+#[test]
+fn regression_rt4_p8_001_rescue_b1_stockout_sto_and_sap_docs_unique_across_same_order_items() {
+    use std::collections::BTreeSet;
+    use bomcad_copilots::CopilotOperationsProjection;
+
+    let as_of = d(2026, 6, 15);
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::EUR, Currency::USD, dec("1.10"), as_of, "ECB").unwrap();
+    fx.add_rate(Currency::USD, Currency::EUR, dec("0.9091"), as_of, "ECB").unwrap();
+    fx.add_rate(Currency::MXN, Currency::USD, dec("0.055"), as_of, "BANXICO").unwrap();
+    fx.add_rate(Currency::USD, Currency::MXN, dec("18.18"), as_of, "BANXICO").unwrap();
+
+    // S/4HANA donor plant DE01 has surplus stock of BOTH PART-A and PART-B, plus MB51 and ACDOCA rows.
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("DE01", Currency::EUR)
+        .with_plant("DE01", "DE01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "PART-A".into(),
+            maktx: "Drive Shaft A".into(),
+            meins: "EA".into(),
+            mtart: "HALB".into(),
+            brgew: dec("4.0"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "PART-B".into(),
+            maktx: "Gear Housing B".into(),
+            meins: "EA".into(),
+            mtart: "HALB".into(),
+            brgew: dec("6.0"),
+            gewei: "KG".into(),
+        },
+    ];
+    s4.marc = vec![
+        MarcRow {
+            matnr: "PART-A".into(),
+            werks: "DE01".into(),
+            dismm: "PD".into(),
+            plifz: 5,
+            eisbe: dec("5"),
+            beskz: "F".into(),
+            sobsl: String::new(),
+        },
+        MarcRow {
+            matnr: "PART-B".into(),
+            werks: "DE01".into(),
+            dismm: "PD".into(),
+            plifz: 5,
+            eisbe: dec("5"),
+            beskz: "F".into(),
+            sobsl: String::new(),
+        },
+    ];
+    s4.mard = vec![
+        MardRow {
+            matnr: "PART-A".into(),
+            werks: "DE01".into(),
+            lgort: "FG01".into(),
+            labst: dec("50"),
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        },
+        MardRow {
+            matnr: "PART-B".into(),
+            werks: "DE01".into(),
+            lgort: "FG01".into(),
+            labst: dec("40"),
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        },
+    ];
+    s4.mb51 = vec![
+        Mb51Row {
+            mblnr: "5000000001".into(),
+            bwart: "561".into(),
+            matnr: "PART-A".into(),
+            werks: "DE01".into(),
+            lgort: "FG01".into(),
+            menge: dec("50"),
+            dmbtr: dec("5000.00"),
+            waers: "EUR".into(),
+            budat: d(2026, 6, 1),
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "5000000002".into(),
+            bwart: "561".into(),
+            matnr: "PART-B".into(),
+            werks: "DE01".into(),
+            lgort: "FG01".into(),
+            menge: dec("40"),
+            dmbtr: dec("8000.00"),
+            waers: "EUR".into(),
+            budat: d(2026, 6, 1),
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+    ];
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "DE01".into(),
+            belnr: "1900000001".into(),
+            docln: "000001".into(),
+            racct: "1320".into(),
+            tsl: dec("13000.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("13000.00"),
+            rhcur: "EUR".into(),
+            budat: d(2026, 6, 1),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Opening inventory".into(),
+        },
+        AcdocaRow {
+            rbukrs: "DE01".into(),
+            belnr: "1900000001".into(),
+            docln: "000002".into(),
+            racct: "3100".into(),
+            tsl: dec("-13000.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("-13000.00"),
+            rhcur: "EUR".into(),
+            budat: d(2026, 6, 1),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Opening equity".into(),
+        },
+    ];
+
+    // B1 regional plant MX01 has ONE sales order ORDR doc_num="5001" with TWO stocked-out lines (PART-A & PART-B).
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitm = vec![
+        OitmRow {
+            item_code: "MX-PART-A".into(),
+            item_name: "Drive Shaft A".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("2000.00"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "PART-A".into(),
+        },
+        OitmRow {
+            item_code: "MX-PART-B".into(),
+            item_name: "Gear Housing B".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("4000.00"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "PART-B".into(),
+        },
+    ];
+    b1.ocrd = vec![OcrdRow {
+        card_code: "C-MX-5001".into(),
+        card_name: "Monterrey Industrial SA".into(),
+        card_type: "C".into(),
+        lic_trad_num: "MIN900101AB1".into(),
+        currency: "MXN".into(),
+        u_intercompany_code: String::new(),
+    }];
+    b1.oign = vec![OignRow {
+        doc_entry: 1,
+        doc_num: "GR-OPEN-1".into(),
+        doc_date: d(2026, 6, 1),
+        item_code: "MX-PART-A".into(),
+        whs_code: "MTY-01".into(),
+        quantity: Decimal::ZERO,
+        price: dec("2000.00"),
+        currency: "MXN".into(),
+        comments: "Seed GR movement log".into(),
+    }];
+    b1.ordr = vec![OrdrRow {
+        doc_entry: 5001,
+        doc_num: "5001".into(),
+        card_code: "C-MX-5001".into(),
+        doc_date: d(2026, 6, 12),
+        doc_due_date: d(2026, 6, 22),
+        doc_cur: "MXN".into(),
+        doc_status: "O".into(),
+    }];
+    b1.rdr1 = vec![
+        Rdr1Row {
+            doc_entry: 5001,
+            line_num: 0,
+            item_code: "MX-PART-A".into(),
+            quantity: dec("10"),
+            price: dec("3000.00"),
+            whs_code: "MTY-01".into(),
+            ship_date: Some(d(2026, 6, 22)),
+            open_qty: Some(dec("10")),
+        },
+        Rdr1Row {
+            doc_entry: 5001,
+            line_num: 1,
+            item_code: "MX-PART-B".into(),
+            quantity: dec("8"),
+            price: dec("6000.00"),
+            whs_code: "MTY-01".into(),
+            ship_date: Some(d(2026, 6, 22)),
+            open_qty: Some(dec("8")),
+        },
+    ];
+
+    let snapshot = SapLandscapeSnapshot::new("B1-MULTI-LINE-RESCUE", as_of)
+        .with_s4(s4)
+        .with_b1(b1)
+        .with_fx_table(fx);
+    let initial = federate_and_audit(&snapshot, &InMemoryEventStore::new()).unwrap();
+    assert_eq!(
+        initial.summary.total_anomalies, 2,
+        "expected 2 stockout anomalies on ORDR 5001: {:?}",
+        initial.anomalies
+    );
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let admin = Actor::system_admin("admin-rescue");
+
+    let rep = run_sap_repair_copilot(&initial, &snapshot, &mut queue, &store, &agent).unwrap();
+    assert_eq!(rep.proposals.len(), 2);
+
+    let mut executed_props = Vec::new();
+    let mut emitted_sto_ids = BTreeSet::new();
+    for p in &rep.proposals {
+        queue.approve(&store, &p.id, &admin, None).unwrap();
+        let ex = queue.execute(&store, &p.id, &admin).unwrap();
+        let sto_ids = ex.execution_result.as_ref().unwrap()["sto_ids"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sto_ids.len(), 1);
+        emitted_sto_ids.insert(sto_ids[0].as_str().unwrap().to_string());
+        executed_props.push(ex);
+    }
+    assert_eq!(
+        emitted_sto_ids.len(),
+        2,
+        "both stocked-out items on ORDR 5001 must produce distinct sto_ids: {emitted_sto_ids:?}"
+    );
+
+    // Replay with CopilotOperationsProjection: BOTH STO records must survive without overwrite!
+    let proj = CopilotOperationsProjection::replay(&store).unwrap();
+    assert_eq!(
+        proj.stock_transfers.len(),
+        2,
+        "both STOs must survive CopilotOperationsProjection::replay: {:?}",
+        proj.stock_transfers
+    );
+    let parts_in_proj: BTreeSet<&str> = proj
+        .stock_transfers
+        .values()
+        .map(|s| s.part_id.as_str())
+        .collect();
+    assert_eq!(parts_in_proj, BTreeSet::from(["PART-A", "PART-B"]));
+
+    // Apply both approved proposals to snapshot and verify zero colliding SAP document numbers.
+    let ver = apply_approved_repairs(&snapshot, &executed_props).unwrap();
+    assert_eq!(ver.anomalies_after, 0, "remaining anomalies: {:?}", ver.after_report.anomalies);
+
+    let s4_after = &ver.repaired_snapshot.s4_extracts[0];
+    let rescue_mblnrs: BTreeSet<&str> = s4_after
+        .mb51
+        .iter()
+        .filter(|m| m.bwart == "641")
+        .map(|m| m.mblnr.as_str())
+        .collect();
+    assert_eq!(
+        rescue_mblnrs.len(),
+        2,
+        "mb51 rescue mblnr values must be unique per part: {rescue_mblnrs:?}"
+    );
+
+    let rescue_acdoca_keys: BTreeSet<(&str, &str)> = s4_after
+        .acdoca
+        .iter()
+        .filter(|a| a.belnr.starts_with("STO-"))
+        .map(|a| (a.belnr.as_str(), a.docln.as_str()))
+        .collect();
+    assert_eq!(
+        rescue_acdoca_keys.len(),
+        4,
+        "acdoca rescue rows must have 4 unique (belnr, docln) keys (2 distinct belnr x 2 lines): {rescue_acdoca_keys:?}"
+    );
+    let rescue_belnrs: BTreeSet<&str> = rescue_acdoca_keys.iter().map(|(b, _)| *b).collect();
+    assert_eq!(rescue_belnrs.len(), 2, "acdoca rescue belnr values must be unique: {rescue_belnrs:?}");
+
+    let b1_after = &ver.repaired_snapshot.b1_extracts[0];
+    let rescue_oign_nums: BTreeSet<&str> = b1_after
+        .oign
+        .iter()
+        .filter(|g| g.doc_num.starts_with("GR-STO-"))
+        .map(|g| g.doc_num.as_str())
+        .collect();
+    assert_eq!(
+        rescue_oign_nums.len(),
+        2,
+        "oign rescue doc_num values must be unique per part: {rescue_oign_nums:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p8_004_multi_st_x12_810_interchange_rejected_by_single_and_handled_by_batch() {
+    use bomcad_copilots::run_invoice_match_copilot_x12_batch;
+
+    let store = InMemoryEventStore::new();
+    let mut queue = ApprovalQueue::new();
+    let agent = global_agent_actor();
+    let us01 = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+
+    let po1 = build_received_po(
+        "PO-BATCH-1",
+        "US01",
+        "US-01",
+        "V-MIDWEST",
+        Currency::USD,
+        "PART-X12-1",
+        dec("5"),
+        dec("100.00"),
+        &store,
+    );
+    let po2 = build_received_po(
+        "PO-BATCH-2",
+        "US01",
+        "US-01",
+        "V-MIDWEST",
+        Currency::USD,
+        "PART-X12-2",
+        dec("3"),
+        dec("200.00"),
+        &store,
+    );
+
+    // Valid ANSI X12 interchange containing TWO ST*810..SE invoices inside one ISA/GS envelope.
+    let multi_x12 = "\
+        ISA*00*          *00*          *ZZ*MIDWEST        *ZZ*BOMCAD         *260601*1200*U*00401*000000099*0*P*:~\
+        GS*IN*MIDWEST*BOMCAD*20260601*1200*99*X*004010~\
+        ST*810*0001~\
+        BIG*20260601*INV-BATCH-1*20260525*PO-BATCH-1***DI~\
+        CUR*SE*USD*1.00~\
+        N1*SE*Midwest Supply Inc*92*47-1112223~\
+        N1*BT*BOMCAD US*92*47-9998887~\
+        IT1*1*5*EA*100.00**VP*PART-X12-1~\
+        TDS*50000~\
+        SE*8*0001~\
+        ST*810*0002~\
+        BIG*20260601*INV-BATCH-2*20260525*PO-BATCH-2***DI~\
+        CUR*SE*USD*1.00~\
+        N1*SE*Midwest Supply Inc*92*47-1112223~\
+        N1*BT*BOMCAD US*92*47-9998887~\
+        IT1*1*3*EA*200.00**VP*PART-X12-2~\
+        TDS*60000~\
+        SE*8*0002~\
+        GE*2*99~\
+        IEA*1*000000099~";
+
+    let req = InvoiceMatchRequest {
+        company: us01,
+        plant: Some(plant),
+        functional_currency: Currency::USD,
+        posting_date: d(2026, 6, 5),
+        tolerance: MatchTolerance::strict(),
+        payload: IncomingInvoicePayload::EdiX12_810(multi_x12.to_string()),
+        purchase_orders: vec![po1, po2],
+        po_id_hint: None,
+        vendor_id_override: None,
+        vendor_tax_id_map: BTreeMap::from([("47-1112223".into(), VendorId::new("V-MIDWEST"))]),
+        fx_rate_override: None,
+    };
+
+    // 1. Single-invoice entrypoint MUST reject multi-ST interchange with explicit error (never drop INV-BATCH-2!).
+    let single_rep = run_invoice_match_copilot(&req, &mut queue, &store, &agent).unwrap();
+    assert!(
+        !single_rep.validation.valid,
+        "multi-invoice X12 810 interchange must fail single-invoice validation: {:?}",
+        single_rep.validation
+    );
+    assert!(
+        single_rep
+            .validation
+            .errors
+            .iter()
+            .any(|e| e.contains("2 invoices") && e.contains("INV-BATCH-1") && e.contains("INV-BATCH-2")),
+        "expected explicit multi-invoice error listing both IDs, got: {:?}",
+        single_rep.validation.errors
+    );
+    assert!(!single_rep.approved_for_posting_proposal);
+    assert!(matches!(
+        single_rep.proposal.action_payload,
+        ProposalAction::BlockInvoiceException { .. }
+    ));
+
+    // 2. Batch entrypoint processes BOTH INV-BATCH-1 and INV-BATCH-2 cleanly with zero dropped invoices!
+    let batch_reps = run_invoice_match_copilot_x12_batch(&req, &mut queue, &store, &agent).unwrap();
+    assert_eq!(batch_reps.len(), 2, "batch matcher must return both invoices");
+    assert_eq!(batch_reps[0].invoice_id, "INV-BATCH-1");
+    assert_eq!(batch_reps[0].po_id.as_deref(), Some("PO-BATCH-1"));
+    assert!(batch_reps[0].validation.valid);
+    assert!(batch_reps[0].approved_for_posting_proposal);
+    assert!(matches!(
+        batch_reps[0].proposal.action_payload,
+        ProposalAction::PostApInvoice { .. }
+    ));
+
+    assert_eq!(batch_reps[1].invoice_id, "INV-BATCH-2");
+    assert_eq!(batch_reps[1].po_id.as_deref(), Some("PO-BATCH-2"));
+    assert!(batch_reps[1].validation.valid);
+    assert!(batch_reps[1].approved_for_posting_proposal);
+    assert!(matches!(
+        batch_reps[1].proposal.action_payload,
+        ProposalAction::PostApInvoice { .. }
+    ));
+}
+
+#[test]
+fn regression_rt4_p9_p0_05_foreign_x12_810_and_idoc_omitted_fx_uses_po_fx_and_override() {
+    use bomcad_copilots::run_invoice_match_copilot_x12_batch;
+    use bomcad_finance::FinanceEngine;
+
+    let us01 = CompanyCode::new("US01");
+    let plant = PlantId::new("US-01");
+    let admin = Actor::system_admin("ap-admin");
+    let agent = global_agent_actor();
+
+    let setup_jpy_po = |po_id: &str, store: &InMemoryEventStore| -> PurchaseOrder {
+        let mut po = PurchaseOrder::draft(
+            po_id,
+            us01.clone(),
+            plant.clone(),
+            VendorId::new("V-TOKYO"),
+            Currency::JPY,
+            Currency::USD,
+            dec("0.0067"),
+            None,
+            vec![PoLine {
+                line_no: 1,
+                part_id: PartId::new("JP-SERVO-01"),
+                description: "Tokyo Servo Drive".into(),
+                ordered_qty: dec("10"),
+                received_qty: Decimal::ZERO,
+                invoiced_qty: Decimal::ZERO,
+                unit: Unit::Ea,
+                unit_price: dec("100000"),
+                weight_kg_per_unit: None,
+                wbs_id: None,
+                expected_delivery: Some(d(2026, 6, 1)),
+            }],
+            &admin,
+            store,
+            "test-setup",
+        )
+        .expect("draft JPY PO");
+        po.approve(&admin, store, "test-setup").unwrap();
+        po.receive_goods(
+            GoodsReceiptRequest {
+                gr_id: format!("GR-{po_id}"),
+                receipt_date: d(2026, 6, 1),
+                delivery_note: Some("DN-JP".into()),
+                fx_rate_to_functional: Some(dec("0.0067")),
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: dec("10"),
+                    storage_location: Some("MAIN".into()),
+                    lot_id: None,
+                }],
+            },
+            &admin,
+            store,
+            "test-setup",
+        )
+        .expect("receive JPY PO");
+        po
+    };
+
+    // 1. X12 810 omitting CUR03 with fx_rate_override=None uses po.fx_rate_to_functional (0.0067 -> $6,700 USD).
+    let store1 = InMemoryEventStore::new();
+    let po1 = setup_jpy_po("PO-JP-X12-1", &store1);
+    let mut queue1 = ApprovalQueue::new();
+    let x12_no_cur03 = "\
+        ISA*00*          *00*          *ZZ*TOKYO          *ZZ*BOMCAD         *260602*1200*U*00401*000000201*0*P*:~\
+        GS*IN*TOKYO*BOMCAD*20260602*1200*201*X*004010~\
+        ST*810*0001~\
+        BIG*20260602*INV-JP-X12-1*20260601*PO-JP-X12-1***DI~\
+        CUR*SE*JPY~\
+        N1*SE*Tokyo Servo KK*92*T1234567890123~\
+        N1*BT*BOMCAD US*92*47-9998887~\
+        IT1*1*10*EA*100000**BP*JP-SERVO-01~\
+        TDS*100000000~\
+        SE*8*0001~\
+        GE*1*201~\
+        IEA*1*000000201~";
+    let req1 = InvoiceMatchRequest {
+        company: us01.clone(),
+        plant: Some(plant.clone()),
+        functional_currency: Currency::USD,
+        posting_date: d(2026, 6, 5),
+        tolerance: MatchTolerance::strict(),
+        payload: IncomingInvoicePayload::EdiX12_810(x12_no_cur03.to_string()),
+        purchase_orders: vec![po1.clone()],
+        po_id_hint: None,
+        vendor_id_override: None,
+        vendor_tax_id_map: BTreeMap::from([("T1234567890123".into(), VendorId::new("V-TOKYO"))]),
+        fx_rate_override: None,
+    };
+    let rep1 = run_invoice_match_copilot(&req1, &mut queue1, &store1, &agent).unwrap();
+    assert!(rep1.validation.valid, "errors: {:?}", rep1.validation.errors);
+    assert!(rep1.approved_for_posting_proposal);
+    queue1.approve(&store1, &rep1.proposal.id, &admin, None).unwrap();
+    queue1.execute(&store1, &rep1.proposal.id, &admin).unwrap();
+
+    let fin = FinanceEngine::new("test");
+    let tb1 = fin.trial_balance(&store1, &us01, d(2026, 6, 30)).unwrap();
+    let ap_bal1 = -tb1.account_debit_minus_credit("2100");
+    let fx_loss1 = tb1.account_debit_minus_credit("6100");
+    assert_eq!(ap_bal1, dec("6700.00"), "AP must be $6,700.00 USD, not $1,000,000.00");
+    assert_eq!(fx_loss1, Decimal::ZERO, "zero FX loss when invoice uses PO FX rate");
+
+    // 2. X12 810 batch with omitted CUR03 + explicit fx_rate_override = Some(0.0070) uses override ($7,000 USD).
+    let store2 = InMemoryEventStore::new();
+    let po2 = setup_jpy_po("PO-JP-X12-1", &store2);
+    let mut queue2 = ApprovalQueue::new();
+    let req2 = InvoiceMatchRequest {
+        purchase_orders: vec![po2],
+        fx_rate_override: Some(dec("0.0070")),
+        ..req1
+    };
+    let batch2 = run_invoice_match_copilot_x12_batch(&req2, &mut queue2, &store2, &agent).unwrap();
+    assert_eq!(batch2.len(), 1);
+    assert!(batch2[0].approved_for_posting_proposal);
+    queue2
+        .approve(&store2, &batch2[0].proposal.id, &admin, None)
+        .unwrap();
+    queue2
+        .execute(&store2, &batch2[0].proposal.id, &admin)
+        .unwrap();
+    let tb2 = fin.trial_balance(&store2, &us01, d(2026, 6, 30)).unwrap();
+    let ap_bal2 = -tb2.account_debit_minus_credit("2100");
+    assert_eq!(ap_bal2, dec("7000.00"), "override FX 0.0070 must produce $7,000.00 AP");
+
+    // 3. SAP IDoc INVOIC02 omitting WKURS uses po.fx_rate_to_functional (0.0067) when override=None,
+    //    and uses fx_rate_override (0.0068) when supplied.
+    let idoc_no_wkurs = "\
+EDI_DC40|DOCNUM=0000000000920001|IDOCTYP=INVOIC02|MESTYP=INVOIC|SNDPRN=TOKYO|RCVPRN=BOMCAD|CREDAT=20260602|CRETIM=120000
+E1EDK01|CURCY=JPY|BELNR=INV-JP-IDOC-1|BSART=INVO
+E1EDK02|QUALF=001|BELNR=PO-JP-IDOC-1
+E1EDK03|IDDAT=012|DATUM=20260602
+E1EDKA1|PARVW=RS|PARTN=V-TOKYO|NAME1=Tokyo Servo KK|LAND1=JP|STRAS=1-1|ORT01=Tokyo|PSTLZ=100-0001
+E1EDKA1|PARVW=RE|PARTN=B-US|NAME1=BOMCAD US|LAND1=US|STRAS=2-2|ORT01=Austin|PSTLZ=78701
+E1EDP01|POSEX=000010|MENGE=10|MENEE=EA|VPREI=100000|NETWR=1000000
+E1EDP19|QUALF=002|IDTNR=JP-SERVO-01
+E1EDS01|SUMID=010|SUMME=1000000
+E1EDS01|SUMID=005|SUMME=0
+E1EDS01|SUMID=011|SUMME=1000000";
+
+    for (override_fx, expected_ap) in [(None, dec("6700.00")), (Some(dec("0.0068")), dec("6800.00"))] {
+        let store_i = InMemoryEventStore::new();
+        let po_i = setup_jpy_po("PO-JP-IDOC-1", &store_i);
+        let mut queue_i = ApprovalQueue::new();
+        let req_i = InvoiceMatchRequest {
+            company: us01.clone(),
+            plant: Some(plant.clone()),
+            functional_currency: Currency::USD,
+            posting_date: d(2026, 6, 5),
+            tolerance: MatchTolerance::strict(),
+            payload: IncomingInvoicePayload::SapIdocInvoic02(idoc_no_wkurs.to_string()),
+            purchase_orders: vec![po_i],
+            po_id_hint: None,
+            vendor_id_override: None,
+            vendor_tax_id_map: BTreeMap::from([("V-TOKYO".into(), VendorId::new("V-TOKYO"))]),
+            fx_rate_override: override_fx,
+        };
+        let rep_i = run_invoice_match_copilot(&req_i, &mut queue_i, &store_i, &agent).unwrap();
+        assert!(rep_i.validation.valid, "errors: {:?}", rep_i.validation.errors);
+        assert!(rep_i.approved_for_posting_proposal);
+        queue_i
+            .approve(&store_i, &rep_i.proposal.id, &admin, None)
+            .unwrap();
+        queue_i
+            .execute(&store_i, &rep_i.proposal.id, &admin)
+            .unwrap();
+        let tb_i = fin.trial_balance(&store_i, &us01, d(2026, 6, 30)).unwrap();
+        let ap_i = -tb_i.account_debit_minus_credit("2100");
+        assert_eq!(ap_i, expected_ap, "IDoc INVOIC02 omitted WKURS must resolve {expected_ap}");
+    }
+}
+
+
 

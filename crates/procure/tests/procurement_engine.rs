@@ -3393,3 +3393,336 @@ fn rt5_p6_p1_01_historical_gr_ir_clear_no_overflow_and_po_id_and_sticky_close() 
     .expect_err("hard-closed period must stay closed even if raw period.opened follows");
     assert!(matches!(err_closed, bomcad_erp_core::ErpError::ClosedPeriod { .. }));
 }
+
+#[test]
+fn rt1_p8_p1_01_duplicate_po_id_rejected_and_gr_ir_meta_isolated_by_plant() {
+    let store = InMemoryEventStore::new();
+    let us01 = CompanyCode::new("US01");
+    let de01 = CompanyCode::new("DE01");
+    let plant1 = PlantId::new("US-01");
+    let plant2 = PlantId::new("US-02");
+    let de_plant = PlantId::new("DE-01");
+    let admin = Actor::system_admin("admin-p8");
+    let today = sample_date();
+
+    let mk_line = |qty: Decimal, price: Decimal| PoLine {
+        line_no: 1,
+        part_id: PartId::new("P-DUP-01"),
+        description: "CNC Spindle".into(),
+        ordered_qty: qty,
+        received_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        unit: Unit::Ea,
+        unit_price: price,
+        weight_kg_per_unit: None,
+        wbs_id: None,
+        expected_delivery: None,
+    };
+
+    // 1. Draft, approve, receive 10 ea @ $100, and match INV-1 for PO-001 in US01/US-01.
+    let mut po1 = PurchaseOrder::draft(
+        "PO-001",
+        us01.clone(),
+        plant1.clone(),
+        VendorId::new("V-ACME"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line(d("10"), d("100.00"))],
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    po1.approve(&admin, &store, "w1").unwrap();
+    po1.receive_goods(
+        GoodsReceiptRequest {
+            gr_id: "GR-1".into(),
+            receipt_date: today,
+            delivery_note: None,
+            fx_rate_to_functional: None,
+            lines: vec![GoodsReceiptLineInput {
+                po_line_no: 1,
+                quantity_received: d("10"),
+                lot_id: None,
+                storage_location: None,
+            }],
+        },
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    let inv1 = VendorInvoice {
+        invoice_id: "INV-1".into(),
+        company: us01.clone(),
+        vendor_id: VendorId::new("V-ACME"),
+        po_id: "PO-001".into(),
+        invoice_date: today,
+        posting_date: today,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("P-DUP-01"),
+            invoiced_qty: d("10"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let res1 = match_and_post_vendor_invoice(
+        &mut po1,
+        &inv1,
+        &MatchTolerance::strict(),
+        &admin,
+        &store,
+        "w1",
+    )
+    .unwrap();
+    assert!(matches!(res1, ThreeWayMatchResult::Matched { .. }));
+
+    // 2. Duplicate PO id in the same company (same plant OR another plant) MUST be rejected!
+    let dup_same_plant = PurchaseOrder::draft(
+        "PO-001",
+        us01.clone(),
+        plant1.clone(),
+        VendorId::new("V-ACME"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line(d("5"), d("100.00"))],
+        &admin,
+        &store,
+        "w1",
+    );
+    assert!(
+        matches!(&dup_same_plant, Err(ErpError::Validation(msg)) if msg.contains("duplicate PO id 'PO-001'")),
+        "duplicate PO-001 in same plant must fail: {dup_same_plant:?}"
+    );
+
+    let dup_other_plant = PurchaseOrder::draft(
+        "PO-001",
+        us01.clone(),
+        plant2.clone(),
+        VendorId::new("V-ACME"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line(d("5"), d("100.00"))],
+        &admin,
+        &store,
+        "w1",
+    );
+    assert!(
+        matches!(&dup_other_plant, Err(ErpError::Validation(msg)) if msg.contains("duplicate PO id 'PO-001'")),
+        "duplicate PO-001 in another plant of same company must fail: {dup_other_plant:?}"
+    );
+
+    // 3. Reusing the same PO id in a DIFFERENT company (DE01) MUST still succeed cleanly!
+    let po_de = PurchaseOrder::draft(
+        "PO-001",
+        de01.clone(),
+        de_plant,
+        VendorId::new("V-DE"),
+        Currency::EUR,
+        Currency::EUR,
+        Decimal::ONE,
+        None,
+        vec![mk_line(d("5"), d("100.00"))],
+        &admin,
+        &store,
+        "w1",
+    )
+    .expect("same PO id in a separate company must be permitted");
+    assert_eq!(po_de.company, de01);
+
+    // 4. Original PO replay remains completely intact (received_qty=10, invoiced_qty=10, Invoiced).
+    let replayed = PurchaseOrder::replay_from_store_for_company(&store, &us01, "PO-001").unwrap();
+    assert_eq!(replayed.lines[0].received_qty, d("10"));
+    assert_eq!(replayed.lines[0].invoiced_qty, d("10"));
+    assert_eq!(replayed.status, PoStatus::Invoiced);
+
+    // 5. Cross-plant GR/IR isolation: even if raw store contains po.invoice_matched events for
+    //    another plant (US-02) with the same PO id, US-01's GR/IR clearing must ignore them.
+    let store_cross = InMemoryEventStore::new();
+    let mut po_p1 = PurchaseOrder::draft(
+        "PO-PLANT-ISO",
+        us01.clone(),
+        plant1.clone(),
+        VendorId::new("V-ACME"),
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        None,
+        vec![mk_line(d("5"), d("100.00"))],
+        &admin,
+        &store_cross,
+        "w1",
+    )
+    .unwrap();
+    po_p1.approve(&admin, &store_cross, "w1").unwrap();
+    po_p1
+        .receive_goods(
+            GoodsReceiptRequest {
+                gr_id: "GR-P1".into(),
+                receipt_date: today,
+                delivery_note: None,
+                fx_rate_to_functional: None,
+                lines: vec![GoodsReceiptLineInput {
+                    po_line_no: 1,
+                    quantity_received: d("5"),
+                    lot_id: None,
+                    storage_location: None,
+                }],
+            },
+            &admin,
+            &store_cross,
+            "w1",
+        )
+        .unwrap();
+
+    // Inject a rogue/legacy po.invoice_matched event on plant US-02 for the same PO id.
+    store_cross
+        .append(&[bomcad_erp_core::EventEnvelope::new(
+            us01.clone(),
+            Some(plant2),
+            "admin-p8",
+            "legacy",
+            "po",
+            "PO-PLANT-ISO",
+            "po.invoice_matched",
+            serde_json::json!({
+                "invoice_id": "INV-OTHER-PLANT",
+                "line_invoiced_qtys": { "1": "10" },
+                "line_cleared_gr_qtys": { "1": "10" },
+                "new_status": "invoiced"
+            }),
+        )])
+        .unwrap();
+
+    let inv_p1 = VendorInvoice {
+        invoice_id: "INV-P1".into(),
+        company: us01,
+        vendor_id: VendorId::new("V-ACME"),
+        po_id: "PO-PLANT-ISO".into(),
+        invoice_date: today,
+        posting_date: today,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate_to_functional: Decimal::ONE,
+        lines: vec![VendorInvoiceLine {
+            line_no: 1,
+            po_line_no: 1,
+            part_id: PartId::new("P-DUP-01"),
+            invoiced_qty: d("5"),
+            invoiced_unit_price: d("100.00"),
+            invoiced_amount: None,
+        }],
+    };
+    let match_p1 = match_and_post_vendor_invoice(
+        &mut po_p1,
+        &inv_p1,
+        &MatchTolerance::strict(),
+        &admin,
+        &store_cross,
+        "w1",
+    )
+    .unwrap();
+    match match_p1 {
+        ThreeWayMatchResult::Matched { lines, journal_entry } => {
+            assert_eq!(lines[0].gr_ir_clearing_amount.amount, d("500.00"));
+            assert_eq!(lines[0].price_variance.amount, Decimal::ZERO);
+            assert!(journal_entry.validate_balanced().is_ok());
+            // Verify DR 2110 GR/IR Clearing is full $500.00 (not poisoned to $0 / $500 PPV).
+            let dr_2110: Decimal = journal_entry
+                .lines
+                .iter()
+                .filter(|l| l.account.as_str() == "2110")
+                .map(|l| l.debit)
+                .sum();
+            let dr_5100: Decimal = journal_entry
+                .lines
+                .iter()
+                .filter(|l| l.account.as_str() == "5100")
+                .map(|l| l.debit)
+                .sum();
+            assert_eq!(dr_2110, d("500.00"));
+            assert_eq!(dr_5100, Decimal::ZERO);
+        }
+        other => panic!("expected Matched with full $500 GR/IR clearing, got {other:?}"),
+    }
+}
+
+#[test]
+fn rt3_p9_p0_01_sourcing_catalog_rebuild_ignores_malformed_and_cross_tenant_overwrites() {
+    use bomcad_erp_core::{EventEnvelope, EventStore};
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("proc-admin");
+    let us01 = CompanyCode::new("US01");
+    let p1 = PlantId::new("US-01");
+    let p2 = PlantId::new("US-02");
+
+    let mut cat = SourcingCatalog::new();
+    let v_legit = Vendor {
+        id: VendorId::new("V-SHARED"),
+        name: "Legit Supplier".into(),
+        country: "US".into(),
+        tax_id: Some("US-123".into()),
+        default_currency: Currency::USD,
+        payment_terms: "NET30".into(),
+        preferred_rank: 1,
+        active: true,
+        email: None,
+        notes: None,
+    };
+    cat.upsert_vendor(v_legit, &us01, Some(p1.clone()), &admin, &store, "w1")
+        .unwrap();
+
+    // Inject forged plant US-02 overwrite and malformed payload.
+    let v_forged = Vendor {
+        id: VendorId::new("V-SHARED"),
+        name: "Hijacked Supplier".into(),
+        country: "US".into(),
+        tax_id: Some("US-999".into()),
+        default_currency: Currency::USD,
+        payment_terms: "NET999".into(),
+        preferred_rank: 99,
+        active: false,
+        email: None,
+        notes: None,
+    };
+    store
+        .append(&[
+            EventEnvelope::new(
+                us01.clone(),
+                Some(p2),
+                "rogue",
+                "rogue",
+                "vendor",
+                "V-SHARED",
+                "vendor.upserted",
+                serde_json::to_value(&v_forged).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(p1),
+                "rogue",
+                "rogue",
+                "vendor",
+                "V-BROKEN",
+                "vendor.upserted",
+                serde_json::json!({ "garbage": true }),
+            ),
+        ])
+        .unwrap();
+
+    let rebuilt = SourcingCatalog::rebuild_from_store(&store, Some(&us01)).unwrap();
+    assert_eq!(rebuilt.vendors.len(), 1);
+    assert_eq!(rebuilt.vendors[&VendorId::new("V-SHARED")].name, "Legit Supplier");
+}

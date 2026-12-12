@@ -2814,3 +2814,178 @@ fn rt2_p4_p1_10_extract_embedded_xml_handles_alphabetical_filespec_keys_with_ef_
     assert_eq!(name2, "zugferd-invoice.xml");
     assert_eq!(bytes2, xml_payload);
 }
+
+#[test]
+fn rt5_p10_p1_03_traveler_aggregates_multishift_confirmations_and_renders_accurate_qa_badges() {
+    let routing = Routing {
+        id: RoutingId::new("RTG-HSM-BATCH25"),
+        part_id: PartId::new("HSM-BODY-01"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![
+            RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CNC-01"),
+                description: "Rough & Finish Mill".into(),
+                setup_minutes: d("60"),
+                run_minutes_per_unit: d("100"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-ASM-01"),
+                description: "Subassembly".into(),
+                setup_minutes: d("10"),
+                run_minutes_per_unit: d("20"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+            RoutingOperation {
+                seq: 30,
+                work_center_id: WorkCenterId::new("WC-QA-01"),
+                description: "Leak & Pressure Test".into(),
+                setup_minutes: d("5"),
+                run_minutes_per_unit: d("15"),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            },
+        ],
+    };
+
+    let work_order = WorkOrder {
+        id: WorkOrderId::new("WO-HSM-BATCH25"),
+        company: CompanyCode::new("US01"),
+        plant: PlantId::new("US-01"),
+        part_id: PartId::new("HSM-BODY-01"),
+        revision: Revision::new("A"),
+        planned_qty: Qty::each(25),
+        completed_qty: Decimal::ZERO,
+        scrapped_qty: d("2"),
+        status: WorkOrderStatus::InProgress,
+        routing_id: routing.id.clone(),
+        wbs_id: None,
+        currency: Currency::USD,
+        functional_currency: Currency::USD,
+        fx_rate: Decimal::ONE,
+        standard_unit_cost: d("120.00"),
+        planned_start: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+        planned_due: NaiveDate::from_ymd_opt(2026, 6, 20).unwrap(),
+        actual_start: Some(NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()),
+        actual_finish: None,
+        git_commit: None,
+        reservations: vec![],
+        confirmations: vec![
+            // Op 10 Shift 1 + Shift 2 -> total 60 / 2500 m, 25/25 good -> OK
+            OperationConfirmation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CNC-01"),
+                actual_setup_minutes: d("60"),
+                actual_run_minutes: d("1000"),
+                actual_labor_minutes: d("1060"),
+                actual_machine_minutes: d("1060"),
+                good_qty: d("10"),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                labor_cost: d("500.00"),
+                machine_cost: d("500.00"),
+                scrap_cost: Decimal::ZERO,
+                confirmed_at: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+                operator_id: "alice".into(),
+            },
+            OperationConfirmation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-CNC-01"),
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: d("1500"),
+                actual_labor_minutes: d("1500"),
+                actual_machine_minutes: d("1500"),
+                good_qty: d("15"),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                labor_cost: d("750.00"),
+                machine_cost: d("750.00"),
+                scrap_cost: Decimal::ZERO,
+                confirmed_at: NaiveDate::from_ymd_opt(2026, 6, 16).unwrap(),
+                operator_id: "bob".into(),
+            },
+            // Op 20 partial confirmation (1/25 good) -> PARTIAL
+            OperationConfirmation {
+                seq: 20,
+                work_center_id: WorkCenterId::new("WC-ASM-01"),
+                actual_setup_minutes: d("10"),
+                actual_run_minutes: d("50"),
+                actual_labor_minutes: d("60"),
+                actual_machine_minutes: d("50"),
+                good_qty: d("1"),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                labor_cost: d("40.00"),
+                machine_cost: d("20.00"),
+                scrap_cost: Decimal::ZERO,
+                confirmed_at: NaiveDate::from_ymd_opt(2026, 6, 16).unwrap(),
+                operator_id: "carol".into(),
+            },
+            // Op 30 100%-scrap confirmation (0 good, 2 scrap) -> SCRAP
+            OperationConfirmation {
+                seq: 30,
+                work_center_id: WorkCenterId::new("WC-QA-01"),
+                actual_setup_minutes: d("5"),
+                actual_run_minutes: d("40"),
+                actual_labor_minutes: d("45"),
+                actual_machine_minutes: d("40"),
+                good_qty: Decimal::ZERO,
+                scrap_qty: d("2"),
+                scrap_reason: Some("Leaked at 8 bar".into()),
+                labor_cost: d("30.00"),
+                machine_cost: d("15.00"),
+                scrap_cost: d("240.00"),
+                confirmed_at: NaiveDate::from_ymd_opt(2026, 6, 16).unwrap(),
+                operator_id: "dave".into(),
+            },
+        ],
+        wip_material_cost: Decimal::ZERO,
+        wip_labor_cost: d("1320.00"),
+        wip_machine_cost: d("1285.00"),
+        wip_scrapped_cost: d("240.00"),
+        wip_completed_fg_cost: Decimal::ZERO,
+        variance_posted: Decimal::ZERO,
+        wip_functional_balance: d("2365.00"),
+    };
+
+    let ctx = TravelerContext {
+        facility_name: "BOMCAD Austin".into(),
+        part_description: "Home Soda Machine Main Body".into(),
+        part_dimensions: None,
+        material_spec: None,
+        mes_base_url: "http://mes.bomcad.local".into(),
+        work_center_names: BTreeMap::new(),
+        safety_and_tooling_notes: vec![],
+        page_size_a4: false,
+    };
+
+    let pdf = render_shop_floor_traveler_pdf(&work_order, &routing, &ctx)
+        .expect("render multi-shift traveler PDF");
+    let stats = assert_valid_pdf17_structure(&pdf);
+    let stream = stats.decompressed_page_streams.join("\n");
+
+    // Multi-shift Op 10 must aggregate both shifts (60 / 2500 m) and show both operators!
+    assert!(
+        stream.contains("60 / 2500 m"),
+        "expected aggregated Op 10 setup/run mins '60 / 2500 m' in PDF stream"
+    );
+    assert!(
+        !stream.contains("(0 / 1500 m)"),
+        "Shift 1 must not be overwritten by Shift 2"
+    );
+    assert!(
+        stream.contains("alice, bob") && stream.contains("2026-06-16"),
+        "expected both shift operators and latest date in PDF stream"
+    );
+    assert!(stream.contains("(OK)"));
+    // Op 20 partial must show PARTIAL badge and Op 30 100%-scrap must show SCRAP badge.
+    assert!(stream.contains("(PARTIAL)"));
+    assert!(stream.contains("(SCRAP)"));
+    assert!(stream.contains("10 / 50 m"));
+    assert!(stream.contains("5 / 40 m"));
+}

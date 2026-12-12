@@ -2316,8 +2316,10 @@ fn execute_default_action(
             let mut sto_ids = Vec::with_capacity(legs.len());
             for (idx, leg) in legs.iter().enumerate() {
                 let sto_id = format!(
-                    "STO-RESCUE-{}-{}-{}",
+                    "STO-RESCUE-{}-{}-{}-{}-{}",
+                    b1_company,
                     b1_doc_num,
+                    canonical_part_id,
                     leg.from_plant,
                     idx + 1
                 );

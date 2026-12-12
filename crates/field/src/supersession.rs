@@ -51,6 +51,12 @@ impl SupersessionRule {
     }
 
     pub fn validate(&self) -> ErpResult<()> {
+        if self.old_part.as_str().trim().is_empty() || self.new_part.as_str().trim().is_empty() {
+            return Err(ErpError::Validation(format!(
+                "supersession ECO '{}' old_part and new_part cannot be empty",
+                self.eco_id
+            )));
+        }
         if self.old_part == self.new_part {
             return Err(ErpError::Validation(format!(
                 "supersession ECO '{}' cannot map part '{}' to itself",
@@ -61,6 +67,20 @@ impl SupersessionRule {
             return Err(ErpError::Validation(
                 "supersession eco_id cannot be empty".into(),
             ));
+        }
+        if let Interchangeability::AdapterKitRequired(kit_part) = &self.interchangeability {
+            if kit_part.as_str().trim().is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "supersession ECO '{}' adapter kit part_id cannot be empty",
+                    self.eco_id
+                )));
+            }
+            if kit_part == &self.old_part || kit_part == &self.new_part {
+                return Err(ErpError::Validation(format!(
+                    "supersession ECO '{}' adapter kit '{}' cannot equal old_part '{}' or new_part '{}'",
+                    self.eco_id, kit_part, self.old_part, self.new_part
+                )));
+            }
         }
         Ok(())
     }
@@ -108,22 +128,71 @@ impl SupersessionMap {
     pub fn add_rule(&mut self, rule: SupersessionRule) -> ErpResult<()> {
         rule.validate()?;
         let entry = self.rules_by_old.entry(rule.old_part.clone()).or_default();
+        if let Some(existing) = entry.iter().find(|r| r.effective_date == rule.effective_date) {
+            return Err(ErpError::Validation(format!(
+                "ambiguous same-date supersession rule for '{}' on {}: ECO '{}' (-> '{}') conflicts with existing ECO '{}' (-> '{}')",
+                rule.old_part,
+                rule.effective_date,
+                rule.eco_id,
+                rule.new_part,
+                existing.eco_id,
+                existing.new_part
+            )));
+        }
         entry.push(rule);
         entry.sort_by(|a, b| a.effective_date.cmp(&b.effective_date).then(a.eco_id.cmp(&b.eco_id)));
         Ok(())
     }
 
     pub fn active_rule(&self, old_part: &PartId, as_of: Option<NaiveDate>) -> Option<&SupersessionRule> {
-        let list = self.rules_by_old.get(old_part)?;
-        match as_of {
-            Some(date) => list.iter().rfind(|r| r.effective_date <= date),
-            None => list.last(),
+        self.select_next_rule(old_part, None, as_of).ok().flatten()
+    }
+
+    fn select_next_rule(
+        &self,
+        old_part: &PartId,
+        min_date: Option<NaiveDate>,
+        as_of: Option<NaiveDate>,
+    ) -> ErpResult<Option<&SupersessionRule>> {
+        let Some(list) = self.rules_by_old.get(old_part) else {
+            return Ok(None);
+        };
+        let candidates: Vec<&SupersessionRule> = list
+            .iter()
+            .filter(|r| {
+                min_date.is_none_or(|min_d| r.effective_date >= min_d)
+                    && as_of.is_none_or(|max_d| r.effective_date <= max_d)
+            })
+            .collect();
+        let Some(latest_date) = candidates.iter().map(|r| r.effective_date).max() else {
+            return Ok(None);
+        };
+        let at_latest: Vec<&SupersessionRule> = candidates
+            .into_iter()
+            .filter(|r| r.effective_date == latest_date)
+            .collect();
+        if at_latest.len() > 1 {
+            let branches: Vec<String> = at_latest
+                .iter()
+                .map(|r| format!("{} -> {}", r.eco_id, r.new_part))
+                .collect();
+            return Err(ErpError::Validation(format!(
+                "ambiguous same-date supersession rules for '{}' on {}: [{}]",
+                old_part,
+                latest_date,
+                branches.join(", ")
+            )));
         }
+        let chosen = at_latest[0];
+        chosen.validate()?;
+        Ok(Some(chosen))
     }
 
     /// Walks multi-hop ECO supersessions from `start_part` to its latest interchangeable replacement,
-    /// detecting cycles, accumulating every required adapter kit (and resolving kit supersessions),
-    /// and halting cleanly at any `NonInterchangeable` boundary.
+    /// enforcing chronological monotonicity (so recall rollbacks terminate cleanly), detecting
+    /// true same-date cycles and ambiguous same-date branches, accumulating every required adapter
+    /// kit (excluding consolidated kits matching the final part), and halting cleanly at any
+    /// `NonInterchangeable` boundary.
     pub fn resolve_chain(
         &self,
         start_part: &PartId,
@@ -145,8 +214,10 @@ impl SupersessionMap {
             )));
         }
 
-        let mut visited: BTreeSet<PartId> = BTreeSet::new();
-        visited.insert(start_part.clone());
+        let mut last_effective_date: Option<NaiveDate> = None;
+        let mut same_date_visited: BTreeSet<PartId> = BTreeSet::new();
+        let mut part_kit_checkpoint: BTreeMap<PartId, usize> = BTreeMap::new();
+        part_kit_checkpoint.insert(start_part.clone(), 0);
 
         let mut current = start_part.clone();
         let mut hops: Vec<SupersessionRule> = Vec::new();
@@ -156,12 +227,22 @@ impl SupersessionMap {
         let mut requires_engineering_review = false;
         let mut blocked_by_rule: Option<SupersessionRule> = None;
 
-        while let Some(rule) = self.active_rule(&current, as_of) {
-            if !visited.insert(rule.new_part.clone()) {
-                return Err(ErpError::Validation(format!(
-                    "supersession cycle detected involving '{}' -> '{}' (ECO {})",
-                    rule.old_part, rule.new_part, rule.eco_id
-                )));
+        while let Some(rule) = self.select_next_rule(&current, last_effective_date, as_of)? {
+            match last_effective_date {
+                Some(prev_date) if rule.effective_date == prev_date => {
+                    if !same_date_visited.insert(rule.new_part.clone()) {
+                        return Err(ErpError::Validation(format!(
+                            "supersession cycle detected involving '{}' -> '{}' (ECO {})",
+                            rule.old_part, rule.new_part, rule.eco_id
+                        )));
+                    }
+                }
+                _ => {
+                    same_date_visited.clear();
+                    same_date_visited.insert(rule.old_part.clone());
+                    same_date_visited.insert(rule.new_part.clone());
+                    last_effective_date = Some(rule.effective_date);
+                }
             }
 
             match &rule.interchangeability {
@@ -172,6 +253,17 @@ impl SupersessionMap {
                     ));
                     hops.push(rule.clone());
                     current = rule.new_part.clone();
+                    if let Some(&saved_len) = part_kit_checkpoint.get(&current) {
+                        if required_adapter_kits.len() > saved_len {
+                            required_adapter_kits.truncate(saved_len);
+                            seen_kits = required_adapter_kits
+                                .iter()
+                                .map(|k| k.resolved_kit_part.clone())
+                                .collect();
+                        }
+                    } else {
+                        part_kit_checkpoint.insert(current.clone(), required_adapter_kits.len());
+                    }
                 }
                 Interchangeability::AdapterKitRequired(kit_part) => {
                     // Also walk any supersessions on the adapter kit itself!
@@ -207,23 +299,36 @@ impl SupersessionMap {
                     for kn in kit_res.compatibility_notes {
                         notes.push(format!("  (kit supersession) {kn}"));
                     }
-                    if seen_kits.insert(resolved_kit.clone()) {
-                        required_adapter_kits.push(RequiredAdapterKit {
-                            original_kit_part: kit_part.clone(),
-                            resolved_kit_part: resolved_kit,
-                            triggered_by_eco: rule.eco_id.clone(),
-                            from_part: rule.old_part.clone(),
-                            to_part: rule.new_part.clone(),
-                            notes: rule.notes.clone(),
-                        });
-                    }
-                    for sub_kit in kit_res.required_adapter_kits {
-                        if seen_kits.insert(sub_kit.resolved_kit_part.clone()) {
-                            required_adapter_kits.push(sub_kit);
+                    if let Some(&saved_len) = part_kit_checkpoint.get(&rule.new_part) {
+                        if required_adapter_kits.len() > saved_len {
+                            required_adapter_kits.truncate(saved_len);
+                            seen_kits = required_adapter_kits
+                                .iter()
+                                .map(|k| k.resolved_kit_part.clone())
+                                .collect();
+                        }
+                    } else {
+                        if seen_kits.insert(resolved_kit.clone()) {
+                            required_adapter_kits.push(RequiredAdapterKit {
+                                original_kit_part: kit_part.clone(),
+                                resolved_kit_part: resolved_kit,
+                                triggered_by_eco: rule.eco_id.clone(),
+                                from_part: rule.old_part.clone(),
+                                to_part: rule.new_part.clone(),
+                                notes: rule.notes.clone(),
+                            });
+                        }
+                        for sub_kit in kit_res.required_adapter_kits {
+                            if seen_kits.insert(sub_kit.resolved_kit_part.clone()) {
+                                required_adapter_kits.push(sub_kit);
+                            }
                         }
                     }
                     hops.push(rule.clone());
                     current = rule.new_part.clone();
+                    part_kit_checkpoint
+                        .entry(current.clone())
+                        .or_insert(required_adapter_kits.len());
                 }
                 Interchangeability::NonInterchangeable => {
                     requires_engineering_review = true;
@@ -236,6 +341,17 @@ impl SupersessionMap {
                     break;
                 }
             }
+        }
+
+        // Exclude any adapter kit that consolidated into the final replacement part `current`
+        // (e.g. PART-A -> PART-B with kit KIT-1, and KIT-1 -> PART-B) to prevent double-billing.
+        let kits_before = required_adapter_kits.len();
+        required_adapter_kits.retain(|k| k.resolved_kit_part != current);
+        if required_adapter_kits.len() < kits_before {
+            notes.push(format!(
+                "Adapter kit consolidated into final replacement part '{}' (omitted separate kit line to prevent double-billing).",
+                current
+            ));
         }
 
         if hops.is_empty() {

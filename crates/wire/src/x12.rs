@@ -127,6 +127,17 @@ impl X12Segment {
         out.push(delims.segment);
         out
     }
+
+    fn validate_for_serialize(&self, delims: &X12Delimiters) -> WireResult<()> {
+        if self.id.trim().is_empty() {
+            return Err(WireError::X12Envelope("X12 segment ID cannot be empty".into()));
+        }
+        validate_x12_token(&self.id, delims, "segment ID")?;
+        for (idx, el) in self.elements.iter().enumerate() {
+            validate_x12_token(el, delims, &format!("{} element {}", self.id, idx + 1))?;
+        }
+        Ok(())
+    }
 }
 
 /// Complete fixed-width 106-character ANSI X12 `ISA` Interchange Control Header.
@@ -230,6 +241,24 @@ impl IsaHeader {
     /// Serializes this `ISA` header into an exact 106-character ANSI X12 string.
     pub fn serialize(&self) -> WireResult<String> {
         self.delimiters.validate()?;
+        for (name, val) in [
+            ("ISA01", self.auth_qualifier.as_str()),
+            ("ISA02", self.auth_info.as_str()),
+            ("ISA03", self.security_qualifier.as_str()),
+            ("ISA04", self.security_info.as_str()),
+            ("ISA05", self.sender_qualifier.as_str()),
+            ("ISA06", self.sender_id.as_str()),
+            ("ISA07", self.receiver_qualifier.as_str()),
+            ("ISA08", self.receiver_id.as_str()),
+            ("ISA09", self.interchange_date.as_str()),
+            ("ISA10", self.interchange_time.as_str()),
+            ("ISA12", self.version.as_str()),
+            ("ISA13", self.control_number.as_str()),
+            ("ISA14", self.ack_requested.as_str()),
+            ("ISA15", self.usage_indicator.as_str()),
+        ] {
+            validate_x12_token(val, &self.delimiters, name)?;
+        }
         let sep = self.delimiters.element;
         let out = format!(
             "ISA{sep}{isa01}{sep}{isa02}{sep}{isa03}{sep}{isa04}{sep}{isa05}{sep}{isa06}{sep}{isa07}{sep}{isa08}{sep}{isa09}{sep}{isa10}{sep}{isa11}{sep}{isa12}{sep}{isa13}{sep}{isa14}{sep}{isa15}{sep}{isa16}{term}",
@@ -614,6 +643,7 @@ impl X12Interchange {
                     group.version.clone(),
                 ],
             );
+            gs.validate_for_serialize(delims)?;
             out.push_str(&gs.serialize(delims));
             out.push_str(nl);
 
@@ -623,10 +653,12 @@ impl X12Interchange {
                     st_elems.push(impl_ref.clone());
                 }
                 let st = X12Segment::new("ST", st_elems);
+                st.validate_for_serialize(delims)?;
                 out.push_str(&st.serialize(delims));
                 out.push_str(nl);
 
                 for seg in &tx.segments {
+                    seg.validate_for_serialize(delims)?;
                     out.push_str(&seg.serialize(delims));
                     out.push_str(nl);
                 }
@@ -636,6 +668,7 @@ impl X12Interchange {
                     "SE",
                     vec![seg_count.to_string(), tx.control_number.clone()],
                 );
+                se.validate_for_serialize(delims)?;
                 out.push_str(&se.serialize(delims));
                 out.push_str(nl);
             }
@@ -647,12 +680,14 @@ impl X12Interchange {
                     group.control_number.clone(),
                 ],
             );
+            ge.validate_for_serialize(delims)?;
             out.push_str(&ge.serialize(delims));
             out.push_str(nl);
         }
 
         let iea_ctrl = fit_zero_left(&self.isa.control_number, 9, "IEA02")?;
         let iea = X12Segment::new("IEA", vec![self.groups.len().to_string(), iea_ctrl]);
+        iea.validate_for_serialize(delims)?;
         out.push_str(&iea.serialize(delims));
         out.push_str(nl);
         Ok(out)
@@ -1056,7 +1091,22 @@ impl Edi850 {
             })
             .collect();
 
+        if let Some(r) = self.fx_rate
+            && r <= Decimal::ZERO
+        {
+            return Err(WireError::X12Parse(format!(
+                "850 CUR FX rate must be strictly positive, got {r}"
+            )));
+        }
         let fx_rate = if self.currency == defaults.functional_currency {
+            if let Some(r) = self.fx_rate
+                && r != Decimal::ONE
+            {
+                return Err(WireError::X12Parse(format!(
+                    "850 currency {} matches functional currency but explicit CUR FX rate is {r} (expected 1)",
+                    self.currency
+                )));
+            }
             Decimal::ONE
         } else {
             self.fx_rate.unwrap_or(defaults.fx_rate_to_functional)
@@ -1199,22 +1249,46 @@ impl Edi850 {
         let mut parties: Vec<X12Party> = Vec::new();
         let mut lines: Vec<Edi850Line> = Vec::new();
         let mut in_lines = false;
+        let mut seen_cur = false;
         let mut ctt_count: Option<usize> = None;
 
         for seg in &tx.segments {
             match seg.id.as_str() {
                 "BEG" => {
+                    if po_date.is_some() {
+                        return Err(WireError::X12Parse(
+                            "850 transaction contains duplicate BEG segment".into(),
+                        ));
+                    }
                     purpose_code = seg.elem(1).to_string();
                     order_type_code = seg.elem(2).to_string();
                     po_number = seg.elem(3).to_string();
                     po_date = Some(parse_x12_date(seg.elem(5))?);
                 }
                 "CUR" => {
+                    if in_lines {
+                        return Err(WireError::X12Parse(
+                            "850 CUR currency segment must appear in the header before PO1 lines"
+                                .into(),
+                        ));
+                    }
+                    if seen_cur {
+                        return Err(WireError::X12Parse(
+                            "850 transaction contains duplicate CUR segment".into(),
+                        ));
+                    }
+                    seen_cur = true;
                     if !seg.elem(2).is_empty() {
                         currency = Currency::new(seg.elem(2))?;
                     }
                     if !seg.elem(3).is_empty() {
-                        fx_rate = Some(seg.elem(3).parse::<Decimal>()?);
+                        let parsed_fx: Decimal = seg.elem(3).parse()?;
+                        if parsed_fx <= Decimal::ZERO {
+                            return Err(WireError::X12Parse(format!(
+                                "850 CUR03 FX rate must be strictly positive, got {parsed_fx}"
+                            )));
+                        }
+                        fx_rate = Some(parsed_fx);
                     }
                 }
                 "REF" => {
@@ -1287,11 +1361,34 @@ impl Edi850 {
                         .parse()
                         .unwrap_or((lines.len() + 1) as u32);
                     let ordered_qty: Decimal = seg.elem(2).parse()?;
+                    if ordered_qty <= Decimal::ZERO {
+                        return Err(WireError::X12Parse(format!(
+                            "850 PO1 line {line_no} quantity must be positive, got {ordered_qty}"
+                        )));
+                    }
                     let unit = parse_x12_unit(seg.elem(3))?;
-                    let unit_price: Decimal = if seg.elem(4).is_empty() {
+                    let raw_unit_price: Decimal = if seg.elem(4).is_empty() {
                         Decimal::ZERO
                     } else {
                         seg.elem(4).parse()?
+                    };
+                    if raw_unit_price < Decimal::ZERO {
+                        return Err(WireError::X12Parse(format!(
+                            "850 PO1 line {line_no} unit price cannot be negative, got {raw_unit_price}"
+                        )));
+                    }
+                    let basis_divisor = parse_x12_price_basis_divisor(seg.elem(5), "PO1")?;
+                    let unit_price = if basis_divisor == Decimal::ONE {
+                        raw_unit_price
+                    } else {
+                        raw_unit_price
+                            .checked_div(basis_divisor)
+                            .ok_or_else(|| {
+                                WireError::X12Parse(format!(
+                                    "850 PO1 line {line_no} unit price division overflow ({raw_unit_price} / {basis_divisor})"
+                                ))
+                            })?
+                            .normalize()
                     };
                     let (part_qual, part_id, vendor_part_id) = extract_po1_product_ids(seg)?;
                     lines.push(Edi850Line {
@@ -1318,10 +1415,17 @@ impl Edi850 {
                         }
                     }
                 }
-                "CTT" if !seg.elem(1).is_empty() => {
-                    ctt_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
-                        WireError::X12Parse(format!("invalid CTT01 count '{}'", seg.elem(1)))
-                    })?);
+                "CTT" => {
+                    if ctt_count.is_some() {
+                        return Err(WireError::X12Parse(
+                            "850 transaction contains duplicate CTT segment".into(),
+                        ));
+                    }
+                    if !seg.elem(1).is_empty() {
+                        ctt_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
+                            WireError::X12Parse(format!("invalid CTT01 count '{}'", seg.elem(1)))
+                        })?);
+                    }
                 }
                 _ => {}
             }
@@ -1580,11 +1684,18 @@ impl Edi855 {
         let mut references = Vec::new();
         let mut parties: Vec<X12Party> = Vec::new();
         let mut lines: Vec<Edi855Line> = Vec::new();
+        let mut in_lines = false;
+        let mut seen_cur = false;
         let mut ctt_count: Option<usize> = None;
 
         for seg in &tx.segments {
             match seg.id.as_str() {
                 "BAK" => {
+                    if po_date.is_some() {
+                        return Err(WireError::X12Parse(
+                            "855 transaction contains duplicate BAK segment".into(),
+                        ));
+                    }
                     purpose_code = seg.elem(1).to_string();
                     ack_type = seg.elem(2).to_string();
                     po_number = seg.elem(3).to_string();
@@ -1595,8 +1706,28 @@ impl Edi855 {
                     }
                 }
                 "CUR" => {
+                    if in_lines {
+                        return Err(WireError::X12Parse(
+                            "855 CUR currency segment must appear in the header before PO1 lines"
+                                .into(),
+                        ));
+                    }
+                    if seen_cur {
+                        return Err(WireError::X12Parse(
+                            "855 transaction contains duplicate CUR segment".into(),
+                        ));
+                    }
+                    seen_cur = true;
                     if !seg.elem(2).is_empty() {
                         currency = Some(Currency::new(seg.elem(2))?);
+                    }
+                    if !seg.elem(3).is_empty() {
+                        let parsed_fx: Decimal = seg.elem(3).parse()?;
+                        if parsed_fx <= Decimal::ZERO {
+                            return Err(WireError::X12Parse(format!(
+                                "855 CUR03 FX rate must be strictly positive, got {parsed_fx}"
+                            )));
+                        }
                     }
                 }
                 "REF" => {
@@ -1635,13 +1766,37 @@ impl Edi855 {
                     }
                 }
                 "PO1" => {
+                    in_lines = true;
                     let line_no: u32 = seg.elem(1).parse().unwrap_or((lines.len() + 1) as u32);
                     let ordered_qty: Decimal = seg.elem(2).parse()?;
+                    if ordered_qty < Decimal::ZERO {
+                        return Err(WireError::X12Parse(format!(
+                            "855 PO1 line {line_no} quantity cannot be negative, got {ordered_qty}"
+                        )));
+                    }
                     let unit = parse_x12_unit(seg.elem(3))?;
-                    let unit_price: Decimal = if seg.elem(4).is_empty() {
+                    let raw_unit_price: Decimal = if seg.elem(4).is_empty() {
                         Decimal::ZERO
                     } else {
                         seg.elem(4).parse()?
+                    };
+                    if raw_unit_price < Decimal::ZERO {
+                        return Err(WireError::X12Parse(format!(
+                            "855 PO1 line {line_no} unit price cannot be negative, got {raw_unit_price}"
+                        )));
+                    }
+                    let basis_divisor = parse_x12_price_basis_divisor(seg.elem(5), "PO1")?;
+                    let unit_price = if basis_divisor == Decimal::ONE {
+                        raw_unit_price
+                    } else {
+                        raw_unit_price
+                            .checked_div(basis_divisor)
+                            .ok_or_else(|| {
+                                WireError::X12Parse(format!(
+                                    "855 PO1 line {line_no} unit price division overflow ({raw_unit_price} / {basis_divisor})"
+                                ))
+                            })?
+                            .normalize()
                     };
                     let (_, part_id, _) = extract_po1_product_ids(seg)?;
                     lines.push(Edi855Line {
@@ -1666,11 +1821,16 @@ impl Edi855 {
                         WireError::X12Parse("855 ACK segment encountered before any PO1 line".into())
                     })?;
                     let status = AckStatusCode::parse(seg.elem(1))?;
-                    let quantity = if seg.elem(2).is_empty() {
+                    let quantity: Decimal = if seg.elem(2).is_empty() {
                         last.ordered_qty
                     } else {
                         seg.elem(2).parse()?
                     };
+                    if quantity < Decimal::ZERO {
+                        return Err(WireError::X12Parse(format!(
+                            "855 ACK quantity cannot be negative, got {quantity}"
+                        )));
+                    }
                     let unit = if seg.elem(3).is_empty() {
                         last.unit
                     } else {
@@ -1694,10 +1854,17 @@ impl Edi855 {
                         part_id,
                     });
                 }
-                "CTT" if !seg.elem(1).is_empty() => {
-                    ctt_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
-                        WireError::X12Parse(format!("invalid CTT01 count '{}'", seg.elem(1)))
-                    })?);
+                "CTT" => {
+                    if ctt_count.is_some() {
+                        return Err(WireError::X12Parse(
+                            "855 transaction contains duplicate CTT segment".into(),
+                        ));
+                    }
+                    if !seg.elem(1).is_empty() {
+                        ctt_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
+                            WireError::X12Parse(format!("invalid CTT01 count '{}'", seg.elem(1)))
+                        })?);
+                    }
                 }
                 _ => {}
             }
@@ -2031,6 +2198,11 @@ impl Edi856 {
         for seg in &tx.segments {
             match seg.id.as_str() {
                 "BSN" => {
+                    if ship_notice_date.is_some() {
+                        return Err(WireError::X12Parse(
+                            "856 transaction contains duplicate BSN segment".into(),
+                        ));
+                    }
                     purpose_code = seg.elem(1).to_string();
                     shipment_id = seg.elem(2).to_string();
                     ship_notice_date = Some(parse_x12_date(seg.elem(3))?);
@@ -2048,6 +2220,11 @@ impl Edi856 {
                     });
                 }
                 "CTT" => {
+                    if ctt_hl_count.is_some() {
+                        return Err(WireError::X12Parse(
+                            "856 transaction contains duplicate CTT segment".into(),
+                        ));
+                    }
                     if !seg.elem(1).is_empty() {
                         ctt_hl_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
                             WireError::X12Parse(format!("invalid 856 CTT01 '{}'", seg.elem(1)))
@@ -2140,12 +2317,19 @@ impl Edi856 {
                     order_idx_by_hl.insert(node.id.clone(), o_idx);
                 }
                 "P" | "T" => {
-                    let o_idx = *order_idx_by_hl.get(&node.parent_id).ok_or_else(|| {
-                        WireError::X12Parse(format!(
+                    let o_idx = if let Some(&idx) = order_idx_by_hl.get(&node.parent_id) {
+                        idx
+                    } else if node.level == "P"
+                        && id_to_level.get(&node.parent_id).map(String::as_str) == Some("T")
+                        && let Some(&(idx, _)) = pack_idx_by_hl.get(&node.parent_id)
+                    {
+                        idx
+                    } else {
+                        return Err(WireError::X12Parse(format!(
                             "856 Pack HL '{}' references unknown Order parent HL '{}'",
                             node.id, node.parent_id
-                        ))
-                    })?;
+                        )));
+                    };
                     let pack = parse_pack_segments(&node.segments)?;
                     let ship = shipment.as_mut().ok_or_else(|| {
                         WireError::X12Parse("856 Pack HL encountered before Shipment HL".into())
@@ -2261,7 +2445,13 @@ fn parse_td1(seg: &X12Segment) -> WireResult<AsnCarrierPackaging> {
     let weight = if seg.elem(7).is_empty() {
         None
     } else {
-        Some(seg.elem(7).parse::<Decimal>()?)
+        let w = seg.elem(7).parse::<Decimal>()?;
+        if w < Decimal::ZERO {
+            return Err(WireError::X12Parse(format!(
+                "856 TD107 weight cannot be negative, got {w}"
+            )));
+        }
+        Some(w)
     };
     let weight_unit = if seg.elem(8).is_empty() {
         None
@@ -2497,6 +2687,9 @@ fn parse_item_segments(segs: &[X12Segment]) -> WireResult<AsnItem> {
                 if let Ok(n) = seg.elem(1).parse::<u32>() {
                     line_no = n;
                 }
+                let mut buyer_part: Option<PartId> = None;
+                let mut vendor_part: Option<PartId> = None;
+                let mut fallback_part: Option<PartId> = None;
                 let mut idx = 2usize;
                 while idx < seg.elements.len() {
                     let q = seg.elem(idx);
@@ -2504,26 +2697,29 @@ fn parse_item_segments(segs: &[X12Segment]) -> WireResult<AsnItem> {
                     if !v.is_empty() {
                         match q {
                             "BP" | "SK" | "IN" | "MG" => {
-                                if part_id.is_none() {
-                                    part_id = Some(PartId::new(v));
+                                if buyer_part.is_none() {
+                                    buyer_part = Some(PartId::new(v));
                                 }
                             }
                             "VP" | "VN" => {
                                 vendor_part_id = Some(v.to_string());
-                                if part_id.is_none() {
-                                    part_id = Some(PartId::new(v));
+                                if vendor_part.is_none() {
+                                    vendor_part = Some(PartId::new(v));
                                 }
                             }
                             "LT" => lot_id = Some(LotId::new(v)),
                             "SN" => serial_nos.push(SerialNo::new(v)),
                             _ => {
-                                if part_id.is_none() {
-                                    part_id = Some(PartId::new(v));
+                                if fallback_part.is_none() {
+                                    fallback_part = Some(PartId::new(v));
                                 }
                             }
                         }
                     }
                     idx += 2;
+                }
+                if part_id.is_none() {
+                    part_id = buyer_part.or(vendor_part).or(fallback_part);
                 }
             }
             "SN1" => {
@@ -2532,10 +2728,22 @@ fn parse_item_segments(segs: &[X12Segment]) -> WireResult<AsnItem> {
                 {
                     line_no = n;
                 }
-                quantity_shipped = Some(seg.elem(2).parse()?);
+                let q_shipped: Decimal = seg.elem(2).parse()?;
+                if q_shipped < Decimal::ZERO {
+                    return Err(WireError::X12Parse(format!(
+                        "856 SN102 quantity shipped cannot be negative, got {q_shipped}"
+                    )));
+                }
+                quantity_shipped = Some(q_shipped);
                 unit = Some(parse_x12_unit(seg.elem(3))?);
                 if !seg.elem(5).is_empty() {
-                    quantity_ordered = Some(seg.elem(5).parse()?);
+                    let q_ordered: Decimal = seg.elem(5).parse()?;
+                    if q_ordered < Decimal::ZERO {
+                        return Err(WireError::X12Parse(format!(
+                            "856 SN105 quantity ordered cannot be negative, got {q_ordered}"
+                        )));
+                    }
+                    quantity_ordered = Some(q_ordered);
                 }
             }
             "PID" => {
@@ -2664,7 +2872,9 @@ impl Edi810 {
             .iter()
             .map(|l| {
                 let mut taxes = Vec::new();
-                if !l.tax_amount.is_zero() || !l.tax_rate.is_zero() {
+                let has_non_default_tax_cat = !l.tax_category.trim().is_empty()
+                    && !l.tax_category.trim().eq_ignore_ascii_case("Z");
+                if !l.tax_amount.is_zero() || !l.tax_rate.is_zero() || has_non_default_tax_cat {
                     taxes.push(X12TaxInfo {
                         tax_type: if inv.seller.country_iso2.eq_ignore_ascii_case("US") {
                             "TX".to_string()
@@ -2674,6 +2884,15 @@ impl Edi810 {
                         amount: l.tax_amount,
                         percent: Some((l.tax_rate * Decimal::from(100)).normalize()),
                         tax_category: Some(l.tax_category.clone()),
+                    });
+                }
+                if !l.withholding_amount.is_zero() || !l.withholding_rate.is_zero() {
+                    taxes.push(X12TaxInfo {
+                        tax_type: "WT".to_string(),
+                        amount: l.withholding_amount,
+                        percent: (!l.withholding_rate.is_zero())
+                            .then(|| (l.withholding_rate * Decimal::from(100)).normalize()),
+                        tax_category: Some("WH".to_string()),
                     });
                 }
                 Edi810Line {
@@ -2695,15 +2914,30 @@ impl Edi810 {
             } else {
                 "VA".to_string()
             };
-            summary_taxes.push(X12TaxInfo {
-                tax_type,
-                amount: inv.tax_total,
-                percent: inv
-                    .lines
-                    .first()
-                    .map(|l| (l.tax_rate * Decimal::from(100)).normalize()),
-                tax_category: inv.lines.first().map(|l| l.tax_category.clone()),
-            });
+            let mut grouped: BTreeMap<(String, Decimal), Decimal> = BTreeMap::new();
+            for l in &inv.lines {
+                if !l.tax_amount.is_zero() || !l.tax_rate.is_zero() {
+                    let key = (l.tax_category.clone(), l.tax_rate.normalize());
+                    *grouped.entry(key).or_insert(Decimal::ZERO) += l.tax_amount;
+                }
+            }
+            if grouped.is_empty() {
+                summary_taxes.push(X12TaxInfo {
+                    tax_type,
+                    amount: inv.tax_total,
+                    percent: None,
+                    tax_category: Some("S".to_string()),
+                });
+            } else {
+                for ((cat, rate), amt) in grouped {
+                    summary_taxes.push(X12TaxInfo {
+                        tax_type: tax_type.clone(),
+                        amount: amt,
+                        percent: Some((rate * Decimal::from(100)).normalize()),
+                        tax_category: Some(cat),
+                    });
+                }
+            }
         }
         if !inv.withholding_total.is_zero() {
             summary_taxes.push(X12TaxInfo {
@@ -2819,9 +3053,9 @@ impl Edi810 {
                         l.line_no, l.quantity
                     )));
                 }
-                if l.unit_price <= Decimal::ZERO {
+                if l.unit_price < Decimal::ZERO {
                     return Err(WireError::X12Parse(format!(
-                        "810 line {} unit price must be positive on standard invoice, got {}",
+                        "810 line {} unit price cannot be negative on standard invoice, got {}",
                         l.line_no, l.unit_price
                     )));
                 }
@@ -2876,6 +3110,7 @@ impl Edi810 {
                         ))
                     })?;
                 }
+                total_tax = total_tax.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
                 let all_have_pct = regular_taxes.iter().all(|t| t.percent.is_some());
                 let rate = if all_have_pct {
                     let mut pct_sum = Decimal::ZERO;
@@ -2945,6 +3180,7 @@ impl Edi810 {
                         ))
                     })?;
                 }
+                total_wh = total_wh.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
                 let rate = if line_total.is_zero() {
                     Decimal::ZERO
                 } else {
@@ -3008,13 +3244,15 @@ impl Edi810 {
             .iter()
             .filter(|t| t.tax_type != "WT")
             .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.amount))
-            .ok_or_else(|| WireError::X12Parse("810 summary tax sum overflow".into()))?;
+            .ok_or_else(|| WireError::X12Parse("810 summary tax sum overflow".into()))?
+            .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
         let summary_wh_total = self
             .summary_taxes
             .iter()
             .filter(|t| t.tax_type == "WT")
             .try_fold(Decimal::ZERO, |acc, t| acc.checked_add(t.amount))
-            .ok_or_else(|| WireError::X12Parse("810 summary withholding sum overflow".into()))?;
+            .ok_or_else(|| WireError::X12Parse("810 summary withholding sum overflow".into()))?
+            .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
         let has_summary_wh = self.summary_taxes.iter().any(|t| t.tax_type == "WT");
         if has_summary_wh && has_line_wh {
             let wh_diff = summary_wh_total
@@ -3033,6 +3271,121 @@ impl Edi810 {
         } else {
             line_wh_sum
         };
+        if has_summary_wh && has_line_wh && withholding_total != line_wh_sum {
+            let delta = withholding_total.checked_sub(line_wh_sum).ok_or_else(|| {
+                WireError::X12Parse("810 line withholding rounding adjustment overflow".into())
+            })?;
+            apply_x12_line_wh_rounding_delta(&mut tax_lines, delta, is_credit_note)?;
+        }
+        if !has_line_wh && !withholding_total.is_zero() && !tax_lines.is_empty() {
+            let wh_summary_taxes: Vec<&X12TaxInfo> = self
+                .summary_taxes
+                .iter()
+                .filter(|t| t.tax_type == "WT")
+                .collect();
+            if subtotal.is_zero() {
+                if tax_lines.len() == 1 {
+                    let wh_rate = if !wh_summary_taxes.is_empty()
+                        && wh_summary_taxes.iter().all(|t| t.percent.is_some())
+                    {
+                        let mut pct_sum = Decimal::ZERO;
+                        for txi in &wh_summary_taxes {
+                            if let Some(p) = txi.percent {
+                                pct_sum = pct_sum.checked_add(p).ok_or_else(|| {
+                                    WireError::X12Parse(
+                                        "810 summary TXI*WT percent overflow".into(),
+                                    )
+                                })?;
+                            }
+                        }
+                        pct_sum
+                            .checked_div(Decimal::from(100))
+                            .ok_or_else(|| {
+                                WireError::X12Parse(
+                                    "810 summary TXI*WT percent division overflow".into(),
+                                )
+                            })?
+                            .normalize()
+                    } else {
+                        Decimal::ZERO
+                    };
+                    tax_lines[0].withholding_rate = wh_rate;
+                    tax_lines[0].withholding_amount = withholding_total;
+                } else {
+                    return Err(WireError::X12Parse(
+                        "810 summary-only TXI*WT withholding cannot be allocated across multiple lines when subtotal is zero; provide line-level TXI*WT".into(),
+                    ));
+                }
+            } else {
+                let eff_wh_rate = withholding_total
+                    .checked_div(subtotal)
+                    .ok_or_else(|| {
+                        WireError::X12Parse(format!(
+                            "810 summary withholding rate division overflow ({withholding_total} / {subtotal})"
+                        ))
+                    })?
+                    .round_dp(6);
+                let uniform_wh_rate = if !wh_summary_taxes.is_empty()
+                    && wh_summary_taxes.iter().all(|t| t.percent.is_some())
+                {
+                    let mut pct_sum = Decimal::ZERO;
+                    for txi in &wh_summary_taxes {
+                        if let Some(p) = txi.percent {
+                            pct_sum = pct_sum.checked_add(p).ok_or_else(|| {
+                                WireError::X12Parse("810 summary TXI*WT percent overflow".into())
+                            })?;
+                        }
+                    }
+                    let pct_rate = pct_sum
+                        .checked_div(Decimal::from(100))
+                        .ok_or_else(|| {
+                            WireError::X12Parse("810 summary TXI*WT percent division overflow".into())
+                        })?
+                        .normalize();
+                    let matches_uniform = subtotal
+                        .checked_mul(pct_rate)
+                        .and_then(|expected| expected.checked_sub(withholding_total))
+                        .is_some_and(|diff| diff.abs() <= Decimal::new(1, dp));
+                    matches_uniform.then_some(pct_rate)
+                } else {
+                    None
+                };
+                let wh_rate = uniform_wh_rate.unwrap_or(eff_wh_rate);
+                let mut rem = withholding_total;
+                let mut cum_base = Decimal::ZERO;
+                let mut prev_cum_wh = Decimal::ZERO;
+                let last_idx = tax_lines.len() - 1;
+                for (i, tl) in tax_lines.iter_mut().enumerate() {
+                    tl.withholding_rate = wh_rate;
+                    if i == last_idx {
+                        tl.withholding_amount = rem;
+                    } else {
+                        cum_base = cum_base.checked_add(tl.line_total).ok_or_else(|| {
+                            WireError::X12Parse("810 summary withholding base overflow".into())
+                        })?;
+                        let cum_wh_raw = match cum_base.checked_mul(withholding_total) {
+                            Some(prod) => prod.checked_div(subtotal),
+                            None => cum_base
+                                .checked_div(subtotal)
+                                .and_then(|ratio| ratio.checked_mul(withholding_total)),
+                        }
+                        .ok_or_else(|| {
+                            WireError::X12Parse("810 summary withholding allocation overflow".into())
+                        })?;
+                        let next_cum_wh = cum_wh_raw
+                            .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+                        let alloc = next_cum_wh.checked_sub(prev_cum_wh).ok_or_else(|| {
+                            WireError::X12Parse("810 summary withholding allocation overflow".into())
+                        })?;
+                        prev_cum_wh = next_cum_wh;
+                        tl.withholding_amount = alloc;
+                        rem = rem.checked_sub(alloc).ok_or_else(|| {
+                            WireError::X12Parse("810 summary withholding remainder overflow".into())
+                        })?;
+                    }
+                }
+            }
+        }
 
         let has_summary_taxes = self.summary_taxes.iter().any(|t| t.tax_type != "WT");
         let tax_total = if has_summary_taxes {
@@ -3045,7 +3398,10 @@ impl Edi810 {
                         "810 summary TXI tax total ({summary_tax_total}) does not reconcile with sum of line TXI taxes ({line_tax_sum})"
                     )));
                 }
-            } else if !summary_tax_total.is_zero() && !subtotal.is_zero() {
+                if summary_tax_total != line_tax_sum {
+                    apply_x12_line_tax_rounding_delta(&mut tax_lines, tax_diff, is_credit_note)?;
+                }
+            } else if !summary_tax_total.is_zero() {
                 let regular_summary_taxes: Vec<&X12TaxInfo> = self
                     .summary_taxes
                     .iter()
@@ -3053,56 +3409,114 @@ impl Edi810 {
                     .collect();
                 let all_have_pct = !regular_summary_taxes.is_empty()
                     && regular_summary_taxes.iter().all(|t| t.percent.is_some());
-                let summary_rate = if all_have_pct {
-                    let mut pct_sum = Decimal::ZERO;
-                    for txi in &regular_summary_taxes {
-                        if let Some(p) = txi.percent {
-                            pct_sum = pct_sum.checked_add(p).ok_or_else(|| {
-                                WireError::X12Parse(
-                                    "810 summary TXI tax percent overflow".into(),
-                                )
-                            })?;
-                        }
+                let summary_cat = regular_summary_taxes
+                    .iter()
+                    .find_map(|t| t.tax_category.clone())
+                    .unwrap_or_else(|| "S".to_string());
+                if subtotal.is_zero() {
+                    if tax_lines.len() == 1 {
+                        let summary_rate = if all_have_pct {
+                            let mut pct_sum = Decimal::ZERO;
+                            for txi in &regular_summary_taxes {
+                                if let Some(p) = txi.percent {
+                                    pct_sum = pct_sum.checked_add(p).ok_or_else(|| {
+                                        WireError::X12Parse(
+                                            "810 summary TXI tax percent overflow".into(),
+                                        )
+                                    })?;
+                                }
+                            }
+                            pct_sum
+                                .checked_div(Decimal::from(100))
+                                .ok_or_else(|| {
+                                    WireError::X12Parse(
+                                        "810 summary tax percent division overflow".into(),
+                                    )
+                                })?
+                                .normalize()
+                        } else {
+                            Decimal::ZERO
+                        };
+                        tax_lines[0].tax_category = summary_cat;
+                        tax_lines[0].tax_rate = summary_rate;
+                        tax_lines[0].tax_amount = summary_tax_total;
+                    } else {
+                        return Err(WireError::X12Parse(
+                            "810 summary-only TXI tax cannot be allocated across multiple lines when subtotal is zero; provide line-level TXI".into(),
+                        ));
                     }
-                    pct_sum
-                        .checked_div(Decimal::from(100))
-                        .ok_or_else(|| {
-                            WireError::X12Parse("810 summary tax percent division overflow".into())
-                        })?
-                        .normalize()
                 } else {
-                    summary_tax_total
+                    let effective_rate = summary_tax_total
                         .checked_div(subtotal)
                         .ok_or_else(|| {
                             WireError::X12Parse(format!(
                                 "810 summary tax rate division overflow ({summary_tax_total} / {subtotal})"
                             ))
                         })?
-                        .round_dp(6)
-                };
-                let summary_cat = regular_summary_taxes
-                    .iter()
-                    .find_map(|t| t.tax_category.clone())
-                    .unwrap_or_else(|| "S".to_string());
-                let mut remaining = summary_tax_total;
-                let last_idx = tax_lines.len().saturating_sub(1);
-                for (i, tl) in tax_lines.iter_mut().enumerate() {
-                    tl.tax_category = summary_cat.clone();
-                    tl.tax_rate = summary_rate;
-                    if i == last_idx {
-                        tl.tax_amount = remaining;
+                        .round_dp(6);
+                    let uniform_pct_rate = if all_have_pct {
+                        let mut pct_sum = Decimal::ZERO;
+                        for txi in &regular_summary_taxes {
+                            if let Some(p) = txi.percent {
+                                pct_sum = pct_sum.checked_add(p).ok_or_else(|| {
+                                    WireError::X12Parse(
+                                        "810 summary TXI tax percent overflow".into(),
+                                    )
+                                })?;
+                            }
+                        }
+                        let pct_rate = pct_sum
+                            .checked_div(Decimal::from(100))
+                            .ok_or_else(|| {
+                                WireError::X12Parse(
+                                    "810 summary tax percent division overflow".into(),
+                                )
+                            })?
+                            .normalize();
+                        let matches_uniform_base = subtotal
+                            .checked_mul(pct_rate)
+                            .and_then(|expected| expected.checked_sub(summary_tax_total))
+                            .is_some_and(|diff| diff.abs() <= Decimal::new(1, dp));
+                        matches_uniform_base.then_some(pct_rate)
                     } else {
-                        let alloc = tl
-                            .line_total
-                            .checked_mul(summary_rate)
+                        None
+                    };
+                    let summary_rate = uniform_pct_rate.unwrap_or(effective_rate);
+                    let mut remaining = summary_tax_total;
+                    let mut cum_base = Decimal::ZERO;
+                    let mut prev_cum_tax = Decimal::ZERO;
+                    let last_idx = tax_lines.len().saturating_sub(1);
+                    for (i, tl) in tax_lines.iter_mut().enumerate() {
+                        tl.tax_category = summary_cat.clone();
+                        tl.tax_rate = summary_rate;
+                        if i == last_idx {
+                            tl.tax_amount = remaining;
+                        } else {
+                            cum_base = cum_base.checked_add(tl.line_total).ok_or_else(|| {
+                                WireError::X12Parse(
+                                    "810 summary tax base accumulation overflow".into(),
+                                )
+                            })?;
+                            let cum_tax_raw = match cum_base.checked_mul(summary_tax_total) {
+                                Some(prod) => prod.checked_div(subtotal),
+                                None => cum_base
+                                    .checked_div(subtotal)
+                                    .and_then(|ratio| ratio.checked_mul(summary_tax_total)),
+                            }
                             .ok_or_else(|| {
                                 WireError::X12Parse("810 summary tax allocation overflow".into())
-                            })?
-                            .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
-                        tl.tax_amount = alloc;
-                        remaining = remaining.checked_sub(alloc).ok_or_else(|| {
-                            WireError::X12Parse("810 summary tax remainder overflow".into())
-                        })?;
+                            })?;
+                            let next_cum_tax = cum_tax_raw
+                                .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+                            let alloc = next_cum_tax.checked_sub(prev_cum_tax).ok_or_else(|| {
+                                WireError::X12Parse("810 summary tax allocation overflow".into())
+                            })?;
+                            prev_cum_tax = next_cum_tax;
+                            tl.tax_amount = alloc;
+                            remaining = remaining.checked_sub(alloc).ok_or_else(|| {
+                                WireError::X12Parse("810 summary tax remainder overflow".into())
+                            })?;
+                        }
                     }
                 }
             }
@@ -3119,10 +3533,7 @@ impl Edi810 {
         let declared_grand = self
             .total_amount
             .round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
-        let grand_diff = computed_grand
-            .checked_sub(declared_grand)
-            .ok_or_else(|| WireError::X12Parse("810 grand total comparison overflow".into()))?;
-        if grand_diff.abs() > Decimal::new(1, dp) {
+        if declared_grand != computed_grand {
             return Err(WireError::X12Parse(format!(
                 "810 TDS total ({declared_grand}) does not reconcile with lines + tax - withholding ({computed_grand})"
             )));
@@ -3298,10 +3709,10 @@ impl Edi810 {
             }
         }
 
-        // TDS01 uses ANSI X12 N2 implied-cents representation (e.g. 1250.00 -> "125000").
+        // TDS01 uses ANSI X12 N2 implied-cents for <=2dp currencies, or explicit dp-rounded decimal for >2dp (e.g. KWD/BHD).
         segs.push(X12Segment::new(
             "TDS",
-            vec![format_x12_n2(self.total_amount)],
+            vec![format_x12_tds(self.total_amount, self.currency.minor_units())],
         ));
         for tax in &self.summary_taxes {
             segs.push(emit_txi(tax));
@@ -3357,12 +3768,19 @@ impl Edi810 {
         let mut total_amount: Option<Decimal> = None;
         let mut summary_taxes = Vec::new();
         let mut carrier = None;
+        let mut in_lines = false;
         let mut in_summary = false;
+        let mut seen_cur = false;
         let mut ctt_count: Option<usize> = None;
 
         for seg in &tx.segments {
             match seg.id.as_str() {
                 "BIG" => {
+                    if invoice_date.is_some() {
+                        return Err(WireError::X12Parse(
+                            "810 transaction contains duplicate BIG segment".into(),
+                        ));
+                    }
                     invoice_date = Some(parse_x12_date(seg.elem(1))?);
                     invoice_number = seg.elem(2).to_string();
                     if !seg.elem(3).is_empty() {
@@ -3374,6 +3792,18 @@ impl Edi810 {
                     }
                 }
                 "CUR" => {
+                    if in_lines || in_summary {
+                        return Err(WireError::X12Parse(
+                            "810 CUR currency segment must appear in the header before IT1 lines"
+                                .into(),
+                        ));
+                    }
+                    if seen_cur {
+                        return Err(WireError::X12Parse(
+                            "810 transaction contains duplicate CUR segment".into(),
+                        ));
+                    }
+                    seen_cur = true;
                     if !seg.elem(2).is_empty() {
                         currency = Currency::new(seg.elem(2))?;
                     }
@@ -3388,34 +3818,44 @@ impl Edi810 {
                     }
                 }
                 "REF" => {
-                    references.push(X12Reference {
-                        qualifier: seg.elem(1).to_string(),
-                        value: seg.elem(2).to_string(),
-                        description: non_empty(seg.elem(3)),
-                    });
+                    if !in_lines && !in_summary {
+                        references.push(X12Reference {
+                            qualifier: seg.elem(1).to_string(),
+                            value: seg.elem(2).to_string(),
+                            description: non_empty(seg.elem(3)),
+                        });
+                    }
                 }
                 "N1" => {
-                    parties.push(X12Party {
-                        role: seg.elem(1).to_string(),
-                        name: seg.elem(2).to_string(),
-                        id_qualifier: non_empty(seg.elem(3)),
-                        id_code: non_empty(seg.elem(4)),
-                        street: None,
-                        street2: None,
-                        city: None,
-                        state: None,
-                        postal_code: None,
-                        country_iso2: None,
-                    });
+                    if !in_lines && !in_summary {
+                        parties.push(X12Party {
+                            role: seg.elem(1).to_string(),
+                            name: seg.elem(2).to_string(),
+                            id_qualifier: non_empty(seg.elem(3)),
+                            id_code: non_empty(seg.elem(4)),
+                            street: None,
+                            street2: None,
+                            city: None,
+                            state: None,
+                            postal_code: None,
+                            country_iso2: None,
+                        });
+                    }
                 }
                 "N3" => {
-                    if let Some(p) = parties.last_mut() {
+                    if !in_lines
+                        && !in_summary
+                        && let Some(p) = parties.last_mut()
+                    {
                         p.street = non_empty(seg.elem(1));
                         p.street2 = non_empty(seg.elem(2));
                     }
                 }
                 "N4" => {
-                    if let Some(p) = parties.last_mut() {
+                    if !in_lines
+                        && !in_summary
+                        && let Some(p) = parties.last_mut()
+                    {
                         p.city = non_empty(seg.elem(1));
                         p.state = non_empty(seg.elem(2));
                         p.postal_code = non_empty(seg.elem(3));
@@ -3423,37 +3863,62 @@ impl Edi810 {
                     }
                 }
                 "ITD" => {
-                    if !seg.elem(6).is_empty() {
-                        due_date = Some(parse_x12_date(seg.elem(6))?);
-                    }
-                    if !seg.elem(7).trim().is_empty() {
-                        let parsed = seg.elem(7).trim().parse::<u32>().map_err(|_| {
-                            WireError::X12Parse(format!(
-                                "invalid 810 ITD07 net_days '{}'",
-                                seg.elem(7)
-                            ))
-                        })?;
-                        if parsed > MAX_X12_NET_DAYS {
-                            return Err(WireError::X12Parse(format!(
-                                "810 ITD07 net_days {parsed} exceeds maximum allowed {MAX_X12_NET_DAYS} days"
-                            )));
+                    if !in_lines && !in_summary {
+                        if !seg.elem(6).is_empty() {
+                            due_date = Some(parse_x12_date(seg.elem(6))?);
                         }
-                        net_days = Some(parsed);
-                    }
-                    if !seg.elem(12).is_empty() {
-                        payment_terms = Some(seg.elem(12).to_string());
+                        if !seg.elem(7).trim().is_empty() {
+                            let parsed = seg.elem(7).trim().parse::<u32>().map_err(|_| {
+                                WireError::X12Parse(format!(
+                                    "invalid 810 ITD07 net_days '{}'",
+                                    seg.elem(7)
+                                ))
+                            })?;
+                            if parsed > MAX_X12_NET_DAYS {
+                                return Err(WireError::X12Parse(format!(
+                                    "810 ITD07 net_days {parsed} exceeds maximum allowed {MAX_X12_NET_DAYS} days"
+                                )));
+                            }
+                            net_days = Some(parsed);
+                        }
+                        if !seg.elem(12).is_empty() {
+                            payment_terms = Some(seg.elem(12).to_string());
+                        }
                     }
                 }
                 "DTM" => {
-                    if seg.elem(1) == "013" && !seg.elem(2).is_empty() {
+                    if !in_lines
+                        && !in_summary
+                        && seg.elem(1) == "013"
+                        && !seg.elem(2).is_empty()
+                    {
                         due_date = Some(parse_x12_date(seg.elem(2))?);
                     }
                 }
                 "IT1" => {
+                    if in_summary {
+                        return Err(WireError::X12Parse(
+                            "810 IT1 line segment cannot appear after TDS summary segment".into(),
+                        ));
+                    }
+                    in_lines = true;
                     let line_no: u32 = seg.elem(1).parse().unwrap_or((lines.len() + 1) as u32);
                     let quantity: Decimal = seg.elem(2).parse()?;
                     let unit = parse_x12_unit(seg.elem(3))?;
-                    let unit_price: Decimal = seg.elem(4).parse()?;
+                    let raw_unit_price: Decimal = seg.elem(4).parse()?;
+                    let basis_divisor = parse_x12_price_basis_divisor(seg.elem(5), "IT1")?;
+                    let unit_price = if basis_divisor == Decimal::ONE {
+                        raw_unit_price
+                    } else {
+                        raw_unit_price
+                            .checked_div(basis_divisor)
+                            .ok_or_else(|| {
+                                WireError::X12Parse(format!(
+                                    "810 IT1 line {line_no} unit price division overflow ({raw_unit_price} / {basis_divisor})"
+                                ))
+                            })?
+                            .normalize()
+                    };
                     let (_, part_id, _) = extract_po1_product_ids(seg)?;
                     lines.push(Edi810Line {
                         line_no,
@@ -3473,6 +3938,11 @@ impl Edi810 {
                     }
                 }
                 "TDS" => {
+                    if total_amount.is_some() {
+                        return Err(WireError::X12Parse(
+                            "810 transaction contains duplicate TDS segment".into(),
+                        ));
+                    }
                     in_summary = true;
                     total_amount = Some(parse_x12_n2(seg.elem(1))?);
                 }
@@ -3493,10 +3963,20 @@ impl Edi810 {
                         ref_value: non_empty(seg.elem(8)),
                     });
                 }
-                "CTT" if !seg.elem(1).is_empty() => {
-                    ctt_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
-                        WireError::X12Parse(format!("invalid 810 CTT01 '{}'", seg.elem(1)))
-                    })?);
+                "SAC" => {
+                    reject_nonzero_x12_sac(seg)?;
+                }
+                "CTT" => {
+                    if ctt_count.is_some() {
+                        return Err(WireError::X12Parse(
+                            "810 transaction contains duplicate CTT segment".into(),
+                        ));
+                    }
+                    if !seg.elem(1).is_empty() {
+                        ctt_count = Some(seg.elem(1).parse::<usize>().map_err(|_| {
+                            WireError::X12Parse(format!("invalid 810 CTT01 '{}'", seg.elem(1)))
+                        })?);
+                    }
                 }
                 _ => {}
             }
@@ -3518,9 +3998,9 @@ impl Edi810 {
                         l.line_no, l.quantity
                     )));
                 }
-                if l.unit_price <= Decimal::ZERO {
+                if l.unit_price < Decimal::ZERO {
                     return Err(WireError::X12Parse(format!(
-                        "810 IT1 line {} unit price must be positive on standard invoice, got {}",
+                        "810 IT1 line {} unit price cannot be negative on standard invoice, got {}",
                         l.line_no, l.unit_price
                     )));
                 }
@@ -3578,6 +4058,24 @@ pub fn tax_invoice_to_vendor_invoice(
     functional_currency: Currency,
     posting_date: NaiveDate,
 ) -> WireResult<VendorInvoice> {
+    if invoice.kind == InvoiceKind::CreditNote {
+        return Err(WireError::X12Parse(format!(
+            "TaxInvoice '{}' is a CreditNote and cannot be converted into a payable VendorInvoice",
+            invoice.invoice_id
+        )));
+    }
+    if invoice.fx_rate_to_functional <= Decimal::ZERO {
+        return Err(WireError::X12Parse(format!(
+            "TaxInvoice '{}' fx_rate_to_functional must be strictly positive, got {}",
+            invoice.invoice_id, invoice.fx_rate_to_functional
+        )));
+    }
+    if invoice.currency == functional_currency && invoice.fx_rate_to_functional != Decimal::ONE {
+        return Err(WireError::X12Parse(format!(
+            "TaxInvoice '{}' currency {} matches functional currency but fx_rate_to_functional is {} (expected 1)",
+            invoice.invoice_id, invoice.currency, invoice.fx_rate_to_functional
+        )));
+    }
     let po_id = invoice.reference_po.clone().ok_or_else(|| {
         WireError::X12Parse(format!(
             "TaxInvoice '{}' has no reference_po for 3-way match",
@@ -3605,11 +4103,7 @@ pub fn tax_invoice_to_vendor_invoice(
         posting_date,
         currency: invoice.currency,
         functional_currency,
-        fx_rate_to_functional: if invoice.currency == functional_currency {
-            Decimal::ONE
-        } else {
-            invoice.fx_rate_to_functional
-        },
+        fx_rate_to_functional: invoice.fx_rate_to_functional,
         lines,
     })
 }
@@ -3618,12 +4112,30 @@ pub fn tax_invoice_to_vendor_invoice(
 // Internal X12 Parsing & Formatting Helpers
 // ============================================================================
 
+fn validate_x12_token(val: &str, delims: &X12Delimiters, field: &str) -> WireResult<()> {
+    for ch in val.chars() {
+        if ch == delims.element
+            || ch == delims.segment
+            || ch == '\0'
+            || ch == '\r'
+            || ch == '\n'
+        {
+            return Err(WireError::X12Envelope(format!(
+                "X12 {field} contains forbidden delimiter or control character {ch:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn split_segments(remainder: &str, delims: &X12Delimiters) -> WireResult<Vec<X12Segment>> {
     let mut out = Vec::new();
     let mut parts = remainder.split(delims.segment).peekable();
     while let Some(raw_seg) = parts.next() {
-        let cleaned = if delims.segment == '\n' || delims.segment == '\r' {
-            raw_seg
+        let cleaned = if delims.segment == '\r' {
+            raw_seg.trim_matches('\n')
+        } else if delims.segment == '\n' {
+            raw_seg.trim_matches('\r')
         } else {
             raw_seg.trim_matches(['\r', '\n'])
         };
@@ -3700,12 +4212,17 @@ fn is_credit_note_code(s: &str) -> bool {
     matches!(s.trim().to_ascii_uppercase().as_str(), "CR" | "CN")
 }
 
-fn format_x12_n2(val: Decimal) -> String {
-    let rounded = val.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
-    if let Some(scaled) = rounded.checked_mul(Decimal::from(100)) {
-        scaled.trunc().to_string()
+fn format_x12_tds(val: Decimal, dp: u32) -> String {
+    if dp > 2 {
+        let rounded = val.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+        format!("{rounded:.prec$}", prec = dp as usize)
     } else {
-        format!("{rounded:.2}").replace('.', "")
+        let rounded = val.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
+        if let Some(scaled) = rounded.checked_mul(Decimal::from(100)) {
+            scaled.trunc().to_string()
+        } else {
+            format!("{rounded:.2}").replace('.', "")
+        }
     }
 }
 
@@ -3762,8 +4279,9 @@ fn parse_txi(seg: &X12Segment) -> WireResult<X12TaxInfo> {
 }
 
 fn extract_po1_product_ids(seg: &X12Segment) -> WireResult<(String, PartId, Option<String>)> {
-    let mut primary_qual: Option<String> = None;
-    let mut primary_id: Option<PartId> = None;
+    let mut buyer_pair: Option<(String, PartId)> = None;
+    let mut vendor_pair: Option<(String, PartId)> = None;
+    let mut fallback_pair: Option<(String, PartId)> = None;
     let mut vendor_id: Option<String> = None;
 
     let mut idx = 6usize;
@@ -3773,22 +4291,19 @@ fn extract_po1_product_ids(seg: &X12Segment) -> WireResult<(String, PartId, Opti
         if !q.is_empty() && !v.is_empty() {
             match q {
                 "BP" | "IN" | "SK" | "MG" => {
-                    if primary_id.is_none() {
-                        primary_qual = Some(q.to_string());
-                        primary_id = Some(PartId::new(v));
+                    if buyer_pair.is_none() {
+                        buyer_pair = Some((q.to_string(), PartId::new(v)));
                     }
                 }
                 "VP" | "VN" => {
                     vendor_id = Some(v.to_string());
-                    if primary_id.is_none() {
-                        primary_qual = Some(q.to_string());
-                        primary_id = Some(PartId::new(v));
+                    if vendor_pair.is_none() {
+                        vendor_pair = Some((q.to_string(), PartId::new(v)));
                     }
                 }
                 _ => {
-                    if primary_id.is_none() {
-                        primary_qual = Some(q.to_string());
-                        primary_id = Some(PartId::new(v));
+                    if fallback_pair.is_none() {
+                        fallback_pair = Some((q.to_string(), PartId::new(v)));
                     }
                 }
             }
@@ -3796,17 +4311,16 @@ fn extract_po1_product_ids(seg: &X12Segment) -> WireResult<(String, PartId, Opti
         idx += 2;
     }
 
-    let part_id = primary_id.ok_or_else(|| {
-        WireError::X12Parse(format!(
-            "{} segment missing product ID qualifier/value pair",
-            seg.id
-        ))
-    })?;
-    Ok((
-        primary_qual.unwrap_or_else(|| "BP".to_string()),
-        part_id,
-        vendor_id,
-    ))
+    let (primary_qual, part_id) = buyer_pair
+        .or(vendor_pair)
+        .or(fallback_pair)
+        .ok_or_else(|| {
+            WireError::X12Parse(format!(
+                "{} segment missing product ID qualifier/value pair",
+                seg.id
+            ))
+        })?;
+    Ok((primary_qual, part_id, vendor_id))
 }
 
 /// Maps canonical BOMCAD [`Unit`] to standard ANSI X12 DE 355 Unit of Measure code.
@@ -3838,7 +4352,7 @@ pub fn unit_to_x12(unit: Unit) -> &'static str {
         Unit::Cm2 => "CMK",
         Unit::M2 => "SM",
         Unit::Ft2 => "SF",
-        Unit::Sec => "MJ",
+        Unit::Sec => "03",
         Unit::Min => "MN",
         Unit::Hr => "HR",
         Unit::Day => "DA",
@@ -3875,12 +4389,152 @@ pub fn parse_x12_unit(code: &str) -> WireResult<Unit> {
         "GA" => Ok(Unit::Gal),
         "SM" => Ok(Unit::M2),
         "SF" => Ok(Unit::Ft2),
+        "03" | "SC" | "SEC" => Ok(Unit::Sec),
         "MN" => Ok(Unit::Min),
         "HR" => Ok(Unit::Hr),
         "DA" => Ok(Unit::Day),
         "AM" => Ok(Unit::Amp),
         other => Ok(Unit::parse(other)?),
     }
+}
+
+fn parse_x12_price_basis_divisor(code: &str, seg_id: &str) -> WireResult<Decimal> {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "" | "PE" => Ok(Decimal::ONE),
+        "TE" => Ok(Decimal::from(10)),
+        "CP" | "HP" => Ok(Decimal::from(100)),
+        "TP" => Ok(Decimal::from(1000)),
+        other => Err(WireError::X12Parse(format!(
+            "unsupported {seg_id}05 basis of unit price code '{other}'"
+        ))),
+    }
+}
+
+fn reject_nonzero_x12_sac(seg: &X12Segment) -> WireResult<()> {
+    let amt_raw = seg.elem(5).trim();
+    if !amt_raw.is_empty() {
+        let amt = parse_x12_n2(amt_raw)?;
+        if !amt.is_zero() {
+            return Err(WireError::X12Parse(format!(
+                "unsupported non-zero 810 SAC allowance/charge segment (indicator='{}', code='{}', amount={amt})",
+                seg.elem(1),
+                seg.elem(2)
+            )));
+        }
+    }
+    let pct_raw = seg.elem(7).trim();
+    if !pct_raw.is_empty() {
+        let pct: Decimal = pct_raw.parse()?;
+        if !pct.is_zero() {
+            return Err(WireError::X12Parse(format!(
+                "unsupported non-zero 810 SAC allowance/charge percent (indicator='{}', code='{}', percent={pct})",
+                seg.elem(1),
+                seg.elem(2)
+            )));
+        }
+    }
+    let rate_raw = seg.elem(8).trim();
+    if !rate_raw.is_empty() {
+        let rate: Decimal = rate_raw.parse()?;
+        if !rate.is_zero() {
+            return Err(WireError::X12Parse(format!(
+                "unsupported non-zero 810 SAC allowance/charge rate (indicator='{}', code='{}', rate={rate})",
+                seg.elem(1),
+                seg.elem(2)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn apply_x12_line_tax_rounding_delta(
+    lines: &mut [TaxInvoiceLine],
+    delta: Decimal,
+    is_credit_note: bool,
+) -> WireResult<()> {
+    if delta.is_zero() {
+        return Ok(());
+    }
+    let target_idx = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            (!l.tax_amount.is_zero() || !l.tax_rate.is_zero())
+                && (is_credit_note
+                    || l.tax_amount
+                        .checked_add(delta)
+                        .is_some_and(|v| v >= Decimal::ZERO))
+        })
+        .max_by_key(|(idx, l)| (l.tax_amount.abs(), l.line_total.abs(), *idx))
+        .or_else(|| {
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    is_credit_note
+                        || l.tax_amount
+                            .checked_add(delta)
+                            .is_some_and(|v| v >= Decimal::ZERO)
+                })
+                .max_by_key(|(idx, l)| (l.line_total.abs(), *idx))
+        })
+        .map(|(idx, _)| idx)
+        .ok_or_else(|| {
+            WireError::X12Parse(format!(
+                "810 cannot apply tax rounding adjustment ({delta}) to any line without violating non-negativity"
+            ))
+        })?;
+    lines[target_idx].tax_amount = lines[target_idx]
+        .tax_amount
+        .checked_add(delta)
+        .ok_or_else(|| WireError::X12Parse("810 line tax rounding adjustment overflow".into()))?;
+    Ok(())
+}
+
+fn apply_x12_line_wh_rounding_delta(
+    lines: &mut [TaxInvoiceLine],
+    delta: Decimal,
+    is_credit_note: bool,
+) -> WireResult<()> {
+    if delta.is_zero() {
+        return Ok(());
+    }
+    let target_idx = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            (!l.withholding_amount.is_zero() || !l.withholding_rate.is_zero())
+                && (is_credit_note
+                    || l.withholding_amount
+                        .checked_add(delta)
+                        .is_some_and(|v| v >= Decimal::ZERO))
+        })
+        .max_by_key(|(idx, l)| (l.withholding_amount.abs(), l.line_total.abs(), *idx))
+        .or_else(|| {
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    is_credit_note
+                        || l.withholding_amount
+                            .checked_add(delta)
+                            .is_some_and(|v| v >= Decimal::ZERO)
+                })
+                .max_by_key(|(idx, l)| (l.line_total.abs(), *idx))
+        })
+        .map(|(idx, _)| idx)
+        .ok_or_else(|| {
+            WireError::X12Parse(format!(
+                "810 cannot apply withholding rounding adjustment ({delta}) to any line without violating non-negativity"
+            ))
+        })?;
+    lines[target_idx].withholding_amount = lines[target_idx]
+        .withholding_amount
+        .checked_add(delta)
+        .ok_or_else(|| {
+            WireError::X12Parse("810 line withholding rounding adjustment overflow".into())
+        })?;
+    Ok(())
 }
 
 fn non_empty(s: &str) -> Option<String> {

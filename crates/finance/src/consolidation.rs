@@ -202,6 +202,12 @@ enum EntryFifoAction {
         relieved_pools: Vec<(String, Decimal, BTreeMap<IcOriginKey, Decimal>)>,
         wip_exits: Vec<(InvExitKind, BTreeMap<IcOriginKey, Decimal>)>,
     },
+    Mr21Reval {
+        part: Option<PartId>,
+        dropped_layers: Vec<FifoInvLayer>,
+        scaled_layers: Vec<(Option<String>, Decimal, Decimal, BTreeMap<IcOriginKey, Decimal>)>,
+        total_released_ic: BTreeMap<IcOriginKey, Decimal>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -990,6 +996,59 @@ impl FifoFlowTracker {
                             self.record_ic_exit(company, &ic_w, &exit_kind, false, -Decimal::ONE);
                         }
                     }
+                    EntryFifoAction::Mr21Reval {
+                        part,
+                        dropped_layers,
+                        scaled_layers,
+                        total_released_ic,
+                    } => {
+                        if !total_released_ic.is_empty() {
+                            self.record_ic_exit(
+                                company,
+                                &total_released_ic,
+                                &InvExitKind::MfgVar5110,
+                                false,
+                                -Decimal::ONE,
+                            );
+                        }
+                        let q = queues.entry(part).or_default();
+                        let mut restored_slots = vec![false; q.len()];
+                        for (src_id, old_rem, new_rem, released_ic) in scaled_layers {
+                            let rem_restore = old_rem - new_rem;
+                            let match_idx = q
+                                .iter()
+                                .enumerate()
+                                .find(|(i, l)| {
+                                    !restored_slots[*i]
+                                        && l.source_entry_id == src_id
+                                        && l.remaining == new_rem
+                                })
+                                .or_else(|| {
+                                    q.iter().enumerate().find(|(i, l)| {
+                                        !restored_slots[*i] && l.source_entry_id == src_id
+                                    })
+                                })
+                                .map(|(i, _)| i);
+                            if let Some(idx) = match_idx {
+                                restored_slots[idx] = true;
+                                if let Some(layer) = q.get_mut(idx) {
+                                    layer.remaining =
+                                        (layer.remaining + rem_restore).max(Decimal::ZERO);
+                                    merge_ic_weights(&mut layer.ic_weights, &released_ic);
+                                }
+                            } else if rem_restore > Decimal::ZERO || !released_ic.is_empty() {
+                                q.push_back(FifoInvLayer {
+                                    remaining: rem_restore.max(Decimal::ZERO),
+                                    ic_weights: released_ic,
+                                    source_entry_id: src_id,
+                                });
+                            }
+                        }
+                        q.retain(|l| l.remaining > Decimal::ZERO);
+                        for layer in dropped_layers.into_iter().rev() {
+                            q.push_front(layer);
+                        }
+                    }
                 }
             }
             return;
@@ -1016,9 +1075,10 @@ impl FifoFlowTracker {
             });
 
         // 1. Handle MR21 standard-cost revaluations (non-WIP inventory + 5110 only) by scaling
-        //    layer carrying values while preserving original embodied IC receipt weights; if a
-        //    write-down reduces a layer's carrying value to zero, release its embodied IC weights
-        //    to MfgVar5110 before dropping it so 1395 never traps negative consolidated inventory.
+        //    layer carrying values. On write-downs (*net_inv < 0), proportionally scale each layer's
+        //    embodied IC weights down by `ratio` and release the written-down delta to MfgVar5110
+        //    so consolidated inventory and subsequent external COGS remain non-negative and
+        //    continuous with a full write-down to zero. Upward write-ups preserve embodied IC weights.
         if has_only_stock_inv_and_5110 && has_5110_line && !is_261_usage_only {
             for (opt_part, net_inv) in &stock_inv_net_by_part {
                 if net_inv.is_zero() {
@@ -1029,32 +1089,76 @@ impl FifoFlowTracker {
                     if old_sum > Decimal::ZERO {
                         let new_sum = (old_sum + *net_inv).max(Decimal::ZERO);
                         let ratio = new_sum / old_sum;
+                        let is_writedown = *net_inv < Decimal::ZERO;
                         let mut dropped_layers: Vec<FifoInvLayer> = Vec::new();
+                        let mut scaled_layers: Vec<(
+                            Option<String>,
+                            Decimal,
+                            Decimal,
+                            BTreeMap<IcOriginKey, Decimal>,
+                        )> = Vec::new();
+                        let mut total_released_ic: BTreeMap<IcOriginKey, Decimal> = BTreeMap::new();
                         for layer in q.iter_mut() {
+                            let old_rem = layer.remaining;
                             let scaled = (layer.remaining * ratio)
                                 .round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven);
                             if scaled <= Decimal::ZERO {
+                                merge_ic_weights(&mut total_released_ic, &layer.ic_weights);
                                 dropped_layers.push(layer.clone());
                                 layer.remaining = Decimal::ZERO;
                             } else {
                                 layer.remaining = scaled;
+                                let mut layer_released_ic: BTreeMap<IcOriginKey, Decimal> =
+                                    BTreeMap::new();
+                                if is_writedown && ratio < Decimal::ONE {
+                                    for (k, w) in &mut layer.ic_weights {
+                                        if *w <= Decimal::ZERO {
+                                            continue;
+                                        }
+                                        let new_w = (*w * ratio)
+                                            .round_dp_with_strategy(
+                                                6,
+                                                RoundingStrategy::MidpointNearestEven,
+                                            )
+                                            .min(*w)
+                                            .max(Decimal::ZERO);
+                                        let released = *w - new_w;
+                                        if released > Decimal::ZERO {
+                                            *w = new_w;
+                                            *layer_released_ic
+                                                .entry(k.clone())
+                                                .or_insert(Decimal::ZERO) += released;
+                                            *total_released_ic
+                                                .entry(k.clone())
+                                                .or_insert(Decimal::ZERO) += released;
+                                        }
+                                    }
+                                    layer.ic_weights.retain(|_, w| *w > Decimal::ZERO);
+                                }
+                                scaled_layers.push((
+                                    layer.source_entry_id.clone(),
+                                    old_rem,
+                                    scaled,
+                                    layer_released_ic,
+                                ));
                             }
                         }
                         q.retain(|l| l.remaining > Decimal::ZERO);
-                        for layer in &dropped_layers {
+                        if !total_released_ic.is_empty() {
                             self.record_ic_exit(
                                 company,
-                                &layer.ic_weights,
+                                &total_released_ic,
                                 &InvExitKind::MfgVar5110,
                                 is_before,
                                 Decimal::ONE,
                             );
                         }
-                        if !dropped_layers.is_empty() {
-                            recorded_actions.push(EntryFifoAction::PoppedExit {
+                        if !dropped_layers.is_empty() || !scaled_layers.is_empty() {
+                            recorded_actions.push(EntryFifoAction::Mr21Reval {
                                 part: opt_part.clone(),
-                                exit_kind: InvExitKind::MfgVar5110,
-                                layers: dropped_layers,
+                                dropped_layers,
+                                scaled_layers,
+                                total_released_ic,
                             });
                         }
                     }
@@ -1161,9 +1265,19 @@ impl FifoFlowTracker {
                     dest_shares.push(scrap_out);
                     exit_kinds.push(InvExitKind::Scrap5120);
                 }
-                if dest_shares.is_empty() && mfg_var_net > Decimal::ZERO {
-                    dest_shares.push(mfg_var_net);
-                    exit_kinds.push(InvExitKind::MfgVar5110);
+                let other_dest_sum: Decimal = dest_shares.iter().copied().sum();
+                if mfg_var_net > Decimal::ZERO
+                    && (dest_shares.is_empty() || wip_cr > other_dest_sum)
+                {
+                    let var_share = if dest_shares.is_empty() {
+                        mfg_var_net
+                    } else {
+                        mfg_var_net.min(wip_cr - other_dest_sum)
+                    };
+                    if var_share > Decimal::ZERO {
+                        dest_shares.push(var_share);
+                        exit_kinds.push(InvExitKind::MfgVar5110);
+                    }
                 }
 
                 let split_weights = split_ic_weights(&taken_ic, &dest_shares);
@@ -1698,6 +1812,27 @@ fn sto_part_exit_split(
     splits: &BTreeMap<(CompanyCode, CompanyCode, Option<PartId>), ExitSplit>,
     entity_splits: &BTreeMap<CompanyCode, ExitSplit>,
 ) -> ExitSplit {
+    let fallback_to_pair_untagged = || -> ExitSplit {
+        let has_any_part_tagged = stats.iter().any(|((b, s, p, pr), st)| {
+            b == buyer && s == seller && p.is_some() && *pr == is_prior && st.received > Decimal::ZERO
+        });
+        if !has_any_part_tagged {
+            let untagged_recv = stats
+                .get(&(buyer.clone(), seller.clone(), None, is_prior))
+                .map(|s| s.received)
+                .unwrap_or(Decimal::ZERO);
+            if untagged_recv > Decimal::ZERO {
+                return splits
+                    .get(&(buyer.clone(), seller.clone(), None))
+                    .copied()
+                    .unwrap_or_default();
+            }
+        }
+        // Part-tagged STO that the buyer has not yet received into inventory/in-transit
+        // must stay 0% realized rather than falling back to entity-level exit fraction.
+        ExitSplit::default()
+    };
+
     if let Some(part) = opt_part {
         let key = (buyer.clone(), seller.clone(), Some(part.clone()));
         let recv = stats
@@ -1707,9 +1842,7 @@ fn sto_part_exit_split(
         return if recv > Decimal::ZERO {
             splits.get(&key).copied().unwrap_or_default()
         } else {
-            // Part-tagged STO that the buyer has not yet received into inventory/in-transit
-            // must stay 0% realized rather than falling back to entity-level exit fraction.
-            ExitSplit::default()
+            fallback_to_pair_untagged()
         };
     }
 
@@ -1750,7 +1883,7 @@ fn sto_part_exit_split(
                 mfg_var_frac: mf,
             }
         } else {
-            ExitSplit::default()
+            fallback_to_pair_untagged()
         };
     }
 

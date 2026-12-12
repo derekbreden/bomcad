@@ -96,11 +96,24 @@ pub struct InvoiceMatchCopilotReport {
 }
 
 /// Parses an ANSI X12 `810` invoice interchange into canonical [`TaxInvoice`] document(s).
-pub fn parse_x12_810(raw: &str, default_company: CompanyCode) -> Result<Vec<TaxInvoice>, String> {
+fn parse_x12_810_with_fx(
+    raw: &str,
+    default_company: CompanyCode,
+) -> Result<Vec<(TaxInvoice, Option<Decimal>)>, String> {
     let (_, docs) = Edi810::parse(raw).map_err(|e| e.to_string())?;
     docs.iter()
-        .map(|d| d.to_tax_invoice(default_company.clone()).map_err(|e| e.to_string()))
+        .map(|d| {
+            let inv = d
+                .to_tax_invoice(default_company.clone())
+                .map_err(|e| e.to_string())?;
+            Ok((inv, d.fx_rate))
+        })
         .collect()
+}
+
+pub fn parse_x12_810(raw: &str, default_company: CompanyCode) -> Result<Vec<TaxInvoice>, String> {
+    parse_x12_810_with_fx(raw, default_company)
+        .map(|pairs| pairs.into_iter().map(|(inv, _)| inv).collect())
 }
 
 /// Parses a SAP `INVOIC02` IDoc (pipe flat-file or XML) into a canonical [`TaxInvoice`].
@@ -174,6 +187,87 @@ pub fn run_invoice_match_copilot(
 ) -> ErpResult<InvoiceMatchCopilotReport> {
     let format = req.payload.format_label().to_string();
     let (validation, parsed_opt) = validate_and_parse_payload(req);
+    run_invoice_match_with_parsed(req, format, validation, parsed_opt, queue, store, actor)
+}
+
+/// Validates and runs 3-way matching for EVERY `ST*810 ... SE` invoice transaction set inside an
+/// ANSI X12 `810` interchange without dropping trailing invoices.
+///
+/// For non-X12 payloads, delegates to [`run_invoice_match_copilot`] and returns a 1-element vector.
+pub fn run_invoice_match_copilot_x12_batch(
+    req: &InvoiceMatchRequest,
+    queue: &mut ApprovalQueue,
+    store: &dyn EventStore,
+    actor: &Actor,
+) -> ErpResult<Vec<InvoiceMatchCopilotReport>> {
+    let IncomingInvoicePayload::EdiX12_810(raw) = &req.payload else {
+        return Ok(vec![run_invoice_match_copilot(req, queue, store, actor)?]);
+    };
+    let format = req.payload.format_label().to_string();
+    match parse_x12_810_with_fx(raw, req.company.clone()) {
+        Ok(invoices) if !invoices.is_empty() => {
+            let mut reports = Vec::with_capacity(invoices.len());
+            for (inv, explicit_fx) in invoices {
+                if inv.reference_po.is_some() {
+                    let _ = tax_invoice_to_vendor_invoice(
+                        &inv,
+                        VendorId::new("X12-VENDOR"),
+                        req.functional_currency,
+                        req.posting_date,
+                    );
+                }
+                let report = ValidationReport {
+                    valid: true,
+                    validator: "bomcad-wire:x12-810".to_string(),
+                    errors: Vec::new(),
+                    warnings: Vec::new(),
+                };
+                reports.push(run_invoice_match_with_parsed(
+                    req,
+                    format.clone(),
+                    report,
+                    Some(parsed_from_tax_invoice(&inv, explicit_fx)),
+                    queue,
+                    store,
+                    actor,
+                )?);
+            }
+            Ok(reports)
+        }
+        Ok(_) => {
+            let validation = ValidationReport {
+                valid: false,
+                validator: "bomcad-wire:x12-810".to_string(),
+                errors: vec!["X12 interchange contained zero 810 invoices".into()],
+                warnings: Vec::new(),
+            };
+            Ok(vec![run_invoice_match_with_parsed(
+                req, format, validation, None, queue, store, actor,
+            )?])
+        }
+        Err(err) => {
+            let validation = ValidationReport {
+                valid: false,
+                validator: "bomcad-wire:x12-810".to_string(),
+                errors: vec![err],
+                warnings: Vec::new(),
+            };
+            Ok(vec![run_invoice_match_with_parsed(
+                req, format, validation, None, queue, store, actor,
+            )?])
+        }
+    }
+}
+
+fn run_invoice_match_with_parsed(
+    req: &InvoiceMatchRequest,
+    format: String,
+    validation: ValidationReport,
+    parsed_opt: Option<ParsedInvoiceData>,
+    queue: &mut ApprovalQueue,
+    store: &dyn EventStore,
+    actor: &Actor,
+) -> ErpResult<InvoiceMatchCopilotReport> {
 
     let invoice_id = parsed_opt
         .as_ref()
@@ -243,9 +337,8 @@ pub fn run_invoice_match_copilot(
                     let fx_rate = if parsed.currency == req.functional_currency {
                         Decimal::ONE
                     } else {
-                        parsed
-                            .fx_rate
-                            .or(req.fx_rate_override)
+                        req.fx_rate_override
+                            .or(parsed.fx_rate)
                             .unwrap_or(po.fx_rate_to_functional)
                     };
                     let inv_lines: Vec<VendorInvoiceLine> = parsed
@@ -697,9 +790,27 @@ fn validate_and_parse_payload(
             (validation, parsed)
         }
         IncomingInvoicePayload::EdiX12_810(raw) => {
-            match parse_x12_810(raw, req.company.clone()) {
+            match parse_x12_810_with_fx(raw, req.company.clone()) {
                 Ok(mut invoices) => {
-                    if let Some(inv) = invoices.drain(..).next() {
+                    if invoices.len() > 1 {
+                        let ids: Vec<&str> = invoices
+                            .iter()
+                            .map(|(i, _)| i.invoice_id.as_str())
+                            .collect();
+                        (
+                            ValidationReport {
+                                valid: false,
+                                validator: "bomcad-wire:x12-810".to_string(),
+                                errors: vec![format!(
+                                    "X12 810 interchange contains {} invoices ({}); split interchange or use run_invoice_match_copilot_x12_batch",
+                                    invoices.len(),
+                                    ids.join(", ")
+                                )],
+                                warnings: Vec::new(),
+                            },
+                            None,
+                        )
+                    } else if let Some((inv, explicit_fx)) = invoices.drain(..).next() {
                         // Also verify canonical `tax_invoice_to_vendor_invoice` compatibility when reference_po exists.
                         if inv.reference_po.is_some() {
                             let _ = tax_invoice_to_vendor_invoice(
@@ -715,7 +826,7 @@ fn validate_and_parse_payload(
                             errors: Vec::new(),
                             warnings: Vec::new(),
                         };
-                        (report, Some(parsed_from_tax_invoice(&inv)))
+                        (report, Some(parsed_from_tax_invoice(&inv, explicit_fx)))
                     } else {
                         (
                             ValidationReport {
@@ -741,7 +852,7 @@ fn validate_and_parse_payload(
         }
         IncomingInvoicePayload::SapIdocInvoic02(raw) => {
             match parse_idoc_invoic02(raw, req.company.clone()) {
-                Ok((_, inv)) => {
+                Ok((idoc, inv)) => {
                     if inv.reference_po.is_some() {
                         let _ = tax_invoice_to_vendor_invoice(
                             &inv,
@@ -756,7 +867,7 @@ fn validate_and_parse_payload(
                         errors: Vec::new(),
                         warnings: Vec::new(),
                     };
-                    (report, Some(parsed_from_tax_invoice(&inv)))
+                    (report, Some(parsed_from_tax_invoice(&inv, idoc.header.wkurs)))
                 }
                 Err(err) => (
                     ValidationReport {
@@ -772,7 +883,7 @@ fn validate_and_parse_payload(
     }
 }
 
-fn parsed_from_tax_invoice(inv: &TaxInvoice) -> ParsedInvoiceData {
+fn parsed_from_tax_invoice(inv: &TaxInvoice, explicit_fx: Option<Decimal>) -> ParsedInvoiceData {
     let document_kind = match inv.kind {
         InvoiceKind::CreditNote => ParsedDocumentKind::CreditNote {
             source_code: "TaxInvoice:CreditNote".to_string(),
@@ -785,7 +896,7 @@ fn parsed_from_tax_invoice(inv: &TaxInvoice) -> ParsedInvoiceData {
         po_id: inv.reference_po.clone(),
         invoice_date: inv.issue_datetime.date_naive(),
         currency: inv.currency,
-        fx_rate: Some(inv.fx_rate_to_functional),
+        fx_rate: explicit_fx,
         seller_tax_id: (!inv.seller.tax_id.trim().is_empty()).then(|| inv.seller.tax_id.clone()),
         seller_name: (!inv.seller.legal_name.trim().is_empty())
             .then(|| inv.seller.legal_name.clone()),

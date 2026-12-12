@@ -5746,3 +5746,360 @@ pub fn verify_cancellation_xml(xml: &str) -> ErpResult<ValidationReport> {
         warnings: Vec::new(),
     })
 }
+
+fn is_valid_sat_estatus_uuid(code: &str) -> bool {
+    matches!(
+        code.trim(),
+        "201" | "202" | "203" | "204" | "205" | "206" | "207" | "208" | "209" | "210" | "211"
+            | "212" | "300" | "301" | "302" | "303" | "304" | "305" | "306" | "307" | "308"
+    )
+}
+
+/// Validates a SAT CFDI cancellation acknowledgment (`<Acuse>`) XML document:
+/// - Rejects unsafe DOCTYPE/ENTITY declarations and enforces whole-document XML well-formedness
+///   via offline `xmllint --nonet --noout -`.
+/// - Structurally parses via `quick_xml` enforcing a single `<Acuse>` root with
+///   `xmlns="http://cancelacfd.sat.gob.mx"`, strict `sat_catalogs::validate_rfc`, strict
+///   `is_valid_sat_fecha`, accumulated `Text`+`CData` validation of every `<Folios>` child
+///   (`Uuid::parse_str` + SAT `EstatusUUID` allowlist + duplicate/nested tag rejection).
+/// - Structurally extracts the single direct-child XMLDSig `<Signature>` regardless of prefix
+///   or default namespace and validates it against vendored W3C `xmldsig-core-schema.xsd`.
+/// - Cryptographically verifies the enveloped SHA-256 digest and OpenSSL RSA-SHA256 signature.
+pub fn validate_acuse_cancelacion_xml(xml: &str) -> ErpResult<ValidationReport> {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    // 1. Reject unsafe DOCTYPE/ENTITY declarations and enforce whole-document XML well-formedness.
+    let wf_outcome = validate_well_formed_xml(xml.as_bytes())?;
+    if !wf_outcome.valid {
+        for e in wf_outcome.errors {
+            errors.push(format!("[SAT-Acuse-XML] {e}"));
+        }
+    }
+
+    // 2. Full structural parse via `quick_xml` without `trim_text(true)` so inter-chunk whitespace
+    //    around comments is never collapsed and Text + CData chunks accumulate identically to C14N.
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut text_stack: Vec<String> = Vec::new();
+    let mut root_seen = false;
+    let mut root_local = String::new();
+    let mut root_xmlns: Option<String> = None;
+    let mut rfc_emisor = String::new();
+    let mut fecha = String::new();
+    let mut current_folio_uuid: Option<String> = None;
+    let mut current_folio_status: Option<String> = None;
+    let mut folios: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut sig_count = 0usize;
+    let mut embedded_cert_b64 = String::new();
+    let mut has_signed_info = false;
+    let mut has_sig_value = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.is_empty() {
+                    if root_seen {
+                        errors.push("[SAT-Acuse] multiple root elements detected".into());
+                    }
+                    root_seen = true;
+                    root_local = local.clone();
+                    if local != "Acuse" {
+                        errors.push(format!(
+                            "[SAT-Acuse] expected root element <Acuse>, found <{local}>"
+                        ));
+                    } else {
+                        root_xmlns = extract_element_xmlns(&e);
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                            let v = attr
+                                .unescape_value()
+                                .map(|c| c.into_owned())
+                                .unwrap_or_default();
+                            match k.as_str() {
+                                "RfcEmisor" => rfc_emisor = v,
+                                "Fecha" => fecha = v,
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if stack.len() == 1 && stack[0] == "Acuse" {
+                    if local == "Folios" {
+                        current_folio_uuid = None;
+                        current_folio_status = None;
+                    } else if local == "Signature" {
+                        sig_count += 1;
+                    }
+                } else if stack.len() == 3
+                    && stack[0] == "Acuse"
+                    && stack[1] == "Folios"
+                    && (stack[2] == "UUID" || stack[2] == "EstatusUUID")
+                {
+                    errors.push(format!(
+                        "[SAT-Acuse] unexpected nested element <{local}> inside <{}>",
+                        stack[2]
+                    ));
+                } else if stack.len() >= 2 && stack[0] == "Acuse" && stack[1] == "Signature" {
+                    if local == "SignedInfo" {
+                        has_signed_info = true;
+                    } else if local == "SignatureValue" {
+                        has_sig_value = true;
+                    }
+                }
+                stack.push(local);
+                text_stack.push(String::new());
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.is_empty() {
+                    root_seen = true;
+                    root_local = local.clone();
+                    if local == "Acuse" {
+                        root_xmlns = extract_element_xmlns(&e);
+                    }
+                    errors.push(format!(
+                        "[SAT-Acuse] empty root element <{local}/> missing required children"
+                    ));
+                } else if stack.len() == 1 && stack[0] == "Acuse" {
+                    if local == "Folios" {
+                        folios.push((None, None));
+                    } else if local == "Signature" {
+                        sig_count += 1;
+                    }
+                } else if stack.len() == 2 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                    if local == "UUID" {
+                        if current_folio_uuid.is_some() {
+                            errors.push(
+                                "[SAT-Acuse] duplicate <UUID> element inside <Folios>".into(),
+                            );
+                        } else {
+                            current_folio_uuid = Some(String::new());
+                        }
+                    } else if local == "EstatusUUID" {
+                        if current_folio_status.is_some() {
+                            errors.push(
+                                "[SAT-Acuse] duplicate <EstatusUUID> element inside <Folios>"
+                                    .into(),
+                            );
+                        } else {
+                            current_folio_status = Some(String::new());
+                        }
+                    }
+                } else if stack.len() == 3
+                    && stack[0] == "Acuse"
+                    && stack[1] == "Folios"
+                    && (stack[2] == "UUID" || stack[2] == "EstatusUUID")
+                {
+                    errors.push(format!(
+                        "[SAT-Acuse] unexpected nested element <{local}/> inside <{}>",
+                        stack[2]
+                    ));
+                }
+            }
+            Ok(Event::Text(t)) => match t.unescape() {
+                Ok(txt) => {
+                    if let Some(cur) = text_stack.last_mut() {
+                        cur.push_str(&txt);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("[SAT-Acuse-XML] invalid XML character data: {e}"));
+                    break;
+                }
+            },
+            Ok(Event::CData(c)) => match std::str::from_utf8(c.as_ref()) {
+                Ok(txt) => {
+                    if let Some(cur) = text_stack.last_mut() {
+                        cur.push_str(txt);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "[SAT-Acuse-XML] invalid UTF-8 in CDATA section: {e}"
+                    ));
+                    break;
+                }
+            },
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if stack.last().map(String::as_str) == Some(local.as_str()) {
+                    let raw_text = text_stack.pop().unwrap_or_default();
+                    let trimmed = raw_text.trim();
+                    let depth = stack.len();
+                    if depth == 3 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                        if stack[2] == "UUID" {
+                            if current_folio_uuid.is_some() {
+                                errors.push(
+                                    "[SAT-Acuse] duplicate <UUID> element inside <Folios>".into(),
+                                );
+                            } else {
+                                current_folio_uuid = Some(trimmed.to_string());
+                            }
+                        } else if stack[2] == "EstatusUUID" {
+                            if current_folio_status.is_some() {
+                                errors.push(
+                                    "[SAT-Acuse] duplicate <EstatusUUID> element inside <Folios>"
+                                        .into(),
+                                );
+                            } else {
+                                current_folio_status = Some(trimmed.to_string());
+                            }
+                        }
+                    } else if depth >= 4
+                        && stack[0] == "Acuse"
+                        && stack[1] == "Signature"
+                        && stack.last().map(String::as_str) == Some("X509Certificate")
+                    {
+                        if !trimmed.is_empty() {
+                            embedded_cert_b64.push_str(trimmed);
+                        }
+                    } else if depth == 2 && stack[0] == "Acuse" && stack[1] == "Folios" {
+                        folios.push((current_folio_uuid.take(), current_folio_status.take()));
+                    }
+                    stack.pop();
+                } else {
+                    errors.push(format!("[SAT-Acuse-XML] mismatched closing tag </{local}>"));
+                    break;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                errors.push(format!("[SAT-Acuse-XML] quick_xml parse error: {e}"));
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !root_seen {
+        errors.push("[SAT-Acuse] missing <Acuse> root element".into());
+    } else if root_local == "Acuse" {
+        match root_xmlns.as_deref() {
+            Some(ns) if ns == CANCELACION_NAMESPACE => {}
+            Some(other) => errors.push(format!(
+                "[SAT-Acuse] unexpected root xmlns '{other}', expected '{CANCELACION_NAMESPACE}'"
+            )),
+            None => errors.push(format!(
+                "[SAT-Acuse] missing required root xmlns=\"{CANCELACION_NAMESPACE}\""
+            )),
+        }
+    }
+    if !stack.is_empty() {
+        errors.push(format!(
+            "[SAT-Acuse-XML] unclosed XML elements: {}",
+            stack.join(" > ")
+        ));
+    }
+    if rfc_emisor.trim() != rfc_emisor.trim().to_uppercase()
+        || sat_catalogs::validate_rfc(&rfc_emisor).is_err()
+    {
+        errors.push(format!(
+            "[SAT-Acuse] invalid or missing RfcEmisor attribute '{rfc_emisor}'"
+        ));
+    }
+    if !is_valid_sat_fecha(&fecha) {
+        errors.push(format!(
+            "[SAT-Acuse] invalid or missing Fecha attribute '{fecha}'"
+        ));
+    }
+    if folios.is_empty() {
+        errors.push("[SAT-Acuse] missing <Folios> cancellation acknowledgment entry".into());
+    }
+    for (idx, (uuid_opt, status_opt)) in folios.iter().enumerate() {
+        match uuid_opt {
+            Some(u) if Uuid::parse_str(u).is_ok() => {}
+            Some(u) => errors.push(format!(
+                "[SAT-Acuse] Folios[{idx}] has invalid SAT <UUID> '{u}'"
+            )),
+            None => errors.push(format!("[SAT-Acuse] Folios[{idx}] missing <UUID> element")),
+        }
+        match status_opt {
+            Some(st) if is_valid_sat_estatus_uuid(st) => {}
+            Some(st) => errors.push(format!(
+                "[SAT-Acuse] Folios[{idx}] has invalid SAT <EstatusUUID> '{st}'"
+            )),
+            None => errors.push(format!(
+                "[SAT-Acuse] Folios[{idx}] missing <EstatusUUID> element"
+            )),
+        }
+    }
+
+    if sig_count != 1 || !has_signed_info || !has_sig_value || embedded_cert_b64.is_empty() {
+        errors.push(
+            "[XMLDSig] <Acuse> must contain exactly one structurally complete <Signature> block"
+                .into(),
+        );
+    }
+
+    // 3. Structurally extract the single direct-child XMLDSig <Signature> element via `quick_xml`
+    //    (supporting any prefix or default namespace and immune to XML comment injection)
+    //    and validate it against official vendored W3C xmldsig-core-schema.xsd.
+    let root_ns_decls = extract_first_element_xmlns_decls(xml);
+    match find_single_direct_child_span(xml, "Acuse", "Signature") {
+        Ok((start, end)) => {
+            let sig_slice = ensure_inherited_xmlns_on_element(&xml[start..end], &root_ns_decls, None);
+            let sig_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{sig_slice}\n");
+            let it_dir = schemas_dir().join("it");
+            let xsd_outcome = validate_xsd(
+                sig_doc.as_bytes(),
+                &it_dir.join("xmldsig-core-schema.xsd"),
+                &it_dir.join("catalog.xml"),
+            )?;
+            if !xsd_outcome.valid {
+                for e in xsd_outcome.errors {
+                    errors.push(format!("[XMLDSig-XSD] {e}"));
+                }
+            }
+        }
+        Err(msg) => {
+            errors.push(format!("[XMLDSig] {msg}"));
+        }
+    }
+
+    // 4. Cryptographically verify enveloped SHA-256 digest & OpenSSL RSA-SHA256 PAC signature,
+    //    and explicitly distinguish self-signed integrity from trusted PAC authority.
+    let pac = MockPacTransport::new();
+    let probe = AcuseCancelacion {
+        rfc_emisor,
+        fecha,
+        folios: Vec::new(),
+        xml: xml.to_string(),
+        digital_signature: String::new(),
+    };
+    match pac.verify_acuse_signature(&probe) {
+        Ok(true) => {
+            if let Ok(trusted_b64) = pac.pac_cert_der_b64() {
+                let norm_embedded: String = embedded_cert_b64
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let norm_trusted: String = trusted_b64
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if norm_embedded != norm_trusted {
+                    warnings.push(
+                        "[XMLDSig-Trust] self-contained RSA-SHA256 XMLDSig integrity verified, \
+                         but embedded X.509 certificate is not pinned to the active trusted PAC certificate"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(false) => errors.push(
+            "[XMLDSig] OpenSSL RSA-SHA256 signature verification failed on SAT <Acuse>".into(),
+        ),
+        Err(e) => errors.push(format!("[XMLDSig] verification error: {e}")),
+    }
+
+    Ok(ValidationReport {
+        valid: errors.is_empty(),
+        validator: "xmllint-wellformed+quick-xml+xmldsig-core-schema.xsd+sat-acuse-cancelacion+openssl-rsa-sha256"
+            .into(),
+        errors,
+        warnings,
+    })
+}

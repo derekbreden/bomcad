@@ -50,7 +50,8 @@ pub use mx_cfdi::{
     AcuseCancelacion, AcuseCancelacionFolio, CfdiCancellationFolio, CfdiCancellationMotivo,
     CfdiCancellationRequest, CfdiPaymentSupplementRequest, CsdCredentials, MockPacTransport,
     MxCfdiPack, MxWithholdingTax, Pagos20PaymentEntry, Pagos20RelatedDocTax,
-    Pagos20RelatedDocument, sat_catalogs, verify_cancellation_xml, verify_csd_signature,
+    Pagos20RelatedDocument, sat_catalogs, validate_acuse_cancelacion_xml, verify_cancellation_xml,
+    verify_csd_signature,
 };
 pub use us_tax::{
     DEFAULT_US_RATE_TABLE_CSV, ExemptionCertificate, ExemptionKind, NexusConfig, NexusType,

@@ -170,9 +170,28 @@ impl QualityEngine {
         &self.capas
     }
 
-    fn next_journal_id(&mut self, prefix: &str, ref_id: &str) -> String {
-        self.journal_seq += 1;
-        format!("JE-{prefix}-{ref_id}-{:04}", self.journal_seq)
+    fn allocate_journal_id(seq: &mut u64, prefix: &str, ref_id: &str) -> ErpResult<String> {
+        let next = seq
+            .checked_add(1)
+            .ok_or_else(|| ErpError::Validation("journal sequence counter overflow".into()))?;
+        *seq = next;
+        Ok(format!("JE-{prefix}-{ref_id}-{next:04}"))
+    }
+
+    fn observe_journal_id(seq: &mut u64, journal_entry_id: Option<&str>) {
+        if let Some(id) = journal_entry_id {
+            let parsed = id
+                .rsplit_once('-')
+                .and_then(|(_, suffix)| suffix.parse::<u64>().ok());
+            match parsed {
+                Some(n) => {
+                    *seq = (*seq).max(n);
+                }
+                None => {
+                    *seq = seq.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// Evaluates physical measurements + BOMCAD CAD digital checks against the registered
@@ -276,8 +295,9 @@ impl QualityEngine {
         };
 
         let q_val = ncr.checked_total_quarantined_value()?;
+        let mut next_seq = self.journal_seq;
         let mut journal_entry = if q_val.is_positive() {
-            let je_id = self.next_journal_id("QRN", ncr.id.as_str());
+            let je_id = Self::allocate_journal_id(&mut next_seq, "QRN", ncr.id.as_str())?;
             let je = JournalEntry {
                 id: je_id,
                 company: ncr.company.clone(),
@@ -330,6 +350,7 @@ impl QualityEngine {
             je.source_event_id = Some(ev.id);
         }
         let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
         self.ncrs.insert(ncr.id.clone(), ncr.clone());
 
         Ok(NcrOutcome {
@@ -426,8 +447,9 @@ impl QualityEngine {
             Disposition::ReturnToVendor => accounts::GR_IR_CLEARING,
         };
 
+        let mut next_seq = self.journal_seq;
         let mut journal_entry = if q_val.is_positive() {
-            let je_id = self.next_journal_id("DSP", updated.id.as_str());
+            let je_id = Self::allocate_journal_id(&mut next_seq, "DSP", updated.id.as_str())?;
             let je = JournalEntry {
                 id: je_id,
                 company: updated.company.clone(),
@@ -484,6 +506,7 @@ impl QualityEngine {
             je.source_event_id = Some(ev.id);
         }
         let appended = store.append(&[ev])?;
+        self.journal_seq = next_seq;
         self.ncrs.insert(updated.id.clone(), updated.clone());
 
         Ok(NcrOutcome {
@@ -748,75 +771,103 @@ impl QualityEngine {
             company: company.cloned(),
             ..Default::default()
         })?;
-        self.inspections.clear();
-        self.ncrs.clear();
-        self.capas.clear();
+        let mut inspections: BTreeMap<String, InspectionRecord> = BTreeMap::new();
+        let mut ncrs: BTreeMap<NcrId, Ncr> = BTreeMap::new();
+        let mut capas: BTreeMap<CapaId, Capa> = BTreeMap::new();
+        let mut journal_seq: u64 = 0;
 
         for ev in &events {
+            if let Some(co) = company
+                && &ev.company != co
+            {
+                continue;
+            }
             match ev.event_type.as_str() {
                 "qm.inspection_recorded" => {
-                    let p: InspectionRecordedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if p.record.company != ev.company
+                    let Ok(p) =
+                        serde_json::from_value::<InspectionRecordedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if ev.aggregate_id != p.record.id
+                        || p.record.company != ev.company
                         || ev.plant.as_ref() != Some(&p.record.plant)
+                        || inspections.contains_key(&p.record.id)
                     {
                         continue;
                     }
-                    if let Some(existing) = self.inspections.get(&p.record.id)
-                        && (existing.company != ev.company
-                            || ev.plant.as_ref() != Some(&existing.plant))
-                    {
-                        continue;
-                    }
-                    self.inspections.insert(p.record.id.clone(), p.record);
+                    inspections.insert(p.record.id.clone(), p.record);
                 }
                 "ncr.opened" => {
-                    let p: NcrOpenedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if p.ncr.company != ev.company || ev.plant.as_ref() != Some(&p.ncr.plant) {
+                    let Ok(p) = serde_json::from_value::<NcrOpenedPayload>(ev.payload.clone())
+                    else {
                         continue;
-                    }
-                    if let Some(existing) = self.ncrs.get(&p.ncr.id)
-                        && (existing.company != ev.company
-                            || ev.plant.as_ref() != Some(&existing.plant))
+                    };
+                    if ev.aggregate_id != p.ncr.id.as_str()
+                        || p.ncr.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.ncr.plant)
+                        || p.ncr.status != NcrStatus::Open
+                        || ncrs.contains_key(&p.ncr.id)
                     {
                         continue;
                     }
-                    self.ncrs.insert(p.ncr.id.clone(), p.ncr);
+                    Self::observe_journal_id(&mut journal_seq, p.journal_entry_id.as_deref());
+                    ncrs.insert(p.ncr.id.clone(), p.ncr);
                 }
                 "ncr.dispositioned" => {
-                    let p: NcrDispositionedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(ncr) = self.ncrs.get_mut(&p.ncr_id)
+                    let Ok(p) =
+                        serde_json::from_value::<NcrDispositionedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if ev.aggregate_id != p.ncr_id.as_str() {
+                        continue;
+                    }
+                    if let Some(ncr) = ncrs.get_mut(&p.ncr_id)
                         && ncr.company == ev.company
                         && ev.plant.as_ref() == Some(&ncr.plant)
+                        && ncr.status == NcrStatus::Open
                     {
+                        Self::observe_journal_id(&mut journal_seq, p.journal_entry_id.as_deref());
                         ncr.status = NcrStatus::Dispositioned;
                         ncr.disposition = Some(p.decision);
                     }
                 }
                 "capa.opened" => {
-                    let p: CapaOpenedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if p.capa.company != ev.company || ev.plant.as_ref() != Some(&p.capa.plant) {
+                    let Ok(p) = serde_json::from_value::<CapaOpenedPayload>(ev.payload.clone())
+                    else {
                         continue;
-                    }
-                    if let Some(existing) = self.capas.get(&p.capa.id)
-                        && (existing.company != ev.company
-                            || ev.plant.as_ref() != Some(&existing.plant))
+                    };
+                    if ev.aggregate_id != p.capa.id.as_str()
+                        || p.capa.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.capa.plant)
+                        || p.capa.status != CapaStatus::Open
+                        || capas.contains_key(&p.capa.id)
                     {
                         continue;
                     }
                     for nid in &p.capa.ncr_ids {
-                        if let Some(ncr) = self.ncrs.get_mut(nid)
+                        if let Some(ncr) = ncrs.get_mut(nid)
                             && ncr.company == ev.company
                         {
                             ncr.capa_id = Some(p.capa.id.clone());
                         }
                     }
-                    self.capas.insert(p.capa.id.clone(), p.capa);
+                    capas.insert(p.capa.id.clone(), p.capa);
                 }
                 "capa.action_completed" => {
-                    let p: CapaActionCompletedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if let Some(capa) = self.capas.get_mut(&p.capa_id)
+                    let Ok(p) =
+                        serde_json::from_value::<CapaActionCompletedPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if ev.aggregate_id != p.capa_id.as_str() {
+                        continue;
+                    }
+                    if let Some(capa) = capas.get_mut(&p.capa_id)
                         && capa.company == ev.company
                         && ev.plant.as_ref() == Some(&capa.plant)
+                        && capa.status == CapaStatus::Open
                     {
                         if let Some(action) = capa
                             .corrective_actions
@@ -831,35 +882,54 @@ impl QualityEngine {
                     }
                 }
                 "capa.closed" => {
-                    let p: CapaClosedPayload = serde_json::from_value(ev.payload.clone())?;
-                    if p.capa.company != ev.company || ev.plant.as_ref() != Some(&p.capa.plant) {
+                    let Ok(p) = serde_json::from_value::<CapaClosedPayload>(ev.payload.clone())
+                    else {
                         continue;
-                    }
-                    if let Some(existing) = self.capas.get(&p.capa.id)
-                        && (existing.company != ev.company
-                            || ev.plant.as_ref() != Some(&existing.plant))
+                    };
+                    if ev.aggregate_id != p.capa.id.as_str()
+                        || p.capa.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.capa.plant)
+                        || p.capa.status != CapaStatus::Closed
                     {
                         continue;
                     }
-                    for nid in &p.capa.ncr_ids {
-                        if let Some(ncr) = self.ncrs.get_mut(nid)
+                    let Some(existing) = capas.get(&p.capa.id) else {
+                        continue;
+                    };
+                    if existing.company != ev.company
+                        || ev.plant.as_ref() != Some(&existing.plant)
+                        || existing.status != CapaStatus::Open
+                        || p.capa.ncr_ids != existing.ncr_ids
+                    {
+                        continue;
+                    }
+                    let linked_ncrs = existing.ncr_ids.clone();
+                    for nid in &linked_ncrs {
+                        if let Some(ncr) = ncrs.get_mut(nid)
                             && ncr.company == ev.company
                         {
                             ncr.capa_id = Some(p.capa.id.clone());
                         }
                     }
                     for nid in &p.closed_ncrs {
-                        if let Some(ncr) = self.ncrs.get_mut(nid)
+                        if linked_ncrs.contains(nid)
+                            && let Some(ncr) = ncrs.get_mut(nid)
                             && ncr.company == ev.company
+                            && ncr.status == NcrStatus::Dispositioned
                         {
                             ncr.status = NcrStatus::Closed;
                         }
                     }
-                    self.capas.insert(p.capa.id.clone(), p.capa);
+                    capas.insert(p.capa.id.clone(), p.capa);
                 }
                 _ => {}
             }
         }
+
+        self.inspections = inspections;
+        self.ncrs = ncrs;
+        self.capas = capas;
+        self.journal_seq = journal_seq;
         Ok(())
     }
 }

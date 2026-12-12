@@ -96,7 +96,13 @@ impl<'de> de::Visitor<'de> for FlexDecimalVisitor {
         }
         // Handle SAP trailing minus sign (e.g. "125.00-") found in SE16N/MB51 exports.
         if let Some(stripped) = t.strip_suffix('-') {
-            let parsed = Decimal::from_str(stripped.trim())
+            let inner = stripped.trim();
+            if inner.starts_with('-') || inner.starts_with('+') {
+                return Err(E::custom(format!(
+                    "invalid decimal '{t}': conflicting leading and trailing signs"
+                )));
+            }
+            let parsed = Decimal::from_str(inner)
                 .map_err(|e| E::custom(format!("invalid decimal '{t}': {e}")))?;
             return Ok(-parsed);
         }
@@ -303,15 +309,16 @@ pub fn default_one_decimal() -> Decimal {
     Decimal::ONE
 }
 
-/// Generic SAP CSV table parser (handles trimmed headers/fields and empty input cleanly).
+/// Generic SAP CSV table parser (strips UTF-8 BOM, trims fields, enforces column counts).
 pub fn parse_csv_rows<T: de::DeserializeOwned>(input: &str) -> SapBridgeResult<Vec<T>> {
-    if input.trim().is_empty() {
+    let cleaned = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if cleaned.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
-        .flexible(true)
-        .from_reader(input.as_bytes());
+        .flexible(false)
+        .from_reader(cleaned.as_bytes());
     let mut rows = Vec::new();
     for rec in reader.deserialize() {
         rows.push(rec?);
@@ -329,12 +336,13 @@ pub fn write_csv_rows<T: serde::Serialize>(rows: &[T]) -> SapBridgeResult<String
     Ok(String::from_utf8(bytes)?)
 }
 
-/// Generic SAP JSON table parser.
+/// Generic SAP JSON table parser (strips leading UTF-8 BOM if present).
 pub fn parse_json_rows<T: de::DeserializeOwned>(input: &str) -> SapBridgeResult<Vec<T>> {
-    if input.trim().is_empty() {
+    let cleaned = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if cleaned.trim().is_empty() {
         return Ok(Vec::new());
     }
-    Ok(serde_json::from_str(input)?)
+    Ok(serde_json::from_str(cleaned)?)
 }
 
 /// Generic pretty JSON table writer.

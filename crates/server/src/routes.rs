@@ -538,20 +538,46 @@ async fn api_post_event(
     }
 
     // Disallow raw injection of copilot-executed or service-owned protected domain events
-    // (including PO, AP/AR subledger, MES, WMS, PM, QM/NCR/CAPA, Field, Sales Order, and SAP
-    // events — all mutations must flow through their dedicated canonical domain workflows and
-    // HTTP endpoints so RBAC, OCC, GL/stock atomicity, and cross-tenant invariants hold).
+    // (including PO, AP/AR subledger, MES, WMS, PM, QM/NCR/CAPA, Field, Sales Order, WO,
+    // Routing, ECO, WBS, Vendor/PIR, RFQ, Invoice, master catalog upserts, and SAP events —
+    // all mutations must flow through their dedicated canonical domain workflows and HTTP
+    // endpoints so RBAC, OCC, GL/stock atomicity, and cross-tenant invariants hold).
     let blocked_namespace = |ns: &str| {
         matches!(
             ns,
-            "sap" | "ap" | "ar" | "po" | "mes" | "wms" | "pm" | "qm" | "ncr" | "capa" | "field"
-                | "sales_order" | "so"
+            "sap"
+                | "ap"
+                | "ar"
+                | "po"
+                | "mes"
+                | "wms"
+                | "pm"
+                | "qm"
+                | "ncr"
+                | "capa"
+                | "field"
+                | "sales_order"
+                | "so"
+                | "wo"
+                | "routing"
+                | "eco"
+                | "wbs"
+                | "vendor"
+                | "pir"
+                | "rfq"
+                | "invoice"
         )
     };
     let ev_ns = event_lower.split_once('.').map(|(prefix, _)| prefix);
     if blocked_namespace(&agg_lower)
         || ev_ns.is_some_and(blocked_namespace)
-        || matches!(event_lower.as_str(), "bom.substitute_swapped" | "sto.created")
+        || matches!(
+            event_lower.as_str(),
+            "bom.substitute_swapped"
+                | "sto.created"
+                | "master.customer_upserted"
+                | "master.price_list_upserted"
+        )
     {
         return Err(err_json(
             StatusCode::FORBIDDEN,

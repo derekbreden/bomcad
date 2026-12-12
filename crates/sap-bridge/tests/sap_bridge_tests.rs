@@ -3659,3 +3659,4924 @@ fn regression_rt4_p6_p1_04_deep_bom_chain_no_stack_overflow_and_overlapping_cycl
         rep_after.anomalies
     );
 }
+
+#[test]
+fn regression_rt4_p9_p0_02_and_p0_03_export_s4_csv_conserves_transfers_and_exports_journal_reversals() {
+    use bomcad_erp_core::{
+        AccountCode, Actor, FiscalPeriod, JournalEntry, JournalLine, Qty, Unit,
+    };
+    use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
+    use bomcad_sap_bridge::{run_shadow_audit, CanonicalPart, FederatedEntity, UnifiedEntityGraph};
+    use std::collections::BTreeSet;
+
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("sap-export-test");
+    let us01 = CompanyCode::new("US01");
+    let us_p = PlantId::new("US-01");
+    let policy = LedgerPolicy::default();
+
+    // 1. RT4-P9-P0-02: Receive 50 EA @ $100 into RAW1, then execute 311 SLOC transfer RAW1 -> FG01.
+    LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            us01.clone(),
+            us_p.clone(),
+            "RAW1",
+            "VALVE-01",
+            Qty::new(dec("50"), Unit::Ea),
+            dec("100.00"),
+            d(2026, 6, 1),
+            "PO-XFER-1",
+        ),
+    )
+    .expect("post GR 101");
+    LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::storage_transfer(
+            us01.clone(),
+            us_p.clone(),
+            "RAW1",
+            "FG01",
+            "VALVE-01",
+            Qty::new(dec("50"), Unit::Ea),
+            d(2026, 6, 2),
+            "XFER-311-1",
+        ),
+    )
+    .expect("post 311 transfer");
+
+    // 2. RT4-P9-P0-03: Also post a stock receipt + reversal (creating both stock.reversed and journal.reversed)
+    //    plus a standalone journal entry + FinanceEngine::reverse_journal.
+    let gr_to_rev = LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            us01.clone(),
+            us_p.clone(),
+            "RAW1",
+            "REV-PART",
+            Qty::new(dec("10"), Unit::Ea),
+            dec("200.00"),
+            d(2026, 6, 3),
+            "PO-REV-1",
+        ),
+    )
+    .expect("post reversible GR");
+    LedgerService::reverse_movement(
+        &store,
+        &actor,
+        gr_to_rev.stock_event_id,
+        "damaged delivery",
+        d(2026, 6, 4),
+    )
+    .expect("reverse GR");
+
+    let fin = FinanceEngine::new("test");
+    let je = JournalEntry {
+        id: "JE-MANUAL-1".into(),
+        company: us01.clone(),
+        posting_date: d(2026, 6, 5),
+        document_date: d(2026, 6, 5),
+        period: FiscalPeriod::from_date(d(2026, 6, 5)),
+        reference: "REF-MAN-1".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        posted_by: "test".into(),
+        lines: vec![
+            JournalLine {
+                account: AccountCode::new("1300"),
+                debit: dec("10000.00"),
+                credit: Decimal::ZERO,
+                currency: Currency::USD,
+                functional_debit: dec("10000.00"),
+                functional_credit: Decimal::ZERO,
+                functional_currency: Currency::USD,
+                cost_center: None,
+                wbs: None,
+                partner_company: None,
+                part_id: None,
+                lot_id: None,
+                memo: "accrual".into(),
+            },
+            JournalLine {
+                account: AccountCode::new("2110"),
+                debit: Decimal::ZERO,
+                credit: dec("10000.00"),
+                currency: Currency::USD,
+                functional_debit: Decimal::ZERO,
+                functional_credit: dec("10000.00"),
+                functional_currency: Currency::USD,
+                cost_center: None,
+                wbs: None,
+                partner_company: None,
+                part_id: None,
+                lot_id: None,
+                memo: "accrual".into(),
+            },
+        ],
+    };
+    fin.post_journal(&store, &actor, je).expect("post manual JE");
+    fin.reverse_journal(&store, &actor, "JE-MANUAL-1", d(2026, 6, 6))
+        .expect("reverse manual JE");
+
+    // Build minimal graph referencing US01/US-01 and parts, then export to S/4 CSV.
+    let mut entities = BTreeMap::new();
+    entities.insert(
+        us01.clone(),
+        FederatedEntity {
+            company_code: us01.clone(),
+            origin: ErpOrigin::SapS4Hana,
+            functional_currency: Currency::USD,
+            plants: BTreeSet::from([us_p.clone()]),
+        },
+    );
+    let mut parts = BTreeMap::new();
+    for p in ["VALVE-01", "REV-PART"] {
+        parts.insert(
+            PartId::new(p),
+            CanonicalPart {
+                part_id: PartId::new(p),
+                description: p.into(),
+                material_type: "ROH".into(),
+                base_unit: Unit::Ea,
+                inventory_class: bomcad_ledger::InventoryClass::Raw,
+                gross_weight: dec("1"),
+                weight_unit: "KG".into(),
+                regional_aliases: BTreeMap::new(),
+            },
+        );
+    }
+    let graph = UnifiedEntityGraph {
+        snapshot_id: "EXP-TEST".into(),
+        as_of_date: d(2026, 6, 10),
+        entities,
+        parts,
+        sku_crosswalk: BTreeMap::new(),
+        plant_mrp: vec![],
+        boms: BTreeMap::new(),
+        routings: BTreeMap::new(),
+        stock_balances: vec![],
+        purchase_orders: vec![],
+        sales_orders: vec![],
+        production_orders: vec![],
+        intercompany_links: vec![],
+        variant_tables: vec![],
+        variant_deps: vec![],
+        avc_migration: bomcad_sap_bridge::AvcMigrationReport::default(),
+        federation_stats: bomcad_sap_bridge::FederationStats::default(),
+    };
+
+    let bundle = export_to_sap_s4_csv(&graph, &store).expect("export S/4 CSV");
+    let mut companies = BTreeMap::new();
+    companies.insert(us01.clone(), Currency::USD);
+    let mut plants = BTreeMap::new();
+    plants.insert(us_p.clone(), us01.clone());
+    let reimported = bundle
+        .to_extract(ErpOrigin::SapS4Hana, companies, plants)
+        .expect("re-parse exported S/4 CSV");
+
+    // Verify paired 311 transfer rows share MBLNR: SHKZG="H" at RAW1 (-50) and SHKZG="S" at FG01 (+50).
+    let xfer_rows: Vec<&Mb51Row> = reimported
+        .mb51
+        .iter()
+        .filter(|r| r.bwart == "311" && r.matnr == "VALVE-01")
+        .collect();
+    assert_eq!(xfer_rows.len(), 2, "311 transfer must emit paired H/S MB51 rows: {xfer_rows:?}");
+    assert_eq!(xfer_rows[0].mblnr, xfer_rows[1].mblnr);
+    assert!(xfer_rows.iter().any(|r| r.lgort == "RAW1" && r.shkzg == "H" && r.menge == dec("50")));
+    assert!(xfer_rows.iter().any(|r| r.lgort == "FG01" && r.shkzg == "S" && r.menge == dec("50")));
+
+    // Verify ACDOCA includes journal.reversed so net 1300 is $5,000 (only VALVE-01) and 2110 is -$5,000.
+    let net_1300: Decimal = reimported
+        .acdoca
+        .iter()
+        .filter(|r| r.racct == "1300")
+        .map(|r| r.hsl)
+        .sum();
+    let net_2110: Decimal = reimported
+        .acdoca
+        .iter()
+        .filter(|r| r.racct == "2110")
+        .map(|r| r.hsl)
+        .sum();
+    assert_eq!(net_1300, dec("5000.00"), "reversed JEs must be in ACDOCA so 1300 nets to $5,000");
+    assert_eq!(net_2110, dec("-5000.00"), "reversed JEs must be in ACDOCA so 2110 nets to -$5,000");
+
+    // Re-auditing the exported extract must produce ZERO movement or subledger/GL breaks!
+    let reaudit = run_shadow_audit(&SapLandscapeSnapshot::new("REAUDIT", d(2026, 6, 10)).with_s4(reimported));
+    assert!(
+        !reaudit
+            .anomalies
+            .iter()
+            .any(|a| a.code == "INV-MOVEMENT-BALANCE-BREAK" || a.code == "INV-SUBLEDGER-GL-BREAK"),
+        "exported CSV must round-trip cleanly with 0 movement/GL breaks, got: {:?}",
+        reaudit.anomalies
+    );
+}
+
+#[test]
+fn regression_rt4_p9_p0_04_acdoca_fx_clearing_posts_and_errors_quarantine_or_propagate_storage() {
+    use bomcad_erp_core::{Checkpoint, ErpError, ErpResult, EventEnvelope, EventId};
+    use bomcad_sap_bridge::SapBridgeError;
+
+    let as_of = d(2026, 6, 15);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    // Standard SAP F-53/FAGL_FCV FX clearing doc 1900010:
+    // Line 1: EUR +100 / USD +110; Line 2: EUR -100 / USD -108; Line 3: USD 0 / USD -2 (FX Gain 7200).
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "1900010".into(),
+            docln: "000001".into(),
+            racct: "2100".into(),
+            tsl: dec("100"),
+            rtcur: "EUR".into(),
+            hsl: dec("110"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "AP clear".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "1900010".into(),
+            docln: "000002".into(),
+            racct: "1000".into(),
+            tsl: dec("-100"),
+            rtcur: "EUR".into(),
+            hsl: dec("-108"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Bank payment".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "1900010".into(),
+            docln: "000003".into(),
+            racct: "7200".into(),
+            tsl: Decimal::ZERO,
+            rtcur: "USD".into(),
+            hsl: dec("-2"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Realized FX Gain".into(),
+        },
+    ];
+
+    let snap = SapLandscapeSnapshot::new("FX-CLEAR", as_of).with_s4(s4);
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(&snap, &store).expect("FX clearing journal must federate");
+    assert_eq!(rep.graph.federation_stats.journal_entries_posted, 1);
+    assert_eq!(rep.graph.federation_stats.journal_entries_quarantined, 0);
+    assert!(rep.anomalies.is_empty(), "expected 0 anomalies: {:?}", rep.anomalies);
+
+    // Re-running into the same store hits duplicate journal entry ID: MUST quarantine with reason, NOT silently drop!
+    let rep_dup = federate_and_audit(&snap, &store).expect("duplicate journal must quarantine");
+    assert_eq!(rep_dup.graph.federation_stats.journal_entries_posted, 0);
+    assert_eq!(rep_dup.graph.federation_stats.journal_entries_quarantined, 1);
+    let q_evs = store
+        .query(&EventFilter {
+            aggregate_type: Some("journal".into()),
+            event_type: Some("journal.quarantined".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(q_evs.len(), 1);
+    assert!(
+        q_evs[0].payload["quarantine_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("duplicate")),
+        "quarantined payload must record rejection reason: {:?}",
+        q_evs[0].payload
+    );
+
+    // Storage errors from EventStore MUST propagate via Err(SapBridgeError::Erp(ErpError::Storage(_))).
+    struct FailOnJournalStore(InMemoryEventStore);
+    impl EventStore for FailOnJournalStore {
+        fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+            if events.iter().any(|e| e.aggregate_type == "journal") {
+                return Err(ErpError::Storage("simulated disk I/O failure".into()));
+            }
+            self.0.append(events)
+        }
+        fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+            self.0.get(id)
+        }
+        fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+            self.0.query(filter)
+        }
+        fn latest_seq(&self) -> ErpResult<u64> {
+            self.0.latest_seq()
+        }
+        fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
+            self.0.save_checkpoint(cp)
+        }
+        fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+            self.0.latest_checkpoint(company)
+        }
+    }
+    let fail_store = FailOnJournalStore(InMemoryEventStore::new());
+    let err = federate_and_audit(&snap, &fail_store).unwrap_err();
+    assert!(
+        matches!(err, SapBridgeError::Erp(ErpError::Storage(_))),
+        "storage error must propagate instead of being swallowed, got: {err:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p9_p1_07_multicurrency_mb51_global_cost_and_missing_fx_handling() {
+    use bomcad_sap_bridge::{run_shadow_audit, SapBridgeError};
+
+    let as_of = d(2026, 6, 15);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_company("JP01", Currency::JPY)
+        .with_plant("US-01", "US01")
+        .with_plant("JP-01", "JP01");
+    s4.mara.push(MaraRow {
+        matnr: "VALVE-01".into(),
+        mtart: "ROH".into(),
+        meins: "EA".into(),
+        maktx: "Industrial Valve".into(),
+        brgew: dec("2"),
+        gewei: "KG".into(),
+    });
+    // JP-01 receives 10 EA at 150,000 JPY (15,000 JPY/EA).
+    s4.mb51.push(Mb51Row {
+        mblnr: "5000001".into(),
+        bwart: "561".into(),
+        matnr: "VALVE-01".into(),
+        werks: "JP-01".into(),
+        lgort: "RAW1".into(),
+        menge: dec("10"),
+        dmbtr: dec("150000"),
+        waers: "JPY".into(),
+        budat: as_of,
+        meins: "EA".into(),
+        shkzg: "S".into(),
+        ebeln: String::new(),
+        aufnr: String::new(),
+    });
+    s4.mard.push(MardRow {
+        matnr: "VALVE-01".into(),
+        werks: "JP-01".into(),
+        lgort: "RAW1".into(),
+        labst: dec("10"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    // US-01 holds 5 EA in MARD (no MBEW, no US-01 MB51); at 1 USD = 150 JPY -> $100/EA -> $500 USD.
+    s4.mard.push(MardRow {
+        matnr: "VALVE-01".into(),
+        werks: "US-01".into(),
+        lgort: "RAW1".into(),
+        labst: dec("5"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-US-1".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("500.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "US inv".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-US-1".into(),
+            docln: "000002".into(),
+            racct: "3900".into(),
+            tsl: dec("-500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-500.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "US offset".into(),
+        },
+    ];
+
+    // 1. With USD/JPY = 150 in FxTable: US-01 values at $100/EA ($500 USD), ZERO GL break!
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::USD, Currency::JPY, dec("150"), as_of, "BOJ")
+        .unwrap();
+    let snap_ok = SapLandscapeSnapshot::new("FX-OK", as_of)
+        .with_s4(s4.clone())
+        .with_fx_table(fx);
+    let store_ok = InMemoryEventStore::new();
+    let rep_ok = federate_and_audit(&snap_ok, &store_ok).expect("federate with JPY/USD FX");
+    assert!(
+        !rep_ok.anomalies.iter().any(|a| a.code == "INV-SUBLEDGER-GL-BREAK"),
+        "US-01 must value VALVE-01 at $100/EA ($500) not $15,000/EA: {:?}",
+        rep_ok.anomalies
+    );
+    let us_ledger = StockLedger::project(&store_ok, &CompanyCode::new("US01")).unwrap();
+    let us_val: Decimal = us_ledger.positions().map(|p| p.total_value()).sum();
+    assert_eq!(us_val, dec("500.00"), "US-01 StockLedger value must be $500.00 USD");
+
+    // 2. Without JPY/USD in FxTable: audit emits FX-MISSING-RATE and federate fails (never 1:1)!
+    let snap_no_fx = SapLandscapeSnapshot::new("FX-MISS", as_of).with_s4(s4);
+    let audit_no_fx = run_shadow_audit(&snap_no_fx);
+    assert!(
+        audit_no_fx.anomalies.iter().any(|a| a.code == "FX-MISSING-RATE"),
+        "missing FX rate must emit FX-MISSING-RATE: {:?}",
+        audit_no_fx.anomalies
+    );
+    let fed_err = federate_and_audit(&snap_no_fx, &InMemoryEventStore::new()).unwrap_err();
+    assert!(matches!(fed_err, SapBridgeError::Validation(_)));
+}
+
+#[test]
+fn regression_rt4_p9_p1_08_stko_bmeng_and_oitt_quantity_normalized_everywhere() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 6, 15);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "PANEL-ASM".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Panel Assembly".into(),
+            brgew: dec("10"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "BOLT-M6".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "M6 Bolt".into(),
+            brgew: dec("0.02"),
+            gewei: "KG".into(),
+        },
+    ];
+    // High-volume BOM: BMENG = 100 panels, MENGE = 400 bolts => 4 bolts per panel.
+    s4.stko = vec![StkoRow {
+        stlnr: "BOM-100".into(),
+        matnr: "PANEL-ASM".into(),
+        werks: "US-01".into(),
+        stlan: "1".into(),
+        stlal: "01".into(),
+        bmeng: dec("100"),
+        bmein: "EA".into(),
+        datuv: None,
+        datub: None,
+    }];
+    s4.stpo = vec![StpoRow {
+        stlnr: "BOM-100".into(),
+        matnr: "PANEL-ASM".into(),
+        idnrk: "BOLT-M6".into(),
+        menge: dec("400"),
+        meins: "EA".into(),
+        dumps: String::new(),
+        datuv: None,
+        datub: None,
+        posnr: "0010".into(),
+        werks: "US-01".into(),
+    }];
+
+    // B1 uses OITT.Quantity = 10, ITT1.Quantity = 40 => also 4 bolts per panel.
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitm = vec![
+        OitmRow {
+            item_code: "PANEL-ASM".into(),
+            item_name: "Panel".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("1000"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "PANEL-ASM".into(),
+        },
+        OitmRow {
+            item_code: "BOLT-M6".into(),
+            item_name: "Bolt".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("5"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "BOLT-M6".into(),
+        },
+    ];
+    b1.oitt = vec![OittRow {
+        code: "PANEL-ASM".into(),
+        tree_type: "P".into(),
+        quantity: dec("10"),
+        to_wh: "W1".into(),
+    }];
+    b1.itt1 = vec![Itt1Row {
+        father: "PANEL-ASM".into(),
+        code: "BOLT-M6".into(),
+        quantity: dec("40"),
+        warehouse: "W1".into(),
+        issue_mthd: "B".into(),
+    }];
+
+    // 3D CAD scene has 4 bolt solids.
+    let scene = make_scene(
+        "cad-panel-4bolts",
+        &["BOLT-M6", "BOLT-M6", "BOLT-M6", "BOLT-M6"],
+    );
+    let snap = SapLandscapeSnapshot::new("BMENG-NORM", as_of)
+        .with_s4(s4.clone())
+        .with_b1(b1.clone())
+        .with_cad_scene(Some(PartId::new("PANEL-ASM")), Some(PlantId::new("US-01")), scene);
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(&snap, &store).expect("federate BMENG BOM");
+    assert!(
+        rep.anomalies.is_empty(),
+        "normalized STKO.BMENG=100 & OITT.Quantity=10 must have 0 drift/CAD anomalies: {:?}",
+        rep.anomalies
+    );
+    // Exported S/4 CSV must have bmeng=1 and menge=4 (not 400!).
+    let exported = export_to_sap_s4_csv(&rep.graph, &store).expect("export CSV");
+    let parsed_ext = exported
+        .to_extract(ErpOrigin::SapS4Hana, BTreeMap::new(), BTreeMap::new())
+        .unwrap();
+    let us_stpo = parsed_ext
+        .stpo
+        .iter()
+        .find(|r| r.werks == "US-01" && r.idnrk == "BOLT-M6")
+        .unwrap();
+    assert_eq!(us_stpo.menge, dec("4"), "exported STPO.MENGE must be normalized to 4");
+
+    // Non-positive STKO.BMENG=0 and OITT.Quantity=-5 must emit BOM-INVALID-QTY!
+    let mut bad_s4 = s4;
+    bad_s4.stko[0].bmeng = Decimal::ZERO;
+    let mut bad_b1 = b1;
+    bad_b1.oitt[0].quantity = dec("-5");
+    let bad_rep = run_shadow_audit(
+        &SapLandscapeSnapshot::new("BAD-BMENG", as_of)
+            .with_s4(bad_s4)
+            .with_b1(bad_b1),
+    );
+    assert!(bad_rep.anomalies.iter().any(|a| a.code == "BOM-INVALID-QTY" && a.record_id.starts_with("STKO:")));
+    assert!(bad_rep.anomalies.iter().any(|a| a.code == "BOM-INVALID-QTY" && a.record_id.starts_with("OITT:")));
+}
+
+#[test]
+fn regression_rt4_p9_p1_09_b1_zero_indexed_linenum_and_mard_mara_uom_export() {
+    let as_of = d(2026, 6, 15);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("DE01", Currency::EUR)
+        .with_plant("DE-01", "DE01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "COPPER-PIPE".into(),
+            mtart: "ROH".into(),
+            meins: "M".into(),
+            maktx: "Copper Pipe".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "BOLT-1".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Bolt 1".into(),
+            brgew: dec("0.1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "NUT-1".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Nut 1".into(),
+            brgew: dec("0.1"),
+            gewei: "KG".into(),
+        },
+    ];
+    s4.mard = vec![MardRow {
+        matnr: "COPPER-PIPE".into(),
+        werks: "DE-01".into(),
+        lgort: "RAW".into(),
+        labst: dec("50"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    }];
+
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitm = vec![
+        OitmRow {
+            item_code: "MX-PIPE-MM".into(),
+            item_name: "Tubo Cobre (mm)".into(),
+            invntry_uom: "MM".into(),
+            buy_unit_msr: "MM".into(),
+            avg_price: dec("0.50"),
+            on_hand: dec("20000"),
+            u_corp_matnr: "COPPER-PIPE".into(),
+        },
+        OitmRow {
+            item_code: "BOLT-1".into(),
+            item_name: "Bolt 1".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("10"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "BOLT-1".into(),
+        },
+        OitmRow {
+            item_code: "NUT-1".into(),
+            item_name: "Nut 1".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("5"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "NUT-1".into(),
+        },
+    ];
+    b1.oitw = vec![OitwRow {
+        item_code: "MX-PIPE-MM".into(),
+        whs_code: "WHS-1".into(),
+        on_hand: dec("20000"),
+        is_commited: Decimal::ZERO,
+        on_order: Decimal::ZERO,
+        avg_price: dec("0.50"),
+    }];
+    // Standard 0-based SAP B1 POR1 (LineNum = 0, 1, 2) and RDR1 (LineNum = 0, 1, 2).
+    b1.opor = vec![OporRow {
+        doc_entry: 100,
+        doc_num: "B1-PO-0BASE".into(),
+        card_code: "V-EXT".into(),
+        doc_date: as_of,
+        doc_due_date: Some(as_of),
+        doc_cur: "MXN".into(),
+        num_at_card: String::new(),
+    }];
+    b1.por1 = vec![
+        Por1Row {
+            doc_entry: 100,
+            line_num: 0,
+            item_code: "BOLT-1".into(),
+            quantity: dec("10"),
+            price: dec("10"),
+            open_qty: dec("10"),
+            whs_code: "WHS-1".into(),
+        },
+        Por1Row {
+            doc_entry: 100,
+            line_num: 1,
+            item_code: "NUT-1".into(),
+            quantity: dec("20"),
+            price: dec("5"),
+            open_qty: dec("20"),
+            whs_code: "WHS-1".into(),
+        },
+        Por1Row {
+            doc_entry: 100,
+            line_num: 2,
+            item_code: "MX-PIPE-MM".into(),
+            quantity: dec("1000"),
+            price: dec("0.50"),
+            open_qty: dec("1000"),
+            whs_code: "WHS-1".into(),
+        },
+    ];
+    b1.ordr = vec![OrdrRow {
+        doc_entry: 200,
+        doc_num: "B1-SO-0BASE".into(),
+        card_code: "C-EXT".into(),
+        doc_date: as_of,
+        doc_due_date: as_of,
+        doc_cur: "MXN".into(),
+        doc_status: "O".into(),
+    }];
+    b1.rdr1 = vec![
+        Rdr1Row {
+            doc_entry: 200,
+            line_num: 0,
+            item_code: "BOLT-1".into(),
+            quantity: dec("5"),
+            price: dec("20"),
+            whs_code: "WHS-1".into(),
+            ship_date: Some(as_of),
+            open_qty: Some(dec("5")),
+        },
+        Rdr1Row {
+            doc_entry: 200,
+            line_num: 1,
+            item_code: "NUT-1".into(),
+            quantity: dec("5"),
+            price: dec("10"),
+            whs_code: "WHS-1".into(),
+            ship_date: Some(as_of),
+            open_qty: Some(dec("5")),
+        },
+    ];
+
+    let snap = SapLandscapeSnapshot::new("B1-0BASE-UOM", as_of)
+        .with_s4(s4)
+        .with_b1(b1);
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(&snap, &store).expect("federate B1 0-based PO/SO");
+
+    // 0-based POR1 must federate as clean canonical PurchaseOrder (NOT po.federated_dirty)!
+    let dirty_pos = store
+        .query(&EventFilter {
+            aggregate_type: Some("po".into()),
+            event_type: Some("po.federated_dirty".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(dirty_pos.is_empty(), "0-based B1 PO must not degrade to po.federated_dirty");
+    let po_lines: Vec<u32> = rep.graph.purchase_orders[0]
+        .lines
+        .iter()
+        .map(|l| l.line_no)
+        .collect();
+    assert_eq!(po_lines, vec![1, 2, 3]);
+    let so_lines: Vec<u32> = rep.graph.sales_orders[0]
+        .lines
+        .iter()
+        .map(|l| l.line_no)
+        .collect();
+    assert_eq!(so_lines, vec![1, 2]);
+
+    // Exported MARD for MX-01 COPPER-PIPE must be 20 M (NOT 20,000 M!).
+    let exported = export_to_sap_s4_csv(&rep.graph, &store).expect("export CSV");
+    let parsed = exported
+        .to_extract(ErpOrigin::SapS4Hana, BTreeMap::new(), BTreeMap::new())
+        .unwrap();
+    let mx_mard = parsed
+        .mard
+        .iter()
+        .find(|m| m.werks == "MX-01" && m.matnr == "COPPER-PIPE")
+        .expect("MX-01 MARD row");
+    assert_eq!(mx_mard.labst, dec("20"), "20,000 MM must export to MARD as 20 M (MARA.MEINS)");
+    let mx_mb51 = parsed
+        .mb51
+        .iter()
+        .find(|m| m.werks == "MX-01" && m.matnr == "COPPER-PIPE")
+        .expect("MX-01 MB51 row");
+    assert_eq!(mx_mb51.menge, dec("20"));
+    assert_eq!(mx_mb51.meins, "M");
+}
+
+#[test]
+fn regression_rt4_p9_p1_10_atp_rescue_enforces_plant_level_safety_stock_across_multiple_slocs() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 6, 15);
+    let make_snap = |bin_a_qty: Decimal, fg01_qty: Decimal| {
+        let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+            .with_company("US01", Currency::USD)
+            .with_plant("US-01", "US01");
+        s4.mara.push(MaraRow {
+            matnr: "PUMP-1".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Pump".into(),
+            brgew: dec("5"),
+            gewei: "KG".into(),
+        });
+        s4.marc.push(MarcRow {
+            matnr: "PUMP-1".into(),
+            werks: "US-01".into(),
+            dismm: "PD".into(),
+            plifz: 5,
+            eisbe: dec("50"),
+            beskz: "E".into(),
+            sobsl: String::new(),
+        });
+        s4.mard = vec![
+            MardRow {
+                matnr: "PUMP-1".into(),
+                werks: "US-01".into(),
+                lgort: "BIN-A".into(),
+                labst: bin_a_qty,
+                insme: Decimal::ZERO,
+                speme: Decimal::ZERO,
+            },
+            MardRow {
+                matnr: "PUMP-1".into(),
+                werks: "US-01".into(),
+                lgort: "FG01".into(),
+                labst: fg01_qty,
+                insme: Decimal::ZERO,
+                speme: Decimal::ZERO,
+            },
+        ];
+
+        let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+        b1.oitm.push(OitmRow {
+            item_code: "PUMP-1".into(),
+            item_name: "Pump".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("100"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "PUMP-1".into(),
+        });
+        b1.ordr.push(OrdrRow {
+            doc_entry: 1,
+            doc_num: "MX-SO-1".into(),
+            card_code: "C1".into(),
+            doc_date: as_of,
+            doc_due_date: as_of,
+            doc_cur: "MXN".into(),
+            doc_status: "O".into(),
+        });
+        b1.rdr1.push(Rdr1Row {
+            doc_entry: 1,
+            line_num: 0,
+            item_code: "PUMP-1".into(),
+            quantity: dec("40"),
+            price: dec("200"),
+            whs_code: "W1".into(),
+            ship_date: Some(as_of),
+            open_qty: Some(dec("40")),
+        });
+        SapLandscapeSnapshot::new("MULTI-SLOC-EISBE", as_of)
+            .with_s4(s4)
+            .with_b1(b1)
+    };
+
+    // Case 1: BIN-A=10 + FG01=40 = 50 == EISBE (50) => 0 transferable excess!
+    let rep_zero = run_shadow_audit(&make_snap(dec("10"), dec("40")));
+    assert!(
+        rep_zero.rescue_plans.is_empty(),
+        "total plant stock 50 == EISBE 50 must withdraw 0 units across SLOCs: {:?}",
+        rep_zero.rescue_plans
+    );
+
+    // Case 2: BIN-A=30 + FG01=40 = 70 vs EISBE 50 => exactly 20 transferable excess!
+    let rep_20 = run_shadow_audit(&make_snap(dec("30"), dec("40")));
+    assert_eq!(rep_20.rescue_plans.len(), 1);
+    assert_eq!(rep_20.rescue_plans[0].rescued_qty, dec("20"));
+    assert_eq!(rep_20.rescue_plans[0].remaining_gap_qty, dec("20"));
+}
+
+#[test]
+fn regression_rt4_p9_p1_11_detector5_signed_mb51_102_reversals_and_exact_gl_validation() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 6, 15);
+    // 1. Signed net MB51 valuation across price changes + 101 GR ($10,000) & 102 GR reversal ($1,000)
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.mara.push(MaraRow {
+        matnr: "PART-AVG".into(),
+        mtart: "ROH".into(),
+        meins: "EA".into(),
+        maktx: "Moving Avg Part".into(),
+        brgew: dec("1"),
+        gewei: "KG".into(),
+    });
+    // 101 receive 10 @ $100, 601 issue 10 @ $100, 101 receive 10 @ $150 => closing MARD=10 @ $150 = $1,500
+    // Plus PO GR 101 $10,000 + 102 reversal $1,000 on PART-GRIR (closing MARD=9 @ $1,000 = $9,000)
+    s4.mb51 = vec![
+        Mb51Row {
+            mblnr: "M1".into(),
+            bwart: "561".into(),
+            matnr: "PART-AVG".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            menge: dec("10"),
+            dmbtr: dec("1000.00"),
+            waers: "USD".into(),
+            budat: d(2026, 6, 1),
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "M2".into(),
+            bwart: "601".into(),
+            matnr: "PART-AVG".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            menge: dec("10"),
+            dmbtr: dec("1000.00"),
+            waers: "USD".into(),
+            budat: d(2026, 6, 2),
+            meins: "EA".into(),
+            shkzg: "H".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "M3".into(),
+            bwart: "561".into(),
+            matnr: "PART-AVG".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            menge: dec("10"),
+            dmbtr: dec("1500.00"),
+            waers: "USD".into(),
+            budat: d(2026, 6, 3),
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "M4".into(),
+            bwart: "101".into(),
+            matnr: "PART-GRIR".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            menge: dec("10"),
+            dmbtr: dec("10000.00"),
+            waers: "USD".into(),
+            budat: d(2026, 6, 4),
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: "PO-101".into(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "M5".into(),
+            bwart: "102".into(),
+            matnr: "PART-GRIR".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            menge: dec("1"),
+            dmbtr: dec("1000.00"),
+            waers: "USD".into(),
+            budat: d(2026, 6, 5),
+            meins: "EA".into(),
+            shkzg: "H".into(),
+            ebeln: "PO-101".into(),
+            aufnr: String::new(),
+        },
+    ];
+    s4.mard = vec![
+        MardRow {
+            matnr: "PART-AVG".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            labst: dec("10"),
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        },
+        MardRow {
+            matnr: "PART-GRIR".into(),
+            werks: "US-01".into(),
+            lgort: "RAW1".into(),
+            labst: dec("9"),
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        },
+    ];
+    // GL 1300 = $1,500 + $10,000 - $1,000 = $10,500; GL 2110 CR $10,000, DR $1,000.
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-AVG".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("1500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("1500.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 6, 3),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "closing avg".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-AVG".into(),
+            docln: "000002".into(),
+            racct: "3900".into(),
+            tsl: dec("-1500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-1500.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 6, 3),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "offset".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-101".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("10000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("10000.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 6, 4),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR 101".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-101".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-10000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-10000.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 6, 4),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GRIR 101".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-102".into(),
+            docln: "000001".into(),
+            racct: "2110".into(),
+            tsl: dec("1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("1000.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 6, 5),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GRIR 102 rev".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-102".into(),
+            docln: "000002".into(),
+            racct: "1300".into(),
+            tsl: dec("-1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 6, 5),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR 102 rev".into(),
+        },
+    ];
+    let store = InMemoryEventStore::new();
+    let clean_rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("DET5-CLEAN", as_of).with_s4(s4),
+        &store,
+    )
+    .expect("clean signed MB51 + 102 rev");
+    assert!(
+        clean_rep.anomalies.is_empty(),
+        "clean signed MB51 & 102 reversal must produce 0 anomalies: {:?}",
+        clean_rep.anomalies
+    );
+    let ledger = StockLedger::project(&store, &CompanyCode::new("US01")).unwrap();
+    let avg_pos = ledger
+        .positions()
+        .find(|p| p.key.part_id == PartId::new("PART-AVG"))
+        .unwrap();
+    assert_eq!(avg_pos.total_value(), dec("1500.00"));
+
+    // 2. Sub-tolerance unbalanced ACDOCA ($0.03), mixed RHCUR, and negative B1 storno ALL emit GL-UNBALANCED-DOC!
+    let mut s4_bad = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_bad.acdoca = vec![
+        // Out of balance by $0.03 (below 0.05 valuation_tolerance)
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "SUBTOL-03".into(),
+            docln: "000001".into(),
+            racct: "1000".into(),
+            tsl: dec("100.03"),
+            rtcur: "USD".into(),
+            hsl: dec("100.03"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "SUBTOL-03".into(),
+            docln: "000002".into(),
+            racct: "4000".into(),
+            tsl: dec("-100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-100.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "".into(),
+        },
+        // Mixed RHCUR (USD + EUR)
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "MIX-RHCUR".into(),
+            docln: "000001".into(),
+            racct: "1000".into(),
+            tsl: dec("100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("100.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "MIX-RHCUR".into(),
+            docln: "000002".into(),
+            racct: "4000".into(),
+            tsl: dec("-100.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("-100.00"),
+            rhcur: "EUR".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "".into(),
+        },
+    ];
+    let mut b1_bad = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1_bad.ojdt.push(OjdtRow {
+        trans_id: 901,
+        ref_date: as_of,
+        memo: "negative storno".into(),
+        base_ref: "ST-1".into(),
+    });
+    b1_bad.jdt1 = vec![
+        Jdt1Row {
+            trans_id: 901,
+            line_id: 0,
+            account: "1000".into(),
+            debit: dec("-100.00"),
+            credit: Decimal::ZERO,
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: "".into(),
+        },
+        Jdt1Row {
+            trans_id: 901,
+            line_id: 1,
+            account: "4000".into(),
+            debit: Decimal::ZERO,
+            credit: dec("-100.00"),
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: "".into(),
+        },
+    ];
+    let bad_rep = run_shadow_audit(
+        &SapLandscapeSnapshot::new("DET5-BAD", as_of)
+            .with_s4(s4_bad)
+            .with_b1(b1_bad),
+    );
+    assert!(bad_rep.anomalies.iter().any(|a| a.code == "GL-UNBALANCED-DOC" && a.record_id == "ACDOCA:US01:2026:SUBTOL-03"));
+    assert!(bad_rep.anomalies.iter().any(|a| a.code == "GL-UNBALANCED-DOC" && a.record_id == "ACDOCA:US01:2026:MIX-RHCUR"));
+    assert!(bad_rep.anomalies.iter().any(|a| a.code == "GL-UNBALANCED-DOC" && a.record_id == "OJDT:MX01:901"));
+}
+
+#[test]
+fn regression_rt4_p9_p1_12_strict_ic_matching_uom_conversion_and_scoped_bom_cad_phantoms() {
+    let as_of = d(2026, 6, 15);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_company("DE01", Currency::EUR)
+        .with_plant("US-01", "US01")
+        .with_plant("DE-01", "DE01")
+        .with_customer_entity("IC-MX01", "MX01")
+        .with_customer_entity("IC-BR01", "BR01");
+
+    s4.mara = vec![
+        MaraRow {
+            matnr: "CABLE-1".into(),
+            mtart: "ROH".into(),
+            meins: "M".into(),
+            maktx: "Cable".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "ASM-TOP".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Top Assy".into(),
+            brgew: dec("10"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "SUB-UNIT".into(),
+            mtart: "HALB".into(),
+            meins: "EA".into(),
+            maktx: "Sub Unit".into(),
+            brgew: dec("2"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "BOLT-A".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Bolt".into(),
+            brgew: dec("0.1"),
+            gewei: "KG".into(),
+        },
+    ];
+
+    // DE-01 marks SUB-UNIT as Phantom (SOBSL=50), while US-01 treats SUB-UNIT as normal non-phantom!
+    s4.marc = vec![
+        MarcRow {
+            matnr: "SUB-UNIT".into(),
+            werks: "DE-01".into(),
+            dismm: "PD".into(),
+            plifz: 3,
+            eisbe: Decimal::ZERO,
+            beskz: "E".into(),
+            sobsl: "50".into(),
+        },
+        MarcRow {
+            matnr: "SUB-UNIT".into(),
+            werks: "US-01".into(),
+            dismm: "PD".into(),
+            plifz: 3,
+            eisbe: Decimal::ZERO,
+            beskz: "E".into(),
+            sobsl: String::new(),
+        },
+    ];
+
+    // Multi-plant + multi-usage (STLAN=1 Production, STLAN=2 Engineering) + alt (STLAL=02): must NOT double-count!
+    s4.stko = vec![
+        StkoRow {
+            stlnr: "B-US-P1".into(),
+            matnr: "ASM-TOP".into(),
+            werks: "US-01".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: Decimal::ONE,
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "B-US-E1".into(),
+            matnr: "ASM-TOP".into(),
+            werks: "US-01".into(),
+            stlan: "2".into(),
+            stlal: "01".into(),
+            bmeng: Decimal::ONE,
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "B-DE-P1".into(),
+            matnr: "ASM-TOP".into(),
+            werks: "DE-01".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: Decimal::ONE,
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "B-DE-SUB".into(),
+            matnr: "SUB-UNIT".into(),
+            werks: "DE-01".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: Decimal::ONE,
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+    ];
+    s4.stpo = vec![
+        StpoRow {
+            stlnr: "B-US-P1".into(),
+            matnr: "ASM-TOP".into(),
+            idnrk: "SUB-UNIT".into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "B-US-E1".into(),
+            matnr: "ASM-TOP".into(),
+            idnrk: "SUB-UNIT".into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "B-DE-P1".into(),
+            matnr: "ASM-TOP".into(),
+            idnrk: "SUB-UNIT".into(),
+            menge: dec("1"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "DE-01".into(),
+        },
+        StpoRow {
+            stlnr: "B-DE-SUB".into(),
+            matnr: "SUB-UNIT".into(),
+            idnrk: "BOLT-A".into(),
+            menge: dec("2"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "DE-01".into(),
+        },
+    ];
+
+    // S/4 SOs:
+    // 1) SO-MX-1001 targeting MX01 (BSTNK="1001", 10 M @ 50 EUR = 500 EUR)
+    // 2) SO-BR-1001 targeting BR01 (BSTNK="1001", 5 M @ 50 EUR = 250 EUR)
+    // 3) SO-EXT-2002 for external customer CUST-EXT (BSTNK="2002", NOT IC!)
+    s4.vbak = vec![
+        VbakRow {
+            vbeln: "SO-MX-1001".into(),
+            vkorg: "DE01".into(),
+            kunnr: "IC-MX01".into(),
+            waerk: "EUR".into(),
+            bstnk: "1001".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+        VbakRow {
+            vbeln: "SO-BR-1001".into(),
+            vkorg: "DE01".into(),
+            kunnr: "IC-BR01".into(),
+            waerk: "EUR".into(),
+            bstnk: "1001".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+        VbakRow {
+            vbeln: "SO-EXT-2002".into(),
+            vkorg: "US01".into(),
+            kunnr: "CUST-EXTERNAL".into(),
+            waerk: "USD".into(),
+            bstnk: "2002".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+    ];
+    s4.vbap = vec![
+        VbapRow {
+            vbeln: "SO-MX-1001".into(),
+            posnr: "000010".into(),
+            matnr: "CABLE-1".into(),
+            werks: "DE-01".into(),
+            kwmeng: dec("10"),
+            netwr: dec("500.00"),
+            bstnk: "1001".into(),
+            vrkme: "M".into(),
+        },
+        VbapRow {
+            vbeln: "SO-BR-1001".into(),
+            posnr: "000010".into(),
+            matnr: "CABLE-1".into(),
+            werks: "DE-01".into(),
+            kwmeng: dec("5"),
+            netwr: dec("250.00"),
+            bstnk: "1001".into(),
+            vrkme: "M".into(),
+        },
+        VbapRow {
+            vbeln: "SO-EXT-2002".into(),
+            posnr: "000010".into(),
+            matnr: "CABLE-1".into(),
+            werks: "US-01".into(),
+            kwmeng: dec("99"),
+            netwr: dec("9999.00"),
+            bstnk: "2002".into(),
+            vrkme: "M".into(),
+        },
+    ];
+
+    // B1 MX01: IC PO "1001" in MM (10,000 MM @ 0.05 EUR == 10 M @ 50 EUR!),
+    // plus third-party PO "2002" (must NOT match SO-EXT-2002!), plus matching BOM ASM-TOP -> 1 SUB-UNIT.
+    let mut b1_mx = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1_mx.oitm = vec![
+        OitmRow {
+            item_code: "MX-CABLE-MM".into(),
+            item_name: "Cable (mm)".into(),
+            invntry_uom: "MM".into(),
+            buy_unit_msr: "MM".into(),
+            avg_price: dec("1"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "CABLE-1".into(),
+        },
+        OitmRow {
+            item_code: "ASM-TOP".into(),
+            item_name: "Top Assy".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("100"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "ASM-TOP".into(),
+        },
+        OitmRow {
+            item_code: "SUB-UNIT".into(),
+            item_name: "Sub Unit".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("50"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "SUB-UNIT".into(),
+        },
+    ];
+    b1_mx.itt1 = vec![Itt1Row {
+        father: "ASM-TOP".into(),
+        code: "SUB-UNIT".into(),
+        quantity: dec("1"),
+        warehouse: "W1".into(),
+        issue_mthd: "B".into(),
+    }];
+    b1_mx.ocrd = vec![
+        OcrdRow {
+            card_code: "V-DE-IC".into(),
+            card_name: "DE Sister".into(),
+            card_type: "S".into(),
+            lic_trad_num: String::new(),
+            currency: "EUR".into(),
+            u_intercompany_code: "DE01".into(),
+        },
+        OcrdRow {
+            card_code: "V-EXT-LOCAL".into(),
+            card_name: "External Vendor".into(),
+            card_type: "S".into(),
+            lic_trad_num: String::new(),
+            currency: "MXN".into(),
+            u_intercompany_code: String::new(),
+        },
+    ];
+    b1_mx.opor = vec![
+        OporRow {
+            doc_entry: 1,
+            doc_num: "1001".into(),
+            card_code: "V-DE-IC".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "EUR".into(),
+            num_at_card: String::new(),
+        },
+        OporRow {
+            doc_entry: 2,
+            doc_num: "2002".into(),
+            card_code: "V-EXT-LOCAL".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "MXN".into(),
+            num_at_card: String::new(),
+        },
+    ];
+    b1_mx.por1 = vec![
+        Por1Row {
+            doc_entry: 1,
+            line_num: 0,
+            item_code: "MX-CABLE-MM".into(),
+            quantity: dec("10000"),
+            price: dec("0.05"),
+            open_qty: dec("10000"),
+            whs_code: "W1".into(),
+        },
+        Por1Row {
+            doc_entry: 2,
+            line_num: 0,
+            item_code: "SUB-UNIT".into(),
+            quantity: dec("1"),
+            price: dec("50"),
+            open_qty: dec("1"),
+            whs_code: "W1".into(),
+        },
+    ];
+
+    // B1 BR01: IC PO "1001" (same colliding DocNum!) for 5 M @ 50 EUR.
+    let brl = Currency::new("BRL").unwrap();
+    let mut b1_br = B1Extract::new("BR01", "BR-01", brl);
+    b1_br.oitm.push(OitmRow {
+        item_code: "BR-CABLE-M".into(),
+        item_name: "Cabo (m)".into(),
+        invntry_uom: "M".into(),
+        buy_unit_msr: "M".into(),
+        avg_price: dec("250"),
+        on_hand: Decimal::ZERO,
+        u_corp_matnr: "CABLE-1".into(),
+    });
+    b1_br.ocrd.push(OcrdRow {
+        card_code: "V-DE-IC".into(),
+        card_name: "DE Sister".into(),
+        card_type: "S".into(),
+        lic_trad_num: String::new(),
+        currency: "EUR".into(),
+        u_intercompany_code: "DE01".into(),
+    });
+    b1_br.opor.push(OporRow {
+        doc_entry: 1,
+        doc_num: "1001".into(),
+        card_code: "V-DE-IC".into(),
+        doc_date: as_of,
+        doc_due_date: Some(as_of),
+        doc_cur: "EUR".into(),
+        num_at_card: String::new(),
+    });
+    b1_br.por1.push(Por1Row {
+        doc_entry: 1,
+        line_num: 0,
+        item_code: "BR-CABLE-M".into(),
+        quantity: dec("5"),
+        price: dec("50.00"),
+        open_qty: dec("5"),
+        whs_code: "W-BR".into(),
+    });
+
+    // US-01 CAD scene contains 1 solid "SUB-UNIT":
+    // Because DE-01's SOBSL=50 must NOT bleed into US-01, and US-01 STLAN=1+2 must NOT double-count,
+    // CAD audit MUST see exactly 1 SUB-UNIT (not 2 SUB-UNIT, and not exploded into 2 BOLT-A)!
+    let us_scene = make_scene("us01-cad-sub", &["SUB-UNIT"]);
+    let mut fx = make_fx_table();
+    fx.add_rate(Currency::EUR, brl, dec("6.00"), as_of, "BCB")
+        .unwrap();
+    let snap = SapLandscapeSnapshot::new("RT4-P9-P1-12", as_of)
+        .with_s4(s4)
+        .with_b1(b1_mx)
+        .with_b1(b1_br)
+        .with_fx_table(fx)
+        .with_cad_scene(
+            Some(PartId::new("ASM-TOP")),
+            Some(PlantId::new("US-01")),
+            us_scene,
+        );
+    let rep = federate_and_audit(&snap, &InMemoryEventStore::new()).expect("federate RT4-P9-P1-12");
+    assert!(
+        rep.anomalies.is_empty(),
+        "colliding B1 DocNums, third-party PO/SO, cross-unit IC, multi-usage BOM, and DE-01 phantom must produce 0 anomalies: {:?}",
+        rep.anomalies
+    );
+    // Verify intercompany_links has exactly 2 matched links (MX01->SO-MX-1001 and BR01->SO-BR-1001), NOT third-party 2002!
+    assert_eq!(rep.graph.intercompany_links.len(), 2);
+    assert!(rep.graph.intercompany_links.iter().any(|l| {
+        l.buyer_company == CompanyCode::new("MX01")
+            && l.seller_so_num.as_deref() == Some("SO-MX-1001")
+            && l.matched
+    }));
+    assert!(rep.graph.intercompany_links.iter().any(|l| {
+        l.buyer_company == CompanyCode::new("BR01")
+            && l.seller_so_num.as_deref() == Some("SO-BR-1001")
+            && l.matched
+    }));
+}
+
+
+// ============================================================================
+// RT4-P10 P0 & P1 Regression Tests (14 Findings)
+// ============================================================================
+
+#[test]
+fn regression_rt4_p10_p0_04_acdoca_fiscal_year_keying_and_mixed_budat() {
+    use bomcad_erp_core::JournalEntry;
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 2, 1);
+
+    // 1. Multi-year BELNR reuse (FY2025 + FY2026) -> 2 distinct JournalEntries with exact posting dates.
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000001".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("1000.00"),
+            rhcur: "USD".into(),
+            budat: d(2025, 12, 15),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "FY2025 GR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000001".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000.00"),
+            rhcur: "USD".into(),
+            budat: d(2025, 12, 15),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "FY2025 GR/IR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000001".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("2500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("2500.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 1, 10),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "FY2026 GR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000001".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-2500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-2500.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 1, 10),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "FY2026 GR/IR".into(),
+        },
+    ];
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(&SapLandscapeSnapshot::new("P0-04-FY", as_of).with_s4(s4), &store)
+        .expect("federate multi-year BELNR");
+    assert!(rep.anomalies.is_empty(), "clean multi-year BELNR reuse: {:?}", rep.anomalies);
+    assert_eq!(rep.graph.federation_stats.journal_entries_posted, 2);
+    assert_eq!(rep.graph.federation_stats.journal_entries_quarantined, 0);
+
+    let posted = store
+        .query(&EventFilter {
+            aggregate_type: Some("journal".into()),
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(posted.len(), 2);
+    let entries: Vec<JournalEntry> = posted
+        .iter()
+        .map(|ev| serde_json::from_value(ev.payload.clone()).unwrap())
+        .collect();
+    assert!(entries
+        .iter()
+        .any(|je| je.id == "S4-US01-2025-5000000001" && je.posting_date == d(2025, 12, 15)));
+    assert!(entries
+        .iter()
+        .any(|je| je.id == "S4-US01-2026-5000000001" && je.posting_date == d(2026, 1, 10)));
+
+    // 2. Opposite imbalances across FY2025 (+500) and FY2026 (-500) sharing BELNR must NOT cancel!
+    let mut s4_imb = S4Extract::new(ErpOrigin::SapS4Hana).with_company("US01", Currency::USD);
+    s4_imb.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000002".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("500.00"),
+            rhcur: "USD".into(),
+            budat: d(2025, 12, 20),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "FY25 imb".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000002".into(),
+            docln: "000001".into(),
+            racct: "2110".into(),
+            tsl: dec("-500.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-500.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 1, 5),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "FY26 imb".into(),
+        },
+    ];
+    let imb_rep = run_shadow_audit(&SapLandscapeSnapshot::new("P0-04-IMB", as_of).with_s4(s4_imb));
+    assert!(imb_rep.anomalies.iter().any(|a| {
+        a.code == "GL-UNBALANCED-DOC"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "ACDOCA:US01:2025:5000000002"
+    }));
+    assert!(imb_rep.anomalies.iter().any(|a| {
+        a.code == "GL-UNBALANCED-DOC"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "ACDOCA:US01:2026:5000000002"
+    }));
+
+    // 3. Mixed BUDAT within same (co, year, belnr) emits Critical GL-MIXED-POSTING-DATE and quarantines.
+    let mut s4_mixed = S4Extract::new(ErpOrigin::SapS4Hana).with_company("US01", Currency::USD);
+    s4_mixed.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000003".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("100.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 1, 10),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "line 1".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "5000000003".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-100.00"),
+            rhcur: "USD".into(),
+            budat: d(2026, 2, 10),
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "line 2".into(),
+        },
+    ];
+    let mixed_store = InMemoryEventStore::new();
+    let mixed_rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P0-04-DATE", as_of).with_s4(s4_mixed),
+        &mixed_store,
+    )
+    .expect("federate mixed budat");
+    assert!(mixed_rep.anomalies.iter().any(|a| {
+        a.code == "GL-MIXED-POSTING-DATE"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "ACDOCA-DATE:US01:2026:5000000003"
+    }));
+    assert_eq!(mixed_rep.graph.federation_stats.journal_entries_posted, 0);
+    assert_eq!(mixed_rep.graph.federation_stats.journal_entries_quarantined, 1);
+}
+
+#[test]
+fn regression_rt4_p10_p0_05_acdoca_rhcur_validated_against_company_functional_currency() {
+    let as_of = d(2026, 5, 1);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.mbew.push(MbewRow {
+        matnr: "VALVE-1".into(),
+        bwkey: "US-01".into(),
+        vprsv: "S".into(),
+        verpr: Decimal::ZERO,
+        stprs: dec("100.00"),
+        peinh: Decimal::ONE,
+        lbkum: dec("10"),
+        salk3: dec("1000.00"),
+        waers: "USD".into(),
+    });
+    // Rogue EUR doc sorts FIRST in BTreeMap before 100001..100010.
+    s4.acdoca.push(AcdocaRow {
+        rbukrs: "US01".into(),
+        belnr: "000001".into(),
+        docln: "000001".into(),
+        racct: "1300".into(),
+        tsl: dec("99999.00"),
+        rtcur: "EUR".into(),
+        hsl: dec("99999.00"),
+        rhcur: "EUR".into(),
+        budat: as_of,
+        vbund: String::new(),
+        ps_posid: String::new(),
+        sgtxt: "Wrong RHCUR EUR".into(),
+    });
+    s4.acdoca.push(AcdocaRow {
+        rbukrs: "US01".into(),
+        belnr: "000001".into(),
+        docln: "000002".into(),
+        racct: "2110".into(),
+        tsl: dec("-99999.00"),
+        rtcur: "EUR".into(),
+        hsl: dec("-99999.00"),
+        rhcur: "EUR".into(),
+        budat: as_of,
+        vbund: String::new(),
+        ps_posid: String::new(),
+        sgtxt: "Wrong RHCUR EUR".into(),
+    });
+    // Invalid ISO RHCUR doc.
+    s4.acdoca.push(AcdocaRow {
+        rbukrs: "US01".into(),
+        belnr: "000002".into(),
+        docln: "000001".into(),
+        racct: "1300".into(),
+        tsl: dec("500.00"),
+        rtcur: "NOPE".into(),
+        hsl: dec("500.00"),
+        rhcur: "NOPE".into(),
+        budat: as_of,
+        vbund: String::new(),
+        ps_posid: String::new(),
+        sgtxt: "Invalid RHCUR".into(),
+    });
+    s4.acdoca.push(AcdocaRow {
+        rbukrs: "US01".into(),
+        belnr: "000002".into(),
+        docln: "000002".into(),
+        racct: "2110".into(),
+        tsl: dec("-500.00"),
+        rtcur: "NOPE".into(),
+        hsl: dec("-500.00"),
+        rhcur: "NOPE".into(),
+        budat: as_of,
+        vbund: String::new(),
+        ps_posid: String::new(),
+        sgtxt: "Invalid RHCUR".into(),
+    });
+    // 10 legitimate balanced USD docs totaling $1,000 USD on 1300 (matching MBEW $1,000).
+    for i in 1..=10 {
+        let belnr = format!("1000{:02}", i);
+        s4.acdoca.push(AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: belnr.clone(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("100.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Valid USD".into(),
+        });
+        s4.acdoca.push(AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr,
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-100.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Valid USD".into(),
+        });
+    }
+
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(&SapLandscapeSnapshot::new("P0-05-RHCUR", as_of).with_s4(s4), &store)
+        .expect("federate RHCUR test");
+
+    assert!(rep.anomalies.iter().any(|a| {
+        a.code == "GL-RHCUR-MISMATCH"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "ACDOCA-RHCUR:US01:2026:000001"
+    }));
+    assert!(rep.anomalies.iter().any(|a| {
+        a.code == "GL-RHCUR-MISMATCH"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "ACDOCA-RHCUR:US01:2026:000002"
+    }));
+    // Mismatched-RHCUR lines must be excluded from USD inventory/GR-IR totals (no false GL break!).
+    assert!(
+        !rep.anomalies.iter().any(|a| a.code == "INV-SUBLEDGER-GL-BREAK"),
+        "EUR/invalid RHCUR lines must not pollute USD inventory GL totals: {:?}",
+        rep.anomalies
+    );
+    // All 10 valid USD journals post cleanly; only the 2 bad-RHCUR docs are quarantined.
+    assert_eq!(rep.graph.federation_stats.journal_entries_posted, 10);
+    assert_eq!(rep.graph.federation_stats.journal_entries_quarantined, 2);
+
+    let tb = FinanceEngine::new("verify")
+        .trial_balance(&store, &CompanyCode::new("US01"), as_of)
+        .expect("USD trial balance");
+    assert_eq!(tb.total_debits, dec("1000.00"));
+    assert_eq!(tb.total_credits, dec("1000.00"));
+}
+
+#[test]
+fn regression_rt4_p10_p0_06_idempotent_stock_replay_and_negative_stock_quarantine() {
+    let as_of = d(2026, 5, 1);
+
+    // 1. Replay idempotency: federating the same snapshot twice must NOT double stock or reservations.
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.mara.push(MaraRow {
+        matnr: "PUMP-1".into(),
+        mtart: "HALB".into(),
+        meins: "EA".into(),
+        maktx: "Pump".into(),
+        brgew: dec("5"),
+        gewei: "KG".into(),
+    });
+    s4.mard.push(MardRow {
+        matnr: "PUMP-1".into(),
+        werks: "US-01".into(),
+        lgort: "FG01".into(),
+        labst: dec("50"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitm.push(OitmRow {
+        item_code: "MX-PUMP-1".into(),
+        item_name: "Bomba".into(),
+        invntry_uom: "EA".into(),
+        buy_unit_msr: "EA".into(),
+        avg_price: dec("100.00"),
+        on_hand: dec("20"),
+        u_corp_matnr: "PUMP-1".into(),
+    });
+    b1.oitw.push(OitwRow {
+        item_code: "MX-PUMP-1".into(),
+        whs_code: "WH01".into(),
+        on_hand: dec("20"),
+        is_commited: dec("5"),
+        on_order: Decimal::ZERO,
+        avg_price: dec("100.00"),
+    });
+    let snap = SapLandscapeSnapshot::new("P0-06-REPLAY", as_of)
+        .with_s4(s4)
+        .with_b1(b1);
+    let store = InMemoryEventStore::new();
+
+    let first = federate_and_audit(&snap, &store).expect("first federation");
+    assert_eq!(first.graph.federation_stats.stock_events_appended, 3);
+    let second = federate_and_audit(&snap, &store).expect("replay federation");
+    assert_eq!(
+        second.graph.federation_stats.stock_events_appended, 0,
+        "replaying same snapshot must append 0 duplicate stock events"
+    );
+
+    let us_ledger = StockLedger::project(&store, &CompanyCode::new("US01")).unwrap();
+    let us_pos = us_ledger.positions().next().unwrap();
+    assert_eq!(us_pos.on_hand, dec("50"), "S/4 stock must remain 1x (50, not 100)");
+
+    let mx_ledger = StockLedger::project(&store, &CompanyCode::new("MX01")).unwrap();
+    let mx_pos = mx_ledger.positions().next().unwrap();
+    assert_eq!(mx_pos.on_hand, dec("20"), "B1 stock must remain 1x (20, not 40)");
+    assert_eq!(mx_pos.reserved, dec("5"), "B1 reservation must remain 1x (5, not 10)");
+
+    // 2. Negative B1 OITW & S/4 MARD balances emit Critical INV-NEGATIVE-STOCK and stock.quarantined.
+    let mut s4_neg = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_neg.mard.push(MardRow {
+        matnr: "PART-NEG".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: dec("-5"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    let mut b1_neg = B1Extract::new("MX01", "MX-01", Currency::USD);
+    b1_neg.oitm.push(OitmRow {
+        item_code: "ITEM-NEG".into(),
+        item_name: "Negative Item".into(),
+        invntry_uom: "EA".into(),
+        buy_unit_msr: "EA".into(),
+        avg_price: dec("10.00"),
+        on_hand: dec("80"),
+        u_corp_matnr: String::new(),
+    });
+    b1_neg.oitw = vec![
+        OitwRow {
+            item_code: "ITEM-NEG".into(),
+            whs_code: "WH01".into(),
+            on_hand: dec("100"),
+            is_commited: Decimal::ZERO,
+            on_order: Decimal::ZERO,
+            avg_price: dec("10.00"),
+        },
+        OitwRow {
+            item_code: "ITEM-NEG".into(),
+            whs_code: "WH02".into(),
+            on_hand: dec("-20"),
+            is_commited: Decimal::ZERO,
+            on_order: Decimal::ZERO,
+            avg_price: dec("10.00"),
+        },
+    ];
+    b1_neg.ojdt.push(OjdtRow {
+        trans_id: 1,
+        ref_date: as_of,
+        memo: "Inv".into(),
+        base_ref: "1".into(),
+    });
+    b1_neg.jdt1 = vec![
+        Jdt1Row {
+            trans_id: 1,
+            line_id: 0,
+            account: "1300".into(),
+            debit: dec("800.00"),
+            credit: Decimal::ZERO,
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: String::new(),
+        },
+        Jdt1Row {
+            trans_id: 1,
+            line_id: 1,
+            account: "3000".into(),
+            debit: Decimal::ZERO,
+            credit: dec("800.00"),
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: String::new(),
+        },
+    ];
+    let neg_store = InMemoryEventStore::new();
+    let neg_snap = SapLandscapeSnapshot::new("P0-06-NEG", as_of)
+        .with_s4(s4_neg)
+        .with_b1(b1_neg);
+    let neg_rep = federate_and_audit(&neg_snap, &neg_store).expect("federate negative stock");
+    assert!(neg_rep.anomalies.iter().any(|a| {
+        a.code == "INV-NEGATIVE-STOCK"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "MARD-NEG:US-01:MAIN:PART-NEG"
+    }));
+    assert!(neg_rep.anomalies.iter().any(|a| {
+        a.code == "INV-NEGATIVE-STOCK"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "OITW-NEG:MX01:WH02:ITEM-NEG"
+    }));
+    let q_evs = neg_store
+        .query(&EventFilter {
+            aggregate_type: Some("stock_quarantine".into()),
+            event_type: Some("stock.quarantined".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(q_evs.len(), 2, "both negative S/4 and B1 balances must be explicitly quarantined");
+    assert!(q_evs
+        .iter()
+        .all(|ev| ev.payload.get("quarantine_reason").and_then(|v| v.as_str()).is_some()));
+    // Replaying must not duplicate stock.quarantined events, and StockLedger projection must remain valid.
+    let _ = federate_and_audit(&neg_snap, &neg_store).expect("replay negative stock");
+    let q_evs_after = neg_store
+        .query(&EventFilter {
+            aggregate_type: Some("stock_quarantine".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(q_evs_after.len(), 2);
+    StockLedger::project(&neg_store, &CompanyCode::new("US01")).expect("US01 projection valid");
+    StockLedger::project(&neg_store, &CompanyCode::new("MX01")).expect("MX01 projection valid");
+}
+
+#[test]
+fn regression_rt4_p10_p0_07_normalized_company_keys_across_s4_and_b1() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 5, 1);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("DE-01", Currency::EUR)
+        .with_plant("DE-P1", "DE-01")
+        .with_customer_entity("IC-MX", "MX-01");
+    assert_eq!(s4.functional_currency(&CompanyCode::new("DE01")), Currency::EUR);
+    assert_eq!(s4.resolve_company_for_plant("DE-P1"), CompanyCode::new("DE01"));
+
+    // Also verify JSON-deserialized extract with raw hyphenated keys resolves cleanly.
+    let raw_json = r#"{
+        "origin": "sap_s4_hana",
+        "companies": {"DE-01": "EUR"},
+        "plant_to_company": {"DE-P1": "DE-01"},
+        "customer_to_entity": {"IC-MX": "MX-01"},
+        "account_map": {},
+        "mara": [], "marc": [], "mard": [], "mbew": [],
+        "stko": [], "stpo": [], "plko": [], "plpo": [],
+        "ekko": [], "ekpo": [], "afko": [], "vbak": [], "vbap": [],
+        "mb51": [], "acdoca": [], "variant_tables": [], "variant_deps": []
+    }"#;
+    let parsed_s4 = S4Extract::from_json(raw_json).expect("parse hyphenated S4 json");
+    assert_eq!(
+        parsed_s4.functional_currency(&CompanyCode::new("DE01")),
+        Currency::EUR
+    );
+    assert_eq!(
+        parsed_s4.resolve_company_for_plant("DE-P1"),
+        CompanyCode::new("DE01")
+    );
+
+    // Populate S/4 subledger + GL with intentional INV-SUBLEDGER-GL-BREAK and INV-GRIR-BREAK + IC SO.
+    s4.mara.push(MaraRow {
+        matnr: "VALVE-DE".into(),
+        mtart: "ROH".into(),
+        meins: "EA".into(),
+        maktx: "German Valve".into(),
+        brgew: dec("1"),
+        gewei: "KG".into(),
+    });
+    s4.mard.push(MardRow {
+        matnr: "VALVE-DE".into(),
+        werks: "DE-P1".into(),
+        lgort: "MAIN".into(),
+        labst: dec("10"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4.mb51.push(Mb51Row {
+        mblnr: "49001".into(),
+        bwart: "101".into(),
+        matnr: "VALVE-DE".into(),
+        werks: "DE-P1".into(),
+        lgort: "MAIN".into(),
+        menge: dec("10"),
+        dmbtr: dec("1000.00"),
+        waers: "EUR".into(),
+        budat: as_of,
+        meins: "EA".into(),
+        shkzg: "S".into(),
+        ebeln: "PO-DE-1".into(),
+        aufnr: String::new(),
+    });
+    // ACDOCA uses RBUKRS="DE01", inventory=800 EUR (200 EUR break), GR/IR debit 1200 vs credit 800 (400 break).
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "DE01".into(),
+            belnr: "DOC-1".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("800.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("800.00"),
+            rhcur: "EUR".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "DE01".into(),
+            belnr: "DOC-1".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-800.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("-800.00"),
+            rhcur: "EUR".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR/IR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "DE01".into(),
+            belnr: "DOC-2".into(),
+            docln: "000001".into(),
+            racct: "2110".into(),
+            tsl: dec("1200.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("1200.00"),
+            rhcur: "EUR".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Over-invoiced".into(),
+        },
+        AcdocaRow {
+            rbukrs: "DE01".into(),
+            belnr: "DOC-2".into(),
+            docln: "000002".into(),
+            racct: "2000".into(),
+            tsl: dec("-1200.00"),
+            rtcur: "EUR".into(),
+            hsl: dec("-1200.00"),
+            rhcur: "EUR".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "AP".into(),
+        },
+    ];
+    s4.vbak.push(VbakRow {
+        vbeln: "SO-DE-IC-1".into(),
+        vkorg: "DE-P1".into(),
+        kunnr: "IC-MX".into(),
+        waerk: "EUR".into(),
+        bstnk: "PO-MX-1".into(),
+        audat: Some(as_of),
+        vdatu: Some(as_of),
+    });
+    s4.vbap.push(VbapRow {
+        vbeln: "SO-DE-IC-1".into(),
+        posnr: "000010".into(),
+        matnr: "VALVE-DE".into(),
+        werks: "DE-P1".into(),
+        kwmeng: dec("5"),
+        netwr: dec("500.00"),
+        bstnk: String::new(),
+        vrkme: "EA".into(),
+    });
+
+    let mut b1 = B1Extract::new("MX-01", "MX-P1", Currency::MXN);
+    assert_eq!(b1.company_code, CompanyCode::new("MX01"));
+    b1.ocrd.push(OcrdRow {
+        card_code: "V-DE".into(),
+        card_name: "DE Sister".into(),
+        card_type: "S".into(),
+        lic_trad_num: String::new(),
+        currency: "EUR".into(),
+        u_intercompany_code: "DE-01".into(),
+    });
+    b1.opor.push(OporRow {
+        doc_entry: 1,
+        doc_num: "PO-MX-1".into(),
+        card_code: "V-DE".into(),
+        doc_date: as_of,
+        doc_due_date: Some(as_of),
+        doc_cur: "EUR".into(),
+        num_at_card: "SO-DE-IC-1".into(),
+    });
+    b1.por1.push(Por1Row {
+        doc_entry: 1,
+        line_num: 0,
+        item_code: "VALVE-DE".into(),
+        quantity: dec("5"),
+        price: dec("100.00"),
+        open_qty: dec("5"),
+        whs_code: "WH1".into(),
+    });
+
+    let rep = run_shadow_audit(
+        &SapLandscapeSnapshot::new("P0-07-NORM", as_of)
+            .with_s4(s4)
+            .with_b1(b1),
+    );
+    assert!(
+        rep.anomalies
+            .iter()
+            .any(|a| a.code == "INV-SUBLEDGER-GL-BREAK" && a.record_id == "INV-GL:DE01"),
+        "S/4 Inv-to-GL check must NOT be silently skipped on hyphenated with_company: {:?}",
+        rep.anomalies
+    );
+    assert!(
+        rep.anomalies
+            .iter()
+            .any(|a| a.code == "INV-GRIR-BREAK" && a.record_id == "GRIR:DE01:2110"),
+        "S/4 GR/IR check must NOT be silently skipped: {:?}",
+        rep.anomalies
+    );
+    assert!(
+        !rep.anomalies.iter().any(|a| a.code == "IC-MISSING-COUNTERPARTY"),
+        "normalized company keys must match IC orders cleanly: {:?}",
+        rep.anomalies
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p0_08_mbew_waers_fx_conversion_and_per_material_mard_fallback() {
+    use bomcad_sap_bridge::{run_shadow_audit, SapBridgeError};
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. MBEW.WAERS="JPY" in US01 (USD): 10 EA @ 15,000 JPY = 150,000 JPY == $1,000 USD @ 150 JPY/USD.
+    let mut s4_fx = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_fx.mara.push(MaraRow {
+        matnr: "JP-VALVE".into(),
+        mtart: "ROH".into(),
+        meins: "EA".into(),
+        maktx: "Imported Valve".into(),
+        brgew: dec("1"),
+        gewei: "KG".into(),
+    });
+    s4_fx.mard.push(MardRow {
+        matnr: "JP-VALVE".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: dec("10"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4_fx.mbew.push(MbewRow {
+        matnr: "JP-VALVE".into(),
+        bwkey: "US-01".into(),
+        vprsv: "S".into(),
+        verpr: Decimal::ZERO,
+        stprs: dec("15000"),
+        peinh: Decimal::ONE,
+        lbkum: dec("10"),
+        salk3: dec("150000"),
+        waers: "JPY".into(),
+    });
+    s4_fx.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-1".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("1000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Inv".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-1".into(),
+            docln: "000002".into(),
+            racct: "3000".into(),
+            tsl: dec("-1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Equity".into(),
+        },
+    ];
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::USD, Currency::JPY, dec("150"), as_of, "BOJ")
+        .unwrap();
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P0-08-FX", as_of)
+            .with_s4(s4_fx.clone())
+            .with_fx_table(fx),
+        &store,
+    )
+    .expect("federate MBEW JPY->USD");
+    assert!(
+        rep.anomalies.is_empty(),
+        "MBEW JPY converted at 150 JPY/USD must equal $1,000 USD with 0 anomalies: {:?}",
+        rep.anomalies
+    );
+    let ledger = StockLedger::project(&store, &CompanyCode::new("US01")).unwrap();
+    let pos = ledger.positions().next().unwrap();
+    assert_eq!(pos.total_value(), dec("1000.00"), "StockLedger must value at $1,000 not $150,000");
+
+    // Without JPY/USD rate: audit emits FX-MISSING-RATE (no false INV-SUBLEDGER-GL-BREAK) and federate fails.
+    let no_fx_snap = SapLandscapeSnapshot::new("P0-08-NOFX", as_of).with_s4(s4_fx);
+    let no_fx_rep = run_shadow_audit(&no_fx_snap);
+    assert!(no_fx_rep.anomalies.iter().any(|a| a.code == "FX-MISSING-RATE"));
+    assert!(!no_fx_rep.anomalies.iter().any(|a| a.code == "INV-SUBLEDGER-GL-BREAK"));
+    let err = federate_and_audit(&no_fx_snap, &InMemoryEventStore::new()).unwrap_err();
+    assert!(matches!(err, SapBridgeError::Validation(_)));
+
+    // 2. One MBEW row in US01 must NOT skip or overwrite MARD valuation of other materials in US01!
+    let mut s4_partial = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_partial.mard = vec![
+        MardRow {
+            matnr: "MAT-MBEW".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            labst: dec("10"),
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        },
+        MardRow {
+            matnr: "MAT-MARD-ONLY".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            labst: dec("5"),
+            insme: Decimal::ZERO,
+            speme: Decimal::ZERO,
+        },
+    ];
+    s4_partial.mbew.push(MbewRow {
+        matnr: "MAT-MBEW".into(),
+        bwkey: "US-01".into(),
+        vprsv: "S".into(),
+        verpr: Decimal::ZERO,
+        stprs: dec("100.00"),
+        peinh: Decimal::ONE,
+        lbkum: dec("10"),
+        salk3: dec("1000.00"),
+        waers: "USD".into(),
+    });
+    s4_partial.mb51 = vec![
+        Mb51Row {
+            mblnr: "4901".into(),
+            bwart: "561".into(),
+            matnr: "MAT-MBEW".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            menge: dec("10"),
+            dmbtr: dec("1000.00"),
+            waers: "USD".into(),
+            budat: as_of,
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "4902".into(),
+            bwart: "561".into(),
+            matnr: "MAT-MARD-ONLY".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            menge: dec("5"),
+            dmbtr: dec("1000.00"),
+            waers: "USD".into(),
+            budat: as_of,
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+    ];
+    s4_partial.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-2K".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("2000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("2000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Both materials".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-2K".into(),
+            docln: "000002".into(),
+            racct: "3000".into(),
+            tsl: dec("-2000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-2000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Equity".into(),
+        },
+    ];
+    let ok_rep = run_shadow_audit(&SapLandscapeSnapshot::new("P0-08-PARTIAL-OK", as_of).with_s4(s4_partial.clone()));
+    assert!(
+        ok_rep.anomalies.is_empty(),
+        "combined MBEW ($1k) + MARD-only ($1k) must reconcile with $2k GL: {:?}",
+        ok_rep.anomalies
+    );
+    // If GL only had $1k (missing MAT-MARD-ONLY), audit MUST flag INV-SUBLEDGER-GL-BREAK!
+    s4_partial.acdoca[0].hsl = dec("1000.00");
+    s4_partial.acdoca[0].tsl = dec("1000.00");
+    s4_partial.acdoca[1].hsl = dec("-1000.00");
+    s4_partial.acdoca[1].tsl = dec("-1000.00");
+    let break_rep = run_shadow_audit(&SapLandscapeSnapshot::new("P0-08-PARTIAL-BRK", as_of).with_s4(s4_partial));
+    assert!(break_rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "INV-SUBLEDGER-GL-BREAK" && a.record_id == "INV-GL:US01"));
+}
+
+#[test]
+fn regression_rt4_p10_p0_09_export_skips_reversed_reserves_excludes_non_atp_buckets_and_propagates_storage_errors() {
+    use bomcad_erp_core::{
+        Actor, Checkpoint, ErpError, ErpResult, EventEnvelope, EventId, Qty, Unit, WbsId,
+    };
+    use bomcad_ledger::{InventoryClass, LedgerPolicy, LedgerService, MovementRequest, StockBucket};
+    use bomcad_sap_bridge::{
+        run_shadow_audit, AvcMigrationReport, CanonicalPart, FederatedEntity, FederationStats,
+        SapBridgeError, UnifiedEntityGraph,
+    };
+    use std::collections::BTreeSet;
+
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("p0-09-test");
+    let us01 = CompanyCode::new("US01");
+    let us_p1 = PlantId::new("US-01");
+    let us_p2 = PlantId::new("US-02");
+    let policy = LedgerPolicy::default();
+
+    // 1. Receive 10 EA unrestricted, post a soft Reserve of 4 EA, then reverse that Reserve.
+    LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            us01.clone(),
+            us_p1.clone(),
+            "MAIN",
+            "PUMP-1",
+            Qty::new(dec("10"), Unit::Ea),
+            dec("50.00"),
+            d(2026, 5, 1),
+            "PO-RES-1",
+        ),
+    )
+    .unwrap();
+    let res = LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::reserve(
+            us01.clone(),
+            us_p1.clone(),
+            "MAIN",
+            "PUMP-1",
+            Qty::new(dec("4"), Unit::Ea),
+            d(2026, 5, 2),
+            "RES-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::reverse_movement(&store, &actor, res.stock_event_id, "cancel res", d(2026, 5, 3))
+        .unwrap();
+
+    // Build graph for US01/US-01 + US-02 and verify MB51 has ZERO phantom receipt for reversed Reserve.
+    let mut entities = BTreeMap::new();
+    entities.insert(
+        us01.clone(),
+        FederatedEntity {
+            company_code: us01.clone(),
+            origin: ErpOrigin::SapS4Hana,
+            functional_currency: Currency::USD,
+            plants: BTreeSet::from([us_p1.clone(), us_p2.clone()]),
+        },
+    );
+    let mut parts = BTreeMap::new();
+    for p in ["PUMP-1", "WBS-PART"] {
+        parts.insert(
+            PartId::new(p),
+            CanonicalPart {
+                part_id: PartId::new(p),
+                description: p.into(),
+                material_type: "ROH".into(),
+                base_unit: Unit::Ea,
+                inventory_class: InventoryClass::Raw,
+                gross_weight: dec("1"),
+                weight_unit: "KG".into(),
+                regional_aliases: BTreeMap::new(),
+            },
+        );
+    }
+    let graph = UnifiedEntityGraph {
+        snapshot_id: "P0-09".into(),
+        as_of_date: d(2026, 5, 10),
+        entities,
+        parts,
+        sku_crosswalk: BTreeMap::new(),
+        plant_mrp: vec![],
+        boms: BTreeMap::new(),
+        routings: BTreeMap::new(),
+        stock_balances: vec![],
+        purchase_orders: vec![],
+        sales_orders: vec![],
+        production_orders: vec![],
+        intercompany_links: vec![],
+        variant_tables: vec![],
+        variant_deps: vec![],
+        avc_migration: AvcMigrationReport::default(),
+        federation_stats: FederationStats::default(),
+    };
+
+    let bundle_res = export_to_sap_s4_csv(&graph, &store).expect("export after reversed reserve");
+    let mut cos = BTreeMap::new();
+    cos.insert(us01.clone(), Currency::USD);
+    let mut pls = BTreeMap::new();
+    pls.insert(us_p1.clone(), us01.clone());
+    pls.insert(us_p2.clone(), us01.clone());
+    let re_res = bundle_res
+        .to_extract(ErpOrigin::SapS4Hana, cos.clone(), pls.clone())
+        .unwrap();
+    assert_eq!(
+        re_res.mb51.len(),
+        1,
+        "reversed soft reservation must NOT emit a phantom MB51 row: {:?}",
+        re_res.mb51
+    );
+    let reaudit = run_shadow_audit(&SapLandscapeSnapshot::new("P0-09-RE", d(2026, 5, 10)).with_s4(re_res));
+    assert!(
+        !reaudit.anomalies.iter().any(|a| a.code == "INV-MOVEMENT-BALANCE-BREAK"),
+        "reversed reservation must preserve MB51-vs-MARD conservation: {:?}",
+        reaudit.anomalies
+    );
+
+    // 2. Post StoShip (3 EA InTransit to US-02) and ProjectQStock WBS receipt (7 EA) ->
+    //    neither InTransit nor ProjectQStock may leak into unrestricted MARD.LABST!
+    LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::sto_ship(
+            us01.clone(),
+            us_p1.clone(),
+            "MAIN",
+            us_p2.clone(),
+            "MAIN",
+            "PUMP-1",
+            Qty::new(dec("3"), Unit::Ea),
+            d(2026, 5, 4),
+            "STO-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            us01.clone(),
+            us_p1.clone(),
+            "MAIN",
+            "WBS-PART",
+            Qty::new(dec("7"), Unit::Ea),
+            dec("20.00"),
+            d(2026, 5, 5),
+            "PO-WBS-1",
+        )
+        .with_bucket(StockBucket::ProjectQStock(WbsId::new("WBS-01")))
+        .with_wbs("WBS-01"),
+    )
+    .unwrap();
+
+    let bundle_buckets = export_to_sap_s4_csv(&graph, &store).expect("export buckets");
+    let re_buckets = bundle_buckets
+        .to_extract(ErpOrigin::SapS4Hana, cos, pls)
+        .unwrap();
+    assert_eq!(
+        re_buckets.mard.len(),
+        1,
+        "only remaining unrestricted stock at US-01 must appear in MARD (no InTransit/ProjectQStock): {:?}",
+        re_buckets.mard
+    );
+    assert_eq!(re_buckets.mard[0].werks, "US-01");
+    assert_eq!(re_buckets.mard[0].matnr, "PUMP-1");
+    assert_eq!(re_buckets.mard[0].labst, dec("7"));
+
+    // 3. Storage error from StockLedger::project must propagate instead of being swallowed.
+    struct FailStockQueryStore;
+    impl EventStore for FailStockQueryStore {
+        fn append(&self, _events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+            Ok(vec![])
+        }
+        fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+            if filter.aggregate_type.as_deref() == Some("stock") {
+                return Err(ErpError::Storage("simulated stock read failure".into()));
+            }
+            Ok(vec![])
+        }
+        fn get(&self, _id: EventId) -> ErpResult<Option<EventEnvelope>> {
+            Ok(None)
+        }
+        fn latest_seq(&self) -> ErpResult<u64> {
+            Ok(0)
+        }
+        fn save_checkpoint(&self, _cp: &Checkpoint) -> ErpResult<()> {
+            Ok(())
+        }
+        fn latest_checkpoint(&self, _company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+            Ok(None)
+        }
+    }
+    let err = export_to_sap_s4_csv(&graph, &FailStockQueryStore).unwrap_err();
+    assert!(
+        matches!(err, SapBridgeError::Erp(ErpError::Storage(_))),
+        "Storage error in StockLedger::project must propagate, got: {err:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p0_10_po_federation_quarantines_corrupt_lines_and_propagates_approve_storage_error() {
+    use bomcad_erp_core::{Checkpoint, ErpError, ErpResult, EventEnvelope, EventId};
+    use bomcad_sap_bridge::SapBridgeError;
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. Corrupt lines (negative qty, negative price, all-zero qty) must quarantine whole PO, never approve mutilated PO!
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.ekko = vec![
+        EkkoRow {
+            ebeln: "PO-MIXED-QTY".into(),
+            bukrs: "US01".into(),
+            lifnr: "V-1".into(),
+            waers: "USD".into(),
+            bedat: Some(as_of),
+        },
+        EkkoRow {
+            ebeln: "PO-NEG-PRICE".into(),
+            bukrs: "US01".into(),
+            lifnr: "V-1".into(),
+            waers: "USD".into(),
+            bedat: Some(as_of),
+        },
+        EkkoRow {
+            ebeln: "PO-ALL-BAD".into(),
+            bukrs: "US01".into(),
+            lifnr: "V-1".into(),
+            waers: "USD".into(),
+            bedat: Some(as_of),
+        },
+    ];
+    s4.ekpo = vec![
+        EkpoRow {
+            ebeln: "PO-MIXED-QTY".into(),
+            ebelp: "00010".into(),
+            matnr: "P1".into(),
+            werks: "US-01".into(),
+            menge: dec("10"),
+            netpr: dec("100"),
+            knttp: String::new(),
+            ps_psp_pnr: String::new(),
+            meins: "EA".into(),
+        },
+        EkpoRow {
+            ebeln: "PO-MIXED-QTY".into(),
+            ebelp: "00020".into(),
+            matnr: "P2".into(),
+            werks: "US-01".into(),
+            menge: dec("-5"),
+            netpr: dec("50"),
+            knttp: String::new(),
+            ps_psp_pnr: String::new(),
+            meins: "EA".into(),
+        },
+        EkpoRow {
+            ebeln: "PO-NEG-PRICE".into(),
+            ebelp: "00010".into(),
+            matnr: "P1".into(),
+            werks: "US-01".into(),
+            menge: dec("5"),
+            netpr: dec("20"),
+            knttp: String::new(),
+            ps_psp_pnr: String::new(),
+            meins: "EA".into(),
+        },
+        EkpoRow {
+            ebeln: "PO-NEG-PRICE".into(),
+            ebelp: "00020".into(),
+            matnr: "P2".into(),
+            werks: "US-01".into(),
+            menge: dec("2"),
+            netpr: dec("-10"),
+            knttp: String::new(),
+            ps_psp_pnr: String::new(),
+            meins: "EA".into(),
+        },
+        EkpoRow {
+            ebeln: "PO-ALL-BAD".into(),
+            ebelp: "00010".into(),
+            matnr: "P1".into(),
+            werks: "US-01".into(),
+            menge: dec("0"),
+            netpr: dec("10"),
+            knttp: String::new(),
+            ps_psp_pnr: String::new(),
+            meins: "EA".into(),
+        },
+    ];
+
+    let store = InMemoryEventStore::new();
+    let _ = federate_and_audit(&SapLandscapeSnapshot::new("P0-10-DIRTY", as_of).with_s4(s4), &store)
+        .expect("quarantine dirty POs");
+    let approved = store
+        .query(&EventFilter {
+            aggregate_type: Some("po".into()),
+            event_type: Some("po.approved".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(approved.is_empty(), "mutilated POs must NOT be approved: {approved:?}");
+    let dirty = store
+        .query(&EventFilter {
+            aggregate_type: Some("po".into()),
+            event_type: Some("po.federated_dirty".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dirty.len(), 3, "all 3 corrupt POs must emit po.federated_dirty");
+    assert!(dirty
+        .iter()
+        .all(|ev| ev.payload.get("quarantine_reason").and_then(|v| v.as_str()).is_some()));
+
+    // 2. Storage error during po.approve must propagate instead of being swallowed.
+    let mut s4_ok = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_ok.ekko.push(EkkoRow {
+        ebeln: "PO-GOOD".into(),
+        bukrs: "US01".into(),
+        lifnr: "V-1".into(),
+        waers: "USD".into(),
+        bedat: Some(as_of),
+    });
+    s4_ok.ekpo.push(EkpoRow {
+        ebeln: "PO-GOOD".into(),
+        ebelp: "00010".into(),
+        matnr: "P1".into(),
+        werks: "US-01".into(),
+        menge: dec("5"),
+        netpr: dec("25"),
+        knttp: String::new(),
+        ps_psp_pnr: String::new(),
+        meins: "EA".into(),
+    });
+    struct FailOnPoApproveStore(InMemoryEventStore);
+    impl EventStore for FailOnPoApproveStore {
+        fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+            if events.iter().any(|e| e.event_type == "po.approved") {
+                return Err(ErpError::Storage("disk full on po.approved".into()));
+            }
+            self.0.append(events)
+        }
+        fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+            self.0.query(filter)
+        }
+        fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+            self.0.get(id)
+        }
+        fn latest_seq(&self) -> ErpResult<u64> {
+            self.0.latest_seq()
+        }
+        fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
+            self.0.save_checkpoint(cp)
+        }
+        fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+            self.0.latest_checkpoint(company)
+        }
+    }
+    let fail_store = FailOnPoApproveStore(InMemoryEventStore::new());
+    let err = federate_and_audit(
+        &SapLandscapeSnapshot::new("P0-10-ERR", as_of).with_s4(s4_ok),
+        &fail_store,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, SapBridgeError::Erp(ErpError::Storage(_))),
+        "po.approve storage error must propagate, got: {err:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p1_10_incompatible_uom_not_equated_in_ic_bom_and_export() {
+    use bomcad_erp_core::{StorageLocation, Unit};
+    use bomcad_ledger::InventoryClass;
+    use bomcad_sap_bridge::{
+        run_shadow_audit, AvcMigrationReport, CanonicalPart, FederatedEntity, FederationStats,
+        SapBridgeError, UnifiedEntityGraph, UnifiedStockPosition,
+    };
+    use std::collections::BTreeSet;
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. IC: B1 PO 10 PACK @ $100 vs S/4 SO 10 EA @ $100 -> must emit IC-UOM-MISMATCH!
+    // 2. BOM: S/4 4 EA vs B1 4 PACK (and 4 KG) -> must emit BOM-CROSS-ENTITY-DRIFT!
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01")
+        .with_customer_entity("IC-MX01", "MX01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "ASM-UOM".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Asm".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "SCREW-1".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Screw".into(),
+            brgew: dec("0.01"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "GASKET-1".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Gasket".into(),
+            brgew: dec("0.05"),
+            gewei: "KG".into(),
+        },
+    ];
+    s4.stko.push(StkoRow {
+        stlnr: "BOM-UOM".into(),
+        matnr: "ASM-UOM".into(),
+        werks: "US-01".into(),
+        stlan: "1".into(),
+        stlal: "01".into(),
+        bmeng: Decimal::ONE,
+        bmein: "EA".into(),
+        datuv: None,
+        datub: None,
+    });
+    s4.stpo = vec![
+        StpoRow {
+            stlnr: "BOM-UOM".into(),
+            matnr: "ASM-UOM".into(),
+            idnrk: "SCREW-1".into(),
+            menge: dec("4"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "BOM-UOM".into(),
+            matnr: "ASM-UOM".into(),
+            idnrk: "GASKET-1".into(),
+            menge: dec("4"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0020".into(),
+            werks: "US-01".into(),
+        },
+    ];
+    s4.vbak.push(VbakRow {
+        vbeln: "SO-UOM-1".into(),
+        vkorg: "US-01".into(),
+        kunnr: "IC-MX01".into(),
+        waerk: "USD".into(),
+        bstnk: "PO-UOM-1".into(),
+        audat: Some(as_of),
+        vdatu: Some(as_of),
+    });
+    s4.vbap.push(VbapRow {
+        vbeln: "SO-UOM-1".into(),
+        posnr: "000010".into(),
+        matnr: "SCREW-1".into(),
+        werks: "US-01".into(),
+        kwmeng: dec("10"),
+        netwr: dec("1000.00"),
+        bstnk: String::new(),
+        vrkme: "EA".into(),
+    });
+
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::USD);
+    b1.oitm = vec![
+        OitmRow {
+            item_code: "ASM-UOM".into(),
+            item_name: "Asm".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("100"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "ASM-UOM".into(),
+        },
+        OitmRow {
+            item_code: "SCREW-1".into(),
+            item_name: "Screw Pack".into(),
+            invntry_uom: "PACK".into(),
+            buy_unit_msr: "PACK".into(),
+            avg_price: dec("100"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "SCREW-1".into(),
+        },
+        OitmRow {
+            item_code: "GASKET-1".into(),
+            item_name: "Gasket KG".into(),
+            invntry_uom: "KG".into(),
+            buy_unit_msr: "KG".into(),
+            avg_price: dec("10"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "GASKET-1".into(),
+        },
+    ];
+    b1.itt1 = vec![
+        Itt1Row {
+            father: "ASM-UOM".into(),
+            code: "SCREW-1".into(),
+            quantity: dec("4"),
+            warehouse: "W1".into(),
+            issue_mthd: "B".into(),
+        },
+        Itt1Row {
+            father: "ASM-UOM".into(),
+            code: "GASKET-1".into(),
+            quantity: dec("4"),
+            warehouse: "W1".into(),
+            issue_mthd: "B".into(),
+        },
+    ];
+    b1.ocrd.push(OcrdRow {
+        card_code: "V-US01".into(),
+        card_name: "US01".into(),
+        card_type: "S".into(),
+        lic_trad_num: String::new(),
+        currency: "USD".into(),
+        u_intercompany_code: "US01".into(),
+    });
+    b1.opor.push(OporRow {
+        doc_entry: 1,
+        doc_num: "PO-UOM-1".into(),
+        card_code: "V-US01".into(),
+        doc_date: as_of,
+        doc_due_date: Some(as_of),
+        doc_cur: "USD".into(),
+        num_at_card: "SO-UOM-1".into(),
+    });
+    b1.por1.push(Por1Row {
+        doc_entry: 1,
+        line_num: 0,
+        item_code: "SCREW-1".into(),
+        quantity: dec("10"),
+        price: dec("100.00"),
+        open_qty: dec("10"),
+        whs_code: "W1".into(),
+    });
+
+    let rep = run_shadow_audit(
+        &SapLandscapeSnapshot::new("P1-10-UOM", as_of)
+            .with_s4(s4)
+            .with_b1(b1),
+    );
+    assert!(
+        rep.anomalies.iter().any(|a| a.code == "IC-UOM-MISMATCH"),
+        "10 PACK vs 10 EA IC order must emit IC-UOM-MISMATCH: {:?}",
+        rep.anomalies
+    );
+    let bom_drift = rep
+        .anomalies
+        .iter()
+        .find(|a| a.code == "BOM-CROSS-ENTITY-DRIFT")
+        .expect("4 EA vs 4 PACK / 4 KG BOM must emit BOM-CROSS-ENTITY-DRIFT");
+    assert!(bom_drift.description.contains("SCREW-1"));
+    assert!(bom_drift.description.contains("GASKET-1"));
+
+    // 3. Export: 5 PACK stock against MARA.MEINS=EA must fail with SapBridgeError::Validation!
+    let us01 = CompanyCode::new("US01");
+    let us_p = PlantId::new("US-01");
+    let mut entities = BTreeMap::new();
+    entities.insert(
+        us01.clone(),
+        FederatedEntity {
+            company_code: us01.clone(),
+            origin: ErpOrigin::SapS4Hana,
+            functional_currency: Currency::USD,
+            plants: BTreeSet::from([us_p.clone()]),
+        },
+    );
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        PartId::new("SCREW-1"),
+        CanonicalPart {
+            part_id: PartId::new("SCREW-1"),
+            description: "Screw".into(),
+            material_type: "ROH".into(),
+            base_unit: Unit::Ea,
+            inventory_class: InventoryClass::Raw,
+            gross_weight: dec("1"),
+            weight_unit: "KG".into(),
+            regional_aliases: BTreeMap::new(),
+        },
+    );
+    let bad_graph = UnifiedEntityGraph {
+        snapshot_id: "P1-10-EXP".into(),
+        as_of_date: as_of,
+        entities,
+        parts,
+        sku_crosswalk: BTreeMap::new(),
+        plant_mrp: vec![],
+        boms: BTreeMap::new(),
+        routings: BTreeMap::new(),
+        stock_balances: vec![UnifiedStockPosition {
+            company: us01,
+            plant: us_p,
+            storage_location: StorageLocation::from("MAIN"),
+            part_id: PartId::new("SCREW-1"),
+            local_sku: "SCREW-1".into(),
+            origin: ErpOrigin::SapBusinessOne,
+            unrestricted: dec("5"),
+            quarantine: Decimal::ZERO,
+            blocked: Decimal::ZERO,
+            committed: Decimal::ZERO,
+            unit: Unit::Pack,
+            unit_cost: dec("10"),
+            currency: Currency::USD,
+        }],
+        purchase_orders: vec![],
+        sales_orders: vec![],
+        production_orders: vec![],
+        intercompany_links: vec![],
+        variant_tables: vec![],
+        variant_deps: vec![],
+        avc_migration: AvcMigrationReport::default(),
+        federation_stats: FederationStats::default(),
+    };
+    let err = export_to_sap_s4_csv(&bad_graph, &InMemoryEventStore::new()).unwrap_err();
+    assert!(
+        matches!(err, SapBridgeError::Validation(_)),
+        "incompatible Pack -> EA MARD export must fail validation, got: {err:?}"
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p1_11_bom_routing_keying_stlan_stlal_uom_sum_and_phantom_scope() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 5, 15);
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_company("DE01", Currency::EUR)
+        .with_plant("US-01", "US01")
+        .with_plant("DE-01", "DE01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "ASM-ALT".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Alt BOM Asm".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "ASM-EXP".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Expired BOM Asm".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "ASM-USAGE".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Multi-usage Asm".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "ASM-WIRE".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Wire Asm".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "WIRE-1".into(),
+            mtart: "ROH".into(),
+            meins: "M".into(),
+            maktx: "Copper Wire".into(),
+            brgew: dec("0.1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "BOLT-1".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Bolt".into(),
+            brgew: dec("0.01"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "PH-1".into(),
+            mtart: "HALB".into(),
+            meins: "EA".into(),
+            maktx: "Phantom".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+    ];
+    // 1. Two STKO headers sharing STLNR="BOM-ALT" across STLAL 01 (BMENG=1) and STLAL 02 (BMENG=100):
+    //    STLAL=01 must NOT be clobbered by STLAL=02!
+    // 2. Expired STKO ("BOM-EXP", DATUB < as_of) must suppress its STPO lines.
+    // 3. Multi-usage BOMs (STLAN=1 Production & STLAN=2 Engineering) must survive CSV export round-trip without 2x doubling.
+    s4.stko = vec![
+        StkoRow {
+            stlnr: "BOM-ALT".into(),
+            matnr: "ASM-ALT".into(),
+            werks: "US-01".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: dec("1"),
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "BOM-ALT".into(),
+            matnr: "ASM-ALT".into(),
+            werks: "US-01".into(),
+            stlan: "1".into(),
+            stlal: "02".into(),
+            bmeng: dec("100"),
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "BOM-EXP".into(),
+            matnr: "ASM-EXP".into(),
+            werks: "US-01".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: dec("1"),
+            bmein: "EA".into(),
+            datuv: Some(d(2020, 1, 1)),
+            datub: Some(d(2025, 12, 31)),
+        },
+        StkoRow {
+            stlnr: "BOM-PROD".into(),
+            matnr: "ASM-USAGE".into(),
+            werks: "US-01".into(),
+            stlan: "1".into(),
+            stlal: "01".into(),
+            bmeng: dec("1"),
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+        StkoRow {
+            stlnr: "BOM-ENG".into(),
+            matnr: "ASM-USAGE".into(),
+            werks: "US-01".into(),
+            stlan: "2".into(),
+            stlal: "01".into(),
+            bmeng: dec("1"),
+            bmein: "EA".into(),
+            datuv: None,
+            datub: None,
+        },
+    ];
+    s4.stpo = vec![
+        StpoRow {
+            stlnr: "BOM-ALT".into(),
+            matnr: "ASM-ALT".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("4"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        // Under expired STKO -> must be suppressed!
+        StpoRow {
+            stlnr: "BOM-EXP".into(),
+            matnr: "ASM-EXP".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("99"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        // Production + Engineering BOMs for ASM-USAGE
+        StpoRow {
+            stlnr: "BOM-PROD".into(),
+            matnr: "ASM-USAGE".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("3"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "BOM-ENG".into(),
+            matnr: "ASM-USAGE".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("3"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        // Mixed-UoM summation (1 M + 500 MM = 1.5 M) + negative STPO line on BOLT-1 (-2 EA must not pollute +4 EA)
+        StpoRow {
+            stlnr: "BOM-WIRE".into(),
+            matnr: "ASM-WIRE".into(),
+            idnrk: "WIRE-1".into(),
+            menge: dec("1"),
+            meins: "M".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "BOM-WIRE".into(),
+            matnr: "ASM-WIRE".into(),
+            idnrk: "WIRE-1".into(),
+            menge: dec("500"),
+            meins: "MM".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0020".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "BOM-WIRE".into(),
+            matnr: "ASM-WIRE".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("4"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0030".into(),
+            werks: "US-01".into(),
+        },
+        StpoRow {
+            stlnr: "BOM-WIRE".into(),
+            matnr: "ASM-WIRE".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("-2"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0040".into(),
+            werks: "US-01".into(),
+        },
+        // Plant-A (US-01) has child BOM for PH-1, while Plant-B (DE-01) marks PH-1 phantom with NO DE-01/GLOBAL children!
+        StpoRow {
+            stlnr: "BOM-PH-US".into(),
+            matnr: "PH-1".into(),
+            idnrk: "BOLT-1".into(),
+            menge: dec("2"),
+            meins: "EA".into(),
+            dumps: String::new(),
+            datuv: None,
+            datub: None,
+            posnr: "0010".into(),
+            werks: "US-01".into(),
+        },
+    ];
+    s4.marc.push(MarcRow {
+        matnr: "PH-1".into(),
+        werks: "DE-01".into(),
+        dismm: "PD".into(),
+        plifz: 1,
+        eisbe: Decimal::ZERO,
+        beskz: "E".into(),
+        sobsl: "50".into(),
+    });
+    // 4. Two PLKO headers sharing PLNNR="50000100" across PLNAL 01 and 02.
+    s4.plko = vec![
+        PlkoRow {
+            plnnr: "50000100".into(),
+            plnal: "01".into(),
+            matnr: "ASM-ALT".into(),
+            werks: "US-01".into(),
+            ktext: "Routing A".into(),
+        },
+        PlkoRow {
+            plnnr: "50000100".into(),
+            plnal: "02".into(),
+            matnr: "ASM-WIRE".into(),
+            werks: "US-01".into(),
+            ktext: "Routing B".into(),
+        },
+    ];
+    s4.plpo = vec![
+        PlpoRow {
+            plnnr: "50000100".into(),
+            vornr: "0010".into(),
+            arbpl: "WC-1".into(),
+            vgw01: dec("10"),
+            vge01: "MIN".into(),
+            vgw02: dec("5"),
+            vge02: "MIN".into(),
+            ltxa1: "Cut".into(),
+        },
+        PlpoRow {
+            plnnr: "50000100".into(),
+            vornr: "0020".into(),
+            arbpl: "WC-2".into(),
+            vgw01: dec("5"),
+            vge01: "MIN".into(),
+            vgw02: dec("8"),
+            vge02: "MIN".into(),
+            ltxa1: "Assemble".into(),
+        },
+    ];
+
+    // B1 BOM matches normalized ASM-ALT (4 EA), ASM-WIRE (1.5 M wire + 4 EA bolt), and ASM-USAGE (3 EA bolt).
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitm = vec![
+        OitmRow {
+            item_code: "ASM-ALT".into(),
+            item_name: "Asm".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("10"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "ASM-ALT".into(),
+        },
+        OitmRow {
+            item_code: "ASM-WIRE".into(),
+            item_name: "Wire Asm".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("10"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "ASM-WIRE".into(),
+        },
+        OitmRow {
+            item_code: "ASM-USAGE".into(),
+            item_name: "Usage Asm".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("10"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "ASM-USAGE".into(),
+        },
+        OitmRow {
+            item_code: "WIRE-1".into(),
+            item_name: "Wire".into(),
+            invntry_uom: "M".into(),
+            buy_unit_msr: "M".into(),
+            avg_price: dec("1"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "WIRE-1".into(),
+        },
+        OitmRow {
+            item_code: "BOLT-1".into(),
+            item_name: "Bolt".into(),
+            invntry_uom: "EA".into(),
+            buy_unit_msr: "EA".into(),
+            avg_price: dec("1"),
+            on_hand: Decimal::ZERO,
+            u_corp_matnr: "BOLT-1".into(),
+        },
+    ];
+    b1.itt1 = vec![
+        Itt1Row {
+            father: "ASM-ALT".into(),
+            code: "BOLT-1".into(),
+            quantity: dec("4"),
+            warehouse: "W1".into(),
+            issue_mthd: "B".into(),
+        },
+        Itt1Row {
+            father: "ASM-WIRE".into(),
+            code: "WIRE-1".into(),
+            quantity: dec("1.5"),
+            warehouse: "W1".into(),
+            issue_mthd: "B".into(),
+        },
+        Itt1Row {
+            father: "ASM-WIRE".into(),
+            code: "BOLT-1".into(),
+            quantity: dec("4"),
+            warehouse: "W1".into(),
+            issue_mthd: "B".into(),
+        },
+        Itt1Row {
+            father: "ASM-USAGE".into(),
+            code: "BOLT-1".into(),
+            quantity: dec("3"),
+            warehouse: "W1".into(),
+            issue_mthd: "B".into(),
+        },
+    ];
+
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P1-11-BOM", as_of)
+            .with_s4(s4)
+            .with_b1(b1.clone()),
+        &store,
+    )
+    .expect("federate BOM/routing test");
+
+    // Verify zero cross-entity drift (STLAL=01 BMENG=1 won, 1M+500MM=1.5M, negative -2 skipped).
+    assert!(
+        !rep.anomalies.iter().any(|a| a.code == "BOM-CROSS-ENTITY-DRIFT"),
+        "normalized BOMs must match B1 with zero drift: {:?}",
+        rep.anomalies
+    );
+    // Negative STPO line emitted BOM-INVALID-QTY.
+    assert!(rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "BOM-INVALID-QTY" && a.record_id == "STPO:BOM-WIRE:ASM-WIRE:BOLT-1"));
+    // Plant-B (DE-01) broken phantom was NOT masked by Plant-A (US-01) child BOM.
+    assert!(rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "BOM-BROKEN-PHANTOM" && a.record_id == "PHANTOM:DE-01:PH-1"));
+    // Expired STKO suppressed ASM-EXP from unified graph.
+    assert!(!rep
+        .graph
+        .boms
+        .contains_key(&(CompanyCode::new("US01"), PlantId::new("US-01"), PartId::new("ASM-EXP"))));
+    // Both PLNAL=01 and PLNAL=02 routings preserved under (PLNNR, PLNAL).
+    assert_eq!(rep.graph.routings.len(), 2);
+    assert!(rep.graph.routings.contains_key("50000100:01"));
+    assert!(rep.graph.routings.contains_key("50000100:02"));
+
+    // CSV round-trip preserves STLAN=1 and STLAN=2 and deduplicates PLPO rows (2 PLKO, 2 PLPO).
+    let exported = export_to_sap_s4_csv(&rep.graph, &store).expect("export CSV");
+    let mut cos = BTreeMap::new();
+    cos.insert(CompanyCode::new("US01"), Currency::USD);
+    cos.insert(CompanyCode::new("DE01"), Currency::EUR);
+    cos.insert(CompanyCode::new("MX01"), Currency::MXN);
+    let mut pls = BTreeMap::new();
+    pls.insert(PlantId::new("US-01"), CompanyCode::new("US01"));
+    pls.insert(PlantId::new("DE-01"), CompanyCode::new("DE01"));
+    pls.insert(PlantId::new("MX-01"), CompanyCode::new("MX01"));
+    let reimported = exported
+        .to_extract(ErpOrigin::SapS4Hana, cos, pls)
+        .expect("reimport CSV");
+    assert!(reimported
+        .stko
+        .iter()
+        .any(|h| h.matnr == "ASM-USAGE" && h.stlan == "1"));
+    assert!(reimported
+        .stko
+        .iter()
+        .any(|h| h.matnr == "ASM-USAGE" && h.stlan == "2"));
+    assert_eq!(reimported.plko.len(), 2);
+    assert_eq!(reimported.plpo.len(), 2, "PLPO rows must not duplicate across PLNAL counters");
+    // Re-auditing reimported S/4 vs B1 must NOT show 2x doubling drift on ASM-USAGE!
+    let reaudit = run_shadow_audit(
+        &SapLandscapeSnapshot::new("P1-11-RE", as_of)
+            .with_s4(reimported)
+            .with_b1(b1),
+    );
+    assert!(
+        !reaudit
+            .anomalies
+            .iter()
+            .any(|a| a.code == "BOM-CROSS-ENTITY-DRIFT" && a.record_id.contains("ASM-USAGE")),
+        "preserving STLAN/STLAL must prevent 2x round-trip doubling: {:?}",
+        reaudit.anomalies
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p1_12_mbew_csv_bundle_mb51_ebeln_and_doc_collision_disambiguation() {
+    use bomcad_erp_core::{Actor, Qty, Unit};
+    use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. S4CsvBundle::from_extract -> to_extract preserves MBEW rows verbatim!
+    let mut s4_mbew = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_mbew.mbew.push(MbewRow {
+        matnr: "VALVE-MBEW".into(),
+        bwkey: "US-01".into(),
+        vprsv: "S".into(),
+        verpr: dec("0"),
+        stprs: dec("125.50"),
+        peinh: dec("1"),
+        lbkum: dec("8"),
+        salk3: dec("1004.00"),
+        waers: "USD".into(),
+    });
+    let bundle = S4CsvBundle::from_extract(&s4_mbew).expect("serialize bundle with MBEW");
+    assert!(!bundle.mbew.is_empty(), "S4CsvBundle.mbew must be populated");
+    let re = bundle
+        .to_extract(
+            ErpOrigin::SapS4Hana,
+            s4_mbew.companies.clone(),
+            s4_mbew.plant_to_company.clone(),
+        )
+        .expect("reparse bundle with MBEW");
+    assert_eq!(re.mbew, s4_mbew.mbew);
+
+    // 2. Two entities sharing doc_num="1001" on PO & SO + live PO GR 101 & reversal 102 in EventStore:
+    //    export_to_sap_s4_csv must populate MB51.EBELN and disambiguate colliding EBELN/VBELN across companies!
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.mara = vec![
+        MaraRow {
+            matnr: "US-PART".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "US Part".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "MX-PART".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "MX Part".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+    ];
+    s4.ekko.push(EkkoRow {
+        ebeln: "1001".into(),
+        bukrs: "US01".into(),
+        lifnr: "V-US".into(),
+        waers: "USD".into(),
+        bedat: Some(as_of),
+    });
+    s4.ekpo.push(EkpoRow {
+        ebeln: "1001".into(),
+        ebelp: "00010".into(),
+        matnr: "US-PART".into(),
+        werks: "US-01".into(),
+        menge: dec("5"),
+        netpr: dec("10"),
+        knttp: String::new(),
+        ps_psp_pnr: String::new(),
+        meins: "EA".into(),
+    });
+    s4.vbak.push(VbakRow {
+        vbeln: "1001".into(),
+        vkorg: "US-01".into(),
+        kunnr: "C-US".into(),
+        waerk: "USD".into(),
+        bstnk: String::new(),
+        audat: Some(as_of),
+        vdatu: Some(as_of),
+    });
+    s4.vbap.push(VbapRow {
+        vbeln: "1001".into(),
+        posnr: "000010".into(),
+        matnr: "US-PART".into(),
+        werks: "US-01".into(),
+        kwmeng: dec("2"),
+        netwr: dec("40"),
+        bstnk: String::new(),
+        vrkme: "EA".into(),
+    });
+
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitm.push(OitmRow {
+        item_code: "MX-PART".into(),
+        item_name: "MX Part".into(),
+        invntry_uom: "EA".into(),
+        buy_unit_msr: "EA".into(),
+        avg_price: dec("20"),
+        on_hand: Decimal::ZERO,
+        u_corp_matnr: "MX-PART".into(),
+    });
+    b1.opor.push(OporRow {
+        doc_entry: 1,
+        doc_num: "1001".into(),
+        card_code: "V-MX".into(),
+        doc_date: as_of,
+        doc_due_date: Some(as_of),
+        doc_cur: "MXN".into(),
+        num_at_card: String::new(),
+    });
+    b1.por1.push(Por1Row {
+        doc_entry: 1,
+        line_num: 0,
+        item_code: "MX-PART".into(),
+        quantity: dec("7"),
+        price: dec("20"),
+        open_qty: dec("7"),
+        whs_code: "W1".into(),
+    });
+    b1.ordr.push(OrdrRow {
+        doc_entry: 1,
+        doc_num: "1001".into(),
+        card_code: "C-MX".into(),
+        doc_date: as_of,
+        doc_due_date: as_of,
+        doc_cur: "MXN".into(),
+        doc_status: "O".into(),
+    });
+    b1.rdr1.push(Rdr1Row {
+        doc_entry: 1,
+        line_num: 0,
+        item_code: "MX-PART".into(),
+        quantity: dec("3"),
+        price: dec("50"),
+        whs_code: "W1".into(),
+        ship_date: Some(as_of),
+        open_qty: Some(dec("3")),
+    });
+
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P1-12-COLLIDE", as_of)
+            .with_s4(s4)
+            .with_b1(b1),
+        &store,
+    )
+    .expect("federate colliding docs");
+
+    // Post PO GR 101 + reversal via LedgerService to verify MB51.EBELN export on both 101 and 102!
+    let actor = Actor::system_admin("p1-12-test");
+    let policy = LedgerPolicy::default();
+    let gr = LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            CompanyCode::new("US01"),
+            PlantId::new("US-01"),
+            "MAIN",
+            "US-PART",
+            Qty::new(dec("10"), Unit::Ea),
+            dec("15.00"),
+            as_of,
+            "PO-888",
+        ),
+    )
+    .unwrap();
+    LedgerService::reverse_movement(&store, &actor, gr.stock_event_id, "shortage", as_of).unwrap();
+
+    let exported = export_to_sap_s4_csv(&rep.graph, &store).expect("export colliding docs & MB51");
+    let mut cos = BTreeMap::new();
+    cos.insert(CompanyCode::new("US01"), Currency::USD);
+    cos.insert(CompanyCode::new("MX01"), Currency::MXN);
+    let mut pls = BTreeMap::new();
+    pls.insert(PlantId::new("US-01"), CompanyCode::new("US01"));
+    pls.insert(PlantId::new("MX-01"), CompanyCode::new("MX01"));
+    let reimp = exported.to_extract(ErpOrigin::SapS4Hana, cos, pls).unwrap();
+
+    // MB51 must populate EBELN="PO-888" on BOTH the 101 receipt and the 102 reversal.
+    assert!(reimp
+        .mb51
+        .iter()
+        .any(|m| m.bwart == "101" && m.ebeln == "PO-888"));
+    assert!(reimp
+        .mb51
+        .iter()
+        .any(|m| m.bwart == "102" && m.ebeln == "PO-888"));
+
+    // Colliding PO "1001" and SO "1001" must have distinct exported EBELN/VBELN per entity!
+    assert_eq!(reimp.ekko.len(), 2);
+    assert_ne!(reimp.ekko[0].ebeln, reimp.ekko[1].ebeln);
+    assert_eq!(reimp.vbak.len(), 2);
+    assert_ne!(reimp.vbak[0].vbeln, reimp.vbak[1].vbeln);
+
+    // Re-federating the exported extract must keep each order's 1 line cleanly separated (never merged to 2 lines).
+    let re_rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P1-12-RE", as_of).with_s4(reimp),
+        &InMemoryEventStore::new(),
+    )
+    .unwrap();
+    assert_eq!(re_rep.graph.purchase_orders.len(), 2);
+    assert!(re_rep.graph.purchase_orders.iter().all(|po| po.lines.len() == 1));
+    assert_eq!(re_rep.graph.sales_orders.len(), 2);
+    assert!(re_rep.graph.sales_orders.iter().all(|so| so.lines.len() == 1));
+}
+
+#[test]
+fn regression_rt4_p10_p1_13_grir_mr8m_reversals_foc_511_and_mr21_revaluations() {
+    use bomcad_erp_core::{Actor, Qty, Unit};
+    use bomcad_ledger::{
+        InventoryClass, LedgerPolicy, LedgerService, MovementRequest,
+        StandardCostRevaluationCommand, ValuationMethod,
+    };
+    use bomcad_sap_bridge::{
+        run_shadow_audit, AvcMigrationReport, CanonicalPart, FederatedEntity, FederationStats,
+        UnifiedEntityGraph,
+    };
+    use std::collections::BTreeSet;
+
+    let as_of = d(2026, 5, 10);
+
+    // 1. MR8M invoice reversal: GR 101 ($1000 Cr 2110) + MIRO ($1000 Dr 2110) + MR8M ($1000 Cr 2110) ->
+    //    net GR/IR liability == $1,000 == net PO GR $1,000 -> ZERO INV-GRIR-BREAK!
+    let mut s4_mr8m = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_mr8m.mard.push(MardRow {
+        matnr: "P1".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: dec("10"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4_mr8m.mb51.push(Mb51Row {
+        mblnr: "4901".into(),
+        bwart: "101".into(),
+        matnr: "P1".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        menge: dec("10"),
+        dmbtr: dec("1000.00"),
+        waers: "USD".into(),
+        budat: as_of,
+        meins: "EA".into(),
+        shkzg: "S".into(),
+        ebeln: "PO-1".into(),
+        aufnr: String::new(),
+    });
+    s4_mr8m.acdoca = vec![
+        // GR 101: Dr 1300 1000, Cr 2110 -1000
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "GR-1".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("1000"),
+            rtcur: "USD".into(),
+            hsl: dec("1000"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "GR-1".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-1000"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR/IR".into(),
+        },
+        // MIRO invoice: Dr 2110 +1000, Cr 2000 -1000
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "MIRO-1".into(),
+            docln: "000001".into(),
+            racct: "2110".into(),
+            tsl: dec("1000"),
+            rtcur: "USD".into(),
+            hsl: dec("1000"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "MIRO".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "MIRO-1".into(),
+            docln: "000002".into(),
+            racct: "2000".into(),
+            tsl: dec("-1000"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "AP".into(),
+        },
+        // MR8M reversal: Dr 2000 +1000, Cr 2110 -1000
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "MR8M-1".into(),
+            docln: "000001".into(),
+            racct: "2000".into(),
+            tsl: dec("1000"),
+            rtcur: "USD".into(),
+            hsl: dec("1000"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "MR8M".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "MR8M-1".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-1000"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "MR8M GR/IR".into(),
+        },
+    ];
+    let mr8m_rep = run_shadow_audit(&SapLandscapeSnapshot::new("P1-13-MR8M", as_of).with_s4(s4_mr8m));
+    assert!(
+        mr8m_rep.anomalies.is_empty(),
+        "MR8M invoice reversal must produce 0 INV-GRIR-BREAK anomalies: {:?}",
+        mr8m_rep.anomalies
+    );
+
+    // 2. 511 FOC receipt (DMBTR=0) + MR21 positive & negative revaluations (MENGE=0, blank SHKZG with negative DMBTR):
+    //    10 EA @ $100 ($1,000) + 10 EA FOC ($0) + MR21 +$50 + MR21 -$20 (blank SHKZG) -> 20 EA = $1,030 ($51.50/EA).
+    let neg_mr21 = Mb51Row {
+        mblnr: "4904".into(),
+        bwart: "MR21".into(),
+        matnr: "FOC-PART".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        menge: Decimal::ZERO,
+        dmbtr: dec("-20.00"),
+        waers: "USD".into(),
+        budat: as_of,
+        meins: "EA".into(),
+        shkzg: String::new(),
+        ebeln: String::new(),
+        aufnr: String::new(),
+    };
+    assert_eq!(neg_mr21.direction_sign(), -1, "negative DMBTR with blank SHKZG and MENGE=0 must be -1");
+
+    let mut s4_val = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_val.mard.push(MardRow {
+        matnr: "FOC-PART".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: dec("20"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4_val.mb51 = vec![
+        Mb51Row {
+            mblnr: "4901".into(),
+            bwart: "101".into(),
+            matnr: "FOC-PART".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            menge: dec("10"),
+            dmbtr: dec("1000.00"),
+            waers: "USD".into(),
+            budat: as_of,
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: "PO-1".into(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "4902".into(),
+            bwart: "511".into(),
+            matnr: "FOC-PART".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            menge: dec("10"),
+            dmbtr: Decimal::ZERO,
+            waers: "USD".into(),
+            budat: as_of,
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        Mb51Row {
+            mblnr: "4903".into(),
+            bwart: "MR21".into(),
+            matnr: "FOC-PART".into(),
+            werks: "US-01".into(),
+            lgort: "MAIN".into(),
+            menge: Decimal::ZERO,
+            dmbtr: dec("50.00"),
+            waers: "USD".into(),
+            budat: as_of,
+            meins: "EA".into(),
+            shkzg: "S".into(),
+            ebeln: String::new(),
+            aufnr: String::new(),
+        },
+        neg_mr21,
+    ];
+    s4_val.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-1".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("1000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-1".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR/IR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-2".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("30.00"),
+            rtcur: "USD".into(),
+            hsl: dec("30.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Net MR21".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-2".into(),
+            docln: "000002".into(),
+            racct: "5400".into(),
+            tsl: dec("-30.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-30.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Reval offset".into(),
+        },
+    ];
+    let val_store = InMemoryEventStore::new();
+    let val_rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P1-13-FOC-MR21", as_of).with_s4(s4_val),
+        &val_store,
+    )
+    .expect("federate 511 FOC & MR21");
+    assert!(
+        val_rep.anomalies.is_empty(),
+        "511 FOC + MR21 must reconcile subledger ($1,030) to GL ($1,030) with 0 anomalies: {:?}",
+        val_rep.anomalies
+    );
+    assert_eq!(val_rep.graph.stock_balances[0].unit_cost, dec("51.5"));
+
+    // 3. Live MR21 round-trip via LedgerService::revalue_standard_cost -> export_to_sap_s4_csv -> re-audit!
+    let store = InMemoryEventStore::new();
+    let actor = Actor::system_admin("mr21-rt");
+    let us01 = CompanyCode::new("US01");
+    let us_p = PlantId::new("US-01");
+    let policy = LedgerPolicy {
+        default_valuation: ValuationMethod::StandardCost {
+            standard_unit_cost: dec("100.00"),
+        },
+        ..LedgerPolicy::default()
+    };
+    LedgerService::post_movement(
+        &store,
+        &actor,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            us01.clone(),
+            us_p.clone(),
+            "MAIN",
+            "STD-PART",
+            Qty::new(dec("10"), Unit::Ea),
+            dec("100.00"),
+            d(2026, 5, 1),
+            "PO-STD-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::revalue_standard_cost(
+        &store,
+        &actor,
+        &policy,
+        StandardCostRevaluationCommand {
+            company: us01.clone(),
+            part_id: PartId::new("STD-PART"),
+            posting_date: d(2026, 5, 2),
+            new_standard_cost: dec("105.00"),
+            reference: "MR21-UP".into(),
+            variance_account: None,
+            cost_center: None,
+            wbs_id: None,
+        },
+    )
+    .unwrap();
+    let mut entities = BTreeMap::new();
+    entities.insert(
+        us01.clone(),
+        FederatedEntity {
+            company_code: us01.clone(),
+            origin: ErpOrigin::SapS4Hana,
+            functional_currency: Currency::USD,
+            plants: BTreeSet::from([us_p.clone()]),
+        },
+    );
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        PartId::new("STD-PART"),
+        CanonicalPart {
+            part_id: PartId::new("STD-PART"),
+            description: "Std Part".into(),
+            material_type: "ROH".into(),
+            base_unit: Unit::Ea,
+            inventory_class: InventoryClass::Raw,
+            gross_weight: dec("1"),
+            weight_unit: "KG".into(),
+            regional_aliases: BTreeMap::new(),
+        },
+    );
+    let graph = UnifiedEntityGraph {
+        snapshot_id: "P1-13-RT".into(),
+        as_of_date: as_of,
+        entities,
+        parts,
+        sku_crosswalk: BTreeMap::new(),
+        plant_mrp: vec![],
+        boms: BTreeMap::new(),
+        routings: BTreeMap::new(),
+        stock_balances: vec![],
+        purchase_orders: vec![],
+        sales_orders: vec![],
+        production_orders: vec![],
+        intercompany_links: vec![],
+        variant_tables: vec![],
+        variant_deps: vec![],
+        avc_migration: AvcMigrationReport::default(),
+        federation_stats: FederationStats::default(),
+    };
+    let exported = export_to_sap_s4_csv(&graph, &store).expect("export MR21 CSV");
+    let mut cos = BTreeMap::new();
+    cos.insert(us01.clone(), Currency::USD);
+    let mut pls = BTreeMap::new();
+    pls.insert(us_p, us01);
+    let reimp = exported.to_extract(ErpOrigin::SapS4Hana, cos, pls).unwrap();
+    let rt_audit = run_shadow_audit(&SapLandscapeSnapshot::new("P1-13-RT-AUD", as_of).with_s4(reimp));
+    assert!(
+        rt_audit.anomalies.is_empty(),
+        "MR21 revaluation CSV round-trip must produce 0 anomalies: {:?}",
+        rt_audit.anomalies
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p1_14_ic_duplicate_pos_jpy_fx_rounding_non_iso_and_vbap_bstnk() {
+    let as_of = d(2026, 5, 1);
+
+    // Build S/4 with 4 IC SOs:
+    //  - SO-DUP (matched twice by PO-1 and PO-2 -> IC-DUPLICATE-COUNTERPARTY!)
+    //  - SO-JPY (10 EA @ 150.45 JPY/EA = 1504.50 JPY vs B1 $1.00 USD @ 150.45 JPY/USD -> 0 price mismatch!)
+    //  - SO-NONISO (non-ISO "US$" @ 120 vs B1 "US$" @ 100 -> IC-PRICE-MISMATCH!)
+    //  - SO-NOFX (USD vs B1 CAD with no CAD/USD rate -> FX-MISSING-RATE!)
+    //  - SO-LINE-BSTNK (blank VBAK.BSTNK, populated VBAP.BSTNK="B1-LINE-PO" -> matched in intercompany_links!)
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_company("JP01", Currency::JPY)
+        .with_plant("US-01", "US01")
+        .with_plant("JP-01", "JP01")
+        .with_customer_entity("IC-MX01", "MX01");
+    s4.mara.push(MaraRow {
+        matnr: "ITEM-1".into(),
+        mtart: "ROH".into(),
+        meins: "EA".into(),
+        maktx: "Item 1".into(),
+        brgew: dec("1"),
+        gewei: "KG".into(),
+    });
+    s4.vbak = vec![
+        VbakRow {
+            vbeln: "SO-DUP".into(),
+            vkorg: "US-01".into(),
+            kunnr: "IC-MX01".into(),
+            waerk: "USD".into(),
+            bstnk: "PO-DUP-1".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+        VbakRow {
+            vbeln: "SO-JPY".into(),
+            vkorg: "JP-01".into(),
+            kunnr: "IC-MX01".into(),
+            waerk: "JPY".into(),
+            bstnk: "PO-JPY".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+        VbakRow {
+            vbeln: "SO-NONISO".into(),
+            vkorg: "US-01".into(),
+            kunnr: "IC-MX01".into(),
+            waerk: "US$".into(),
+            bstnk: "PO-NONISO".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+        VbakRow {
+            vbeln: "SO-NOFX".into(),
+            vkorg: "US-01".into(),
+            kunnr: "IC-MX01".into(),
+            waerk: "USD".into(),
+            bstnk: "PO-NOFX".into(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+        VbakRow {
+            vbeln: "SO-LINE-BSTNK".into(),
+            vkorg: "US-01".into(),
+            kunnr: "IC-MX01".into(),
+            waerk: "USD".into(),
+            bstnk: String::new(),
+            audat: Some(as_of),
+            vdatu: Some(as_of),
+        },
+    ];
+    s4.vbap = vec![
+        VbapRow {
+            vbeln: "SO-DUP".into(),
+            posnr: "000010".into(),
+            matnr: "ITEM-1".into(),
+            werks: "US-01".into(),
+            kwmeng: dec("10"),
+            netwr: dec("1000.00"),
+            bstnk: String::new(),
+            vrkme: "EA".into(),
+        },
+        VbapRow {
+            vbeln: "SO-JPY".into(),
+            posnr: "000010".into(),
+            matnr: "ITEM-1".into(),
+            werks: "JP-01".into(),
+            kwmeng: dec("10"),
+            netwr: dec("1504.50"),
+            bstnk: String::new(),
+            vrkme: "EA".into(),
+        },
+        VbapRow {
+            vbeln: "SO-NONISO".into(),
+            posnr: "000010".into(),
+            matnr: "ITEM-1".into(),
+            werks: "US-01".into(),
+            kwmeng: dec("5"),
+            netwr: dec("600.00"),
+            bstnk: String::new(),
+            vrkme: "EA".into(),
+        },
+        VbapRow {
+            vbeln: "SO-NOFX".into(),
+            posnr: "000010".into(),
+            matnr: "ITEM-1".into(),
+            werks: "US-01".into(),
+            kwmeng: dec("5"),
+            netwr: dec("500.00"),
+            bstnk: String::new(),
+            vrkme: "EA".into(),
+        },
+        VbapRow {
+            vbeln: "SO-LINE-BSTNK".into(),
+            posnr: "000010".into(),
+            matnr: "ITEM-1".into(),
+            werks: "US-01".into(),
+            kwmeng: dec("2"),
+            netwr: dec("200.00"),
+            bstnk: "B1-LINE-PO".into(),
+            vrkme: "EA".into(),
+        },
+    ];
+
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.ocrd = vec![
+        OcrdRow {
+            card_code: "V-US01".into(),
+            card_name: "US".into(),
+            card_type: "S".into(),
+            lic_trad_num: String::new(),
+            currency: "USD".into(),
+            u_intercompany_code: "US01".into(),
+        },
+        OcrdRow {
+            card_code: "V-JP01".into(),
+            card_name: "JP".into(),
+            card_type: "S".into(),
+            lic_trad_num: String::new(),
+            currency: "JPY".into(),
+            u_intercompany_code: "JP01".into(),
+        },
+    ];
+    b1.opor = vec![
+        OporRow {
+            doc_entry: 1,
+            doc_num: "PO-DUP-1".into(),
+            card_code: "V-US01".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "USD".into(),
+            num_at_card: "SO-DUP".into(),
+        },
+        OporRow {
+            doc_entry: 2,
+            doc_num: "PO-DUP-2".into(),
+            card_code: "V-US01".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "USD".into(),
+            num_at_card: "SO-DUP".into(),
+        },
+        OporRow {
+            doc_entry: 3,
+            doc_num: "PO-JPY".into(),
+            card_code: "V-JP01".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "USD".into(),
+            num_at_card: "SO-JPY".into(),
+        },
+        OporRow {
+            doc_entry: 4,
+            doc_num: "PO-NONISO".into(),
+            card_code: "V-US01".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "US$".into(),
+            num_at_card: "SO-NONISO".into(),
+        },
+        OporRow {
+            doc_entry: 5,
+            doc_num: "PO-NOFX".into(),
+            card_code: "V-US01".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "CAD".into(),
+            num_at_card: "SO-NOFX".into(),
+        },
+        OporRow {
+            doc_entry: 6,
+            doc_num: "B1-LINE-PO".into(),
+            card_code: "V-US01".into(),
+            doc_date: as_of,
+            doc_due_date: Some(as_of),
+            doc_cur: "USD".into(),
+            num_at_card: String::new(),
+        },
+    ];
+    b1.por1 = vec![
+        Por1Row {
+            doc_entry: 1,
+            line_num: 0,
+            item_code: "ITEM-1".into(),
+            quantity: dec("10"),
+            price: dec("100.00"),
+            open_qty: dec("10"),
+            whs_code: "W1".into(),
+        },
+        Por1Row {
+            doc_entry: 2,
+            line_num: 0,
+            item_code: "ITEM-1".into(),
+            quantity: dec("10"),
+            price: dec("100.00"),
+            open_qty: dec("10"),
+            whs_code: "W1".into(),
+        },
+        Por1Row {
+            doc_entry: 3,
+            line_num: 0,
+            item_code: "ITEM-1".into(),
+            quantity: dec("10"),
+            price: dec("1.00"),
+            open_qty: dec("10"),
+            whs_code: "W1".into(),
+        },
+        Por1Row {
+            doc_entry: 4,
+            line_num: 0,
+            item_code: "ITEM-1".into(),
+            quantity: dec("5"),
+            price: dec("100.00"),
+            open_qty: dec("5"),
+            whs_code: "W1".into(),
+        },
+        Por1Row {
+            doc_entry: 5,
+            line_num: 0,
+            item_code: "ITEM-1".into(),
+            quantity: dec("5"),
+            price: dec("100.00"),
+            open_qty: dec("5"),
+            whs_code: "W1".into(),
+        },
+        Por1Row {
+            doc_entry: 6,
+            line_num: 0,
+            item_code: "ITEM-1".into(),
+            quantity: dec("2"),
+            price: dec("100.00"),
+            open_qty: dec("2"),
+            whs_code: "W1".into(),
+        },
+    ];
+
+    let mut fx = FxTable::new();
+    fx.add_rate(Currency::USD, Currency::JPY, dec("150.45"), as_of, "BOJ")
+        .unwrap();
+    fx.add_rate(Currency::USD, Currency::MXN, dec("20.00"), as_of, "BANXICO")
+        .unwrap();
+
+    let rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P1-14-IC", as_of)
+            .with_s4(s4)
+            .with_b1(b1)
+            .with_fx_table(fx),
+        &InMemoryEventStore::new(),
+    )
+    .expect("federate IC test");
+
+    // 1. Duplicate B1 PO-DUP-2 claiming already-matched SO-DUP emits Critical IC-DUPLICATE-COUNTERPARTY.
+    assert!(rep.anomalies.iter().any(|a| {
+        a.code == "IC-DUPLICATE-COUNTERPARTY"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "OPOR:MX01:PO-DUP-2->VBAK:US01:SO-DUP"
+    }));
+    // 2. USD $1.00 @ 150.45 JPY/USD vs 150.45 JPY must NOT emit false IC-PRICE-MISMATCH!
+    assert!(
+        !rep.anomalies
+            .iter()
+            .any(|a| a.code == "IC-PRICE-MISMATCH" && a.record_id.contains("PO-JPY")),
+        "JPY unit price must not truncate to 0dp: {:?}",
+        rep.anomalies
+    );
+    // 3. Non-ISO "US$" price mismatch (100 vs 120) MUST emit IC-PRICE-MISMATCH!
+    assert!(rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "IC-PRICE-MISMATCH" && a.record_id.contains("PO-NONISO")));
+    // 4. Missing CAD->USD FX rate MUST emit FX-MISSING-RATE!
+    assert!(rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "FX-MISSING-RATE" && a.record_id.contains("PO-NOFX")));
+    // 5. Line-level VBAP.BSTNK="B1-LINE-PO" MUST match in graph.intercompany_links!
+    assert!(rep.graph.intercompany_links.iter().any(|l| {
+        l.buyer_po_num == "B1-LINE-PO"
+            && l.seller_so_num.as_deref() == Some("SO-LINE-BSTNK")
+            && l.matched
+    }));
+}
+
+#[test]
+fn regression_rt4_p10_p1_15_multi_s4_extract_pure_s4_safety_stock_and_atp_donor_balance() {
+    use bomcad_sap_bridge::run_shadow_audit;
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. Pure S/4 snapshot (no B1 extracts) with MARC.EISBE = -100 MUST emit MD-NEGATIVE-SAFETY-STOCK!
+    let mut s4_pure = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_pure.marc.push(MarcRow {
+        matnr: "P-NEG-SS".into(),
+        werks: "US-01".into(),
+        dismm: "PD".into(),
+        plifz: 5,
+        eisbe: dec("-100"),
+        beskz: "F".into(),
+        sobsl: String::new(),
+    });
+    let pure_rep = run_shadow_audit(&SapLandscapeSnapshot::new("P1-15-PURE", as_of).with_s4(s4_pure));
+    assert!(pure_rep.anomalies.iter().any(|a| {
+        a.code == "MD-NEGATIVE-SAFETY-STOCK"
+            && a.category == AnomalyCategory::DirtyMasterData
+            && a.record_id == "MARC:US-01:P-NEG-SS"
+    }));
+
+    // 2. Multi-order ATP rescue from same donor slot:
+    //    - Donor LABST=50, EISBE=10, protect_donor_safety_stock=false.
+    //    - Order 1 needs 45 (Pass 1 takes 40 + Pass 2 takes 5 -> coalesced to 1 leg of 45, donor_before=50).
+    //    - Order 2 needs 5 -> donor_before MUST be live remaining 5 (NOT stale 50)!
+    let mut s4_atp = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4_atp.mard.push(MardRow {
+        matnr: "P-ATP".into(),
+        werks: "US-01".into(),
+        lgort: "FG01".into(),
+        labst: dec("50"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    s4_atp.marc.push(MarcRow {
+        matnr: "P-ATP".into(),
+        werks: "US-01".into(),
+        dismm: "PD".into(),
+        plifz: 3,
+        eisbe: dec("10"),
+        beskz: "E".into(),
+        sobsl: String::new(),
+    });
+    let mut b1_atp = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1_atp.ordr = vec![
+        OrdrRow {
+            doc_entry: 1,
+            doc_num: "SO-1".into(),
+            card_code: "C1".into(),
+            doc_date: as_of,
+            doc_due_date: d(2026, 5, 5),
+            doc_cur: "MXN".into(),
+            doc_status: "O".into(),
+        },
+        OrdrRow {
+            doc_entry: 2,
+            doc_num: "SO-2".into(),
+            card_code: "C2".into(),
+            doc_date: as_of,
+            doc_due_date: d(2026, 5, 6),
+            doc_cur: "MXN".into(),
+            doc_status: "O".into(),
+        },
+    ];
+    b1_atp.rdr1 = vec![
+        Rdr1Row {
+            doc_entry: 1,
+            line_num: 0,
+            item_code: "P-ATP".into(),
+            quantity: dec("45"),
+            price: dec("100"),
+            whs_code: "W1".into(),
+            ship_date: Some(d(2026, 5, 5)),
+            open_qty: Some(dec("45")),
+        },
+        Rdr1Row {
+            doc_entry: 2,
+            line_num: 0,
+            item_code: "P-ATP".into(),
+            quantity: dec("5"),
+            price: dec("100"),
+            whs_code: "W1".into(),
+            ship_date: Some(d(2026, 5, 6)),
+            open_qty: Some(dec("5")),
+        },
+    ];
+    let mut cfg = AuditConfig::default();
+    cfg.protect_donor_safety_stock = false;
+    let atp_rep = run_shadow_audit(
+        &SapLandscapeSnapshot::new("P1-15-ATP", as_of)
+            .with_s4(s4_atp)
+            .with_b1(b1_atp)
+            .with_config(cfg),
+    );
+    assert_eq!(atp_rep.rescue_plans.len(), 2);
+    assert_eq!(atp_rep.rescue_plans[0].b1_doc_num, "SO-1");
+    assert_eq!(
+        atp_rep.rescue_plans[0].legs.len(),
+        1,
+        "Pass 1 + Pass 2 legs from same donor must coalesce into 1 leg"
+    );
+    assert_eq!(atp_rep.rescue_plans[0].legs[0].transfer_qty, dec("45"));
+    assert_eq!(atp_rep.rescue_plans[0].legs[0].donor_unrestricted_before, dec("50"));
+    assert_eq!(atp_rep.rescue_plans[1].b1_doc_num, "SO-2");
+    assert_eq!(atp_rep.rescue_plans[1].legs[0].transfer_qty, dec("5"));
+    assert_eq!(
+        atp_rep.rescue_plans[1].legs[0].donor_unrestricted_before,
+        dec("5"),
+        "second order must report live remaining donor balance (5), not stale initial (50)"
+    );
+
+    // 3. Split S4Extracts for one company:
+    //    Extract 1 has company US01, plant US-01, MARA, ACDOCA; Extract 2 has STPO (wrong UoM KG vs EA), MARD, MB51.
+    let mut ext1 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    ext1.mara = vec![
+        MaraRow {
+            matnr: "ASM-SPLIT".into(),
+            mtart: "FERT".into(),
+            meins: "EA".into(),
+            maktx: "Asm".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+        MaraRow {
+            matnr: "COMP-SPLIT".into(),
+            mtart: "ROH".into(),
+            meins: "EA".into(),
+            maktx: "Comp".into(),
+            brgew: dec("1"),
+            gewei: "KG".into(),
+        },
+    ];
+    ext1.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-SP".into(),
+            docln: "000001".into(),
+            racct: "1300".into(),
+            tsl: dec("1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("1000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-SP".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-1000.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-1000.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "GR/IR".into(),
+        },
+    ];
+
+    let mut ext2 = S4Extract::new(ErpOrigin::SapS4Hana);
+    ext2.stpo.push(StpoRow {
+        stlnr: "BOM-SP".into(),
+        matnr: "ASM-SPLIT".into(),
+        idnrk: "COMP-SPLIT".into(),
+        menge: dec("2"),
+        meins: "KG".into(), // Mass vs MARA EA Count -> MD-UOM-DIM-MISMATCH across split extracts!
+        dumps: String::new(),
+        datuv: None,
+        datub: None,
+        posnr: "0010".into(),
+        werks: "US-01".into(),
+    });
+    ext2.mard.push(MardRow {
+        matnr: "COMP-SPLIT".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        labst: dec("10"),
+        insme: Decimal::ZERO,
+        speme: Decimal::ZERO,
+    });
+    ext2.mb51.push(Mb51Row {
+        mblnr: "4901".into(),
+        bwart: "101".into(),
+        matnr: "COMP-SPLIT".into(),
+        werks: "US-01".into(),
+        lgort: "MAIN".into(),
+        menge: dec("10"),
+        dmbtr: dec("1000.00"),
+        waers: "USD".into(),
+        budat: as_of,
+        meins: "EA".into(),
+        shkzg: "S".into(),
+        ebeln: "PO-SP".into(),
+        aufnr: String::new(),
+    });
+
+    let split_rep = run_shadow_audit(
+        &SapLandscapeSnapshot::new("P1-15-SPLIT", as_of)
+            .with_s4(ext1)
+            .with_s4(ext2),
+    );
+    assert!(
+        split_rep
+            .anomalies
+            .iter()
+            .any(|a| a.code == "MD-UOM-DIM-MISMATCH" && a.record_id == "STPO:BOM-SP:ASM-SPLIT:COMP-SPLIT"),
+        "Detector 1 must validate STPO against MARA across split S4Extracts: {:?}",
+        split_rep.anomalies
+    );
+    assert!(
+        !split_rep
+            .anomalies
+            .iter()
+            .any(|a| a.category == AnomalyCategory::GrIrAndInventoryGlBreak),
+        "Detector 5 must reconcile ACDOCA/MARD/MB51 across split S4Extracts with 0 GL/GR-IR breaks: {:?}",
+        split_rep.anomalies
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p1_16_csv_bom_strict_columns_double_minus_blank_gl_and_signed_oige() {
+    use bomcad_erp_core::AccountCode;
+    use bomcad_sap_bridge::{map_sap_account_code, SapBridgeError};
+
+    let as_of = d(2026, 5, 1);
+
+    // 1. UTF-8 BOM prefixed CSV & JSON parse cleanly!
+    let bom_csv = "\u{feff}MATNR,MTART,MEINS,MAKTX,BRGEW,GEWEI\nP1,ROH,EA,Part 1,2.5,KG\n";
+    let mara_rows = S4Extract::parse_mara_csv(bom_csv).expect("UTF-8 BOM CSV must parse");
+    assert_eq!(mara_rows.len(), 1);
+    assert_eq!(mara_rows[0].matnr, "P1");
+
+    let bom_json = "\u{feff}[{\"MATNR\":\"P2\",\"MTART\":\"ROH\",\"MEINS\":\"EA\",\"MAKTX\":\"Part 2\",\"BRGEW\":\"1\",\"GEWEI\":\"KG\"}]";
+    let mara_json = S4Extract::parse_table_json::<MaraRow>(bom_json).expect("UTF-8 BOM JSON must parse");
+    assert_eq!(mara_json.len(), 1);
+    assert_eq!(mara_json[0].matnr, "P2");
+
+    // 2. Strict CSV column counts (.flexible(false)): extra unquoted comma or truncated row MUST error!
+    let bad_extra_col = "MATNR,MTART,MEINS,MAKTX,BRGEW,GEWEI\nP1,ROH,EA,Bolt, M8,1.0,KG\n";
+    assert!(
+        matches!(S4Extract::parse_mara_csv(bad_extra_col), Err(SapBridgeError::Csv(_))),
+        "extra unquoted comma must return Csv error instead of silently shifting columns"
+    );
+    let bad_short_row = "MATNR,MTART,MEINS,MAKTX,BRGEW,GEWEI\nP1,ROH,EA\n";
+    assert!(
+        matches!(S4Extract::parse_mara_csv(bad_short_row), Err(SapBridgeError::Csv(_))),
+        "missing trailing columns must return Csv error instead of silently defaulting"
+    );
+
+    // 3. Double-minus ("-125.00-") and "+125.00-" rejected; valid SAP trailing minus ("125.00-") parses to -125.00.
+    let double_minus_csv = "MBLNR,BWART,MATNR,WERKS,LGORT,MENGE,DMBTR,WAERS,BUDAT,MEINS,SHKZG,EBELN,AUFNR\n\
+                            4901,261,P1,US-01,MAIN,1,-125.00-,USD,20260501,EA,H,,\n";
+    assert!(
+        S4Extract::parse_mb51_csv(double_minus_csv).is_err(),
+        "double-minus '-125.00-' must be rejected instead of flipping sign to +125.00"
+    );
+    let plus_minus_csv = "MBLNR,BWART,MATNR,WERKS,LGORT,MENGE,DMBTR,WAERS,BUDAT,MEINS,SHKZG,EBELN,AUFNR\n\
+                          4901,261,P1,US-01,MAIN,1,+125.00-,USD,20260501,EA,H,,\n";
+    assert!(S4Extract::parse_mb51_csv(plus_minus_csv).is_err());
+    let valid_trailing_minus_csv = "MBLNR,BWART,MATNR,WERKS,LGORT,MENGE,DMBTR,WAERS,BUDAT,MEINS,SHKZG,EBELN,AUFNR\n\
+                                    4901,261,P1,US-01,MAIN,1,125.00-,USD,20260501,EA,H,,\n";
+    let parsed_mb51 = S4Extract::parse_mb51_csv(valid_trailing_minus_csv).expect("valid SAP trailing minus");
+    assert_eq!(parsed_mb51[0].dmbtr, dec("-125.00"));
+
+    // 4. Blank ACDOCA.RACCT & JDT1.Account map to "" (not "0"), emit Critical GL-BLANK-ACCOUNT, and quarantine!
+    assert_eq!(map_sap_account_code("   ", &BTreeMap::new()), AccountCode::new(""));
+    assert_eq!(map_sap_account_code("000000", &BTreeMap::new()), AccountCode::new("0"));
+
+    let mut s4 = S4Extract::new(ErpOrigin::SapS4Hana)
+        .with_company("US01", Currency::USD)
+        .with_plant("US-01", "US01");
+    s4.acdoca = vec![
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-BLANK".into(),
+            docln: "000001".into(),
+            racct: "   ".into(),
+            tsl: dec("100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("100.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Blank RACCT".into(),
+        },
+        AcdocaRow {
+            rbukrs: "US01".into(),
+            belnr: "DOC-BLANK".into(),
+            docln: "000002".into(),
+            racct: "2110".into(),
+            tsl: dec("-100.00"),
+            rtcur: "USD".into(),
+            hsl: dec("-100.00"),
+            rhcur: "USD".into(),
+            budat: as_of,
+            vbund: String::new(),
+            ps_posid: String::new(),
+            sgtxt: "Offset".into(),
+        },
+    ];
+
+    // 5. Signed negative B1 OIGE (Quantity=-10) decreases stock (30 - |-10| = 20 == OITW 20, 0 break!),
+    //    negative OIGN emits INV-INVALID-MOVEMENT-QTY, and blank JDT1.Account emits GL-BLANK-ACCOUNT & quarantines!
+    let mut b1 = B1Extract::new("MX01", "MX-01", Currency::MXN);
+    b1.oitw.push(OitwRow {
+        item_code: "ITEM-GI".into(),
+        whs_code: "W1".into(),
+        on_hand: dec("20"),
+        is_commited: Decimal::ZERO,
+        on_order: Decimal::ZERO,
+        avg_price: dec("10"),
+    });
+    b1.oign = vec![
+        OignRow {
+            doc_entry: 1,
+            doc_num: "GR-1".into(),
+            doc_date: as_of,
+            item_code: "ITEM-GI".into(),
+            whs_code: "W1".into(),
+            quantity: dec("30"),
+            price: dec("10"),
+            currency: "MXN".into(),
+            comments: String::new(),
+        },
+        OignRow {
+            doc_entry: 2,
+            doc_num: "GR-NEG".into(),
+            doc_date: as_of,
+            item_code: "ITEM-GI".into(),
+            whs_code: "W1".into(),
+            quantity: dec("-5"),
+            price: dec("10"),
+            currency: "MXN".into(),
+            comments: String::new(),
+        },
+    ];
+    b1.oige.push(OigeRow {
+        doc_entry: 1,
+        doc_num: "GI-NEG".into(),
+        doc_date: as_of,
+        item_code: "ITEM-GI".into(),
+        whs_code: "W1".into(),
+        quantity: dec("-10"), // Signed negative export: must subtract 10, NOT add 10!
+        price: dec("10"),
+        currency: "MXN".into(),
+        comments: String::new(),
+    });
+    b1.ojdt.push(OjdtRow {
+        trans_id: 50,
+        ref_date: as_of,
+        memo: "Blank JDT1".into(),
+        base_ref: "50".into(),
+    });
+    b1.jdt1 = vec![
+        Jdt1Row {
+            trans_id: 50,
+            line_id: 0,
+            account: String::new(),
+            debit: dec("200.00"),
+            credit: Decimal::ZERO,
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: String::new(),
+        },
+        Jdt1Row {
+            trans_id: 50,
+            line_id: 1,
+            account: "3000".into(),
+            debit: Decimal::ZERO,
+            credit: dec("200.00"),
+            fc_currency: String::new(),
+            fc_debit: Decimal::ZERO,
+            fc_credit: Decimal::ZERO,
+            line_memo: String::new(),
+        },
+    ];
+
+    let store = InMemoryEventStore::new();
+    let rep = federate_and_audit(
+        &SapLandscapeSnapshot::new("P1-16-PARSE", as_of)
+            .with_s4(s4)
+            .with_b1(b1),
+        &store,
+    )
+    .expect("federate blank GL & signed OIGE");
+
+    assert!(rep.anomalies.iter().any(|a| {
+        a.code == "GL-BLANK-ACCOUNT"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "ACDOCA-ACCT:US01:2026:DOC-BLANK"
+    }));
+    assert!(rep.anomalies.iter().any(|a| {
+        a.code == "GL-BLANK-ACCOUNT"
+            && a.severity == AnomalySeverity::Critical
+            && a.record_id == "OJDT-ACCT:MX01:50"
+    }));
+    assert_eq!(rep.graph.federation_stats.journal_entries_posted, 0);
+    assert_eq!(rep.graph.federation_stats.journal_entries_quarantined, 2);
+
+    // Signed negative OIGE (-10) subtracted cleanly from OIGN (+30) -> net 20 == OITW 20 (NO movement break!).
+    assert!(
+        !rep.anomalies.iter().any(|a| a.code == "INV-MOVEMENT-BALANCE-BREAK"),
+        "signed negative OIGE (-10) must decrease stock to 20 matching OITW: {:?}",
+        rep.anomalies
+    );
+    assert!(rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "INV-INVALID-MOVEMENT-QTY" && a.record_id == "OIGN-QTY:MX01:GR-NEG:ITEM-GI"));
+}

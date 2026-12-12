@@ -65,6 +65,54 @@ fn to_f32(p: [f64; 3]) -> [f32; 3] {
     [p[0] as f32, p[1] as f32, p[2] as f32]
 }
 
+fn is_valid_coord(v: f64) -> bool {
+    v.is_finite() && (v as f32).is_finite()
+}
+
+fn check_finite_slice(label: &str, vals: &[f64]) -> ConfiguratorResult<()> {
+    if vals.iter().any(|&v| !is_valid_coord(v)) {
+        return Err(ConfiguratorError::GeometryError(format!(
+            "{label} must contain only finite coordinates/dimensions representable in f32"
+        )));
+    }
+    Ok(())
+}
+
+fn check_finite_color(color: Option<[f64; 3]>) -> ConfiguratorResult<()> {
+    if let Some(rgb) = color
+        && rgb.iter().any(|&c| !c.is_finite())
+    {
+        return Err(ConfiguratorError::GeometryError(
+            "solid color components must be finite".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_finite_solid_geometry(solid: &Solid) -> ConfiguratorResult<()> {
+    if solid.positions.is_empty() || solid.indices.is_empty() {
+        return Err(ConfiguratorError::GeometryError(format!(
+            "solid '{}' produced empty mesh geometry",
+            solid.name
+        )));
+    }
+    if solid
+        .positions
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+        || solid
+            .normals
+            .iter()
+            .any(|n| !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite())
+    {
+        return Err(ConfiguratorError::GeometryError(format!(
+            "solid '{}' contains non-finite vertex positions or normals",
+            solid.name
+        )));
+    }
+    Ok(())
+}
+
 /// Builds a watertight, outward-wound closed axis-aligned box solid in world millimetres.
 pub fn box_solid(
     name: impl Into<String>,
@@ -72,6 +120,11 @@ pub fn box_solid(
     max: [f64; 3],
     color: Option<[f64; 3]>,
 ) -> ConfiguratorResult<Solid> {
+    check_finite_slice(
+        "box solid bounds",
+        &[min[0], min[1], min[2], max[0], max[1], max[2]],
+    )?;
+    check_finite_color(color)?;
     if !(min[0] < max[0] && min[1] < max[1] && min[2] < max[2]) {
         return Err(ConfiguratorError::GeometryError(format!(
             "box solid bounds must satisfy min < max, got min={min:?}, max={max:?}"
@@ -129,7 +182,7 @@ pub fn box_solid(
         faces.push([tri_start, tri_start + 1]);
     }
 
-    Ok(Solid {
+    let solid = Solid {
         name: name.into(),
         color,
         positions,
@@ -137,7 +190,9 @@ pub fn box_solid(
         indices,
         faces,
         ..Solid::default()
-    })
+    };
+    ensure_finite_solid_geometry(&solid)?;
+    Ok(solid)
 }
 
 /// Builds a watertight, outward-wound closed cylinder along `axis` centered at `center`.
@@ -150,7 +205,12 @@ pub fn cylinder_solid(
     segments: usize,
     color: Option<[f64; 3]>,
 ) -> ConfiguratorResult<Solid> {
-    if radius <= 0.0 || length <= 0.0 || segments < 8 {
+    check_finite_slice(
+        "cylinder solid parameters",
+        &[center[0], center[1], center[2], radius, length],
+    )?;
+    check_finite_color(color)?;
+    if !(radius > 0.0 && length > 0.0 && segments >= 8) {
         return Err(ConfiguratorError::GeometryError(format!(
             "cylinder solid requires radius > 0, length > 0, segments >= 8 (got r={radius}, l={length}, seg={segments})"
         )));
@@ -244,7 +304,7 @@ pub fn cylinder_solid(
     let top_cap_end = (indices.len() / 3 - 1) as u32;
     faces.push([top_cap_start, top_cap_end]);
 
-    Ok(Solid {
+    let solid = Solid {
         name: name.into(),
         color,
         positions,
@@ -252,7 +312,9 @@ pub fn cylinder_solid(
         indices,
         faces,
         ..Solid::default()
-    })
+    };
+    ensure_finite_solid_geometry(&solid)?;
+    Ok(solid)
 }
 
 /// Builds a watertight, outward-wound hollow annular cylinder (tube/coil) along `axis`.
@@ -267,7 +329,19 @@ pub fn hollow_cylinder_solid(
     segments: usize,
     color: Option<[f64; 3]>,
 ) -> ConfiguratorResult<Solid> {
-    if inner_radius <= 0.0 || outer_radius <= inner_radius || length <= 0.0 || segments < 8 {
+    check_finite_slice(
+        "hollow cylinder parameters",
+        &[
+            center[0],
+            center[1],
+            center[2],
+            inner_radius,
+            outer_radius,
+            length,
+        ],
+    )?;
+    check_finite_color(color)?;
+    if !(inner_radius > 0.0 && outer_radius > inner_radius && length > 0.0 && segments >= 8) {
         return Err(ConfiguratorError::GeometryError(format!(
             "hollow cylinder requires 0 < inner_radius < outer_radius, length > 0, segments >= 8 (got ri={inner_radius}, ro={outer_radius}, l={length})"
         )));
@@ -390,7 +464,7 @@ pub fn hollow_cylinder_solid(
     }
     faces.push([f3, (indices.len() / 3 - 1) as u32]);
 
-    Ok(Solid {
+    let solid = Solid {
         name: name.into(),
         color,
         positions,
@@ -398,7 +472,9 @@ pub fn hollow_cylinder_solid(
         indices,
         faces,
         ..Solid::default()
-    })
+    };
+    ensure_finite_solid_geometry(&solid)?;
+    Ok(solid)
 }
 
 /// Builds a watertight closed solid of revolution around an X-parallel axis through `(cy, cz)`.
@@ -415,6 +491,34 @@ pub fn revolved_x_solid(
     if profile_xr.len() < 2 || segments < 8 {
         return Err(ConfiguratorError::GeometryError(
             "revolved solid requires at least 2 profile stations and segments >= 8".into(),
+        ));
+    }
+    check_finite_slice("revolved solid center", &yz_center)?;
+    check_finite_color(color)?;
+
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut has_positive_radius = false;
+    for &(x, r) in profile_xr {
+        if !is_valid_coord(x) || !is_valid_coord(r) {
+            return Err(ConfiguratorError::GeometryError(format!(
+                "revolved solid profile station ({x}, {r}) must contain finite values representable in f32"
+            )));
+        }
+        if r < 0.0 {
+            return Err(ConfiguratorError::GeometryError(format!(
+                "revolved solid profile radius must be >= 0, got r={r} at x={x}"
+            )));
+        }
+        if r > 0.0 {
+            has_positive_radius = true;
+        }
+        x_min = x_min.min(x);
+        x_max = x_max.max(x);
+    }
+    if !has_positive_radius || (x_max - x_min) <= 1e-9 {
+        return Err(ConfiguratorError::GeometryError(
+            "revolved solid profile must have positive radius and positive axial span".into(),
         ));
     }
 
@@ -443,7 +547,7 @@ pub fn revolved_x_solid(
     for pair in stations.windows(2) {
         let (x0, r0) = pair[0];
         let (x1, r1) = pair[1];
-        if (x1 - x0).abs() <= 1e-9 && (r1 - r0).abs() <= 1e-9 {
+        if ((x1 - x0).abs() <= 1e-9 && (r1 - r0).abs() <= 1e-9) || (r0 == 0.0 && r1 == 0.0) {
             continue;
         }
         let face_start = (indices.len() / 3) as u32;
@@ -511,7 +615,7 @@ pub fn revolved_x_solid(
         faces.push([face_start, face_end]);
     }
 
-    Ok(Solid {
+    let solid = Solid {
         name: name.into(),
         color,
         positions,
@@ -519,7 +623,9 @@ pub fn revolved_x_solid(
         indices,
         faces,
         ..Solid::default()
-    })
+    };
+    ensure_finite_solid_geometry(&solid)?;
+    Ok(solid)
 }
 
 /// Builds a watertight U-shaped enclosure wall in XY extruded along Z from `z0` to `z1`.
@@ -534,7 +640,9 @@ pub fn u_channel_z_solid(
     z1: f64,
     color: Option<[f64; 3]>,
 ) -> ConfiguratorResult<Solid> {
-    if wall_t <= 0.0 || width_x <= 2.0 * wall_t || depth_y <= wall_t || z1 <= z0 {
+    check_finite_slice("U-channel dimensions", &[width_x, depth_y, wall_t, z0, z1])?;
+    check_finite_color(color)?;
+    if !(wall_t > 0.0 && width_x > 2.0 * wall_t && depth_y > wall_t && z1 > z0) {
         return Err(ConfiguratorError::GeometryError(format!(
             "invalid U-channel dimensions: width_x={width_x}, depth_y={depth_y}, wall_t={wall_t}, z0={z0}, z1={z1}"
         )));
@@ -606,7 +714,7 @@ pub fn u_channel_z_solid(
         faces.push([tri_start, tri_start + 1]);
     }
 
-    Ok(Solid {
+    let solid = Solid {
         name: name.into(),
         color,
         positions,
@@ -614,7 +722,9 @@ pub fn u_channel_z_solid(
         indices,
         faces,
         ..Solid::default()
-    })
+    };
+    ensure_finite_solid_geometry(&solid)?;
+    Ok(solid)
 }
 
 /// Builds a watertight L-shaped structural mounting bracket in XZ extruded along Y (`y0..y1`).
@@ -631,6 +741,20 @@ pub fn l_bracket_y_solid(
     z_top: f64,
     color: Option<[f64; 3]>,
 ) -> ConfiguratorResult<Solid> {
+    check_finite_slice(
+        "L-bracket dimensions",
+        &[
+            y0,
+            y1,
+            x_foot_min,
+            x_pillar_min,
+            x_max,
+            z0,
+            z_foot_top,
+            z_top,
+        ],
+    )?;
+    check_finite_color(color)?;
     if !(y0 < y1
         && x_foot_min < x_pillar_min
         && x_pillar_min < x_max
@@ -699,7 +823,7 @@ pub fn l_bracket_y_solid(
         faces.push([tri_start, tri_start + 1]);
     }
 
-    Ok(Solid {
+    let solid = Solid {
         name: name.into(),
         color,
         positions,
@@ -707,7 +831,9 @@ pub fn l_bracket_y_solid(
         indices,
         faces,
         ..Solid::default()
-    })
+    };
+    ensure_finite_solid_geometry(&solid)?;
+    Ok(solid)
 }
 
 /// Packs parametric solids into a canonical [`bomcad_scene::Scene`] with SHA-256 `.mesh` digest.
@@ -909,6 +1035,32 @@ impl ConfiguredQuoteEngine {
         let solved = ConfigurationSolver::solve_and_validate(model, input)?;
         let manufacturing = ConfigurationSolver::explode(model, &solved)?;
         let build = builder.build_geometry(&solved)?;
+
+        if build.scene.solids.is_empty() {
+            return Err(ConfiguratorError::GeometryError(format!(
+                "parametric geometry builder for '{}' returned an empty 3D scene with no solids",
+                model.family_code
+            )));
+        }
+        for solid in &build.scene.solids {
+            ensure_finite_solid_geometry(solid)?;
+        }
+        let scene_solid_names: BTreeSet<&str> = build
+            .scene
+            .solids
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        for line in &manufacturing.bom.lines {
+            if let Some(ref solid_name) = line.solid_name
+                && (solid_name.trim().is_empty() || !scene_solid_names.contains(solid_name.as_str()))
+            {
+                return Err(ConfiguratorError::GeometryError(format!(
+                    "exploded BOM line {} ('{}') requires solid '{}' which is missing from generated 3D scene for '{}'",
+                    line.item_no, line.part_id, solid_name, model.family_code
+                )));
+            }
+        }
 
         let scene_arc = Arc::new(build.scene);
         let prepared = Prepared::new(scene_arc.clone());

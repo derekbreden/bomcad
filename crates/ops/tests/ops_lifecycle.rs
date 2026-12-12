@@ -15,6 +15,10 @@ fn d(y: i32, m: u32, day: u32) -> NaiveDate {
 }
 
 fn setup_engine() -> OpsEngine {
+    setup_engine_with_currency(Currency::USD)
+}
+
+fn setup_engine_with_currency(currency: Currency) -> OpsEngine {
     let cal = BusinessCalendar::for_country("US", 2026);
     let mut engine = OpsEngine::new("writer-shop-1");
 
@@ -30,6 +34,7 @@ fn setup_engine() -> OpsEngine {
                 Decimal::from(18),
                 cal.clone(),
             )
+            .with_currency(currency)
             .with_cost_center("CC-ADDITIVE"),
         )
         .unwrap();
@@ -46,6 +51,7 @@ fn setup_engine() -> OpsEngine {
                 Decimal::from(30),
                 cal.clone(),
             )
+            .with_currency(currency)
             .with_cost_center("CC-WINDING"),
         )
         .unwrap();
@@ -62,6 +68,7 @@ fn setup_engine() -> OpsEngine {
                 Decimal::from(45),
                 cal,
             )
+            .with_currency(currency)
             .with_cost_center("CC-QA-TEST"),
         )
         .unwrap();
@@ -308,7 +315,7 @@ fn full_work_order_lifecycle_accounting_and_event_replay() {
 
 #[test]
 fn eto_wbs_multicurrency_unfavorable_variance_balances_exactly() {
-    let mut engine = setup_engine();
+    let mut engine = setup_engine_with_currency(Currency::EUR);
     let store = InMemoryEventStore::new();
     let admin = Actor::system_admin("eu-ops");
     let wo_id = WorkOrderId::new("WO-DE-9001");
@@ -547,7 +554,7 @@ proptest::proptest! {
         scrap_ratio in 0u32..=2,
         fx_bps in 5000i64..=20000,
     ) {
-        let mut engine = setup_engine();
+        let mut engine = setup_engine_with_currency(Currency::EUR);
         let store = InMemoryEventStore::new();
         let admin = Actor::system_admin("prop-runner");
         let wo_id = WorkOrderId::new("WO-PROP");
@@ -840,6 +847,7 @@ fn rt5_p5_p0_02_unchecked_decimal_overflow_rejected_across_ops_lifecycle() {
     assert!(store.query(&EventFilter::default()).unwrap().is_empty());
 
     // 3) issue_kit, confirm_operation, and complete_order overflows (including FX try_with_functional)
+    let mut engine = setup_engine_with_currency(Currency::EUR);
     let wo_id = WorkOrderId::new("WO-OVR-FX");
     engine
         .create_work_order(
@@ -1303,4 +1311,273 @@ fn rt5_p5_p1_02_create_work_order_validates_reservations_and_same_currency_fx() 
 
     assert!(engine.work_orders().is_empty());
     assert!(store.query(&EventFilter::default()).unwrap().is_empty());
+}
+
+#[test]
+fn rt3_p9_p0_01_and_rt4_p9_p1_16_ops_replay_guards_and_routing_currency_mismatch() {
+    use bomcad_erp_core::{ErpError, EventEnvelope};
+
+    let mut engine = setup_engine();
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("shop-lead");
+
+    let wo_id = WorkOrderId::new("WO-US02-001");
+    engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("US01"),
+                plant: PlantId::new("US-01"),
+                part_id: PartId::new("MOTOR-ASSY-100"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(4),
+                routing_id: RoutingId::new("RTG-MOTOR-A"),
+                wbs_id: None,
+                currency: Currency::USD,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(100)),
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap();
+
+    // Inject cross-plant forged mutation, duplicate wo.created, and malformed payload.
+    let mut forged_wo = engine.work_orders()[&wo_id].clone();
+    forged_wo.status = WorkOrderStatus::Closed;
+    store
+        .append(&[
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-02")),
+                "rogue-planner",
+                "rogue",
+                "wo",
+                wo_id.as_str(),
+                "wo.closed",
+                serde_json::json!({ "work_order_id": wo_id.as_str() }),
+            ),
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                "rogue-planner",
+                "rogue",
+                "wo",
+                wo_id.as_str(),
+                "wo.created",
+                serde_json::json!({ "order": forged_wo }),
+            ),
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                "rogue-planner",
+                "rogue",
+                "wo",
+                wo_id.as_str(),
+                "wo.completed",
+                serde_json::json!({}),
+            ),
+        ])
+        .unwrap();
+
+    let mut replayed = setup_engine();
+    replayed
+        .replay_orders_from_store(&store, Some(&CompanyCode::new("US01")))
+        .unwrap();
+    assert_eq!(replayed.work_orders()[&wo_id].status, WorkOrderStatus::Planned);
+
+    // RT4-P9-P1-16: Routing::planned_conversion_cost rejects mismatched WorkCenter.currency!
+    let mut bad_wc = WorkCenter::new(
+        "WC-JPY",
+        PlantId::new("US-01"),
+        "JPY Mill",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(9000),
+        Decimal::from(3000),
+        BusinessCalendar::standard_mon_fri("US-01"),
+    );
+    bad_wc.currency = Currency::JPY;
+    let mut wcs = std::collections::BTreeMap::new();
+    wcs.insert(bad_wc.id.clone(), bad_wc);
+    let rtg = Routing {
+        id: RoutingId::new("RTG-MIXED-CCY"),
+        part_id: PartId::new("P-1"),
+        revision: Revision::new("A"),
+        plant: PlantId::new("US-01"),
+        operations: vec![RoutingOperation {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-JPY"),
+            description: "Mill".into(),
+            setup_minutes: Decimal::from(30),
+            run_minutes_per_unit: Decimal::from(30),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+    };
+    let err = rtg
+        .planned_conversion_cost(Decimal::ONE, &wcs, Currency::EUR)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ErpError::CurrencyMismatch {
+            expected: Currency::EUR,
+            actual: Currency::JPY
+        }
+    ));
+}
+
+#[test]
+fn rt5_p10_p1_01_ops_rejects_mismatched_work_center_currency_on_create_and_confirm() {
+    use bomcad_erp_core::ErpError;
+
+    let mut engine = OpsEngine::new("rt5-p10-p1-01");
+    let cal = BusinessCalendar::for_country("JP", 2026);
+    engine
+        .register_work_center(
+            WorkCenter::new(
+                "WC-JPY-01",
+                "JP-01",
+                "Tokyo Mill",
+                WorkCenterKind::Cnc,
+                480,
+                Decimal::from(9000),
+                Decimal::from(3000),
+                cal.clone(),
+            )
+            .with_currency(Currency::JPY),
+        )
+        .unwrap();
+    engine
+        .register_routing(Routing {
+            id: RoutingId::new("RTG-JPY-1"),
+            part_id: PartId::new("P-MISMATCH"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("JP-01"),
+            operations: vec![RoutingOperation {
+                seq: 10,
+                work_center_id: WorkCenterId::new("WC-JPY-01"),
+                description: "Mill".into(),
+                setup_minutes: Decimal::from(15),
+                run_minutes_per_unit: Decimal::from(30),
+                queue_minutes: Decimal::ZERO,
+                linked_plate_or_guide: None,
+            }],
+        })
+        .unwrap();
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("admin");
+
+    // 1. create_work_order with explicit standard_unit_cost: Some(_) MUST reject mismatched WC currency.
+    let err_create = engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: WorkOrderId::new("WO-MISMATCH-1"),
+                company: CompanyCode::new("DE01"),
+                plant: PlantId::new("JP-01"),
+                part_id: PartId::new("P-MISMATCH"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(1),
+                routing_id: RoutingId::new("RTG-JPY-1"),
+                wbs_id: None,
+                currency: Currency::EUR,
+                functional_currency: Currency::USD,
+                fx_rate: Decimal::new(10837, 4),
+                standard_unit_cost: Some(Decimal::from(100)),
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_create,
+        ErpError::CurrencyMismatch {
+            expected: Currency::EUR,
+            actual: Currency::JPY
+        }
+    ));
+
+    // 2. If a work order was created in JPY and the work center is later re-registered with EUR,
+    //    confirm_operation MUST reject the currency mismatch instead of posting rates 1:1.
+    let wo_id = WorkOrderId::new("WO-JPY-OK");
+    engine
+        .create_work_order(
+            &store,
+            &admin,
+            CreateWorkOrderInput {
+                id: wo_id.clone(),
+                company: CompanyCode::new("JP01"),
+                plant: PlantId::new("JP-01"),
+                part_id: PartId::new("P-MISMATCH"),
+                revision: Revision::new("A"),
+                planned_qty: Qty::each(1),
+                routing_id: RoutingId::new("RTG-JPY-1"),
+                wbs_id: None,
+                currency: Currency::JPY,
+                functional_currency: Currency::JPY,
+                fx_rate: Decimal::ONE,
+                standard_unit_cost: Some(Decimal::from(12000)),
+                planned_start: d(2026, 6, 1),
+                planned_due: d(2026, 6, 5),
+                git_commit: None,
+                reservations: vec![],
+            },
+        )
+        .unwrap();
+    engine
+        .release_work_order(&store, &admin, &wo_id, d(2026, 6, 1))
+        .unwrap();
+
+    // Mutate work center currency to EUR after WO creation.
+    engine
+        .register_work_center(
+            WorkCenter::new(
+                "WC-JPY-01",
+                "JP-01",
+                "Tokyo Mill",
+                WorkCenterKind::Cnc,
+                480,
+                Decimal::from(90),
+                Decimal::from(30),
+                cal,
+            )
+            .with_currency(Currency::EUR),
+        )
+        .unwrap();
+
+    let err_conf = engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 10,
+                actual_setup_minutes: Decimal::from(15),
+                actual_run_minutes: Decimal::from(30),
+                actual_labor_minutes: Decimal::from(60),
+                actual_machine_minutes: Decimal::from(60),
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                confirmed_at: d(2026, 6, 2),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_conf,
+        ErpError::CurrencyMismatch {
+            expected: Currency::JPY,
+            actual: Currency::EUR
+        }
+    ));
 }

@@ -1046,11 +1046,17 @@ fn it_domestic_export_and_reverse_charge_fatturapa_v1_2_2_validated_by_real_xmll
     let mut it_pa_inv = it_domestic.clone();
     it_pa_inv.buyer.electronic_address = Some("UF99AA".into());
     let pa_art = pack.generate_einvoice(&it_pa_inv).unwrap();
-    assert!(pa_art.validation.as_ref().unwrap().valid);
+    assert!(
+        pa_art.validation.as_ref().unwrap().valid,
+        "FPA12 split-payment FatturaPA failed: {:?}",
+        pa_art.validation
+    );
     let pa_xml = String::from_utf8(pa_art.content).unwrap();
     assert!(pa_xml.contains("versione=\"FPA12\""));
     assert!(pa_xml.contains("<CodiceDestinatario>UF99AA</CodiceDestinatario>"));
     assert!(pa_xml.contains("<EsigibilitaIVA>S</EsigibilitaIVA>"));
+    assert!(pa_xml.contains("<ImportoTotaleDocumento>3094.00</ImportoTotaleDocumento>"));
+    assert!(pa_xml.contains("<ImportoPagamento>2600.00</ImportoPagamento>"));
 
     // 2. IT -> US Export (0% IVA, official SDI Natura N3.1, CodiceDestinatario XXXXXXX)
     let mut it_to_us = it_domestic.clone();
@@ -5310,4 +5316,397 @@ fn rt2_p7_p0_01_xxe_doctype_entity_blocked_across_all_eu_mx_xml_validators() {
         .validate_artifact(&dummy_artifact("CFDI-4.0", "mx.xml", xxe_param.as_bytes()))
         .unwrap();
     assert_no_leak("MX CFDI", rep_mx.valid, &rep_mx.errors);
+}
+
+#[test]
+fn rt2_p8_p1_01_it_fatturapa_fpa12_split_payment_importo_pagamento() {
+    let pack = ItFatturaPaPack::default();
+
+    // 1. FPA12 (Pubblica Amministrazione) multi-rate split-payment invoice:
+    //    subtotal = 2600.00 EUR, IVA = 494.00 EUR (22% on 2000 + 10% on 500 + 4% on 100),
+    //    ImportoTotaleDocumento = 3094.00 EUR (gross), ImportoPagamento = 2600.00 EUR (net of IVA).
+    let mut inv = TaxInvoice {
+        invoice_id: "FT-PA-2026-0001".into(),
+        company: CompanyCode::from("IT01"),
+        series: "FT".into(),
+        folio: "00001".into(),
+        kind: InvoiceKind::Standard,
+        issue_datetime: dt(2026, 7, 15, 10, 0, 0),
+        due_date: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
+        currency: Currency::EUR,
+        fx_rate_to_functional: Decimal::ONE,
+        seller: it_seller(),
+        buyer: PartyTaxInfo {
+            electronic_address: Some("UF99AA".into()),
+            ..it_buyer()
+        },
+        payment_terms: "30 gg D.F.F.M. Scissione dei pagamenti art. 17-ter DPR 633/1972".into(),
+        payment_method: "TRANSFER".into(),
+        payment_form: "MP05".into(),
+        buyer_reference: Some("CIG-9988776655".into()),
+        export_code: None,
+        lines: vec![
+            TaxInvoiceLine {
+                line_no: 1,
+                part_id: PartId::from("CNC-AXIS-01"),
+                description: "Modulo asse CNC 22%".into(),
+                quantity: dec("2"),
+                unit: Unit::Ea,
+                unit_price: dec("1000.00"),
+                line_total: Decimal::ZERO,
+                commodity_code: None,
+                tax_category: "S".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 2,
+                part_id: PartId::from("KIT-MANUT-10"),
+                description: "Kit manutenzione ridotto 10%".into(),
+                quantity: dec("5"),
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                line_total: Decimal::ZERO,
+                commodity_code: None,
+                tax_category: "IVA10".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+            TaxInvoiceLine {
+                line_no: 3,
+                part_id: PartId::from("DOC-TEC-04"),
+                description: "Manuale tecnico 4%".into(),
+                quantity: dec("1"),
+                unit: Unit::Ea,
+                unit_price: dec("100.00"),
+                line_total: Decimal::ZERO,
+                commodity_code: None,
+                tax_category: "IVA4".into(),
+                tax_rate: Decimal::ZERO,
+                tax_amount: Decimal::ZERO,
+                withholding_rate: Decimal::ZERO,
+                withholding_amount: Decimal::ZERO,
+            },
+        ],
+        subtotal: Decimal::ZERO,
+        tax_total: Decimal::ZERO,
+        withholding_total: Decimal::ZERO,
+        grand_total: Decimal::ZERO,
+        reference_po: Some("ODA-PA-2026-42".into()),
+        reference_so: None,
+        wbs_id: None,
+        partner_company: None,
+    };
+
+    let calc = pack.calculate_tax(&mut inv).unwrap();
+    assert_eq!(inv.subtotal, dec("2600.00"));
+    assert_eq!(calc.total_tax, dec("494.00"));
+    assert_eq!(inv.grand_total, dec("3094.00"));
+
+    let pa_art = pack.generate_einvoice(&inv).unwrap();
+    assert!(
+        pa_art.validation.as_ref().unwrap().valid,
+        "compliant FPA12 split-payment XML must pass validation: {:?}",
+        pa_art.validation
+    );
+    let pa_xml = String::from_utf8(pa_art.content.clone()).unwrap();
+    assert!(pa_xml.contains("<EsigibilitaIVA>S</EsigibilitaIVA>"));
+    assert!(pa_xml.contains("<ImportoTotaleDocumento>3094.00</ImportoTotaleDocumento>"));
+    assert!(pa_xml.contains("<ImportoPagamento>2600.00</ImportoPagamento>"));
+
+    // 2. Over-billed FPA12 split-payment XML (ImportoPagamento = gross 3094.00 with EsigibilitaIVA=S)
+    //    MUST be rejected by validate_artifact!
+    let overbilled_xml = pa_xml.replace(
+        "<ImportoPagamento>2600.00</ImportoPagamento>",
+        "<ImportoPagamento>3094.00</ImportoPagamento>",
+    );
+    assert!(overbilled_xml.contains("<ImportoPagamento>3094.00</ImportoPagamento>"));
+    let overbilled_art = ComplianceArtifact {
+        content: overbilled_xml.into_bytes(),
+        ..pa_art.clone()
+    };
+    let overbilled_rep = pack.validate_artifact(&overbilled_art).unwrap();
+    assert!(
+        !overbilled_rep.valid
+            && overbilled_rep
+                .errors
+                .iter()
+                .any(|e| e.contains("ImportoPagamento")),
+        "FPA12 split-payment with gross ImportoPagamento=3094.00 must be rejected: {overbilled_rep:?}"
+    );
+
+    // 3. FPR12 (private buyer, EsigibilitaIVA=I) MUST keep gross ImportoPagamento=3094.00 and reject 2600.00!
+    let mut fpr_inv = inv.clone();
+    fpr_inv.buyer.electronic_address = Some("SUBM70N".into());
+    let fpr_art = pack.generate_einvoice(&fpr_inv).unwrap();
+    assert!(fpr_art.validation.as_ref().unwrap().valid);
+    let fpr_xml = String::from_utf8(fpr_art.content.clone()).unwrap();
+    assert!(fpr_xml.contains("<EsigibilitaIVA>I</EsigibilitaIVA>"));
+    assert!(fpr_xml.contains("<ImportoTotaleDocumento>3094.00</ImportoTotaleDocumento>"));
+    assert!(fpr_xml.contains("<ImportoPagamento>3094.00</ImportoPagamento>"));
+
+    let underpaid_fpr = fpr_xml.replace(
+        "<ImportoPagamento>3094.00</ImportoPagamento>",
+        "<ImportoPagamento>2600.00</ImportoPagamento>",
+    );
+    let underpaid_rep = pack
+        .validate_artifact(&ComplianceArtifact {
+            content: underpaid_fpr.into_bytes(),
+            ..fpr_art
+        })
+        .unwrap();
+    assert!(
+        !underpaid_rep.valid
+            && underpaid_rep
+                .errors
+                .iter()
+                .any(|e| e.contains("ImportoPagamento")),
+        "FPR12 immediate IVA with net ImportoPagamento=2600.00 must be rejected: {underpaid_rep:?}"
+    );
+
+    // 4. Mixed taxed (22%) + exempt Natura (N4) FPA12 invoice: only taxed EsigibilitaIVA=S IVA is deducted.
+    let mut mixed_pa = inv.clone();
+    mixed_pa.lines = vec![
+        inv.lines[0].clone(), // 2000.00 @ 22% -> 440.00 IVA (EsigibilitaIVA=S)
+        TaxInvoiceLine {
+            line_no: 2,
+            part_id: PartId::from("EXEMPT-SVC"),
+            description: "Prestazione esente art. 10".into(),
+            quantity: dec("1"),
+            unit: Unit::Ea,
+            unit_price: dec("500.00"),
+            line_total: Decimal::ZERO,
+            commodity_code: None,
+            tax_category: "N4".into(),
+            tax_rate: Decimal::ZERO,
+            tax_amount: Decimal::ZERO,
+            withholding_rate: Decimal::ZERO,
+            withholding_amount: Decimal::ZERO,
+        },
+    ];
+    let mixed_art = pack.generate_einvoice(&mixed_pa).unwrap();
+    assert!(
+        mixed_art.validation.as_ref().unwrap().valid,
+        "mixed taxed + Natura FPA12 must validate cleanly: {:?}",
+        mixed_art.validation
+    );
+    let mixed_xml = String::from_utf8(mixed_art.content).unwrap();
+    assert!(mixed_xml.contains("<ImportoTotaleDocumento>2940.00</ImportoTotaleDocumento>"));
+    assert!(mixed_xml.contains("<ImportoPagamento>2500.00</ImportoPagamento>"));
+}
+
+#[test]
+fn rt2_p8_p1_02_us_sales_tax_credit_note_nets_filing_return_and_round_trips() {
+    use bomcad_compliance::{NexusType, StateNexus, UsSalesTaxArtifact};
+
+    let mut nexus = NexusConfig::new();
+    nexus
+        .add_nexus(StateNexus {
+            state: "NE".into(),
+            nexus_type: NexusType::Physical,
+            registration_id: "NE-101-889900".into(),
+            effective_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+            effective_until: None,
+        })
+        .unwrap();
+    let pack = UsSalesTaxPack::with_default_rates(nexus);
+
+    let mk_us_inv = |id: &str, kind: InvoiceKind, qty: Decimal, state: &str, country: &str| {
+        TaxInvoice {
+            invoice_id: id.into(),
+            company: CompanyCode::from("US01"),
+            series: "US".into(),
+            folio: "001".into(),
+            kind,
+            issue_datetime: dt(2026, 7, 10, 12, 0, 0),
+            due_date: NaiveDate::from_ymd_opt(2026, 8, 9).unwrap(),
+            currency: Currency::USD,
+            fx_rate_to_functional: Decimal::ONE,
+            seller: PartyTaxInfo {
+                legal_name: "BOMCAD Manufacturing Inc.".into(),
+                tax_id: "47-1234567".into(),
+                country_iso2: "US".into(),
+                postal_code: "68102".into(),
+                state: "NE".into(),
+                city: "Omaha".into(),
+                street: "1200 Industrial Pkwy".into(),
+                tax_regime: None,
+                email: None,
+                electronic_address: None,
+                electronic_scheme: None,
+                exemption_certificate: None,
+            },
+            buyer: PartyTaxInfo {
+                legal_name: "Midwest Robotics LLC".into(),
+                tax_id: "47-7654321".into(),
+                country_iso2: country.into(),
+                postal_code: if state == "NE" { "68114" } else { "98101" }.into(),
+                state: state.into(),
+                city: if state == "NE" { "Omaha" } else { "Seattle" }.into(),
+                street: "500 Dodge St".into(),
+                tax_regime: None,
+                email: None,
+                electronic_address: None,
+                electronic_scheme: None,
+                exemption_certificate: None,
+            },
+            payment_terms: "Net 30".into(),
+            payment_method: "ACH".into(),
+            payment_form: "30".into(),
+            buyer_reference: None,
+            export_code: None,
+            lines: vec![
+                TaxInvoiceLine {
+                    line_no: 1,
+                    part_id: PartId::from("FRAME-CNC"),
+                    description: "CNC Frame".into(),
+                    quantity: qty,
+                    unit: Unit::Ea,
+                    unit_price: dec("5000.00"),
+                    line_total: Decimal::ZERO,
+                    commodity_code: None,
+                    tax_category: "TAXABLE".into(),
+                    tax_rate: Decimal::ZERO,
+                    tax_amount: Decimal::ZERO,
+                    withholding_rate: Decimal::ZERO,
+                    withholding_amount: Decimal::ZERO,
+                },
+                TaxInvoiceLine {
+                    line_no: 2,
+                    part_id: PartId::from("FREIGHT-01"),
+                    description: "Freight".into(),
+                    quantity: qty,
+                    unit: Unit::Ea,
+                    unit_price: dec("200.00"),
+                    line_total: Decimal::ZERO,
+                    commodity_code: None,
+                    tax_category: "FREIGHT".into(),
+                    tax_rate: Decimal::ZERO,
+                    tax_amount: Decimal::ZERO,
+                    withholding_rate: Decimal::ZERO,
+                    withholding_amount: Decimal::ZERO,
+                },
+            ],
+            subtotal: Decimal::ZERO,
+            tax_total: Decimal::ZERO,
+            withholding_total: Decimal::ZERO,
+            grand_total: Decimal::ZERO,
+            reference_po: None,
+            reference_so: None,
+            wbs_id: None,
+            partner_company: None,
+        }
+    };
+
+    // 1. Standard sale + matching positive-magnitude CreditNote in Omaha, NE (7% = 5.5% state + 1.5% city).
+    let mut sale = mk_us_inv("US-SALE-1", InvoiceKind::Standard, dec("1"), "NE", "US");
+    pack.calculate_tax(&mut sale).unwrap();
+    assert_eq!(sale.subtotal, dec("5200.00"));
+    assert_eq!(sale.tax_total, dec("364.00"));
+    let sale_art = pack.generate_einvoice(&sale).unwrap();
+    assert!(sale_art.validation.as_ref().unwrap().valid);
+    let sale_parsed: UsSalesTaxArtifact = serde_json::from_slice(&sale_art.content).unwrap();
+    assert_eq!(sale_parsed.invoice_kind, InvoiceKind::Standard);
+
+    let mut cn_pos = mk_us_inv("US-CN-1", InvoiceKind::CreditNote, dec("1"), "NE", "US");
+    pack.calculate_tax(&mut cn_pos).unwrap();
+    assert_eq!(cn_pos.subtotal, dec("5200.00"));
+    assert_eq!(cn_pos.tax_total, dec("364.00"));
+    let cn_pos_art = pack.generate_einvoice(&cn_pos).unwrap();
+    assert!(
+        cn_pos_art.validation.as_ref().unwrap().valid,
+        "positive-magnitude US CreditNote artifact must validate: {:?}",
+        cn_pos_art.validation
+    );
+    let cn_pos_parsed: UsSalesTaxArtifact = serde_json::from_slice(&cn_pos_art.content).unwrap();
+    assert_eq!(cn_pos_parsed.invoice_kind, InvoiceKind::CreditNote);
+
+    let ret_pos = pack
+        .build_filing_return(CompanyCode::from("US01"), "2026-07", &[sale.clone(), cn_pos])
+        .unwrap();
+    assert_eq!(ret_pos.total_gross_sales, dec("0.00"));
+    assert_eq!(ret_pos.total_exempt_sales, dec("0.00"));
+    assert_eq!(ret_pos.total_out_of_nexus_sales, dec("0.00"));
+    assert_eq!(ret_pos.total_taxable_sales, dec("0.00"));
+    assert_eq!(ret_pos.total_tax_due, dec("0.00"));
+    assert_eq!(ret_pos.lines.len(), 1);
+    assert_eq!(ret_pos.lines[0].gross_sales, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].taxable_sales, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].state_tax, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].county_tax, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].city_tax, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].special_tax, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].total_tax_due, dec("0.00"));
+    assert_eq!(ret_pos.lines[0].invoice_count, 2);
+
+    // 2. CreditNote supplied with negative line quantities normalizes cleanly in calculate_tax
+    //    and round-trips through generate_einvoice/validate_artifact AND build_filing_return.
+    let mut cn_neg_qty = mk_us_inv("US-CN-NEGQTY", InvoiceKind::CreditNote, dec("-1"), "NE", "US");
+    pack.calculate_tax(&mut cn_neg_qty).unwrap();
+    assert_eq!(cn_neg_qty.subtotal, dec("5200.00"));
+    assert_eq!(cn_neg_qty.tax_total, dec("364.00"));
+    let cn_neg_art = pack.generate_einvoice(&cn_neg_qty).unwrap();
+    assert!(
+        cn_neg_art.validation.as_ref().unwrap().valid,
+        "negative-qty US CreditNote must normalize and validate: {:?}",
+        cn_neg_art.validation
+    );
+    let ret_neg_qty = pack
+        .build_filing_return(CompanyCode::from("US01"), "2026-07", &[sale.clone(), cn_neg_qty])
+        .unwrap();
+    assert_eq!(ret_neg_qty.total_gross_sales, dec("0.00"));
+    assert_eq!(ret_neg_qty.total_taxable_sales, dec("0.00"));
+    assert_eq!(ret_neg_qty.total_tax_due, dec("0.00"));
+
+    // 3. Manually negative-signed CreditNote passed directly to build_filing_return must NOT double-negate!
+    let mut cn_signed = sale.clone();
+    cn_signed.invoice_id = "US-CN-SIGNED".into();
+    cn_signed.kind = InvoiceKind::CreditNote;
+    cn_signed.subtotal = -sale.subtotal;
+    cn_signed.tax_total = -sale.tax_total;
+    cn_signed.grand_total = -sale.grand_total;
+    for l in &mut cn_signed.lines {
+        l.line_total = -l.line_total;
+        l.tax_amount = -l.tax_amount;
+    }
+    let ret_signed = pack
+        .build_filing_return(CompanyCode::from("US01"), "2026-07", &[sale.clone(), cn_signed])
+        .unwrap();
+    assert_eq!(ret_signed.total_gross_sales, dec("0.00"));
+    assert_eq!(ret_signed.total_taxable_sales, dec("0.00"));
+    assert_eq!(ret_signed.total_tax_due, dec("0.00"));
+
+    // 4. Out-of-nexus and export CreditNotes also net out_of_nexus_sales and exempt_sales to 0.00.
+    let mut oon_sale = mk_us_inv("US-OON-1", InvoiceKind::Standard, dec("1"), "WA", "US");
+    let mut oon_cn = mk_us_inv("US-OON-CN", InvoiceKind::CreditNote, dec("1"), "WA", "US");
+    let mut exp_sale = mk_us_inv("US-EXP-1", InvoiceKind::Standard, dec("1"), "BY", "DE");
+    let mut exp_cn = mk_us_inv("US-EXP-CN", InvoiceKind::CreditNote, dec("1"), "BY", "DE");
+    pack.calculate_tax(&mut oon_sale).unwrap();
+    pack.calculate_tax(&mut oon_cn).unwrap();
+    pack.calculate_tax(&mut exp_sale).unwrap();
+    pack.calculate_tax(&mut exp_cn).unwrap();
+    let ret_all = pack
+        .build_filing_return(
+            CompanyCode::from("US01"),
+            "2026-07",
+            &[oon_sale, oon_cn, exp_sale, exp_cn],
+        )
+        .unwrap();
+    assert_eq!(ret_all.total_gross_sales, dec("0.00"));
+    assert_eq!(ret_all.total_out_of_nexus_sales, dec("0.00"));
+    assert_eq!(ret_all.total_exempt_sales, dec("0.00"));
+    assert_eq!(ret_all.total_tax_due, dec("0.00"));
+
+    // 5. Backwards compatibility: legacy Standard artifact JSON omitting `invoice_kind` still validates!
+    let sale_json = String::from_utf8(sale_art.content.clone()).unwrap();
+    assert!(
+        !sale_json.contains("invoice_kind"),
+        "Standard artifact omits invoice_kind for legacy SHA-256 compatibility"
+    );
+    let legacy_rep = pack.validate_artifact(&sale_art).unwrap();
+    assert!(legacy_rep.valid, "legacy Standard artifact must validate: {legacy_rep:?}");
 }

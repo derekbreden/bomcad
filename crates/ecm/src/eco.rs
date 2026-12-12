@@ -14,7 +14,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::blast_radius::{
-    BlastRadiusInput, BlastRadiusReport, DispositionAction, compute_blast_radius,
+    BlastRadiusInput, BlastRadiusReport, DispositionAction, compute_blast_radius_authorized,
 };
 use crate::revisions::{
     Interchangeability, PartRevision, RevisionBomLine, RevisionRegistry, RevisionStatus,
@@ -289,7 +289,8 @@ struct EcoImplementedPayload {
 pub struct EcmEngine {
     pub writer_id: String,
     ecos: BTreeMap<EcoId, Eco>,
-    eco_versions: BTreeMap<EcoId, u64>,
+    eco_aggregate_ids: BTreeMap<EcoId, String>,
+    eco_versions: BTreeMap<String, u64>,
 }
 
 impl EcmEngine {
@@ -297,8 +298,25 @@ impl EcmEngine {
         Self {
             writer_id: writer_id.into(),
             ecos: BTreeMap::new(),
+            eco_aggregate_ids: BTreeMap::new(),
             eco_versions: BTreeMap::new(),
         }
+    }
+
+    /// Canonical company-scoped `EventStore` aggregate ID for an ECO (`"{company}:{eco_id}"`).
+    pub fn aggregate_id(company: &CompanyCode, eco_id: &EcoId) -> String {
+        format!("{}:{}", company.as_str(), eco_id.as_str())
+    }
+
+    fn matches_eco_aggregate_id(agg_id: &str, company: &CompanyCode, eco_id: &EcoId) -> bool {
+        agg_id == Self::aggregate_id(company, eco_id) || agg_id == eco_id.as_str()
+    }
+
+    fn stream_id_for_eco(&self, eco: &Eco) -> String {
+        self.eco_aggregate_ids
+            .get(&eco.id)
+            .cloned()
+            .unwrap_or_else(|| Self::aggregate_id(&eco.company, &eco.id))
     }
 
     pub fn eco(&self, id: &EcoId) -> Option<&Eco> {
@@ -406,26 +424,28 @@ impl EcmEngine {
             rejection_reason: None,
         };
 
+        let agg_id = Self::aggregate_id(&eco.company, &eco.id);
         let mut env = EventEnvelope::new(
             eco.company.clone(),
             Some(eco.plant.clone()),
             &actor.id,
             &self.writer_id,
             "eco",
-            eco.id.as_str(),
+            agg_id.as_str(),
             "eco.drafted",
             serde_json::to_value(EcoDraftedPayload { eco: eco.clone() })?,
         );
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let appended = store.append_expected("eco", eco.id.as_str(), 0, &[env])?;
+        let appended = store.append_expected("eco", &agg_id, 0, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.drafted event was not appended".into()))?;
 
-        self.eco_versions.insert(eco.id.clone(), 1);
+        self.eco_aggregate_ids.insert(eco.id.clone(), agg_id.clone());
+        self.eco_versions.insert(agg_id, 1);
         self.ecos.insert(eco.id.clone(), eco.clone());
         Ok(EcoOutcome { eco, event })
     }
@@ -443,7 +463,7 @@ impl EcmEngine {
             .ecos
             .get(eco_id)
             .ok_or_else(|| ErpError::NotFound(format!("ECO '{eco_id}' not found")))?;
-        Authorizer::check(actor, Permission::WriteDraft, &eco.company, Some(&eco.plant))?;
+        authorize_eco_scope(actor, Permission::WriteDraft, eco)?;
         if !matches!(eco.status, EcoStatus::Draft | EcoStatus::Analyzed) {
             return Err(ErpError::Validation(format!(
                 "ECO '{eco_id}' cannot be analyzed from status {:?}",
@@ -451,7 +471,9 @@ impl EcmEngine {
             )));
         }
 
-        let report = compute_blast_radius(eco, input)?;
+        let report =
+            compute_blast_radius_authorized(eco, input, actor, Permission::WriteDraft)?;
+        authorize_report_plants(actor, Permission::WriteDraft, &eco.company, &report)?;
         let before_scene_ref = eco.before_scene.clone().or_else(|| {
             input.before_scene.map(|s| {
                 SceneRef::from_scene(
@@ -481,28 +503,28 @@ impl EcmEngine {
             blast_radius: report.clone(),
         };
 
+        let agg_id = self.stream_id_for_eco(eco);
         let mut env = EventEnvelope::new(
             eco.company.clone(),
             Some(eco.plant.clone()),
             &actor.id,
             &self.writer_id,
             "eco",
-            eco.id.as_str(),
+            agg_id.as_str(),
             "eco.analyzed",
             serde_json::to_value(&payload)?,
         );
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
-        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
+        let expected_version = self.eco_versions.get(&agg_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", &agg_id, expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.analyzed event was not appended".into()))?;
 
-        self.eco_versions
-            .insert(eco_id.clone(), expected_version + 1);
+        self.eco_versions.insert(agg_id, expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::Analyzed;
         eco_mut.before_scene = before_scene_ref;
@@ -529,7 +551,7 @@ impl EcmEngine {
             .ecos
             .get(eco_id)
             .ok_or_else(|| ErpError::NotFound(format!("ECO '{eco_id}' not found")))?;
-        Authorizer::check(actor, Permission::WriteDraft, &eco.company, Some(&eco.plant))?;
+        authorize_eco_scope(actor, Permission::WriteDraft, eco)?;
         if eco.status != EcoStatus::Analyzed {
             return Err(ErpError::Validation(format!(
                 "ECO '{eco_id}' must be Analyzed before submitting for approval, got {:?}",
@@ -548,25 +570,25 @@ impl EcmEngine {
             submitted_by: actor.id.clone(),
             submitted_at: now,
         };
+        let agg_id = self.stream_id_for_eco(eco);
         let env = EventEnvelope::new(
             eco.company.clone(),
             Some(eco.plant.clone()),
             &actor.id,
             &self.writer_id,
             "eco",
-            eco.id.as_str(),
+            agg_id.as_str(),
             "eco.submitted",
             serde_json::to_value(&payload)?,
         );
-        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
-        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
+        let expected_version = self.eco_versions.get(&agg_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", &agg_id, expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.submitted event was not appended".into()))?;
 
-        self.eco_versions
-            .insert(eco_id.clone(), expected_version + 1);
+        self.eco_versions.insert(agg_id, expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::PendingApproval;
         eco_mut.submitted_by = Some(actor.id.clone());
@@ -590,12 +612,7 @@ impl EcmEngine {
             .ecos
             .get(eco_id)
             .ok_or_else(|| ErpError::NotFound(format!("ECO '{eco_id}' not found")))?;
-        Authorizer::check(
-            actor,
-            Permission::ApproveEco,
-            &eco.company,
-            Some(&eco.plant),
-        )?;
+        authorize_eco_scope(actor, Permission::ApproveEco, eco)?;
         if eco.status != EcoStatus::PendingApproval {
             return Err(ErpError::Validation(format!(
                 "ECO '{eco_id}' must be PendingApproval to approve, got {:?}",
@@ -609,28 +626,28 @@ impl EcmEngine {
             approved_by: actor.id.clone(),
             approved_at: now,
         };
+        let agg_id = self.stream_id_for_eco(eco);
         let mut env = EventEnvelope::new(
             eco.company.clone(),
             Some(eco.plant.clone()),
             &actor.id,
             &self.writer_id,
             "eco",
-            eco.id.as_str(),
+            agg_id.as_str(),
             "eco.approved",
             serde_json::to_value(&payload)?,
         );
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
-        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
+        let expected_version = self.eco_versions.get(&agg_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", &agg_id, expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.approved event was not appended".into()))?;
 
-        self.eco_versions
-            .insert(eco_id.clone(), expected_version + 1);
+        self.eco_versions.insert(agg_id, expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::Approved;
         eco_mut.approved_by = Some(actor.id.clone());
@@ -655,12 +672,7 @@ impl EcmEngine {
             .ecos
             .get(eco_id)
             .ok_or_else(|| ErpError::NotFound(format!("ECO '{eco_id}' not found")))?;
-        Authorizer::check(
-            actor,
-            Permission::ApproveEco,
-            &eco.company,
-            Some(&eco.plant),
-        )?;
+        authorize_eco_scope(actor, Permission::ApproveEco, eco)?;
         if !matches!(eco.status, EcoStatus::Analyzed | EcoStatus::PendingApproval) {
             return Err(ErpError::Validation(format!(
                 "ECO '{eco_id}' cannot be rejected from status {:?}",
@@ -680,25 +692,25 @@ impl EcmEngine {
             rejected_at: now,
             reason: reason.clone(),
         };
+        let agg_id = self.stream_id_for_eco(eco);
         let env = EventEnvelope::new(
             eco.company.clone(),
             Some(eco.plant.clone()),
             &actor.id,
             &self.writer_id,
             "eco",
-            eco.id.as_str(),
+            agg_id.as_str(),
             "eco.rejected",
             serde_json::to_value(&payload)?,
         );
-        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
-        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
+        let expected_version = self.eco_versions.get(&agg_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", &agg_id, expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.rejected event was not appended".into()))?;
 
-        self.eco_versions
-            .insert(eco_id.clone(), expected_version + 1);
+        self.eco_versions.insert(agg_id, expected_version + 1);
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
         eco_mut.status = EcoStatus::Rejected;
         eco_mut.rejected_by = Some(actor.id.clone());
@@ -725,12 +737,7 @@ impl EcmEngine {
             .ecos
             .get(eco_id)
             .ok_or_else(|| ErpError::NotFound(format!("ECO '{eco_id}' not found")))?;
-        Authorizer::check(
-            actor,
-            Permission::ApproveEco,
-            &eco.company,
-            Some(&eco.plant),
-        )?;
+        authorize_eco_scope(actor, Permission::ApproveEco, eco)?;
         if eco.status != EcoStatus::Approved {
             return Err(ErpError::Validation(format!(
                 "ECO '{eco_id}' must be Approved to implement, got {:?}",
@@ -780,28 +787,28 @@ impl EcmEngine {
             superseded_revision: superseded_revision.clone(),
             disposition_actions: disposition_actions.clone(),
         };
+        let agg_id = self.stream_id_for_eco(eco);
         let mut env = EventEnvelope::new(
             eco.company.clone(),
             Some(eco.plant.clone()),
             &actor.id,
             &self.writer_id,
             "eco",
-            eco.id.as_str(),
+            agg_id.as_str(),
             "eco.implemented",
             serde_json::to_value(&payload)?,
         );
         if let Some(sha) = &eco.git_commit {
             env = env.with_git_commit(sha.clone());
         }
-        let expected_version = self.eco_versions.get(eco_id).copied().unwrap_or(0);
-        let appended = store.append_expected("eco", eco.id.as_str(), expected_version, &[env])?;
+        let expected_version = self.eco_versions.get(&agg_id).copied().unwrap_or(0);
+        let appended = store.append_expected("eco", &agg_id, expected_version, &[env])?;
         let event = appended
             .into_iter()
             .next()
             .ok_or_else(|| ErpError::Storage("eco.implemented event was not appended".into()))?;
 
-        self.eco_versions
-            .insert(eco_id.clone(), expected_version + 1);
+        self.eco_versions.insert(agg_id, expected_version + 1);
         *registry = staged_registry;
 
         let eco_mut = self.ecos.get_mut(eco_id).unwrap();
@@ -834,18 +841,62 @@ impl EcmEngine {
 
         let mut engine = Self::new(writer_id);
         for ev in events {
+            if &ev.company != company {
+                continue;
+            }
             *engine
                 .eco_versions
-                .entry(EcoId::from(ev.aggregate_id.as_str()))
+                .entry(ev.aggregate_id.clone())
                 .or_insert(0) += 1;
             match ev.event_type.as_str() {
                 "eco.drafted" => {
-                    let p: EcoDraftedPayload = serde_json::from_value(ev.payload)?;
-                    engine.ecos.entry(p.eco.id.clone()).or_insert(p.eco);
+                    let Ok(p) = serde_json::from_value::<EcoDraftedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if !Self::matches_eco_aggregate_id(&ev.aggregate_id, &ev.company, &p.eco.id)
+                        || p.eco.company != ev.company
+                        || ev.plant.as_ref() != Some(&p.eco.plant)
+                        || p.eco.status != EcoStatus::Draft
+                        || p.eco.blast_radius.is_some()
+                        || p.eco.analyzed_by.is_some()
+                        || p.eco.analyzed_at.is_some()
+                        || p.eco.submitted_by.is_some()
+                        || p.eco.submitted_at.is_some()
+                        || p.eco.approved_by.is_some()
+                        || p.eco.approved_at.is_some()
+                        || p.eco.implemented_by.is_some()
+                        || p.eco.implemented_at.is_some()
+                        || p.eco.rejected_by.is_some()
+                        || p.eco.rejected_at.is_some()
+                        || p.eco.rejection_reason.is_some()
+                    {
+                        continue;
+                    }
+                    if !engine.ecos.contains_key(&p.eco.id) {
+                        engine
+                            .eco_aggregate_ids
+                            .insert(p.eco.id.clone(), ev.aggregate_id.clone());
+                        engine.ecos.insert(p.eco.id.clone(), p.eco);
+                    }
                 }
                 "eco.analyzed" => {
-                    let p: EcoAnalyzedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<EcoAnalyzedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if !engine
+                        .eco_aggregate_ids
+                        .get(&p.eco_id)
+                        .is_some_and(|sid| sid == &ev.aggregate_id)
+                    {
+                        continue;
+                    }
                     if let Some(eco) = engine.ecos.get_mut(&p.eco_id) {
+                        if ev.company != eco.company
+                            || ev.plant.as_ref() != Some(&eco.plant)
+                            || !matches!(eco.status, EcoStatus::Draft | EcoStatus::Analyzed)
+                        {
+                            continue;
+                        }
                         eco.status = EcoStatus::Analyzed;
                         eco.before_scene = p.before_scene;
                         eco.after_scene = p.after_scene;
@@ -855,24 +906,75 @@ impl EcmEngine {
                     }
                 }
                 "eco.submitted" => {
-                    let p: EcoSubmittedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<EcoSubmittedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if !engine
+                        .eco_aggregate_ids
+                        .get(&p.eco_id)
+                        .is_some_and(|sid| sid == &ev.aggregate_id)
+                    {
+                        continue;
+                    }
                     if let Some(eco) = engine.ecos.get_mut(&p.eco_id) {
+                        if ev.company != eco.company
+                            || ev.plant.as_ref() != Some(&eco.plant)
+                            || eco.status != EcoStatus::Analyzed
+                            || eco.blast_radius.is_none()
+                        {
+                            continue;
+                        }
                         eco.status = EcoStatus::PendingApproval;
                         eco.submitted_by = Some(p.submitted_by);
                         eco.submitted_at = Some(p.submitted_at);
                     }
                 }
                 "eco.approved" => {
-                    let p: EcoApprovedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<EcoApprovedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if !engine
+                        .eco_aggregate_ids
+                        .get(&p.eco_id)
+                        .is_some_and(|sid| sid == &ev.aggregate_id)
+                    {
+                        continue;
+                    }
                     if let Some(eco) = engine.ecos.get_mut(&p.eco_id) {
+                        if ev.company != eco.company
+                            || ev.plant.as_ref() != Some(&eco.plant)
+                            || eco.status != EcoStatus::PendingApproval
+                        {
+                            continue;
+                        }
                         eco.status = EcoStatus::Approved;
                         eco.approved_by = Some(p.approved_by);
                         eco.approved_at = Some(p.approved_at);
                     }
                 }
                 "eco.rejected" => {
-                    let p: EcoRejectedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<EcoRejectedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if !engine
+                        .eco_aggregate_ids
+                        .get(&p.eco_id)
+                        .is_some_and(|sid| sid == &ev.aggregate_id)
+                    {
+                        continue;
+                    }
                     if let Some(eco) = engine.ecos.get_mut(&p.eco_id) {
+                        if ev.company != eco.company
+                            || ev.plant.as_ref() != Some(&eco.plant)
+                            || !matches!(
+                                eco.status,
+                                EcoStatus::Draft
+                                    | EcoStatus::Analyzed
+                                    | EcoStatus::PendingApproval
+                            )
+                        {
+                            continue;
+                        }
                         eco.status = EcoStatus::Rejected;
                         eco.rejected_by = Some(p.rejected_by);
                         eco.rejected_at = Some(p.rejected_at);
@@ -880,8 +982,23 @@ impl EcmEngine {
                     }
                 }
                 "eco.implemented" => {
-                    let p: EcoImplementedPayload = serde_json::from_value(ev.payload)?;
+                    let Ok(p) = serde_json::from_value::<EcoImplementedPayload>(ev.payload) else {
+                        continue;
+                    };
+                    if !engine
+                        .eco_aggregate_ids
+                        .get(&p.eco_id)
+                        .is_some_and(|sid| sid == &ev.aggregate_id)
+                    {
+                        continue;
+                    }
                     if let Some(eco) = engine.ecos.get_mut(&p.eco_id) {
+                        if ev.company != eco.company
+                            || ev.plant.as_ref() != Some(&eco.plant)
+                            || eco.status != EcoStatus::Approved
+                        {
+                            continue;
+                        }
                         eco.status = EcoStatus::Implemented;
                         eco.implemented_by = Some(p.implemented_by);
                         eco.implemented_at = Some(p.implemented_at);
@@ -892,6 +1009,26 @@ impl EcmEngine {
         }
         Ok(engine)
     }
+}
+
+fn authorize_eco_scope(actor: &Actor, permission: Permission, eco: &Eco) -> ErpResult<()> {
+    Authorizer::check(actor, permission, &eco.company, Some(&eco.plant))?;
+    if let Some(report) = &eco.blast_radius {
+        authorize_report_plants(actor, permission, &eco.company, report)?;
+    }
+    Ok(())
+}
+
+fn authorize_report_plants(
+    actor: &Actor,
+    permission: Permission,
+    company: &CompanyCode,
+    report: &BlastRadiusReport,
+) -> ErpResult<()> {
+    for plant in report.affected_plants() {
+        Authorizer::check(actor, permission, company, Some(&plant))?;
+    }
+    Ok(())
 }
 
 fn validate_bom_snapshot(

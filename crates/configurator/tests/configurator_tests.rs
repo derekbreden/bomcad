@@ -1137,3 +1137,791 @@ fn regression_rt4_p6_p1_03_zero_capacity_wc_and_decimal_u32_overflows_return_err
         .expect("NumericExpr::eval_partial must not panic on overflow");
     assert_eq!(r_num, None);
 }
+
+#[test]
+fn rt4_p9_p1_16_and_17_workcenter_currency_optional_rule_completeness_and_pruned_bounds() {
+    use bomcad_configurator::{
+        Characteristic, CharacteristicDef, ComparisonOp, ConfiguratorError, ConstraintRule,
+        NumericExpr, PricingSchedule, ProductModel, QuantityExpr, SuperBomItem, SuperRoutingOp,
+    };
+    use bomcad_erp_core::{BusinessCalendar, Currency, Money, PartId, PlantId, Revision, Unit};
+    use bomcad_ops::{WorkCenter, WorkCenterId, WorkCenterKind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. RT4-P9-P1-16: EUR ProductModel with JPY WorkCenter MUST fail validate_definition AND explode!
+    let mut bad_wc = WorkCenter::new(
+        "WC-JPY",
+        "DE-01",
+        "Tokyo Cell",
+        WorkCenterKind::Assembly,
+        480,
+        Decimal::from(9000),
+        Decimal::from(3000),
+        BusinessCalendar::standard_mon_fri("DE"),
+    );
+    bad_wc.currency = Currency::JPY;
+    let mut wcs = BTreeMap::new();
+    wcs.insert(bad_wc.id.clone(), bad_wc);
+    let bad_ccy_model = ProductModel {
+        family_code: "EUR-JPY-MIX".into(),
+        name: "Mixed Currency Family".into(),
+        description: "Test".into(),
+        plant: PlantId::new("DE-01"),
+        revision: Revision::new("A"),
+        characteristics: vec![],
+        rules: vec![],
+        super_bom: vec![SuperBomItem {
+            item_no: 10,
+            part_id: PartId::new("P-EUR"),
+            description: "EUR Part".into(),
+            category: "mech".into(),
+            unit: Unit::Ea,
+            selection: Predicate::Always,
+            quantity: QuantityExpr::fixed(1),
+            unit_cost: Money::new(Decimal::from(100), Currency::EUR),
+            lead_time_days: 5,
+            solid_name: None,
+        }],
+        super_routing: vec![SuperRoutingOp {
+            seq: 10,
+            work_center_id: WorkCenterId::new("WC-JPY"),
+            description: "Assemble".into(),
+            selection: Predicate::Always,
+            setup_minutes: QuantityExpr::fixed(30),
+            run_minutes: QuantityExpr::fixed(30),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+        }],
+        work_centers: wcs,
+        pricing: PricingSchedule {
+            currency: Currency::EUR,
+            base_price: Decimal::from(500),
+            rules: vec![],
+        },
+    };
+    assert!(matches!(
+        bad_ccy_model.validate_definition(),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+    let empty_solved = bomcad_configurator::SolvedConfiguration {
+        family_code: "EUR-JPY-MIX".into(),
+        values: BTreeMap::new(),
+        propagated: BTreeSet::new(),
+        defaulted: BTreeSet::new(),
+    };
+    assert!(matches!(
+        ConfigurationSolver::explode(&bad_ccy_model, &empty_solved),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+
+    // 2. RT4-P9-P1-17 (1): Optional characteristic targeted by an active Requires or NumericComparison
+    //    rule MUST be rejected as IncompleteConfiguration when left unassigned!
+    let mut opt_model = volttrack_model();
+    opt_model.characteristics.push(CharacteristicDef {
+        name: "atex_cert_class".into(),
+        label: "ATEX Cert Class".into(),
+        characteristic: Characteristic::Enum(vec!["IIB".into(), "IIC".into()]),
+        default: None,
+        required: false,
+        unit: None,
+    });
+    opt_model.characteristics.push(CharacteristicDef {
+        name: "optional_torque_nm".into(),
+        label: "Optional Torque".into(),
+        characteristic: Characteristic::DecimalRange {
+            min: Decimal::from(10),
+            max: Decimal::from(500),
+            step: Decimal::from(10),
+        },
+        default: None,
+        required: false,
+        unit: Some("Nm".into()),
+    });
+    opt_model.rules.push(ConstraintRule::Requires {
+        id: "R-ATEX-CERT".into(),
+        when: Predicate::eq("atex_zone", "Zone1"),
+        characteristic: "atex_cert_class".into(),
+        allowed_values: vec![
+            CharacteristicValue::from("IIB"),
+            CharacteristicValue::from("IIC"),
+        ],
+        explanation: "Zone1 requires selecting IIB or IIC ATEX certification".into(),
+    });
+    opt_model.rules.push(ConstraintRule::NumericComparison {
+        id: "R-OPT-TORQUE".into(),
+        when: Predicate::eq("atex_zone", "Zone1"),
+        characteristic: "optional_torque_nm".into(),
+        op: ComparisonOp::Gte,
+        threshold: NumericExpr::constant(100),
+        explanation: "Zone1 requires optional_torque_nm >= 100".into(),
+    });
+
+    // When atex_zone=Zone1 and atex_cert_class / optional_torque_nm are omitted -> IncompleteConfiguration!
+    let inp_missing = vt_base_input()
+        .with("atex_zone", "Zone1")
+        .with("voltage", "400V")
+        .with("motor_frame", "IEC100");
+    let err = ConfigurationSolver::solve_and_validate(&opt_model, &inp_missing).unwrap_err();
+    match err {
+        ConfiguratorError::IncompleteConfiguration(missing) => {
+            assert!(
+                missing.contains(&"atex_cert_class".to_string()),
+                "missing should include atex_cert_class: {missing:?}"
+            );
+            assert!(
+                missing.contains(&"optional_torque_nm".to_string()),
+                "missing should include optional_torque_nm: {missing:?}"
+            );
+        }
+        other => panic!("expected IncompleteConfiguration, got {other:?}"),
+    }
+
+    // Once both optional characteristics are provided validly, solve_and_validate succeeds.
+    let inp_ok = inp_missing
+        .with("atex_cert_class", "IIB")
+        .with("optional_torque_nm", 150);
+    ConfigurationSolver::solve_and_validate(&opt_model, &inp_ok)
+        .expect("complete configuration with required optional characteristics must succeed");
+
+    // 3. RT4-P9-P1-17 (2): When all enumerated values of drum_diameter_mm are pruned,
+    //    available_options MUST return numeric_bounds: None (never contradictory Some((800, 800))).
+    let vt = volttrack_model();
+    let avail = ConfigurationSolver::available_options(
+        &vt,
+        &ConfigurationInput::new()
+            .with("travel_length_m", 130)
+            .with("motor_frame", "IEC80"),
+        "drum_diameter_mm",
+    )
+    .unwrap();
+    assert!(avail.allowed.is_empty(), "expected all drum sizes pruned: {:?}", avail.allowed);
+    assert_eq!(
+        avail.numeric_bounds, None,
+        "when all enumerated options are pruned, numeric_bounds must be None"
+    );
+}
+
+#[test]
+fn regression_rt4_p10_p1_21_continuous_large_defaults_probe_isolation_and_numeric_bounds() {
+    use bomcad_configurator::{
+        Characteristic, CharacteristicDef, CharacteristicValue, ComparisonOp, ConfigurationInput,
+        ConfigurationSolver, ConfiguratorError, ConstraintRule, NumericExpr, Predicate,
+        PricingSchedule, ProductModel,
+    };
+
+    // 1. Continuous DecimalRange & >4096 IntRange incompatible defaults must be skipped
+    //    (yielding IncompleteConfiguration instead of ConstraintConflict), while valid defaults apply.
+    let defaults_model = ProductModel {
+        family_code: "RT4-P10-21-DEFAULTS".into(),
+        name: "Continuous & Large Numeric Defaults".into(),
+        description: "Tests tentative default skipping on non-enumerated ranges.".into(),
+        plant: PlantId::new("US-01"),
+        revision: Revision::new("A"),
+        characteristics: vec![
+            CharacteristicDef::required("high_pressure", "High Pressure", Characteristic::Bool),
+            CharacteristicDef::required(
+                "wall_thickness_mm",
+                "Wall Thickness",
+                Characteristic::DecimalRange {
+                    min: Decimal::from(1),
+                    max: Decimal::from(20),
+                    step: Decimal::ZERO, // continuous
+                },
+            )
+            .with_default(Decimal::from(2)),
+            CharacteristicDef::required(
+                "pressure_bar",
+                "Design Pressure",
+                Characteristic::IntRange {
+                    min: 0,
+                    max: 10_000, // > 4096 values
+                    step: 1,
+                },
+            )
+            .with_default(2),
+        ],
+        rules: vec![
+            ConstraintRule::NumericComparison {
+                id: "R-WALL-MIN".into(),
+                when: Predicate::eq("high_pressure", true),
+                characteristic: "wall_thickness_mm".into(),
+                op: ComparisonOp::Gte,
+                threshold: NumericExpr::constant(4),
+                explanation: "High pressure requires wall_thickness_mm >= 4".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-PRESS-MIN".into(),
+                when: Predicate::eq("high_pressure", true),
+                characteristic: "pressure_bar".into(),
+                op: ComparisonOp::Gte,
+                threshold: NumericExpr::constant(4),
+                explanation: "High pressure requires pressure_bar >= 4".into(),
+            },
+        ],
+        super_bom: Vec::new(),
+        super_routing: Vec::new(),
+        work_centers: BTreeMap::new(),
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: Decimal::from(100),
+            rules: Vec::new(),
+        },
+    };
+
+    // High pressure = true: defaults of 2 are incompatible and MUST be skipped -> IncompleteConfiguration!
+    let err = ConfigurationSolver::solve_and_validate(
+        &defaults_model,
+        &ConfigurationInput::new().with("high_pressure", true),
+    )
+    .expect_err("incompatible continuous/large defaults must be skipped, not cause ConstraintConflict");
+    match err {
+        ConfiguratorError::IncompleteConfiguration(missing) => {
+            assert!(
+                missing.contains(&"wall_thickness_mm".to_string()),
+                "expected wall_thickness_mm in missing: {missing:?}"
+            );
+            assert!(
+                missing.contains(&"pressure_bar".to_string()),
+                "expected pressure_bar in missing: {missing:?}"
+            );
+        }
+        other => panic!("expected IncompleteConfiguration, got {other:?}"),
+    }
+
+    // High pressure = false: defaults of 2 are compatible and MUST apply cleanly.
+    let solved_low = ConfigurationSolver::solve_and_validate(
+        &defaults_model,
+        &ConfigurationInput::new().with("high_pressure", false),
+    )
+    .expect("compatible defaults should apply when high_pressure=false");
+    assert_eq!(solved_low.require_decimal("wall_thickness_mm").unwrap(), Decimal::from(2));
+    assert_eq!(solved_low.require_int("pressure_bar").unwrap(), 2);
+    assert!(solved_low.defaulted.contains("wall_thickness_mm"));
+    assert!(solved_low.defaulted.contains("pressure_bar"));
+
+    // 2. available_options MUST NOT leak target-derived cascades into base_values (blaming wrong rule).
+    let leak_model = ProductModel {
+        family_code: "RT4-P10-21-LEAK".into(),
+        name: "Cascade Leak Guard".into(),
+        description: "Ensures target-derived cascades do not corrupt sibling candidate probes.".into(),
+        plant: PlantId::new("US-01"),
+        revision: Revision::new("A"),
+        characteristics: vec![
+            CharacteristicDef::required("a", "A", Characteristic::Enum(vec!["1".into(), "2".into()])),
+            CharacteristicDef::required(
+                "target",
+                "Target",
+                Characteristic::Enum(vec!["10".into(), "20".into()]),
+            ),
+            CharacteristicDef::required("c", "C", Characteristic::Enum(vec!["X".into(), "Y".into()])),
+        ],
+        // Place R-TARGET-20-C BEFORE R-A-TARGET so any leaked `c = "X"` would falsely blame R-TARGET-20-C.
+        rules: vec![
+            ConstraintRule::Requires {
+                id: "R-TARGET-20-C".into(),
+                when: Predicate::eq("target", "20"),
+                characteristic: "c".into(),
+                allowed_values: vec![CharacteristicValue::from("Y")],
+                explanation: "target=20 requires c=Y".into(),
+            },
+            ConstraintRule::Requires {
+                id: "R-TARGET-10-C".into(),
+                when: Predicate::eq("target", "10"),
+                characteristic: "c".into(),
+                allowed_values: vec![CharacteristicValue::from("X")],
+                explanation: "target=10 requires c=X".into(),
+            },
+            ConstraintRule::Requires {
+                id: "R-A-TARGET".into(),
+                when: Predicate::eq("a", "1"),
+                characteristic: "target".into(),
+                allowed_values: vec![CharacteristicValue::from("10")],
+                explanation: "a=1 forces target=10".into(),
+            },
+        ],
+        super_bom: Vec::new(),
+        super_routing: Vec::new(),
+        work_centers: BTreeMap::new(),
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: Decimal::from(50),
+            rules: Vec::new(),
+        },
+    };
+    let avail_target = ConfigurationSolver::available_options(
+        &leak_model,
+        &ConfigurationInput::new().with("a", "1"),
+        "target",
+    )
+    .expect("available_options succeeds");
+    assert_eq!(avail_target.allowed, vec![CharacteristicValue::from("10")]);
+    assert_eq!(avail_target.pruned.len(), 1);
+    assert_eq!(avail_target.pruned[0].value, CharacteristicValue::from("20"));
+    assert_eq!(
+        avail_target.pruned[0].rule_id, "R-A-TARGET",
+        "must blame R-A-TARGET, not leaked cascade R-TARGET-20-C"
+    );
+
+    // 3. Step-aligned numeric_bounds on >4096 IntRange and tight continuous DecimalRange (no 1e-4 shift).
+    let bounds_model = ProductModel {
+        family_code: "RT4-P10-21-BOUNDS".into(),
+        name: "Step-Aligned & Tight Bounds".into(),
+        description: "Tests exact numeric_bounds without 1e-4 hacks.".into(),
+        plant: PlantId::new("US-01"),
+        revision: Revision::new("A"),
+        characteristics: vec![
+            CharacteristicDef::required(
+                "rpm",
+                "Spindle RPM",
+                Characteristic::IntRange {
+                    min: 0,
+                    max: 10_000,
+                    step: 1,
+                },
+            ),
+            CharacteristicDef::required(
+                "stepped_mm",
+                "Stepped Length",
+                Characteristic::IntRange {
+                    min: 0,
+                    max: 50_000,
+                    step: 5,
+                },
+            ),
+            CharacteristicDef::required(
+                "duty_ratio",
+                "Duty Ratio",
+                Characteristic::DecimalRange {
+                    min: Decimal::ZERO,
+                    max: Decimal::ONE,
+                    step: Decimal::ZERO,
+                },
+            ),
+            CharacteristicDef::required(
+                "mode",
+                "Mode",
+                Characteristic::Enum(vec!["tight".into(), "impossible".into()]),
+            ),
+        ],
+        rules: vec![
+            ConstraintRule::NumericComparison {
+                id: "R-RPM-GT".into(),
+                when: Predicate::Always,
+                characteristic: "rpm".into(),
+                op: ComparisonOp::Gt,
+                threshold: NumericExpr::constant(5000),
+                explanation: "rpm must exceed 5000".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-STEP-GT".into(),
+                when: Predicate::Always,
+                characteristic: "stepped_mm".into(),
+                op: ComparisonOp::Gt,
+                threshold: NumericExpr::constant(5000),
+                explanation: "stepped_mm > 5000".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-STEP-LT".into(),
+                when: Predicate::Always,
+                characteristic: "stepped_mm".into(),
+                op: ComparisonOp::Lt,
+                threshold: NumericExpr::constant(5020),
+                explanation: "stepped_mm < 5020".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-RATIO-TIGHT".into(),
+                when: Predicate::eq("mode", "tight"),
+                characteristic: "duty_ratio".into(),
+                op: ComparisonOp::Gt,
+                threshold: NumericExpr::constant(Decimal::new(99995, 5)), // 0.99995
+                explanation: "tight mode requires duty_ratio > 0.99995".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-RATIO-IMPOSSIBLE".into(),
+                when: Predicate::eq("mode", "impossible"),
+                characteristic: "duty_ratio".into(),
+                op: ComparisonOp::Gt,
+                threshold: NumericExpr::constant(Decimal::ONE),
+                explanation: "impossible mode requires duty_ratio > 1".into(),
+            },
+        ],
+        super_bom: Vec::new(),
+        super_routing: Vec::new(),
+        work_centers: BTreeMap::new(),
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: Decimal::from(100),
+            rules: Vec::new(),
+        },
+    };
+
+    let rpm_dom = ConfigurationSolver::available_options(
+        &bounds_model,
+        &ConfigurationInput::new().with("mode", "tight"),
+        "rpm",
+    )
+    .expect("rpm bounds");
+    assert_eq!(
+        rpm_dom.numeric_bounds,
+        Some((Decimal::from(5001), Decimal::from(10_000))),
+        "IntRange > 5000 must align to exact integer 5001, not 5000.0001"
+    );
+
+    let step_dom = ConfigurationSolver::available_options(
+        &bounds_model,
+        &ConfigurationInput::new().with("mode", "tight"),
+        "stepped_mm",
+    )
+    .expect("stepped bounds");
+    assert_eq!(
+        step_dom.numeric_bounds,
+        Some((Decimal::from(5005), Decimal::from(5015))),
+        "step=5 IntRange (> 5000, < 5020) must align to [5005, 5015]"
+    );
+
+    let tight_dom = ConfigurationSolver::available_options(
+        &bounds_model,
+        &ConfigurationInput::new().with("mode", "tight"),
+        "duty_ratio",
+    )
+    .expect("tight decimal bounds");
+    assert_eq!(
+        tight_dom.numeric_bounds,
+        Some((Decimal::new(99995, 5), Decimal::ONE)),
+        "continuous DecimalRange > 0.99995 in 0..=1 must remain non-empty"
+    );
+
+    let imp_dom = ConfigurationSolver::available_options(
+        &bounds_model,
+        &ConfigurationInput::new().with("mode", "impossible"),
+        "duty_ratio",
+    )
+    .expect("impossible decimal bounds");
+    assert_eq!(imp_dom.numeric_bounds, None);
+
+    // 4. Propagation of Requires, CompatibilityTable, and NumericComparison on continuous/large numeric ranges.
+    let prop_model = ProductModel {
+        family_code: "RT4-P10-21-PROP".into(),
+        name: "Continuous & Large Propagation".into(),
+        description: "Tests Requires, CompatibilityTable, and NumericComparison propagation.".into(),
+        plant: PlantId::new("US-01"),
+        revision: Revision::new("A"),
+        characteristics: vec![
+            CharacteristicDef::required(
+                "grade",
+                "Grade",
+                Characteristic::Enum(vec!["STD".into(), "PRO".into()]),
+            ),
+            CharacteristicDef::required(
+                "wall_mm",
+                "Continuous Wall",
+                Characteristic::DecimalRange {
+                    min: Decimal::from(1),
+                    max: Decimal::from(20),
+                    step: Decimal::ZERO,
+                },
+            ),
+            CharacteristicDef::required(
+                "torque_nm",
+                "Large Torque Range",
+                Characteristic::IntRange {
+                    min: 0,
+                    max: 20_000,
+                    step: 1,
+                },
+            ),
+            CharacteristicDef::required(
+                "span_mm",
+                "Stepped Large Span",
+                Characteristic::IntRange {
+                    min: 0,
+                    max: 50_000,
+                    step: 5,
+                },
+            ),
+        ],
+        rules: vec![
+            // Requires narrows continuous DecimalRange to [4.5, 6.0], NumericComparison prunes 4.5 -> promotes 6.0!
+            ConstraintRule::Requires {
+                id: "R-REQ-CONT".into(),
+                when: Predicate::eq("grade", "PRO"),
+                characteristic: "wall_mm".into(),
+                allowed_values: vec![
+                    CharacteristicValue::Decimal(Decimal::new(45, 1)),
+                    CharacteristicValue::Decimal(Decimal::from(6)),
+                ],
+                explanation: "PRO grade requires wall_mm in [4.5, 6]".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-NUM-CONT".into(),
+                when: Predicate::eq("grade", "PRO"),
+                characteristic: "wall_mm".into(),
+                op: ComparisonOp::Gte,
+                threshold: NumericExpr::constant(5),
+                explanation: "PRO grade requires wall_mm >= 5".into(),
+            },
+            // CompatibilityTable binds grade to large IntRange torque_nm -> propagates 12500!
+            ConstraintRule::CompatibilityTable {
+                id: "R-TBL-LARGE".into(),
+                characteristics: vec!["grade".into(), "torque_nm".into()],
+                allowed_tuples: vec![
+                    vec![CharacteristicValue::from("STD"), CharacteristicValue::Int(6000)],
+                    vec![CharacteristicValue::from("PRO"), CharacteristicValue::Int(12500)],
+                ],
+                explanation: "Grade determines torque rating".into(),
+            },
+            // Strict NumericComparison bounds (> 5000 and < 5010 with step=5) narrow span_mm to singleton 5005!
+            ConstraintRule::NumericComparison {
+                id: "R-SPAN-LO".into(),
+                when: Predicate::eq("grade", "PRO"),
+                characteristic: "span_mm".into(),
+                op: ComparisonOp::Gt,
+                threshold: NumericExpr::constant(5000),
+                explanation: "PRO requires span_mm > 5000".into(),
+            },
+            ConstraintRule::NumericComparison {
+                id: "R-SPAN-HI".into(),
+                when: Predicate::eq("grade", "PRO"),
+                characteristic: "span_mm".into(),
+                op: ComparisonOp::Lt,
+                threshold: NumericExpr::constant(5010),
+                explanation: "PRO requires span_mm < 5010".into(),
+            },
+        ],
+        super_bom: Vec::new(),
+        super_routing: Vec::new(),
+        work_centers: BTreeMap::new(),
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: Decimal::from(100),
+            rules: Vec::new(),
+        },
+    };
+
+    let solved_prop = ConfigurationSolver::solve_and_validate(
+        &prop_model,
+        &ConfigurationInput::new().with("grade", "PRO"),
+    )
+    .expect("all three continuous/large numeric characteristics must propagate cleanly");
+    assert_eq!(solved_prop.require_decimal("wall_mm").unwrap(), Decimal::from(6));
+    assert_eq!(solved_prop.require_int("torque_nm").unwrap(), 12500);
+    assert_eq!(solved_prop.require_int("span_mm").unwrap(), 5005);
+    assert!(solved_prop.propagated.contains("wall_mm"));
+    assert!(solved_prop.propagated.contains("torque_nm"));
+    assert!(solved_prop.propagated.contains("span_mm"));
+}
+
+#[test]
+fn regression_rt4_p10_p1_22_model_validation_buy_only_routing_missing_solids_and_nan_geometry() {
+    use bomcad_configurator::{
+        Characteristic, CharacteristicDef, ConfigurationInput, ConfigurationSolver,
+        ConfiguratorError, ConfiguredQuoteEngine, ParametricBuild, ParametricGeometryBuilder,
+        Predicate, PricingRule, PricingSchedule, ProductModel, QuantityExpr, SolvedConfiguration,
+        SuperBomItem, SuperRoutingOp,
+    };
+    use bomcad_erp_core::{Currency, Money, PartId, PlantId, Revision, Unit};
+    use bomcad_ops::WorkCenterId;
+
+    let base_model = || ProductModel {
+        family_code: "BUY-ONLY-22".into(),
+        name: "Buy-Only Valve Assembly".into(),
+        description: "Tests validation, buy-only routing, missing BOM solids, and NaN guards.".into(),
+        plant: PlantId::new("US-01"),
+        revision: Revision::new("A"),
+        characteristics: vec![
+            CharacteristicDef::required("size", "Size", Characteristic::IntRange { min: 10, max: 50, step: 10 }),
+            CharacteristicDef::required(
+                "material",
+                "Material",
+                Characteristic::Enum(vec!["SS316".into(), "Brass".into()]),
+            ),
+        ],
+        rules: Vec::new(),
+        super_bom: vec![SuperBomItem {
+            item_no: 10,
+            part_id: PartId::new("VALVE-BODY"),
+            description: "Purchased Valve Body".into(),
+            category: "Purchased".into(),
+            unit: Unit::Ea,
+            selection: Predicate::eq("material", "SS316"),
+            quantity: QuantityExpr::fixed(1),
+            unit_cost: Money::new(Decimal::from(120), Currency::USD),
+            lead_time_days: 9,
+            solid_name: Some("valve_body".into()),
+        }],
+        super_routing: Vec::new(), // Buy-only: 0 internal routing operations!
+        work_centers: BTreeMap::new(),
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: Decimal::from(250),
+            rules: vec![PricingRule::OptionAdder {
+                id: "PRC-SS".into(),
+                description: "SS316 Adder".into(),
+                condition: Predicate::eq("material", "SS316"),
+                amount: Decimal::from(50),
+            }],
+        },
+    };
+
+    // 1. Typo in SuperBomItem predicate fails validate_definition() with UnknownCharacteristic.
+    let mut bom_typo = base_model();
+    bom_typo.super_bom[0].selection = Predicate::eq("materail_typo", "SS316");
+    assert!(matches!(
+        bom_typo.validate_definition(),
+        Err(ConfiguratorError::UnknownCharacteristic(ref c, _)) if c == "materail_typo"
+    ));
+
+    // 2. Typo in PricingRule predicate fails validate_definition() with UnknownCharacteristic.
+    let mut prc_typo = base_model();
+    prc_typo.pricing.rules.push(PricingRule::PercentageSurcharge {
+        id: "PRC-TYPO".into(),
+        description: "Typo Surcharge".into(),
+        condition: Predicate::eq("nonexistent_opt", "X"),
+        percent: Decimal::from(10),
+    });
+    assert!(matches!(
+        prc_typo.validate_definition(),
+        Err(ConfiguratorError::UnknownCharacteristic(ref c, _)) if c == "nonexistent_opt"
+    ));
+
+    // 3. Typo in SuperRoutingOp predicate fails validate_definition() with UnknownCharacteristic.
+    let mut rtg_typo = base_model();
+    rtg_typo.super_routing.push(SuperRoutingOp {
+        seq: 10,
+        work_center_id: WorkCenterId::new("WC-1"),
+        description: "Op".into(),
+        selection: Predicate::eq("ghost_flag", true),
+        setup_minutes: QuantityExpr::fixed(5),
+        run_minutes: QuantityExpr::fixed(5),
+        queue_minutes: Decimal::ZERO,
+        linked_plate_or_guide: None,
+    });
+    assert!(matches!(
+        rtg_typo.validate_definition(),
+        Err(ConfiguratorError::UnknownCharacteristic(ref c, _)) if c == "ghost_flag"
+    ));
+
+    // 4. Negative SuperBomItem.unit_cost rejected by BOTH validate_definition() AND explode().
+    let mut neg_cost = base_model();
+    neg_cost.super_bom[0].unit_cost = Money::new(Decimal::from(-25), Currency::USD);
+    assert!(matches!(
+        neg_cost.validate_definition(),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+    let valid_model = base_model();
+    let solved = ConfigurationSolver::solve_and_validate(
+        &valid_model,
+        &ConfigurationInput::new()
+            .with("size", 20)
+            .with("material", "SS316"),
+    )
+    .expect("buy-only configuration solves");
+    assert!(matches!(
+        ConfigurationSolver::explode(&neg_cost, &solved),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+
+    // 5. Invalid numeric ranges rejected by validate_definition().
+    let mut bad_int_range = base_model();
+    bad_int_range.characteristics[0].characteristic = Characteristic::IntRange {
+        min: 50,
+        max: 10,
+        step: 5,
+    };
+    assert!(matches!(
+        bad_int_range.validate_definition(),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+
+    let mut bad_dec_range = base_model();
+    bad_dec_range.characteristics[0].characteristic = Characteristic::DecimalRange {
+        min: Decimal::ZERO,
+        max: Decimal::from(10),
+        step: Decimal::from(-1),
+    };
+    assert!(matches!(
+        bad_dec_range.validate_definition(),
+        Err(ConfiguratorError::InvalidModel(_))
+    ));
+
+    // 6. Buy-only variant matching 0 SuperRoutingOps explodes cleanly with 0 conversion cost & 0 shop days!
+    let exploded = ConfigurationSolver::explode(&valid_model, &solved)
+        .expect("buy-only variant with empty routing must explode cleanly");
+    assert!(exploded.routing.operations.is_empty());
+    assert_eq!(exploded.pricing.material_cost.amount, Decimal::from(120));
+    assert_eq!(exploded.pricing.conversion_cost.amount, Decimal::ZERO);
+    assert_eq!(exploded.pricing.total_cost.amount, Decimal::from(120));
+    assert_eq!(exploded.pricing.list_price.amount, Decimal::from(300));
+    assert_eq!(exploded.shop_lead_days, 0);
+    assert_eq!(exploded.total_lead_days, 9);
+
+    // 7. Empty scene builder MUST be rejected by configure_and_verify (never QuoteStatus::Verified).
+    struct EmptySceneBuilder;
+    impl ParametricGeometryBuilder for EmptySceneBuilder {
+        fn build_geometry(&self, _cfg: &SolvedConfiguration) -> Result<ParametricBuild, ConfiguratorError> {
+            let scene = finalize_scene(Vec::new(), serde_json::json!({}))?;
+            Ok(ParametricBuild {
+                scene,
+                fit_checks: Vec::new(),
+            })
+        }
+    }
+    let engine = ConfiguredQuoteEngine::new();
+    let cfg_in = ConfigurationInput::new()
+        .with("size", 20)
+        .with("material", "SS316");
+    assert!(matches!(
+        engine.configure_and_verify(&valid_model, &EmptySceneBuilder, &cfg_in),
+        Err(ConfiguratorError::GeometryError(_))
+    ));
+
+    // 8. Builder omitting BOM-bound solid_name ("valve_body") MUST be rejected by configure_and_verify.
+    struct MissingBomSolidBuilder;
+    impl ParametricGeometryBuilder for MissingBomSolidBuilder {
+        fn build_geometry(&self, _cfg: &SolvedConfiguration) -> Result<ParametricBuild, ConfiguratorError> {
+            let dummy = box_solid("unrelated_box", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None)?;
+            let scene = finalize_scene(vec![dummy], serde_json::json!({}))?;
+            Ok(ParametricBuild {
+                scene,
+                fit_checks: Vec::new(),
+            })
+        }
+    }
+    assert!(matches!(
+        engine.configure_and_verify(&valid_model, &MissingBomSolidBuilder, &cfg_in),
+        Err(ConfiguratorError::GeometryError(_))
+    ));
+
+    // When builder emits the BOM-bound solid ("valve_body"), buy-only configure_and_verify verifies cleanly!
+    struct ValidValveBuilder;
+    impl ParametricGeometryBuilder for ValidValveBuilder {
+        fn build_geometry(&self, _cfg: &SolvedConfiguration) -> Result<ParametricBuild, ConfiguratorError> {
+            let body = box_solid("valve_body", [0.0, 0.0, 0.0], [40.0, 40.0, 40.0], None)?;
+            let scene = finalize_scene(vec![body], serde_json::json!({}))?;
+            Ok(ParametricBuild {
+                scene,
+                fit_checks: Vec::new(),
+            })
+        }
+    }
+    let verified_buy_only = engine
+        .configure_and_verify(&valid_model, &ValidValveBuilder, &cfg_in)
+        .expect("buy-only variant with matching BOM solid must verify");
+    assert_eq!(verified_buy_only.status, QuoteStatus::Verified);
+
+    // 9. NaN / Infinity inputs rejected across all 6 solid builders, and negative/degenerate revolved profiles rejected.
+    assert!(box_solid("nan_box", [f64::NAN, 0.0, 0.0], [10.0, 10.0, 10.0], None).is_err());
+    assert!(box_solid("inf_box", [f64::NEG_INFINITY, 0.0, 0.0], [f64::INFINITY, 10.0, 10.0], None).is_err());
+    assert!(cylinder_solid("nan_cyl", [0.0, 0.0, 0.0], Axis::Z, f64::NAN, 10.0, 16, None).is_err());
+    assert!(cylinder_solid("inf_cyl", [0.0, f64::INFINITY, 0.0], Axis::Z, 5.0, 10.0, 16, None).is_err());
+    assert!(hollow_cylinder_solid("nan_hcyl", [0.0, 0.0, 0.0], Axis::X, 2.0, f64::INFINITY, 10.0, 16, None).is_err());
+    assert!(hollow_cylinder_solid("nan_hcyl2", [f64::NAN, 0.0, 0.0], Axis::X, 2.0, 5.0, 10.0, 16, None).is_err());
+    assert!(revolved_x_solid("nan_rev", [0.0, 0.0], &[(0.0, f64::NAN), (10.0, 5.0)], 16, None).is_err());
+    assert!(revolved_x_solid("neg_rev", [0.0, 0.0], &[(0.0, -5.0), (10.0, 5.0)], 16, None).is_err());
+    assert!(revolved_x_solid("zero_rev", [0.0, 0.0], &[(0.0, 0.0), (10.0, 0.0)], 16, None).is_err());
+    assert!(revolved_x_solid("flat_rev", [0.0, 0.0], &[(5.0, 10.0), (5.0, 10.0)], 16, None).is_err());
+    assert!(u_channel_z_solid("nan_uch", f64::NAN, 50.0, 5.0, 0.0, 20.0, None).is_err());
+    assert!(u_channel_z_solid("inf_uch", 100.0, 50.0, 5.0, 0.0, f64::INFINITY, None).is_err());
+    assert!(l_bracket_y_solid("nan_lbr", 0.0, 10.0, 0.0, 5.0, f64::NAN, 0.0, 5.0, 10.0, None).is_err());
+    assert!(l_bracket_y_solid("inf_lbr", f64::NEG_INFINITY, 10.0, 0.0, 5.0, 10.0, 0.0, 5.0, 10.0, None).is_err());
+}

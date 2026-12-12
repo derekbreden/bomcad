@@ -384,11 +384,17 @@ fn split_client_query(
             .validate_schema_fields(allowed)
             .map_err(|e| e.to_string())?;
     }
+    let nav_props = nav_props_for_service(service);
+    if !matches!(service, ODataServiceKind::Metadata | ODataServiceKind::Unknown) {
+        odata_query
+            .validate_expand_fields(nav_props)
+            .map_err(|e| e.to_string())?;
+    }
 
     // Fetch full entities + navigation properties from the inner OData router with `$filter`,
     // `$orderby`, `$top`, `$skip`, `$count`, and `$select` stripped so RBAC filtering and
     // multi-plant field re-projection ALWAYS run BEFORE client query evaluation.
-    if !nav_props_for_service(service).is_empty() {
+    if !nav_props.is_empty() {
         inner_params.push("$expand=*".to_string());
     }
 
@@ -592,7 +598,8 @@ pub async fn odata_rbac_middleware(
             }
         }
 
-        // Authorize every line item's ProductionPlant as well.
+        // Authorize every line item's ProductionPlant and cross-check company ownership
+        // against SalesOrganization so POST never accepts an order whose replay policy drops it.
         if let Some(items) = parsed_body.get("to_Item").and_then(Value::as_array) {
             for item in items {
                 if let Some(p_str) = item
@@ -602,13 +609,37 @@ pub async fn odata_rbac_middleware(
                     .filter(|s| !s.is_empty())
                 {
                     let item_plant = PlantId::new(p_str);
-                    let item_co = state
-                        .company_for_plant(&item_plant)
+                    let owner_co_opt = state.company_for_plant(&item_plant);
+                    let item_co = owner_co_opt
+                        .clone()
                         .unwrap_or_else(|| sales_org.clone());
                     if let Err((st, msg)) =
                         authorize(&actor, Permission::ConfigureQuote, &item_co, Some(&item_plant))
                     {
                         return odata_error_response(st, msg);
+                    }
+                    if let Some(owner_co) = owner_co_opt {
+                        if owner_co != sales_org {
+                            return odata_error_response(
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "Item ProductionPlant '{}' belongs to company '{}', which disagrees with SalesOrganization '{}'",
+                                    item_plant, owner_co, sales_org
+                                ),
+                            );
+                        }
+                    }
+                    if state.inner.snapshot.company_for_plant(&item_plant).is_none()
+                        && let Some(ref hp) = header_plant
+                        && &item_plant != hp
+                    {
+                        return odata_error_response(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Item ProductionPlant '{}' has unknown company ownership and disagrees with header Plant '{}'",
+                                item_plant, hp
+                            ),
+                        );
                     }
                 }
             }

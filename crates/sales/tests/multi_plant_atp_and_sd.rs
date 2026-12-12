@@ -1697,3 +1697,554 @@ fn rt1_p4_p0_06_and_p1_06_sales_payment_days_overflow_and_same_ccy_fx_without_fi
     .unwrap_err();
     assert!(matches!(fx_err, ErpError::Validation(_)));
 }
+
+#[test]
+fn rt1_p9_p1_01_and_rt3_p9_p0_01_duplicate_so_id_overflow_and_replay_tenant_guards() {
+    use bomcad_erp_core::{ErpError, EventEnvelope, EventStore};
+    use bomcad_sales::{SalesMasterCatalog, SalesOrderLine};
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("sd-admin");
+    let us01 = CompanyCode::from("US01");
+    let us_p1 = PlantId::from("US-01");
+    let us_p2 = PlantId::from("US-02");
+
+    let mk_line = |line_no: u32, qty: Decimal, unit_price: Decimal, line_total: Decimal| SalesOrderLine {
+        line_no,
+        part_id: PartId::from("PART-SO-1"),
+        description: "Widget".into(),
+        ordered_qty: qty,
+        unit: Unit::Ea,
+        list_unit_price: unit_price,
+        discount_pct: Decimal::ZERO,
+        net_unit_price: unit_price,
+        line_total,
+        commodity_code: None,
+        allocated_qty: Decimal::ZERO,
+        shipped_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        source_plant: None,
+        fulfillment_path: None,
+        promised_date: None,
+        wbs_id: None,
+    };
+
+    // 1. Subtotal overflow returns ErpError::Validation instead of panicking (RT4-P9-P0-01).
+    let ovf = SalesOrder::create(
+        "SO-OVF",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 4, 1),
+        d(2026, 4, 10),
+        vec![
+            mk_line(1, dec("1"), dec("1"), Decimal::MAX),
+            mk_line(2, dec("1"), dec("1"), Decimal::ONE),
+        ],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    );
+    assert!(matches!(ovf, Err(ErpError::Validation(_))));
+
+    // 2. Duplicate SalesOrder ID in the same company is rejected (RT1-P9-P1-01).
+    let so = SalesOrder::create(
+        "SO-DUP-001",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 4, 1),
+        d(2026, 4, 10),
+        vec![mk_line(1, dec("10"), dec("50"), dec("500"))],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let dup = SalesOrder::create(
+        "SO-DUP-001",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 12),
+        vec![mk_line(1, dec("1"), dec("1"), dec("1"))],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    );
+    assert!(matches!(dup, Err(ErpError::Validation(_))));
+
+    // 3. Defense-in-depth replay ignores forged duplicate so.created, cross-plant mutations, and malformed payloads.
+    let mut forged_so = so.clone();
+    forged_so.subtotal = dec("1.00");
+    store
+        .append(&[
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_p1.clone()),
+                "rogue",
+                "rogue",
+                "so",
+                "SO-DUP-001",
+                "so.created",
+                serde_json::to_value(&forged_so).unwrap(),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_p2.clone()),
+                "rogue",
+                "rogue",
+                "so",
+                "SO-DUP-001",
+                "so.invoiced",
+                serde_json::json!({
+                    "invoice_id": "INV-FORGED",
+                    "line_invoiced_qtys": [[1, "10"]],
+                    "new_status": "invoiced"
+                }),
+            ),
+            EventEnvelope::new(
+                us01.clone(),
+                Some(us_p1.clone()),
+                "rogue",
+                "rogue",
+                "so",
+                "SO-DUP-001",
+                "so.allocated",
+                serde_json::json!({"garbage": true}),
+            ),
+        ])
+        .unwrap();
+    let replayed = SalesOrder::replay_from_store_for_company(&store, &us01, "SO-DUP-001").unwrap();
+    assert_eq!(replayed.subtotal, dec("500.00"));
+    assert!(replayed.invoice_ids.is_empty());
+
+    // 4. SalesMasterCatalog::rebuild_from_store ignores malformed and cross-tenant upserts.
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(us_p1),
+            "rogue",
+            "rogue",
+            "master",
+            "customer:BAD",
+            "master.customer_upserted",
+            serde_json::json!({"corrupted": 1}),
+        )])
+        .unwrap();
+    let cat = SalesMasterCatalog::rebuild_from_store(&store, Some(&us01)).unwrap();
+    assert!(cat.customers.is_empty());
+}
+
+#[test]
+fn rt1_p10_p0_01_replay_preserves_cross_plant_and_split_plant_shipments_and_deduplicates() {
+    use bomcad_erp_core::{ErpError, EventEnvelope, EventFilter, EventStore};
+    use bomcad_sales::SalesOrderLine;
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("sd-admin");
+    let us01 = CompanyCode::from("US01");
+    let us_p1 = PlantId::from("US-01");
+    let us_p2 = PlantId::from("US-02");
+    let part = PartId::from("PART-XPLANT");
+
+    let mut policy = LedgerPolicy::new(Currency::USD).with_company_currency("US01", Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        part.clone(),
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::FinishedGoods,
+        Currency::USD,
+    ));
+
+    // Seed stock in US-01 (4 units) and US-02 (20 units).
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "FG01",
+            part.clone(),
+            Qty::each(4),
+            dec("50.00"),
+            d(2026, 4, 1),
+            "PO-XP-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-02",
+            "FG01",
+            part.clone(),
+            Qty::each(20),
+            dec("50.00"),
+            d(2026, 4, 1),
+            "PO-XP-2",
+        ),
+    )
+    .unwrap();
+
+    let mk_line = |qty: Decimal| SalesOrderLine {
+        line_no: 1,
+        part_id: part.clone(),
+        description: "Cross-plant Part".into(),
+        ordered_qty: qty,
+        unit: Unit::Ea,
+        list_unit_price: dec("100.00"),
+        discount_pct: Decimal::ZERO,
+        net_unit_price: dec("100.00"),
+        line_total: qty * dec("100.00"),
+        commodity_code: None,
+        allocated_qty: Decimal::ZERO,
+        shipped_qty: Decimal::ZERO,
+        invoiced_qty: Decimal::ZERO,
+        source_plant: None,
+        fulfillment_path: None,
+        promised_date: None,
+        wbs_id: None,
+    };
+
+    // Case 2a: Direct cross-plant ship_from_plant override without prior allocation.
+    let mut so_direct = SalesOrder::create(
+        "SO-XP-DIRECT",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-US-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 10),
+        vec![mk_line(dec("10"))],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    let shp_direct = ship_sales_order(
+        &mut so_direct,
+        ShipmentRequest {
+            shipment_id: "SHP-XP-1".into(),
+            ship_date: d(2026, 4, 3),
+            ship_from_plant: Some(us_p2.clone()),
+            carrier: "UPS".into(),
+            tracking_no: Some("1Z999".into()),
+            lines: vec![ShipmentLineInput {
+                so_line_no: 1,
+                quantity: dec("10"),
+                storage_location: StorageLocation::from("FG01"),
+                lot_id: None,
+                serial_nos: vec![],
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    assert_eq!(shp_direct.plant, us_p2);
+
+    // Envelope for `so.shipped` must be tagged with order plant (US-01), while stock/GL carry US-02.
+    let so_ship_events = store
+        .query(&EventFilter {
+            company: Some(us01.clone()),
+            aggregate_id: Some("SO-XP-DIRECT".into()),
+            event_type: Some("so.shipped".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(so_ship_events.len(), 1);
+    assert_eq!(so_ship_events[0].plant.as_ref(), Some(&us_p1));
+
+    // Append duplicate `so.shipped` and forged unallocated cross-plant `so.shipped` to verify dedup & guard.
+    let mut dup_ev = so_ship_events[0].clone();
+    dup_ev.seq = None;
+    let mut forged_ev = so_ship_events[0].clone();
+    forged_ev.seq = None;
+    forged_ev.plant = Some(PlantId::from("US-99"));
+    forged_ev.payload["shipment"]["shipment_id"] = serde_json::json!("SHP-FORGED");
+    forged_ev.payload["shipment"]["plant"] = serde_json::json!("US-99");
+    store.append(&[dup_ev, forged_ev]).unwrap();
+
+    let mut replayed_direct =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-XP-DIRECT").unwrap();
+    assert_eq!(replayed_direct.lines[0].shipped_qty, dec("10"));
+    assert_eq!(replayed_direct.shipments.len(), 1);
+    assert_eq!(replayed_direct.shipments[0].shipment_id, "SHP-XP-1");
+    assert_eq!(replayed_direct.shipments[0].plant, us_p2);
+    assert_eq!(replayed_direct.status, SalesOrderStatus::Shipped);
+
+    // Double-shipping on replayed order MUST fail cleanly.
+    let dbl_err = ship_sales_order(
+        &mut replayed_direct,
+        ShipmentRequest {
+            shipment_id: "SHP-XP-DBL".into(),
+            ship_date: d(2026, 4, 4),
+            ship_from_plant: Some(us_p2.clone()),
+            carrier: "UPS".into(),
+            tracking_no: None,
+            lines: vec![ShipmentLineInput {
+                so_line_no: 1,
+                quantity: dec("1"),
+                storage_location: StorageLocation::from("FG01"),
+                lot_id: None,
+                serial_nos: vec![],
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap_err();
+    assert!(matches!(dbl_err, ErpError::Validation(_)));
+
+    // Billing shipped_only: true on the replayed order succeeds for all 10 shipped units.
+    let mut cust_us = customer_monterrey();
+    cust_us.id = CustomerId::from("CUST-US-1");
+    cust_us.company = us01.clone();
+    cust_us.default_plant = us_p1.clone();
+    cust_us.currency = Currency::USD;
+    let inv_out = invoice_sales_order(
+        &mut replayed_direct,
+        &cust_us,
+        SalesInvoiceRequest {
+            invoice_id: "INV-XP-1".into(),
+            series: "INV".into(),
+            folio: "1".into(),
+            invoice_date: d(2026, 4, 4),
+            seller: seller_mx(),
+            tax_category: None,
+            fallback_tax_rate: Decimal::ZERO,
+            fx_rate_to_functional: None,
+            export_code: None,
+            revenue_account: None,
+            shipped_only: true,
+        },
+        None,
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    assert_eq!(inv_out.invoice.subtotal, dec("1000.00"));
+
+    // Case 2b: Multi-plant FulfillmentPath::Split (4 from US-01, 6 from US-02) + replay.
+    let mut net = GlobalAtpNetwork::new();
+    let cal = BusinessCalendar::standard_mon_fri("US-STD");
+    let mut snap1 = PlantInventorySnapshot::new(us01.clone(), us_p1.clone(), cal.clone());
+    snap1.unrestricted_available.insert(part.clone(), dec("4"));
+    let mut snap2 = PlantInventorySnapshot::new(us01.clone(), us_p2.clone(), cal);
+    snap2.unrestricted_available.insert(part.clone(), dec("6"));
+    net.add_plant(snap1);
+    net.add_plant(snap2);
+    net.add_lane(TransferLane {
+        from_plant: us_p2.clone(),
+        from_company: us01.clone(),
+        to_plant: us_p1.clone(),
+        to_company: us01.clone(),
+        transit_working_days: 2,
+        customs_days: 0,
+        transfer_cost_per_unit: dec("2.00"),
+        currency: Currency::USD,
+        priority: 1,
+    });
+
+    let mut so_split = SalesOrder::create(
+        "SO-XP-SPLIT",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-US-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 15),
+        vec![mk_line(dec("10"))],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let promises = allocate_sales_order(
+        &mut so_split,
+        &net,
+        d(2026, 4, 2),
+        true,
+        false,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    assert_eq!(promises[0].1.fulfillment_path, FulfillmentPath::Split);
+    assert_eq!(promises[0].1.legs.len(), 2);
+
+    // Ship 4 from US-01 and 6 from US-02.
+    ship_sales_order(
+        &mut so_split,
+        ShipmentRequest {
+            shipment_id: "SHP-SPLIT-1".into(),
+            ship_date: d(2026, 4, 3),
+            ship_from_plant: Some(us_p1.clone()),
+            carrier: "UPS".into(),
+            tracking_no: None,
+            lines: vec![ShipmentLineInput {
+                so_line_no: 1,
+                quantity: dec("4"),
+                storage_location: StorageLocation::from("FG01"),
+                lot_id: None,
+                serial_nos: vec![],
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    ship_sales_order(
+        &mut so_split,
+        ShipmentRequest {
+            shipment_id: "SHP-SPLIT-2".into(),
+            ship_date: d(2026, 4, 4),
+            ship_from_plant: Some(us_p2.clone()),
+            carrier: "UPS".into(),
+            tracking_no: None,
+            lines: vec![ShipmentLineInput {
+                so_line_no: 1,
+                quantity: dec("6"),
+                storage_location: StorageLocation::from("FG01"),
+                lot_id: None,
+                serial_nos: vec![],
+                source_bucket: None,
+                consume_reservation: false,
+            }],
+        },
+        &policy,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+
+    let replayed_split =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-XP-SPLIT").unwrap();
+    assert_eq!(replayed_split.lines[0].shipped_qty, dec("10"));
+    assert_eq!(replayed_split.shipments.len(), 2);
+    assert_eq!(replayed_split.status, SalesOrderStatus::Shipped);
+
+    // Also verify legacy split-plant `so.shipped` envelope (`ev.plant == Some("US-02")`) replays cleanly.
+    let mut so_legacy = SalesOrder::create(
+        "SO-XP-LEGACY",
+        us01.clone(),
+        us_p1.clone(),
+        CustomerId::from("CUST-US-1"),
+        None,
+        None,
+        Currency::USD,
+        Currency::USD,
+        Decimal::ONE,
+        d(2026, 4, 2),
+        d(2026, 4, 15),
+        vec![mk_line(dec("10"))],
+        None,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    allocate_sales_order(
+        &mut so_legacy,
+        &net,
+        d(2026, 4, 2),
+        true,
+        false,
+        &admin,
+        &store,
+        "sd-test",
+    )
+    .unwrap();
+    let legacy_ship_payload = serde_json::json!({
+        "shipment": {
+            "shipment_id": "SHP-LEG-US02",
+            "sales_order_id": "SO-XP-LEGACY",
+            "company": "US01",
+            "plant": "US-02",
+            "customer_id": "CUST-US-1",
+            "ship_date": "2026-04-04",
+            "carrier": "UPS",
+            "total_cogs": { "amount": "300.00", "currency": "USD" },
+            "shipped_by": "sd-admin",
+            "lines": [{
+                "so_line_no": 1,
+                "part_id": "PART-XPLANT",
+                "quantity_shipped": "6",
+                "unit": "ea",
+                "serial_nos": [],
+                "cogs_value": { "amount": "300.00", "currency": "USD" },
+                "stock_event_ids": [],
+                "journal_entry_ids": []
+            }]
+        },
+        "new_status": "partially_shipped"
+    });
+    store
+        .append(&[EventEnvelope::new(
+            us01.clone(),
+            Some(us_p2.clone()),
+            "sd-admin",
+            "sd-test",
+            "so",
+            "SO-XP-LEGACY",
+            "so.shipped",
+            legacy_ship_payload,
+        )])
+        .unwrap();
+    let replayed_legacy =
+        SalesOrder::replay_from_store_for_company(&store, &us01, "SO-XP-LEGACY").unwrap();
+    assert_eq!(replayed_legacy.lines[0].shipped_qty, dec("6"));
+    assert_eq!(replayed_legacy.shipments.len(), 1);
+    assert_eq!(replayed_legacy.shipments[0].plant, us_p2);
+}
