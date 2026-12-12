@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad · Build hardware with your coding agent</title>
-<meta name="description" content="A Mac app for you and tools for your coding agent. Share a 3D view, check a design change, preview a print and plan what to make or buy.">
-<meta property="og:title" content="bomcad · Build hardware with your coding agent">
-<meta property="og:description" content="Point to a part on your Mac. Your coding agent can work on the design and send you a link to see exactly what changed.">
+<title>bomcad · 3D CAD viewer and BOM planner for Mac</title>
+<meta name="description" content="Open STEP, STL and 3MF files on your Mac. Check assembly fit, compare CAD revisions and plan what to make or buy from your bill of materials.">
+<meta property="og:title" content="bomcad · 3D CAD viewer and BOM planner for Mac">
+<meta property="og:description" content="Review CAD changes, measure clearances and plan builds with your coding agent. Try three examples from a pump assembly.">
 <meta property="og:image" content="https://bomcad.com/images/hero-3d-1600.webp">
 <meta property="og:image:alt" content="The pump mount assembly open in bomcad on Mac">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
@@ -31,8 +31,8 @@
   <section class="hero" aria-labelledby="top">
     <div class="wrap">
       <div>
-        <h1 id="top">Build your product <span>with your agent.</span></h1>
-        <p class="lead">A Mac app for you and tools for your coding agent. Share the same 3D models, print files and parts list from the first prototype to the next batch.</p>
+        <h1 id="top">A 3D CAD viewer <span>and BOM planner.</span></h1>
+        <p class="lead">Design in your CAD tool or in code. Open <a href="reference/formats/">STEP, STL or 3MF</a> files on your Mac to review the assembly with your coding agent. Add a <a href="reference/projects/#the-catalog-partsjson">bill of materials</a> to plan what to make or buy.</p>
         <div class="actions">
           <a class="button" href="#site" id="try-model">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
@@ -54,72 +54,127 @@
   <section class="wrap why" id="why" aria-labelledby="look-title">
     <header id="look">
       <h2 id="look-title">Why use bomcad?</h2>
-      <p class="lead">You can feel when a part fits. Your agent can carry that decision through the whole project.</p>
+      <p class="lead">You and your agent can <a href="#assembly-fit">check fit</a>, <a href="#bracket-change">compare CAD revisions</a> and <a href="#build-plan">plan a build</a> from the same project folder.</p>
     </header>
-    <table aria-labelledby="look-title">
-      <thead>
-        <tr>
-          <th scope="col" id="folder">
-            <svg viewBox="0 0 32 32" aria-hidden="true">
-              <path fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M6 3L26 17 17 18 22 28 17.5 30 12.5 20 7 26Z"/>
-            </svg>
-            If you do this
-          </th>
-          <th scope="col" id="agent">
-            <svg viewBox="0 0 32 32" aria-hidden="true">
-              <path stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M4 7L13 16 4 25M17 25H28"/>
-            </svg>
-            and your agent does this
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td>Point to a bracket. “It flexes when the pump runs.”</td>
-          <td>Thickens the foot from 3 to 4 mm and sends you a <button class="compare" popovertarget="bracket-change">side-by-side view</button>.</td>
-        </tr>
-        <tr>
-          <td>Try a connector in three openings. “This one fits.”</td>
-          <td>Uses that size for all ten sockets and shows you the <a href="#check">clearances</a>.</td>
-        </tr>
-        <tr>
-          <td>Approve the design. “Can I reuse this print file?”</td>
-          <td>Checks the slice against the model and flags any parts to <a href="#make">re-slice</a>.</td>
-        </tr>
-        <tr>
-          <td>Choose a clearer label for a port. “Call it Drain.”</td>
-          <td>Updates the label on the part, in the parts list and in the install guide.</td>
-        </tr>
-        <tr>
-          <td>Plan ten more builds. “What do I need to order?”</td>
-          <td>Checks the <a href="images/materials-1600.webp">bill of materials</a> against your stock and lists what’s missing.</td>
-        </tr>
-        <tr>
-          <td>Show a customer how it all fits together.</td>
-          <td>Puts the <a href="#site">same 3D model</a> on your site for customers to explore.</td>
-        </tr>
-      </tbody>
-    </table>
-    <p class="handoff">Pick a face or edge on your Mac and choose <strong>Ask your agent…</strong>. Click <strong>Copy for Agent</strong> and paste the question into your chat. Your agent gets the exact spot you meant and can send back a <a href="reference/links/">link to the result</a>. <a class="more" href="#connect">Connect your agent</a></p>
-    <div id="bracket-change" popover role="dialog" aria-labelledby="change-title">
-      <header>
-        <h3 id="change-title">A thicker foot for the bracket</h3>
-        <button popovertarget="bracket-change" popovertargetaction="hide" aria-label="Close comparison" autofocus>
-          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4L14 14M14 4L4 14"/></svg>
-        </button>
-      </header>
-      <div class="pair">
-        <figure>
-          <img src="images/foot-3mm.png" width="480" height="360" alt="Side view of the screw resting on the original bracket foot." loading="lazy">
-          <figcaption>3 mm foot</figcaption>
-        </figure>
-        <figure>
-          <img src="images/foot-4mm.png" width="480" height="360" alt="The thicker foot raises the same screw by one millimeter." loading="lazy">
-          <figcaption>4 mm foot</figcaption>
-        </figure>
+
+    <div class="tasks">
+      <div class="roles">
+        <div id="folder">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M6 3L26 17 17 18 22 28 17.5 30 12.5 20 7 26Z"/>
+          </svg>
+          If you do this
+        </div>
+        <div id="agent">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M4 7L13 16 4 25M17 25H28"/>
+          </svg>
+          and your agent does this
+        </div>
       </div>
-      <p>The two screws sit <strong>1 mm higher</strong>. The pump still clears the bracket by <strong>0.20 mm</strong>.</p>
+
+      <section class="task" id="assembly-fit" aria-labelledby="fit-task">
+        <div role="group" aria-label="You">
+          <h3 id="fit-task">Check assembly fit</h3>
+          <p>Choose the cover or bracket to check against the pump.</p>
+          <div class="diagram pick" role="group" aria-label="Part to measure against the pump">
+            <img src="images/pump-mount/pick-cover.webp" width="1120" height="448" alt="The pump and cover in the assembled mount.">
+            <img src="images/pump-mount/pick-bracket.webp" width="1120" height="448" alt="The pump and bracket in the assembled mount." hidden>
+            <svg viewBox="0 0 1120 448" aria-hidden="true">
+              <path d="M955 118H714 M175 165H285L385 260H443"/>
+              <circle cx="714" cy="118" r="9"/><circle cx="443" cy="260" r="9"/>
+            </svg>
+            <button type="button" aria-pressed="true" aria-controls="gap-result">Cover</button>
+            <button type="button" aria-pressed="false" aria-controls="gap-result">Bracket</button>
+          </div>
+        </div>
+        <div role="group" aria-label="Your agent">
+          <h3>Measures the minimum gap</h3>
+          <p>Checks the <a href="#check">clearance</a> against your design limits.</p>
+          <div class="diagram" id="gap-result" aria-live="polite" aria-atomic="true">
+            <div>
+              <img src="images/pump-mount/fit-cover.webp" width="1120" height="448" alt="Gap between the cover and pump">
+              <svg viewBox="0 0 1120 448" aria-hidden="true">
+                <path d="M235 138V84H594"/><circle cx="594" cy="84" r="9"/>
+              </svg>
+              <div class="gap"><strong>1.50 mm</strong><span><span class="visually-hidden">Passes. </span>1 mm minimum</span></div>
+            </div>
+            <div hidden>
+              <img src="images/pump-mount/fit-bracket.webp" width="1120" height="448" alt="Gap between the bracket and pump">
+              <svg viewBox="0 0 1120 448" aria-hidden="true">
+                <path d="M235 138V95H534"/><circle cx="534" cy="95" r="9"/>
+              </svg>
+              <div class="gap"><strong>0.20 mm</strong><span><span class="visually-hidden">Passes. </span>0.05–0.30 mm</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="task" id="bracket-change" aria-labelledby="change-task">
+        <div role="group" aria-label="You">
+          <h3 id="change-task">Request a design change</h3>
+          <p>Point to the bracket. “Make this foot 1&nbsp;mm thicker.”</p>
+          <div class="diagram">
+            <img src="images/pump-mount/foot-3.webp" width="1120" height="448" loading="lazy" alt="The original bracket foot under the screw.">
+            <svg viewBox="0 0 1120 448" aria-hidden="true">
+              <path d="M238 242H325M238 355H325M264 242V355M253 262L264 242L275 262M253 335L264 355L275 335"/>
+              <path fill="#152429" stroke="white" stroke-width="4" d="M438 262l51 33-23 3 13 25-12 6-13-25-17 15Z"/>
+            </svg>
+            <strong class="dimension">3 mm</strong>
+          </div>
+        </div>
+        <div role="group" aria-label="Your agent">
+          <h3>Compares the CAD revisions</h3>
+          <p>Edits the model script and shows both screws moving up 1&nbsp;mm.</p>
+          <div class="diagram">
+            <img src="images/pump-mount/foot-4.webp" width="1120" height="448" loading="lazy" alt="The thicker foot raises the screw. The dashed line marks the old surface.">
+            <svg viewBox="0 0 1120 448" aria-hidden="true">
+              <path d="M238 205H325M238 355H325M264 205V355M253 225L264 205L275 225M253 335L264 355L275 335"/>
+              <path d="M336 242H1120" stroke="white" stroke-dasharray="12 9"/>
+            </svg>
+            <strong class="dimension revised">4 mm</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="task" id="build-plan" aria-labelledby="build-task">
+        <div role="group" aria-label="You">
+          <h3 id="build-task">Plan a build from the BOM</h3>
+          <p>Choose how many pump mounts to build.</p>
+          <div class="diagram batch">
+            <img src="images/pump-mount/build.webp" width="1120" height="448" loading="lazy" alt="One complete pump mount.">
+            <label>Batch size
+              <select id="batch-size" aria-controls="batch-parts">
+                <option>1</option><option>5</option><option selected>10</option>
+                <option>25</option><option>50</option><option>100</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div role="group" aria-label="Your agent">
+          <h3>Totals what to make and buy</h3>
+          <p>Combines repeated parts into one <a href="images/materials-1600.webp">materials list</a> for the batch.</p>
+          <div class="bill" id="batch-parts" aria-live="polite" aria-atomic="true">
+            <div>
+              <h4>Make</h4>
+              <ul>
+                <li><img src="images/pump-mount/item-base.webp" alt="" loading="lazy">Base plate <strong data-each="1">10</strong></li>
+                <li><img src="images/pump-mount/item-bracket.webp" alt="" loading="lazy">Bracket <strong data-each="1">10</strong></li>
+                <li><img src="images/pump-mount/item-cover.webp" alt="" loading="lazy">Cover <strong data-each="1">10</strong></li>
+              </ul>
+            </div>
+            <div>
+              <h4>Buy</h4>
+              <ul>
+                <li><img src="images/pump-mount/item-pump.webp" alt="" loading="lazy">Pump <strong data-each="1">10</strong></li>
+                <li><img src="images/pump-mount/item-screw-1.webp" alt="" loading="lazy">M4 screw <strong data-each="2">20</strong></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
+    <p class="handoff">Your agent inspects the project through <a href="reference/agent-tools/">MCP</a> or the <a href="reference/commands/#agent-tools-as-commands">command line</a>. It edits design files with its own tools and can send you a <a href="reference/links/">link to the result</a>. <a class="more" href="#connect">Connect your agent</a></p>
   </section>
 
   <section id="site" aria-labelledby="site-title">
@@ -192,7 +247,7 @@ open app/build/DerivedData/Build/Products/Release/Bomcad.app</code></pre>
       <h3>Connect your coding agent</h3>
       <div>
         <p>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>. Copy the setup line for your agent app. The built-in MCP server gives it read-only access to the project folders you’ve opened.</p>
-        <p>Your coding agent uses its own access to edit design files, guides and web pages. It can use bomcad to check the fit, compare models and show you the result.</p>
+        <p>Pick a face or edge on your Mac. Choose <strong>Ask your agent…</strong>, click <strong>Copy for Agent</strong> and paste into your chat. Your agent gets the exact spot you meant.</p>
         <p><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
       </div>
     </div>
@@ -240,6 +295,27 @@ bomcad --root examples/pump-mount checks</code></pre>
 </footer>
 
 <script type="module">
+const picks = document.querySelectorAll(".pick button");
+const assemblies = document.querySelectorAll(".pick img");
+const gaps = document.querySelectorAll("#gap-result > div");
+picks.forEach((button, index) => {
+  button.addEventListener("click", () => {
+    picks.forEach((pick, i) => {
+      pick.setAttribute("aria-pressed", String(i === index));
+      assemblies[i].hidden = gaps[i].hidden = i !== index;
+    });
+  });
+});
+
+const batch = document.querySelector("#batch-size");
+function updateBatch() {
+  for (const count of document.querySelectorAll("#batch-parts [data-each]")) {
+    count.textContent = Number(batch.value) * Number(count.dataset.each);
+  }
+}
+batch.addEventListener("change", updateBatch);
+updateBatch();
+
 const box = document.querySelector("#viewer-box");
 const gate = box.querySelector(".viewer-gate");
 const done = box.querySelector(".viewer-done");
