@@ -165,6 +165,7 @@ footer.site nav { font-size: inherit; }
   font-weight: 680;
 }
 .hero h1 span { color: var(--link); }
+.hero .lead a { white-space: nowrap; }
 .hero .lead {
   max-width: 23em;
   margin: 0;
@@ -184,6 +185,77 @@ footer.site nav { font-size: inherit; }
 .shot img { width: 100%; display: block; border-radius: inherit; }
 .hero .shot {
   box-shadow: var(--shadow), 0 30px 65px -18px rgb(9 56 60 / 17%);
+}
+.previews { display: grid; justify-items: center; gap: 1.35rem; }
+.previews .shot { width: 100%; grid-area: 1 / 1; }
+.previews:not(:has([value="mac"]:checked)) #mac-shot,
+.previews:has([value="mac"]:checked) #plugin-shot { display: none; }
+.view-switch {
+  display: inline-flex;
+  background: var(--sunk);
+  padding: 0.2rem;
+  border-radius: 2rem;
+  border: 1px solid var(--rule);
+  font-size: clamp(0.8rem, 1.35vw, 0.91rem);
+  font-weight: 550;
+}
+.view-switch label {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.47rem clamp(0.7rem, 1.4vw, 1.15rem);
+  border-radius: inherit;
+  cursor: pointer;
+  color: var(--soft);
+}
+.view-switch label:hover { color: var(--ink); }
+.view-switch label:has(:checked) {
+  color: var(--link);
+  background: var(--panel);
+  box-shadow: 0 1px 4px #071f2826, 0 0 0 1px var(--rule);
+}
+.view-switch label:has(:focus-visible) { outline: 3px solid var(--link); outline-offset: 2px; }
+.view-switch svg, #zoom svg {
+  width: 1.25em; height: 1.25em; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+}
+#zoom {
+  width: min(92vw, 134dvh, 86rem);
+  max-height: 96dvh;
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: white;
+  overscroll-behavior: contain;
+}
+#zoom::backdrop { background: rgb(3 10 14 / 88%); backdrop-filter: blur(8px); }
+html:has(#zoom[open]) { overflow: hidden; }
+#zoom form {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.93rem;
+  font-weight: 520;
+  padding-bottom: 0.55rem;
+}
+#zoom button {
+  width: 2.6rem; height: 2.6rem;
+  display: grid; place-items: center; flex: none;
+  border-radius: 50%; border: 0; background: #ffffff21; color: inherit;
+}
+#zoom button:hover { background: #ffffff38; }
+#zoom button:focus-visible { outline: 2px solid white; outline-offset: -2px; }
+#zoom img { display: block; width: 100%; }
+#zoom .zoom-model { display: none; }
+@media (max-width: 44rem) and (orientation: portrait) {
+  /* Stack the chat and viewer from the 800 × 500 illustration, omitting the empty composer. */
+  #zoom.split-preview { width: clamp(14rem, 44dvh - 1.6rem, 92vw); }
+  #zoom form { font-size: clamp(0.8rem, 2.2dvh, 0.93rem); }
+  #zoom .zoom-image { overflow: hidden; }
+  #zoom.split-preview .zoom-image { aspect-ratio: 334 / 356; border-radius: 0.75rem 0.75rem 0 0; }
+  #zoom.split-preview .zoom-image img { object-fit: cover; object-position: left; aspect-ratio: 334 / 500; }
+  #zoom.split-preview .zoom-model { display: block; object-fit: cover; object-position: right; aspect-ratio: 465 / 500; border-radius: 0 0 0.75rem 0.75rem; }
 }
 .why {
   border-top: 1px solid var(--rule);
