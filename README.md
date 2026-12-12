@@ -96,20 +96,59 @@ hand it to an agent. Copy the folder (not `tests/`, `demo.html` or the README) b
 
 It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/README.md).
 
+## From folder to global ERP (Horizon 4)
+
+The same project folder scales from a solo bench to a multi-plant enterprise without splitting CAD from operations. Engineering masters stay in Git while operational events flow through one append-only `EventStore` — conflict-free sharded JSONL + SQLite WAL index at Tier 1 (`JsonlSqliteStore`, verified read-only on `homesodamachine.com`: 2,320 events, 0 discrepancies, `$0.00` spend delta), graduating via one command (`bomcad erp graduate`) to an ACID SQLite WAL or Postgres server at Tiers 2–4.
+
+### Browser ERP Workbench & live server (`bomcad serve`)
+
+```sh
+bomcad serve --workspace <dir>
+```
+
+Serves the zero-build 9-view **Browser ERP Workbench** (`web/erp/`) with embedded `<bomcad-viewer>` 3D stages, live Server-Sent Events (`/api/stream`), header-enforced RBAC (`X-Bomcad-Role`), and live Rust engines for Stock Ledger (`MATDOC`), Universal Journal (`ACDOCA`), time-phased `MD04` MRP + what-if branching, 3D Variant CPQ, ETO/ECO blast radius, multi-plant ATP/CTP, SAP S/4 + B1 shadow audits, US/DE/MX statutory compliance, and 3D field digital twins. Open the same workspace natively in Bomcad for Mac under **Enterprise ERP** or launch the browser workbench straight from the toolbar.
+
+### Run the 3-plant VoltTrack FY2026 digital twin
+
+```sh
+cargo run -p bomcad-volttrack-sim -- --out ./volttrack
+bomcad serve --workspace ./volttrack
+```
+
+Generates a complete, reconciled 12-month enterprise workspace spanning three legal entities — `US01` (Omaha, S/4HANA, USD), `DE01` (Weil am Rhein, S/4HANA, EUR), and `MX01` (Monterrey, SAP Business One, MXN) — with 583 events, 7 watertight `.mesh` assemblies, `0.00` trial-balance / balance-sheet / stock-GL / USD group-consolidation variance across 6 intercompany eliminations, 10/10 offline `xmllint` + OpenSSL statutory validations (US sales tax, DE XRechnung 3.0 / Peppol BIS 3.0 / GoBD, MX SAT CFDI 4.0 + `TimbreFiscalDigital` 1.1), 26 SAP S/4+B1 anomalies across all 6 failure categories, live `bomcad-fit` CPQ clash blocking, 3D ECO blast radius, ETO port-crane EVM, and 12-year 3D spare-part resolution.
+
+### `bomcad erp` commands & `erp_*` MCP agent tools
+
+Every Horizon 4 workflow is scriptable from the CLI and exposed read-only over MCP (`bomcad mcp`):
+
+```sh
+bomcad erp families                                            # list configurable 3D CPQ families (VT-MCR, HSM-CFG)
+bomcad erp configure VT-MCR drum_diameter_mm=600 motor_frame=IEC100 bracket_profile=Standard \
+  travel_length_m=60 voltage=400V slip_ring_poles=8 atex_zone=Zone1 --mesh-out reel.mesh
+bomcad erp reconcile-hsm /path/to/homesodamachine              # read-only Tier 1 ledger reconciliation
+bomcad erp validate-compliance ./volttrack/compliance/mx-cfdi-domestic-2026-001.xml
+bomcad erp graduate ./solo-project --out ./factory/server.sqlite
+```
+
+Connected agents receive six read-only ERP operator tools alongside the geometry tools: `erp_overview`, `erp_configure`, `erp_what_if`, `erp_atp`, `erp_pick_spare`, and `erp_reconcile_hsm` ([agent tools reference](crates/tools/TOOLS.md)).
+
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `crates/scene` `io` `query` `manifold` `pick` `render` | Geometry: read files, measure, name what was pointed at, draw. |
-| `crates/print` `fit` `project` `link` | Sliced prints, how two parts meet, project folders, links. |
+| `crates/scene` `io` `query` `manifold` `pick` `render` `wasm` | Geometry: read files, measure, name what was pointed at, draw. |
+| `crates/print` `fit` `compare` `project` `link` `stage-*` | Sliced prints, fits, 3D diffs, project folders, links and staged renderers. |
 | `crates/service` `tools` `mcp` `cli` `ffi` | One set of requests, answered to agents (MCP, command line) and to the app. |
-| `app/` | The Mac app. |
+| `crates/erp-core` `ledger` `finance` `procure` `ops` `mrp` `quality` `compliance` | Horizon 1 ERP spine: event stores (`JsonlSqliteStore`, `SqliteWalServerStore`, Postgres spec), `MATDOC` stock ledger, Universal Journal & consolidation, procurement/3-way match, shop floor, sub-100 ms `MD04` MRP + APS, unified QM/NCR/CAPA, and US/DE/MX schema-validated statutory compliance. |
+| `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | Horizon 2–4 differentiators: 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, 20-year as-built 3D field digital twins, and SAP S/4HANA + Business One shadow-diff federation. |
+| `crates/volttrack-sim` `crates/server` `web/erp` | 3-plant US/DE/MX FY2026 digital twin generator, `bomcad serve` Axum HTTP + SSE + RBAC server, and the zero-build 9-view Browser ERP Workbench. |
+| `app/` | The Mac app (including the native SwiftUI Enterprise ERP workbench and Metal 3D stage). |
 | `web/viewer` | A web component that shows a scene in a page. |
 | `web/mcp-app` `plugin/` | The first-party plugin: the MCP App 3D file viewer and side panel for Antigravity and Codex, and the tools and skill for Claude Code. |
 | `crates/remote` `web/remote` `relay/` | End-to-end encrypted remote access: laptop asset server, mobile/tablet PWA bundle, and blind coordinator relay (`relay.bomcad.com`). |
 | `step/` | Reads STEP files through OpenCascade. |
 | `examples/` | The pump-mount sample and test scenes. |
-| `docs/` | bomcad.com. `python3 scripts/build-site.py` makes its reference pages and copies the viewer into `docs/viewer/`. |
+| `docs/` | bomcad.com and architecture specs (`docs/architecture/`). `python3 scripts/build-site.py` builds its reference pages and copies the viewer into `docs/viewer/`. |
 
 ## Reference
 
@@ -118,7 +157,12 @@ It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/RE
 [Commands](crates/cli/COMMANDS.md) · [File formats](crates/io/FORMATS.md) ·
 [Fit](crates/fit/FIT.md) · [Print](crates/print/PRINT.md) · [Agent plugin](plugin/README.md)
 
-The same pages, rendered: [bomcad.com/reference](https://bomcad.com/reference/).
+Architecture & Horizon 4 ERP:
+[SAP to BOMCAD](docs/architecture/SAP-TO-BOMCAD.md) ·
+[ERP Crate Contracts](docs/architecture/ERP-CONTRACTS.md) ·
+[Server & Workspace API Contract](docs/architecture/SERVER-API-CONTRACT.md)
+
+The same reference pages, rendered: [bomcad.com/reference](https://bomcad.com/reference/).
 
 ## Licence
 

@@ -20,6 +20,7 @@
     <a class="brand" href="./"><img src="brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
     <nav aria-label="Site">
       <a href="#why">Why bomcad?</a>
+      <a href="#erp">ERP</a>
       <a href="reference/">Reference</a>
       <a href="support/">Support</a>
       <a href="https://github.com/derekbreden/bomcad">GitHub</a>
@@ -168,6 +169,88 @@
     </section>
   </div>
 
+  <section id="erp" class="erp-band" aria-labelledby="erp-title">
+    <div class="wrap erp">
+      <header class="erp-head">
+        <h2 id="erp-title">Scale from workbench to global ERP.</h2>
+        <p class="lead">Start with a folder of CAD files. Grow into multi-plant MRP, double-entry finance and statutory compliance on the same Rust engine—without splitting engineering from operations.</p>
+      </header>
+
+      <ol class="tiers" aria-label="Progressive formality tiers">
+        <li>
+          <span class="tier-kicker">Tier 0–1 · Folder &amp; Maker</span>
+          <h3>Git models, zero-conflict ledger</h3>
+          <p>Open any folder of assemblies, prints and parts. Add sharded Git JSONL ledgers with a local SQLite WAL index—verified read-only on <code>homesodamachine</code> across <strong>2,320 events</strong> and <strong>$51,830.18</strong> reconciled to <strong>$0.00</strong>.</p>
+        </li>
+        <li>
+          <span class="tier-kicker">Tier 2 · Factory Server</span>
+          <h3>One-command graduation to <code>bomcad serve</code></h3>
+          <p>Replay solo history into an ACID SQLite WAL store with <code>bomcad erp graduate</code>. Serve the 9-view Browser ERP Workbench, live SSE event stream, RBAC and native Mac ERP views over one event spine.</p>
+        </li>
+        <li>
+          <span class="tier-kicker">Tier 3–4 · Global Multi-Plant</span>
+          <h3>S/4 + Business One federation</h3>
+          <p>Run US, German and Mexican subsidiaries in USD, EUR and MXN with IAS 21 / ASC 830 group consolidation, automatic intercompany eliminations and cross-plant ATP/CTP.</p>
+        </li>
+      </ol>
+
+      <div class="erp-grid">
+        <article>
+          <h3>Geometry-coupled 3D Variant CPQ</h3>
+          <p>Declarative constraint solving explodes Super-BOMs, Super-Routings and watertight parametric <code>.mesh</code> assemblies, running live <a href="reference/fit/"><code>bomcad-fit</code></a> clearance checks that block physical clashes before a quote leaves sales.</p>
+        </article>
+        <article>
+          <h3>3D ECO Blast Radius</h3>
+          <p>Live <code>bomcad-compare</code> geometry diffs connect directly to <code>StockLedger</code> balances, open purchase orders, WIP work orders and project Q-stock so every revision prices its exact scrap, rework and adapter-kit impact.</p>
+        </article>
+        <article>
+          <h3>Sub-100 ms <code>MD04</code> MRP &amp; Universal Journal</h3>
+          <p>Time-phased low-level-code MRP explodes <strong>100,000 SKUs and 1,000,000 BOM lines in under 100 ms</strong> alongside finite-capacity APS and branchable what-if simulations. Double-entry <code>MATDOC</code> + <code>ACDOCA</code> postings feed offline <code>xmllint</code> &amp; OpenSSL validators for <strong>US sales tax</strong>, <strong>DE XRechnung 3.0 / Peppol / GoBD</strong> and <strong>MX SAT CFDI 4.0</strong>.</p>
+        </article>
+        <article>
+          <h3>SAP S/4HANA &amp; Business One Federation</h3>
+          <p>Ingests S/4 (<code>MARA</code>–<code>ACDOCA</code>) and regional SAP B1 (<code>OITM</code>–<code>OIGE</code>) extracts in parallel shadow mode—flagging dirty master data, broken BOMs, CAD↔ERP drift, intercompany re-key breaks, GR/IR-to-GL breaks and blind regional ATP gaps with exact stock-transfer rescue plans.</p>
+        </article>
+      </div>
+
+      <dl class="erp-proof" aria-label="Verified Horizon 4 benchmarks">
+        <div>
+          <dt>100k-SKU / 1M-BOM MRP</dt>
+          <dd>~67 ms</dd>
+        </div>
+        <div>
+          <dt>3-plant USD/EUR/MXN variance</dt>
+          <dd>0.00</dd>
+        </div>
+        <div>
+          <dt>US / DE / MX schema checks</dt>
+          <dd>10 / 10</dd>
+        </div>
+        <div>
+          <dt>Live maker events reconciled</dt>
+          <dd>2,320</dd>
+        </div>
+      </dl>
+
+      <div class="erp-try">
+        <div>
+          <h3>Run the 3-plant VoltTrack digital twin</h3>
+          <p>Generate a reconciled FY2026 workspace across Omaha (US S/4), Weil am Rhein (DE S/4) and Monterrey (MX SAP B1) and inspect it live in the browser workbench or <a href="reference/agent-tools/">via the <code>erp_*</code> agent tools</a>.</p>
+          <p class="erp-links">
+            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SAP-TO-BOMCAD.md">SAP to BOMCAD mapping</a>
+            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/ERP-CONTRACTS.md">ERP contracts</a>
+            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SERVER-API-CONTRACT.md">Server API</a>
+          </p>
+        </div>
+        <div class="commands">
+          <div><span>Terminal</span><span>VoltTrack FY2026</span></div>
+          <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
+bomcad serve --workspace ./volttrack</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section class="wrap install" id="get" aria-labelledby="get-title">
     <header>
       <img src="brand/icon-128.png" width="64" height="64" alt="" loading="lazy">
@@ -214,11 +297,11 @@ bomcad --root examples/pump-mount checks</code></pre>
     </div>
     <figure>
       <!-- model shares -->
-      <figcaption>Share of 35 source commits by model</figcaption>
+      <figcaption>Share of 42 source commits by model</figcaption>
       <ul role="list">
-        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/e534223411e1ab5df41941c6f0383d036fcc2916"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -78.18315,-62.34898 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">30 commits</span><strong>85.7%</strong></a></li>
-        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/c1f3f79a3fd57a0a5d96382502b05657ee30a382"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-78.18315,-62.34898 A100,100 0 0,1 -17.85569,-98.39296 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">4 commits</span><strong>11.4%</strong></a></li>
-        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/868dcb626f22ade6063ed8857643422269e8fb83"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-17.85569,-98.39296 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">1 commit</span><strong>2.9%</strong></a></li>
+        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/a3a4c47498d10ba7e1421b1f93a4fe71637bc461"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -99.72038,7.47301 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">31 commits</span><strong>73.8%</strong></a></li>
+        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/91abd50567a9bf70e9e71c78e32cd46f240d46e2"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-99.72038,7.47301 A100,100 0 0,1 -56.33201,-82.62388 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">7 commits</span><strong>16.7%</strong></a></li>
+        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/c1f3f79a3fd57a0a5d96382502b05657ee30a382"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-56.33201,-82.62388 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">4 commits</span><strong>9.5%</strong></a></li>
       </ul>
       <!-- end model shares -->
       <p class="credit-hint">Choose a model to see its latest contribution.</p>

@@ -931,16 +931,17 @@ pub fn validate_compliance_bytes(
     bytes: &[u8],
 ) -> ErpResult<ValidationReport> {
     let jur = jurisdiction.trim().to_ascii_uppercase();
-    let fmt = format.trim().to_ascii_lowercase();
+    let cleaned_format = format.trim().trim_matches('"');
+    let fmt = cleaned_format.to_ascii_lowercase();
     let fname_lower = filename.to_ascii_lowercase();
 
     if jur == "MX" || fmt.contains("cfdi") || fname_lower.contains("cfdi") {
         let pack = MxCfdiPack::new();
         let artifact = ComplianceArtifact {
-            format: if format.is_empty() {
+            format: if cleaned_format.is_empty() {
                 "cfdi-4.0".to_string()
             } else {
-                format.to_string()
+                cleaned_format.to_string()
             },
             filename: filename.to_string(),
             mime_type: "application/xml".to_string(),
@@ -966,14 +967,14 @@ pub fn validate_compliance_bytes(
     {
         let pack = DeEuCompliancePack::default();
         let artifact = ComplianceArtifact {
-            format: if format.is_empty() {
+            format: if cleaned_format.is_empty() {
                 if fname_lower.contains("peppol") {
                     "peppol-bis-3.0-ubl-2.1".to_string()
                 } else {
                     "xrechnung-3.0-ubl-2.1".to_string()
                 }
             } else {
-                format.to_string()
+                cleaned_format.to_string()
             },
             filename: filename.to_string(),
             mime_type: "application/xml".to_string(),
@@ -1007,12 +1008,13 @@ pub fn validate_compliance_bytes(
     }
 
     let pack = UsSalesTaxPack::with_default_rates(NexusConfig::new());
+    let us_format = if cleaned_format.is_empty() || fmt == "us-sales-tax-json" {
+        "us-sales-tax-json-v1".to_string()
+    } else {
+        cleaned_format.to_string()
+    };
     let artifact = ComplianceArtifact {
-        format: if format.is_empty() {
-            "us-sales-tax-json".to_string()
-        } else {
-            format.to_string()
-        },
+        format: us_format,
         filename: filename.to_string(),
         mime_type: "application/json".to_string(),
         content: bytes.to_vec(),

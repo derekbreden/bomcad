@@ -63,3 +63,49 @@ JSON API endpoints (every response is `{ "ok": true, "data": ... }` or `{ "ok": 
 - `GET  /api/sap/audit` -> Returns full SAP S/4HANA + SAP Business One (B1) regional-island federation & 6-category shadow-diff anomaly report + rescue transfer plans
 - `GET  /api/compliance/artifacts` -> Lists all generated US/DE/MX statutory invoices & GoBD packages with live `xmllint` XSD/DTD/Schematron validation reports & XML preview endpoint (`GET /api/compliance/artifact/:id/xml`)
 - `POST /api/migrate/graduate` -> One-way solo Tier 1 (`JsonlSqliteStore`) -> server (`SqliteWalServerStore`) event replay endpoint!
+
+## 3. Canonical `state/erp_state.json` Schema (Shared between `volttrack-sim` and `bomcad-server`)
+
+`state/erp_state.json` is a JSON object with these exact top-level keys (every nested value uses the canonical `Serialize`/`Deserialize` types from the Wave 1–2 crates):
+
+```json
+{
+  "schema_version": 1,
+  "workspace_name": "VoltTrack Motion Systems",
+  "fiscal_year": 2026,
+  "companies": [ /* Vec<bomcad_erp_core::CompanyProfile> */ ],
+  "plants": [ /* Vec<bomcad_erp_core::PlantProfile> */ ],
+  "fx_table": { /* bomcad_erp_core::FxTable */ },
+  "valuation_policies": { /* BTreeMap<String, bomcad_ledger::LedgerPolicy> */ },
+  "work_centers": [ /* Vec<bomcad_ops::WorkCenter> */ ],
+  "routings": [ /* Vec<bomcad_ops::Routing> */ ],
+  "work_orders": [ /* Vec<bomcad_ops::WorkOrder> */ ],
+  "vendors": [ /* Vec<bomcad_procure::Vendor> */ ],
+  "purchase_orders": [ /* Vec<bomcad_procure::PurchaseOrder> */ ],
+  "mrp_input": { /* bomcad_mrp::MrpInput */ },
+  "eto_projects": [ /* Vec<bomcad_eto::EtoProject> */ ],
+  "sales_orders": [ /* Vec<bomcad_sales::SalesOrder> */ ],
+  "transfer_lanes": [ /* Vec<bomcad_sales::TransferLane> */ ],
+  "ecos": [ /* Vec<bomcad_ecm::Eco> */ ],
+  "eco_blast_reports": [ /* Vec<bomcad_ecm::EcoBlastRadiusReport> */ ],
+  "eco_meshes": { /* BTreeMap<String, { before_mesh: String, after_mesh: String }> */ },
+  "field_assets": [ /* Vec<bomcad_field::InstalledAsset> */ ],
+  "supersessions": { /* bomcad_field::SupersessionMap */ },
+  "spare_prices": { /* BTreeMap<String, bomcad_erp_core::Money> */ },
+  "sap_audit": { /* bomcad_sap_bridge::ShadowMigrationReport */ },
+  "compliance_records": [ /* Vec<{ id, jurisdiction, format, filename, invoice_id, company, fiscal_uuid, valid, validator, errors, warnings, summary }> */ ],
+  "fiscal_year_summary": {
+    "months_closed": 12,
+    "total_events": 0,
+    "consolidation_currency": "USD",
+    "consolidation_balanced": true,
+    "intercompany_eliminations_count": 0,
+    "compliance_passed": 0,
+    "compliance_total": 0,
+    "sap_anomalies_detected": 0,
+    "cpq_verified_quotes": 0,
+    "cpq_blocked_clashes": 0
+  }
+}
+```
+

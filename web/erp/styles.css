@@ -975,6 +975,9 @@ table.data-table tr.row-section td {
 }
 
 /* --- Drawer --- */
+[hidden] {
+  display: none !important;
+}
 .drawer-backdrop {
   position: fixed;
   inset: 0;

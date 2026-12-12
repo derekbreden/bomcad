@@ -19,7 +19,7 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#choosing-a-scene">Choosing a scene</a></li><li><a href="#selectors">Selectors</a></li><li><a href="#the-resident-daemon">The resident daemon</a></li><li><a href="#info">info</a></li><li><a href="#where">where</a></li><li><a href="#around">around</a></li><li><a href="#features">features</a></li><li><a href="#gap">gap</a></li><li><a href="#overlap">overlap</a></li><li><a href="#move">move</a></li><li><a href="#section">section</a></li><li><a href="#ray">ray</a></li><li><a href="#render">render</a></li><li><a href="#convert">convert</a></li><li><a href="#request">request</a></li><li><a href="#check">check</a></li><li><a href="#check-json">check (JSON)</a></li><li><a href="#project">project</a></li><li><a href="#parts">parts</a></li><li><a href="#link">link</a></li><li><a href="#checks">checks</a></li><li><a href="#links">links</a></li><li><a href="#agent-tools-as-commands">Agent tools as commands</a></li><li><a href="#pick">pick</a></li><li><a href="#mcp">mcp</a></li><li><a href="#status">status</a></li><li><a href="#endpoint">endpoint</a></li><li><a href="#stop">stop</a></li><li><a href="#stop-none-running">stop (none running)</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#choosing-a-scene">Choosing a scene</a></li><li><a href="#selectors">Selectors</a></li><li><a href="#the-resident-daemon">The resident daemon</a></li><li><a href="#info">info</a></li><li><a href="#where">where</a></li><li><a href="#around">around</a></li><li><a href="#features">features</a></li><li><a href="#gap">gap</a></li><li><a href="#overlap">overlap</a></li><li><a href="#move">move</a></li><li><a href="#section">section</a></li><li><a href="#ray">ray</a></li><li><a href="#render">render</a></li><li><a href="#convert">convert</a></li><li><a href="#request">request</a></li><li><a href="#the-rules-file">The rules file</a></li><li><a href="#check">check</a></li><li><a href="#check-json">check (JSON)</a></li><li><a href="#project">project</a></li><li><a href="#parts">parts</a></li><li><a href="#link">link</a></li><li><a href="#checks">checks</a></li><li><a href="#links">links</a></li><li><a href="#agent-tools-as-commands">Agent tools as commands</a></li><li><a href="#pick">pick</a></li><li><a href="#mcp">mcp</a></li><li><a href="#status">status</a></li><li><a href="#endpoint">endpoint</a></li><li><a href="#stop">stop</a></li><li><a href="#stop-none-running">stop (none running)</a></li></ol></nav>
 <article>
 <h1 id="bomcad-commands">bomcad commands</h1>
 <p>Start with <code>bomcad reference</code>: it prints what an agent reads when it connects over MCP, and the
@@ -208,7 +208,17 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="gap"><a class="anchor" href="#gap">gap</a></h2>
-<p>Between two solids: the shortest distance between their surfaces with the closest point on each (<code>point_a</code>, <code>point_b</code>), the intersection volume, and the solid clearance. Clearance is 0 when the solids intersect or one is inside the other, even though the surfaces are apart. A value that cannot be measured (a solid that is not closed) is <code>null</code> and named under <code>unknown</code>, with the reason in <code>volume_error</code>. A feature selects surfaces only: its reply sets <code>surface_only</code> and gives no volume.</p>
+<p>Between two solids: the shortest distance between their surfaces with the closest point on each (<code>point_a</code>, <code>point_b</code>), the intersection volume, and the solid clearance. Clearance is 0 when the solids touch, intersect, or one is inside the other, even though the surfaces are apart. Where the surfaces meet, <code>point_a</code> and <code>point_b</code> are a point of the contact, and when faces lie against each other <code>normal_a</code> is the outward normal of <code>a</code>'s face there. A value that cannot be measured (a solid that is not closed) is <code>null</code> and named under <code>unknown</code>, with the reason in <code>volume_error</code>. A feature selects surfaces only: its reply sets <code>surface_only</code> and gives no volume.</p>
+<p>With a glob (<code>*</code>, <code>?</code>) on either side, as a rules file writes them, <code>gap</code> measures every pair of different solids the two sides name and answers with the least clearance: the pair (<code>a</code>, <code>b</code>) and its <code>gap</code>, <code>pairs_named</code>, <code>pairs_measured</code> (pairs whose boxes lie no farther apart than the least clearance found), <code>pairs_at_least</code> (how many pairs share that least clearance) and <code>unknown</code> (pairs that could not be measured). A glob that matches nothing is an error.</p>
+<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh gap motor carriage
+bomcad -s examples/bracket/bracket.mesh gap motor bracket
+bomcad -s examples/bracket/bracket.mesh gap base_plate limit_switch
+bomcad -s examples/bracket/bracket.mesh gap 'screw_*' base_plate</code></pre>
+<pre><code class="language-text">motor to carriage: clearance 11.15 mm, from 72 40 31.15 on motor to 72 40 20 on carriage
+motor and bracket touch, sharing no volume: at 55 61.15 50.8, where motor's surface faces +X
+base_plate and limit_switch cut into each other: they share 40 mm³; their surfaces cross at 80 15 6
+least clearance among the 4 pairs of "screw_*" and "base_plate":
+screw_3 to base_plate: clearance 0.2 mm, from 24.739 71.989 6 on screw_3 to 24.725 72.188 6 on base_plate</code></pre>
 <pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh gap motor carriage</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.116916,
@@ -226,6 +236,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
       "gap": {
         "clearance_mm": 11.14999961853027,
         "intersection_volume_mm3": 0.0,
+        "normal_a": null,
         "point_a": [72.0, 40.0, 31.14999961853027],
         "point_b": [72.0, 39.99999999999999, 20.0],
         "surface_distance_mm": 11.14999961853027,
@@ -245,6 +256,12 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
 }</code></pre>
 <h2 id="overlap"><a class="anchor" href="#overlap">overlap</a></h2>
 <p>The intersection volume of two solids in mm³, a solid inside another included. <code>null</code>, listed under <code>unknown</code>, when a solid is not closed.</p>
+<p>With a glob (<code>*</code>, <code>?</code>) on either side, as a rules file writes them, <code>overlap</code> answers for every pair of different solids the two sides name, each once: <code>overlaps</code> lists each pair that cuts in (more than 1e-6 mm³) with its volume, worst first; <code>pairs_named</code> counts the pairs, <code>pairs_measured</code> those whose boxes touch (the rest cannot share volume), and <code>unknown</code> the pairs that could not be measured, with the reason. <code>bomcad overlap '*' '*'</code> answers whether anything in the model collides. A glob that matches nothing is an error that says how to list the names.</p>
+<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh overlap '*' '*'
+bomcad -s examples/bracket/bracket.mesh overlap motor '*'</code></pre>
+<pre><code class="language-text">1 of the 45 pairs of "*" and "*" cut in, worst first (13 pairs with touching boxes measured):
+  base_plate ∩ limit_switch  40 mm³
+no pair cuts in: of the 9 pairs of "motor" and "*", 2 have touching boxes and none of them share volume</code></pre>
 <pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh overlap base_plate limit_switch</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 2.4507499999999998,
@@ -311,7 +328,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="section"><a class="anchor" href="#section">section</a></h2>
-<p>Cuts a part with the plane normal·point = offset. Each segment is one triangle's crossing, in mm, with its triangle and face; segments are not joined into outlines. Triangles lying in the plane are listed in <code>coplanar_triangles</code>.</p>
+<p>Cuts a part with the plane normal·point = offset, written <code>section PART NX NY NZ OFFSET</code> or <code>section PART --normal NX NY NZ --offset OFFSET</code>. Each segment is one triangle's crossing, in mm, with its triangle and face; segments are not joined into outlines. Triangles lying in the plane are listed in <code>coplanar_triangles</code>.</p>
 <pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh section carriage --normal 0 0 1 --offset 10</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.031416,
@@ -357,7 +374,11 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
   }
 }</code></pre>
 <h2 id="ray"><a class="anchor" href="#ray">ray</a></h2>
-<p>The nearest surface hit along a ray: distance in mm, point, surface normal, the solid, triangle and face. The direction need not be unit length. <code>--part</code> tests one solid or feature; <code>--max-distance</code> (default 1e6 mm) bounds the search. <code>closest</code> is <code>null</code> on a miss.</p>
+<p>The nearest surface hit along a ray, written <code>ray X Y Z DX DY DZ</code> or <code>ray --origin X Y Z --direction DX DY DZ</code>: distance in mm, point, the surface's outward normal there (from its triangle's winding), the solid, triangle and face. <code>leaving</code> is true when the ray passes out of the solid there, as the first hit of a ray that starts inside a solid does. The direction need not be unit length. <code>--part</code> tests one solid or feature; <code>--max-distance</code> (default 1e6 mm) bounds the search. <code>closest</code> is <code>null</code> on a miss.</p>
+<pre><code class="language-sh">bomcad -s examples/bracket/bracket.mesh ray 77 40 100 0 0 -1
+bomcad -s examples/bracket/bracket.mesh ray 35 40 59.7 0 0 -1</code></pre>
+<pre><code class="language-text">hits motor at 77 40 36.15, 63.85 mm along the ray · outward normal 0 -0.022 1, facing 0 -0.022 1
+starts inside cover and leaves it at 35 40 56.8, 2.9 mm along the ray · outward normal 0 0 -1, facing down (-Z)</code></pre>
 <pre><code class="language-sh">bomcad --json -s examples/bracket/bracket.mesh ray --origin 77 40 100 --direction 0 0 -1</code></pre>
 <pre><code class="language-json">{
   "elapsed_ms": 0.028291,
@@ -368,6 +389,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
         "hit": {
           "distance_mm": 63.849998474121094,
           "face": 10,
+          "leaving": false,
           "normal": [0.0, -0.021823668413967233, 0.9997618353872874],
           "point": [77.0, 40.0, 36.150001525878906],
           "triangle": 949
@@ -533,6 +555,7 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
       "gap": {
         "clearance_mm": 11.14999961853027,
         "intersection_volume_mm3": 0.0,
+        "normal_a": null,
         "point_a": [72.0, 40.0, 31.14999961853027],
         "point_b": [72.0, 39.99999999999999, 20.0],
         "surface_distance_mm": 11.14999961853027,
@@ -550,8 +573,57 @@ calling process. <code>bomcad daemon</code> runs it in the foreground; <code>--s
     "units": "mm"
   }
 }</code></pre>
+<h2 id="the-rules-file"><a class="anchor" href="#the-rules-file">The rules file</a></h2>
+<p>What must stay true of a model, as <code>bomcad.rules.toml</code> beside <code>bomcad.toml</code> (<code>[rules] file</code>
+names another). Each <code>[[rule]]</code> holds one <code>gap</code>, <code>overlap</code> or <code>move</code>. This one, for
+<code>examples/bracket</code>, has one rule of each:</p>
+<pre><code class="language-toml">scene = "bracket"                      # a [scenes] name or a path from this file's folder; default: the project's scene
+
+[[rule]]
+name = "carriage rides 1 to 1.5 mm above the plate"
+gap = ["carriage", "base_plate"]       # solid clearance between the two
+min = 1.0                              # mm, at least
+max = 1.5                              # mm, at most
+
+[[rule]]
+name = "no part cuts into another"
+overlap = ["*", "*"]                   # every pair of the solids named, each once
+max = 0.001                            # mm³ any one pair may share
+allow = [["screw_*", "*"]]             # pairs meant to cut in: screws pass through what they fasten
+
+[[rule]]
+name = "the cover lifts straight off"
+move = "cover"                         # one solid, moved without changing anything
+by = [0.0, 0.0, 40.0]                  # mm
+steps = 8                              # positions tested along the way, the last at the full move
+against = "*"                          # what it must not cut into
+max = 0.0                              # mm³ it may cut into, at any position</code></pre>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Rule</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>scene</code></td><td></td><td>The model the rules measure. Default: the project's <code>scene</code>.</td></tr>
+<tr><td><code>name</code></td><td>every</td><td>Required, unique. The rule's check is <code>rule:</code> and its name in lower-case words joined by <code>-</code>.</td></tr>
+<tr><td><code>gap</code></td><td>gap</td><td>Two selectors. With a glob on a side, every pair named must hold the limits.</td></tr>
+<tr><td><code>min</code>, <code>max</code></td><td>gap</td><td>Solid clearance in mm: at least <code>min</code>, at most <code>max</code>; one of them is required. Clearance is 0 when the solids touch or cut in.</td></tr>
+<tr><td><code>overlap</code></td><td>overlap</td><td>Two selectors; every pair of different solids they name is checked once, measured when their boxes touch.</td></tr>
+<tr><td><code>max</code></td><td>overlap, move</td><td>Required. The most mm³ any one pair may share.</td></tr>
+<tr><td><code>allow</code></td><td>overlap</td><td>Pairs of selectors left out, either way round.</td></tr>
+<tr><td><code>move</code></td><td>move</td><td>One solid.</td></tr>
+<tr><td><code>by</code></td><td>move</td><td>Required. The translation <code>[x, y, z]</code> in mm.</td></tr>
+<tr><td><code>against</code></td><td>move</td><td>A selector: what the moved solid must not cut into. Default <code>"*"</code>, every other solid.</td></tr>
+<tr><td><code>steps</code></td><td>move</td><td>Positions tested along <code>by</code>, evenly spaced, 1 to 1000. Default 1, the end position only.</td></tr>
+</tbody>
+</table></div>
+<p>A selector is a solid's name ignoring case (an exact name beats a partial one, and it must name
+one solid), <code>#index</code> (<code>#3</code> is the fourth solid), <code>body::feature</code> in a <code>gap</code> (surfaces only), or a
+glob: <code>*</code> matches any run of characters and <code>?</code> one, over the whole name, ignoring case. A value
+meets its limit within a tolerance of 1e-6 (mm or mm³), stated as <code>tolerance</code> in the result, so a
+gap designed as exactly 1 mm passes <code>min = 1.0</code>. A file with a problem (a key no rule takes, a
+rule without its limit, a name used twice) is refused whole, naming the line.</p>
+<p><code>bomcad overlap '*' '*'</code> and <code>bomcad gap</code> take the same globs, to ask once what a rule would
+hold.</p>
 <h2 id="check"><a class="anchor" href="#check">check</a></h2>
-<p>Checks the rules in a rules file (default <code>bomcad.rules.toml</code> beside <code>bomcad.toml</code>). A rule holds a <code>gap</code> to <code>min</code>/<code>max</code> mm of solid clearance, an <code>overlap</code> to <code>max</code> mm³ (globs <code>*</code> and <code>?</code> on both sides, every pair whose boxes touch, minus <code>allow</code> pairs), or a <code>move</code> by <code>by</code> mm to <code>max</code> mm³ against <code>against</code> (default every other solid), testing <code>steps</code> positions along the way (default 1: the end position only). A value meets its limit within a tolerance of 1e-6 (mm or mm³), stated as <code>tolerance</code> in the result, so a gap designed as exactly 1 mm passes <code>min = 1.0</code>.</p>
+<p>Checks the rules in a rules file (<a href="#the-rules-file">above</a>; default <code>bomcad.rules.toml</code> beside <code>bomcad.toml</code>).</p>
 <p>Exit 0: every rule ran and passed. 1: a rule failed (this wins over 3). 2: the rules file or the scene could not be read. 3: a rule could not be measured (a selector matched nothing, or a solid is not closed). It prints one line per rule; <code>--pictures DIR</code> draws one PNG per failed rule when the renderer is built in.</p>
 <pre><code class="language-sh">bomcad check crates/cli/examples/bracket.rules.toml</code></pre>
 <pre><code class="language-text">PASS     the carriage clears the plate   1.000 mm (min 1.0)
@@ -699,8 +771,8 @@ reads again what did.</p>
 <pre><code class="language-sh">bomcad project examples/pump-mount</code></pre>
 <pre><code class="language-text">Pump mount (pump-mount) · /path/to/bomcad/examples/pump-mount
 places: parts, checks, changes, guides
-parts: 7 (assembly 1, bought 2, made 3, tool 1) · with a model 5 · with a print 1
-fits 2 · rules 3 · changes 1 · guides 1 · files 16 · read in 4.0 ms
+parts: 8 (assembly 1, bought 3, made 3, tool 1) · with a model 5 · with a print 1
+fits 2 · rules 3 · changes 1 · guides 1 · files 17 · read in 4.0 ms
 catalog: parts.json
 checks: 1 pass, 0 fail, 0 unmeasured, 7 not measured yet; bomcad checks measures them now
 problems in its files: none</code></pre>
@@ -748,7 +820,8 @@ UNMEASURED  rule:the-encoder-clears-the-motor                    the encoder cle
 <p>Exit status 1.</p>
 <h2 id="links"><a class="anchor" href="#links">links</a></h2>
 <p>With <code>--link</code>, a command prints the link to what it showed instead of its answer: <code>gap</code> and
-<code>overlap</code> the fit of the two solids, <code>where</code>, <code>around</code>, <code>move</code> and <code>ray</code> the scene with the
+<code>overlap</code> the fit of the two solids (with globs, of the pair found; the scene with them
+highlighted when several pairs cut in), <code>where</code>, <code>around</code>, <code>move</code> and <code>ray</code> the scene with the
 solids they named highlighted, <code>section</code> the scene cut by the plane, <code>info</code> the scene, <code>render</code>
 (without drawing) the scene from the picture's camera with its <code>only</code>, <code>hide</code>, <code>xray</code>, <code>ghost</code>,
 <code>highlight</code>, <code>select</code>, <code>section</code> and <code>clip</code>, <code>check</code> every check, and <code>project</code>, <code>parts</code> and
@@ -770,9 +843,9 @@ the folder of the nearest <code>bomcad.toml</code>, else the working folder; <co
 <thead><tr><th scope="col">Command</th><th scope="col">Words</th><th scope="col">Example</th></tr></thead>
 <tbody>
 <tr><td><code>part</code></td><td>name</td><td><code>bomcad part PM-0003</code></td></tr>
-<tr><td><code>bom</code></td><td>assembly</td><td><code>bomcad bom</code> (the products), <code>bomcad bom PM-0001 quantity=10</code>, <code>tree=1</code> keeps the nesting</td></tr>
+<tr><td><code>bom</code></td><td>assembly</td><td><code>bomcad bom</code> (the products), <code>bomcad bom PM-0001 quantity=10</code>, <code>tree=1</code> keeps the nesting, <code>plan=1</code> the build plan</td></tr>
 <tr><td><code>picture</code></td><td>view, name</td><td><code>bomcad picture 3d PM-0001 camera=front xray=cover --out front.png</code></td></tr>
-<tr><td><code>measure</code></td><td>question, then its solids</td><td><code>bomcad measure gap pump cover</code>, <code>bomcad measure move pump by=30,0,0</code></td></tr>
+<tr><td><code>measure</code></td><td>question, then its solids</td><td><code>bomcad measure gap pump cover</code>, <code>bomcad measure overlap '*' '*'</code>, <code>bomcad measure move pump by=30,0,0</code></td></tr>
 <tr><td><code>compare</code></td><td>name</td><td><code>bomcad compare PM-0001</code>; <code>picture=1 --out diff.png</code> draws it</td></tr>
 <tr><td><code>fit</code></td><td>fit</td><td><code>bomcad fit pump-on-bracket</code>, <code>bomcad fit a=pump b=cover</code></td></tr>
 <tr><td><code>print</code></td><td>name</td><td><code>bomcad print PM-0003 plate=1</code></td></tr>
@@ -788,11 +861,38 @@ To make:
 To buy:
      2  PM-0004  Pump · DP-12-30
      4  PM-0005  Screw, M4 × 10, socket head · ISO 4762 M4x10
+  18 g  PM-0008  PETG filament
 Tools:
      -  PM-0007  Drill jig
-link: https://bomcad.com/open#parts?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount</code></pre>
+link: https://bomcad.com/open#build/PM-0001?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount&amp;quantity=2</code></pre>
 <p>A part used in more than one sub-assembly is one line with its total and, after it, the
-quantity in each (<code>12 in A, 6 in B</code>). A tool no bom names is listed with <code>-</code>.</p>
+quantity in each (<code>12 in A, 6 in B</code>). A part made here from what its own bom lists is a line
+to make, and what it is made from is listed too. A tool no bom names is listed with <code>-</code>. The
+link opens Materials for that build.</p>
+<p><code>plan=1</code> gives the build plan instead (<a href="../projects/"><code>PROJECT.md</code></a>, Costs, labor and
+stock): each part with its quantity and its cost for the build, the materials cost, labor,
+each part's stock with what reaches it and what is short, what to buy, and how many builds the
+stock on hand covers. <code>name</code> picks the assembly; <code>--json</code> prints the whole reply.</p>
+<pre><code class="language-sh">bomcad --root examples/pump-mount bom plan=1 quantity=2</code></pre>
+<pre><code class="language-text">Materials for 2 × PM-0001 Pump mount
+         2  PM-0002  Base plate                      37.00 USD
+         2  PM-0003  Bracket                                 —
+         2  PM-0006  Cover                           19.50 USD
+      18 g  PM-0008  PETG filament                    0.40 USD
+         2  PM-0004  Pump                            48.00 USD
+         4  PM-0005  Screw, M4 × 10, socket head      0.34 USD
+Materials cost: 105.23 USD
+Labor: 44 min · 29.33 USD at 40.00 USD an hour
+Stock:
+  PM-0002 Base plate: 3 available, needs 2
+  PM-0003 Bracket: 1 available, needs 2, 1 short
+  PM-0006 Cover: 1 available, 4 on order, needs 2, 1 short
+  PM-0008 PETG filament: balance unknown, needs 9 g, 9 g short, buy 1 × 1000 g · 22.00 USD · Filament Shop · PETG-175-BLK-1KG · https://example.com/filament-shop/petg-black · 4 days
+  PM-0004 Pump: 2 available, needs 2
+  PM-0005 Screw, M4 × 10, socket head: 3 available (estimate), needs 4, 1 short, buy 1 × 50 · 4.20 USD · Fastener Depot · SHCS-M4-10-50 · https://example.com/fastener-depot/shcs-m4-10 · 3 days
+To buy: 26.20 USD for 2 lines from 2 sellers
+Stock on hand covers 1 build; limited by Cover · PETG filament · Screw, M4 × 10, socket head; 1 balance unknown, counted as 0
+link: https://bomcad.com/open#build/PM-0001?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount&amp;quantity=2</code></pre>
 <p>A <code>print</code> picture's answer says what the colours mean: each kind of path's colour, or for
 <code>color=height</code> and <code>color=speed</code> the ramp's ends with their values. A stale slice's answer ends
 with <code>next:</code>, the model file to slice again.</p>
@@ -804,7 +904,7 @@ Bambu Lab A1 mini · nozzle 0.4 mm · BambuStudio 02.08.02.61 · sliced 2026-12-
 slice: matching geometry · 12720 mm³, 7316 mm², 40 × 40 × 43.5 mm
 link: https://bomcad.com/open#print/PM-0003?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount</code></pre>
 <pre><code class="language-sh">bomcad --root examples/pump-mount fit pump-on-bracket</code></pre>
-<pre><code class="language-text">Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pull [1.000, 0.000, 0.000], free for at least 100.00 mm, as far as it was tested.
+<pre><code class="language-text">Fits. Least clearance 0.200 mm (meant 0.05 to 0.30). Mostly 0.200 to 0.250 mm over 705 of 904 mm² of pump; the least 0.200 to 0.250 mm over 704.8 mm². Pulled along +X, pump moves at least 100.00 mm with nothing in the way, as far as it was tested.
 least clearance: 0.2 mm, at 50.2 18.1 22.869 on pump, 50 18.1 22.869 on bracket
 link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount</code></pre>
 <h2 id="pick"><a class="anchor" href="#pick">pick</a></h2>

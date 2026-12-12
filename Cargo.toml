@@ -36,9 +36,7 @@ quick-xml = "0.37"
 csv = "1"
 regex = "1"
 rayon = "1"
-rand = "0.9"
 base64 = "0.22"
-toml = "0.8"
 proptest = "1"
 tempfile = "3"
 bomcad-scene = { path = "crates/scene" }
@@ -73,7 +71,6 @@ bomcad-eto = { path = "crates/eto" }
 bomcad-sales = { path = "crates/sales" }
 bomcad-field = { path = "crates/field" }
 bomcad-sap-bridge = { path = "crates/sap-bridge" }
-bomcad-volttrack-sim = { path = "crates/volttrack-sim" }
 bomcad-server = { path = "crates/server" }
 
 [profile.release]

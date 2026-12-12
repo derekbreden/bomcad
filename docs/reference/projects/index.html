@@ -19,7 +19,7 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#materials">Materials</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#costs-labor-and-stock">Costs, labor and stock</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
 <article>
 <h1 id="a-project-folder">A project folder</h1>
 <p>A project is a folder, usually a git checkout. bomcad reads the files already in it. Nothing
@@ -87,6 +87,13 @@ dir = "changes"                 # default
 [rules]
 file = "bomcad.rules.toml"      # default
 
+[costs]                         # see Costs, labor and stock
+currency = "USD"                # ISO 4217 code of every price in the project
+labor_rate = 40                 # what an hour of work costs, in that currency
+
+[stock]
+file = "stock.json"             # balances on hand; default: stock.json at the root, when present
+
 [[fit]]                         # see Fits
 id = "spool-in-bore"
 a = "valve-spool"
@@ -95,8 +102,8 @@ b = "manifold-block"</code></pre>
 anything else turned to <code>-</code>. <code>[files] include</code> and <code>exclude</code> are globs over paths from the root
 (<code>*</code> stays within one folder, <code>**</code> crosses folders). A <code>[scenes]</code> entry's <code>units</code> and <code>up</code> apply
 wherever that file is read (parts, links, thumbnails, the stage, measuring); <code>[files] units</code> and
-<code>up</code> apply to every other file. A file named by <code>[parts] file</code>, <code>[prints] file</code> or <code>[rules] file</code>
-that does not exist is a problem.</p>
+<code>up</code> apply to every other file. A file named by <code>[parts] file</code>, <code>[prints] file</code>, <code>[rules] file</code>
+or <code>[stock] file</code> that does not exist is a problem.</p>
 <p>glTF's standard unit is the metre, and many CAD tools write millimetres into a glTF without
 saying so. bomcad does not guess: a glTF whose units the project does not state and whose
 contents, read as metres, are more than 10 m long is a problem naming the file. Say what it
@@ -152,12 +159,25 @@ path as its id.</p>
 <tr><td><code>parts[].bom[]</code></td><td></td><td>What one of it is made of.</td></tr>
 <tr><td><code>bom[].part</code></td><td>id</td><td>Required; must exist.</td></tr>
 <tr><td><code>bom[].quantity</code></td><td>number</td><td>Required, above 0.</td></tr>
-<tr><td><code>bom[].unit</code></td><td>text</td><td>Default <code>ea</code>.</td></tr>
+<tr><td><code>bom[].unit</code></td><td>text</td><td>Default: its part's <code>unit</code>. A line stating another unit than the one its part states is a problem; no unit is converted to another.</td></tr>
 <tr><td><code>bom[].solids</code></td><td>globs</td><td>Which solids of this part's model are that child.</td></tr>
 <tr><td><code>bom[].note</code></td><td>text</td><td></td></tr>
 <tr><td><code>parts[].maker_number</code></td><td>text</td><td>The maker's or seller's number for it.</td></tr>
+<tr><td><code>parts[].unit</code></td><td>text</td><td>What it is counted in (<code>ea</code>, <code>g</code>, <code>m</code>, …). Default: the one unit the <code>bom</code> lines naming it state, else <code>ea</code>.</td></tr>
+<tr><td><code>parts[].buy[]</code></td><td></td><td>Where it is bought, preferred seller first; one object is read as a list of one. See Costs, labor and stock.</td></tr>
+<tr><td><code>parts[].labor_minutes</code></td><td>number</td><td>Hands-on minutes to make or put together one, not counting what its <code>bom</code> lists.</td></tr>
 </tbody>
 </table></div>
+<p>The usual layout, one assembly file plus one exported file per part, is written as the sample
+<code>examples/pump-mount</code> writes its bracket: the assembly's <code>models</code> names the assembly file, and
+each of its <code>bom</code> lines names the child's <code>solids</code> in that file; each child part's <code>models</code> names
+its own file (<code>{ "file": "cad/bracket.stl" }</code>). A part with no file of its own names the
+assembly file and its <code>solids</code> instead.</p>
+<p>The files under one part's <code>models</code> are the same part drawn again (another format, another
+export), not pieces of it: the first is the one shown, measured and compared with its print, and
+the others are listed with it in its details. A part made of several solids names them with one
+model's <code>solids</code>. Several identical parts are one part used <code>quantity</code> times: four screws are one
+<code>bought</code> part, and the assembly's bom line says <code>"quantity": 4, "solids": ["screw-*"]</code>.</p>
 <p>Project-specific fields stay available to tools through part details. The inspector presents
 named relationships and opens project documents. A part with no <code>id</code>, an <code>id</code> used twice, or no
 name (nor description) is left out and reported; a part whose <code>kind</code> is missing or is none of
@@ -179,28 +199,128 @@ reported and left out.</p>
 <tr><td><code>documents[].path</code></td><td><code>documents[].file</code></td></tr>
 <tr><td><code>models[].componentGroups[]</code> with <code>bodyPrefixes</code></td><td><code>groups[]</code>, each prefix <code>p</code> as the glob <code>p*</code></td></tr>
 <tr><td><code>manufacturer_number</code></td><td><code>maker_number</code></td></tr>
+<tr><td>top-level <code>cost_root</code>: a part id</td><td>the product Materials plans when none is chosen, ahead of <code>roots</code></td></tr>
 </tbody>
 </table></div>
-<h2 id="materials"><a class="anchor" href="#materials">Materials</a></h2>
-<p>Select a part with a bill of materials and open <strong>Materials</strong>. The list rolls quantities
-through every assembly and keeps shared parts on a single line. The optional <code>cost_root</code>
-catalog ID sets the default build. Without it, Bomcad selects a product with a parts list.</p>
+<h2 id="costs-labor-and-stock"><a class="anchor" href="#costs-labor-and-stock">Costs, labor and stock</a></h2>
+<p>Select a part with a bill of materials and open <strong>Materials</strong>, or ask <code>bom</code> with <code>plan: true</code>.
+For N of a product, the plan gives the parts it takes, what they cost, the work, what stock
+covers, what to buy and how many the stock on hand builds. The product planned when none is
+chosen is the catalog's top-level <code>cost_root</code>, else the first of <code>roots</code> with a <code>bom</code>, else
+the first product with one by name.</p>
+<h3 id="prices-and-labor-bomcadtoml-and-partsjson"><a class="anchor" href="#prices-and-labor-bomcadtoml-and-partsjson">Prices and labor (<code>bomcad.toml</code> and <code>parts.json</code>)</a></h3>
+<pre><code class="language-toml"># bomcad.toml
+[costs]
+currency = "USD"    # ISO 4217 code of every price. Not stated: amounts are plain numbers.
+labor_rate = 40     # what an hour of work costs. Not stated: labor is time only.</code></pre>
+<pre><code class="language-json">{
+  "schema": 1,
+  "roots": ["LS-0001"],
+  "parts": [
+    { "id": "LS-0001", "name": "Lamp stand", "kind": "assembly", "labor_minutes": 15,
+      "bom": [{ "part": "LS-0002", "quantity": 1 }, { "part": "LS-0003", "quantity": 4 }] },
+    { "id": "LS-0002", "name": "Shade", "kind": "made", "labor_minutes": 4,
+      "bom": [{ "part": "LS-0004", "quantity": 35 }] },
+    { "id": "LS-0003", "name": "Screw, M3 × 8", "kind": "bought",
+      "buy": [
+        { "from": "Fastener Depot", "number": "M3-8-100", "url": "https://example.com/m3-8",
+          "price": 3.5, "pack": 100, "lead_days": 3, "checked": "2026-12-01" },
+        { "from": "Corner Hardware", "price": 0.1, "note": "sold singly" }
+      ] },
+    { "id": "LS-0004", "name": "PLA filament", "kind": "bought", "unit": "g",
+      "buy": { "from": "Filament Shop", "price": 20, "pack": 1000 } }
+  ]
+}</code></pre>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>parts[].unit</code></td><td>What the part is counted in. Default <code>ea</code> (see the catalog). Quantities, packs and stock of the part are in this unit.</td></tr>
+<tr><td><code>parts[].buy</code></td><td>A list, preferred seller first; one object is read as a list of one.</td></tr>
+<tr><td><code>buy[].from</code>, <code>buy[].number</code>, <code>buy[].url</code></td><td>The seller, the seller's number for it, its page.</td></tr>
+<tr><td><code>buy[].price</code></td><td>What one pack costs, in the project's currency. 0 or more.</td></tr>
+<tr><td><code>buy[].pack</code></td><td>How many of the part's <code>unit</code> one pack holds. Default 1; above 0.</td></tr>
+<tr><td><code>buy[].lead_days</code></td><td>Days from order to shelf.</td></tr>
+<tr><td><code>buy[].checked</code></td><td>The date the price was last seen.</td></tr>
+<tr><td><code>buy[].note</code></td><td>A note.</td></tr>
+<tr><td><code>parts[].labor_minutes</code></td><td>Hands-on minutes to make or put together one, not counting what its <code>bom</code> lists.</td></tr>
+</tbody>
+</table></div>
+<p>A part's unit cost is the <code>price</code> divided by the <code>pack</code> of its first <code>buy</code> entry that has a
+price. A part with none has an unknown cost, never 0: the plan's cost is the sum over the parts that
+have one, <code>unpriced</code> counts those that do not, and with no price at all the cost is unknown. Raw material is an ordinary part
+with a unit, such as filament counted in <code>g</code>, named by a <code>bom</code> line of the part made from it.
+Labor is each part's <code>labor_minutes</code> times how many of it the build takes, the product's own
+included; with a <code>labor_rate</code>, it is also money. A <code>buy</code> entry or <code>labor_minutes</code> that is
+not a number in range is reported with its line and left out.</p>
+<h3 id="stock-stockjson"><a class="anchor" href="#stock-stockjson">Stock (<code>stock.json</code>)</a></h3>
+<pre><code class="language-json">{
+  "schema": 1,
+  "stock": [
+    { "part": "LS-0003", "on_hand": 12, "on_order": 100, "reserved": 0,
+      "counted": "2026-12-08", "estimated": false, "location": "Drawer 3" },
+    { "part": "LS-0004", "location": "Dry box", "note": "not weighed" }
+  ]
+}</code></pre>
+<div class="table"><table>
+<thead><tr><th scope="col">Key</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>schema</code></td><td>Required: <code>1</code>.</td></tr>
+<tr><td><code>stock[].part</code></td><td>Required; a part id of the catalog, once.</td></tr>
+<tr><td><code>stock[].on_hand</code></td><td>How many are here, in the part's unit. Absent: unknown, which is not 0.</td></tr>
+<tr><td><code>stock[].on_order</code></td><td>Ordered and not yet here. Default 0.</td></tr>
+<tr><td><code>stock[].reserved</code></td><td>Here and promised elsewhere. Default 0.</td></tr>
+<tr><td><code>stock[].counted</code></td><td>The date it was last counted.</td></tr>
+<tr><td><code>stock[].estimated</code></td><td><code>true</code> when the count is a guess. Default <code>false</code>.</td></tr>
+<tr><td><code>stock[].location</code></td><td>Where it is kept.</td></tr>
+<tr><td><code>stock[].note</code></td><td>A note.</td></tr>
+</tbody>
+</table></div>
+<p>The stock file is <code>[stock] file</code>, else <code>stock.json</code> at the root. A stock file that is not this
+shape is a problem that names the shape expected (except a ledger's <code>stock.json</code> of
+<code>resources</code> beside the catalog, below); so is a part listed twice or that is not in
+the catalog, an unknown key, and a number below 0, each with its line. An entry with a problem
+is left out; the first of a part listed twice stands.</p>
+<h3 id="the-plan"><a class="anchor" href="#the-plan">The plan</a></h3>
+<ul><li><strong>Parts</strong>: each part's quantity rolled through every level of the product, shared parts on
+one line, with its unit cost and its cost for the build. Stock does not change these.</li>
+<li><strong>Stock</strong>, with a stock file: each part the product reaches is netted against it, parents
+before children. The product needs N and is not netted against its own stock. A part's
+available is <code>on_hand − reserved</code> (an unknown balance counts as 0 here, and stays unknown in
+the reply); its shortage is what it needs less what is available, and no less than 0. A
+part with a <code>bom</code> that is not <code>bought</code> passes its shortage times each line's quantity down
+to that line's part: what is short is made from its parts. Each row gives what is available,
+what is on order, what reaches it (<code>needed</code>) and its shortage; a part in the stock file that
+this product does not reach is listed with its balance only.</li>
+<li><strong>To buy</strong>: each part with no <code>bom</code>, or <code>bought</code>, that is short orders its shortage less
+what is on order. With a priced <code>buy</code> entry that is whole packs of the first priced entry
+(<code>ceil(order / pack)</code>), their cost, seller, number, page and lead time; with no price it is
+still listed, its cost unknown.</li>
+<li><strong>Buildable</strong>: the most builds, up to 1,000,000, that the stock on hand covers without
+buying anything, the bought parts that run short at one more, and how many of the parts it
+would then need have an unknown balance (counted as 0).</li></ul>
+<h3 id="a-ledger-kept-as-markdown-tables"><a class="anchor" href="#a-ledger-kept-as-markdown-tables">A ledger kept as Markdown tables</a></h3>
+<p>Another layout is also read: a ledger beside the catalog. Its tables are read only when no
+part of the catalog states <code>buy</code> or <code>labor_minutes</code>, and its stock only when there is no stock
+file of the shape above.</p>
+<p><code>bom.md</code> and <code>labor.md</code> beside the catalog hold tables under numbered headings (<code>## 1. …</code>). A
+price row carries <code>&lt;!--@category--&gt;</code> and a dollar amount in its last cell; an amount written
+with <code>$</code> is read in US dollars unless <code>[costs] currency</code> says otherwise. Labor rows end in
+minutes. <code>&lt;!--parts A B:2--&gt;</code> allocates a row to A and B, weighted by their quantity in the
+<code>cost_root</code> product unless a weight follows the id. Amounts allocated to nothing stay on the
+<code>cost_root</code> product, which the ledger needs. A <code>[$60](LABOR_RATE)</code> entry supplies the hourly
+rate when <code>[costs] labor_rate</code> does not. Direct prices exclude the costs of child parts.</p>
+<p>A <code>stock.json</code> of <code>resources</code> beside the catalog gives the ledger's stock. Available stock
+excludes reservations and orders still in transit. Balances may come from reported counts,
+from purchase lots in <code>purchases.export.json</code> and <code>purchases.md</code>, and from recorded receipts,
+counts and completions. An allowance under <code>planning</code> gives the <code>root</code> and <code>perUnit</code> needed
+for a build. This stock gives no order lines and no buildable count. bomcad reads these files
+and never changes them.</p>
+<h3 id="parts-lists-imported-into-a-bom"><a class="anchor" href="#parts-lists-imported-into-a-bom">Parts lists imported into a <code>bom</code></a></h3>
 <p>A <code>bom</code> object can also contain <code>imports</code> with a <code>source</code> JSON path relative to the parts
 base and mappings under <code>parts</code> and <code>hardware</code>. Each key matches a <code>name</code> in the corresponding
 source array. A mapping supplies a <code>material</code> ID and optional <code>bodies</code>. The source supplies
 <code>quantity</code> and <code>role</code>. A mapping with <code>relationship</code> links a related item such as a reusable
 tool and leaves it out of the build totals.</p>
-<p>For projects with a cost root, Bomcad reads sibling <code>bom.md</code> and <code>labor.md</code> tables under
-numbered headings. A price row carries <code>&lt;!--@category--&gt;</code> and a dollar amount in the last
-cell. Labor rows end in minutes. <code>&lt;!--parts A B:2--&gt;</code> allocates the row to A and B, weighted
-by the quantity in the cost root unless an explicit weight follows the ID. Unallocated
-amounts stay on the cost root. A <code>[$60](LABOR_RATE)</code> entry supplies an optional hourly rate.
-Direct prices exclude the costs of child parts. Missing prices stay unknown.</p>
-<p>A sibling <code>stock.json</code> supplies project resources. Available stock excludes reservations
-and orders still in transit. Balances may use reported counts, purchase lots from
-<code>purchases.export.json</code> and <code>purchases.md</code>, and recorded receipts, counts and completions.
-An allowance under <code>planning</code> gives the <code>root</code> and <code>perUnit</code> needed for a particular build.
-The app reads these records without changing them.</p>
 <h2 id="names"><a class="anchor" href="#names">Names</a></h2>
 <p>Wherever bomcad takes a name (a link, a request, a tool, a fit's side, <code>--scene</code>), one lookup
 finds it, in this order: a part's <code>id</code> (exactly, else ignoring case), a file path from the
@@ -250,7 +370,7 @@ the scene leaves the side as a solid glob, since a solid may share its name.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Check</th><th scope="col">Id</th><th scope="col">From</th></tr></thead>
 <tbody>
-<tr><td>Each <code>[[rule]]</code></td><td><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td><code>bomcad.rules.toml</code> (see <a href="../commands/"><code>COMMANDS.md</code></a>, <code>check</code>)</td></tr>
+<tr><td>Each <code>[[rule]]</code></td><td><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td><code>bomcad.rules.toml</code>: <a href="../commands/#the-rules-file">the rules file</a></td></tr>
 <tr><td>Each <code>[[fit]]</code></td><td><code>fit:</code> and its id</td><td>above</td></tr>
 <tr><td>Catalog integrity</td><td><code>catalog</code></td><td>every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
 <tr><td>Print matches the current model</td><td><code>print:</code> and the part's id</td><td>the sliced file against the part's model, below</td></tr>
@@ -274,8 +394,9 @@ since other objects may stand on it, so the times decide.</li>
 <li>The two files' times, only when they lie more than 10 minutes apart: a slice older than the
 model fails, a newer one passes.</li></ol>
 <p>When none of these decides, the check is <code>unmeasured</code> and says why; it never fails on a guess.
-A failing print check ends with the next step: the model file to slice again, and the sliced
-file to save over.
+A print check says what it found in a plain sentence ("Sliced 11 days before the model last
+changed"); its evidence keeps the measures compared, and a failing one carries the next step as
+<code>next</code>: the model file to slice again, and the sliced file to save over.
 <code>bomcad print</code> and the <code>print</code> tool give the same verdict as <code>stale</code> and <code>slice</code>.</p>
 <p>The catalog check reads only names, and is measured whenever it is listed. The others load a
 model or a sliced file: they are measured in the background after the project opens

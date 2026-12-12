@@ -535,9 +535,24 @@ fn find_comp_desc(comp: &bomcad_field::AsBuiltComponent, part_id: &str) -> Optio
     None
 }
 
+/// Strips an optional leading `compliance/` prefix so records persisted relative to workspace root
+/// (`compliance/mx-cfdi-001.xml`) and relative to `<workspace>/compliance/` (`mx-cfdi-001.xml`)
+/// resolve and deduplicate consistently.
+pub fn normalize_compliance_rel(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("compliance/")
+        .or_else(|| trimmed.strip_prefix("compliance\\"))
+        .unwrap_or(trimmed)
+}
+
 /// Discovers any compliance `.xml` / `.json` files under `<workspace>/compliance/` that are not
 /// already present in `records`.
 pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<ComplianceRecord>) {
+    for r in records.iter_mut() {
+        let normalized = r.filename.replace('\\', "/");
+        r.filename = normalize_compliance_rel(&normalized).to_string();
+    }
     let comp_dir = workspace.join("compliance");
     if !comp_dir.is_dir() {
         return;
@@ -562,7 +577,7 @@ pub fn discover_compliance_records(workspace: &Path, records: &mut Vec<Complianc
         } else if lower.contains("xrechnung") || lower.starts_with("de-") {
             ("DE", "xrechnung-3.0-ubl-2.1", "DE01")
         } else if lower.contains("us-") && lower.ends_with(".json") {
-            ("US", "us-sales-tax-json", "US01")
+            ("US", "us-sales-tax-json-v1", "US01")
         } else {
             continue;
         };

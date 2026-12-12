@@ -97,7 +97,12 @@ bound how far they can hide.</p>
 <h2 id="travel"><a class="anchor" href="#travel">Travel</a></h2>
 <p>Along the pull, the same sweep against <code>b</code> and every solid of <code>around</code> whose box meets the box
 <code>a</code> sweeps, up to 100 mm (or the travel meant, when longer). <code>blocked_by</code> is the solid met
-first. Surroundings are read as their own triangles: every crossing of them counts.</p>
+first (its file index) and <code>meets</code> its name. Surroundings are read as their own triangles: every
+crossing of them counts.</p>
+<p>The summary says the pull in words: which way (<code>up (+Z)</code>, <code>down (-Z)</code>, along <code>+X</code>, or along a
+unit vector such as <code>0.707 0 0.707</code>), how far <code>a</code> moves, and what it meets first, as in "Pulled
+down (-Z), motor moves 1.50 mm, then meets bracket.", or that nothing is in the way as far as it
+was tested. The vector itself is <code>pull.direction</code>. No number is written as <code>-0</code>.</p>
 <h2 id="sections"><a class="anchor" href="#sections">Sections</a></h2>
 <p>Through the tightest point (the midpoint of the least clearance's two points). The first
 contains the pull and the direction across the gap there (the closest points' difference, less

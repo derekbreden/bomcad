@@ -277,7 +277,9 @@ impl StockLedger {
             let entry = self.wip_by_order.entry(order_key).or_insert(Decimal::ZERO);
             *entry += payload.wip_delta;
         }
-        self.stock_history.push((env.clone(), payload));
+        let mut canonical_env = env.clone();
+        canonical_env.seq = None;
+        self.stock_history.push((canonical_env, payload));
     }
 
     fn apply_layer_delta(&mut self, delta: &LayerDelta) {

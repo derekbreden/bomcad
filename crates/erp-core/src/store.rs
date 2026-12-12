@@ -164,6 +164,44 @@ impl EventStore for InMemoryEventStore {
         Ok(appended)
     }
 
+    fn append_expected(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        expected_version: u64,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        let actual = g
+            .events
+            .iter()
+            .filter(|e| e.aggregate_type == aggregate_type && e.aggregate_id == aggregate_id)
+            .count() as u64;
+        if actual != expected_version {
+            return Err(ErpError::ConcurrencyConflict {
+                aggregate: format!("{aggregate_type}:{aggregate_id}"),
+                expected: expected_version,
+                actual,
+            });
+        }
+        let mut appended = Vec::with_capacity(events.len());
+        for ev in events {
+            if g.seen.contains(&ev.id) {
+                continue;
+            }
+            let mut e = ev.clone();
+            let seq = (g.events.len() as u64) + 1;
+            e.seq = Some(seq);
+            g.seen.insert(e.id);
+            g.events.push(e.clone());
+            appended.push(e);
+        }
+        Ok(appended)
+    }
+
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
         let g = self
             .inner
@@ -782,6 +820,65 @@ impl EventStore for JsonlSqliteStore {
     }
 }
 
+impl JsonlSqliteStore {
+    /// Exports all persisted period-close checkpoints ordered by `(company, period)`.
+    pub fn export_checkpoints(&self) -> ErpResult<Vec<Checkpoint>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        load_all_checkpoints(&conn)
+    }
+}
+
+fn row_to_checkpoint(
+    row: (String, i32, u8, String, String, i64, String, String, String),
+) -> ErpResult<Checkpoint> {
+    let (co, yr, per, cid, cocc, cnt, hash, sjson, cat) = row;
+    Ok(Checkpoint {
+        company: CompanyCode(co),
+        period: crate::calendar::FiscalPeriod::new(yr, per)?,
+        cutoff_event_id: EventId(
+            uuid::Uuid::parse_str(&cid).map_err(|e| ErpError::Storage(e.to_string()))?,
+        ),
+        cutoff_occurred_at: DateTime::parse_from_rfc3339(&cocc)
+            .map_err(|e| ErpError::Storage(e.to_string()))?
+            .with_timezone(&Utc),
+        event_count: cnt as u64,
+        state_hash: hash,
+        state_json: serde_json::from_str(&sjson)?,
+        created_at: DateTime::parse_from_rfc3339(&cat)
+            .map_err(|e| ErpError::Storage(e.to_string()))?
+            .with_timezone(&Utc),
+    })
+}
+
+fn load_all_checkpoints(conn: &Connection) -> ErpResult<Vec<Checkpoint>> {
+    let mut stmt = conn.prepare(
+        "SELECT company, period_year, period_num, cutoff_event_id, cutoff_occurred_at, \
+         event_count, state_hash, state_json, created_at FROM checkpoints \
+         ORDER BY company ASC, period_year ASC, period_num ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i32>(1)?,
+            r.get::<_, u8>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(row_to_checkpoint(r?)?);
+    }
+    Ok(out)
+}
+
 fn load_latest_checkpoint(
     conn: &Connection,
     company: &CompanyCode,
@@ -807,23 +904,7 @@ fn load_latest_checkpoint(
     let Some(row) = rows.next() else {
         return Ok(None);
     };
-    let (co, yr, per, cid, cocc, cnt, hash, sjson, cat) = row?;
-    Ok(Some(Checkpoint {
-        company: CompanyCode(co),
-        period: crate::calendar::FiscalPeriod::new(yr, per)?,
-        cutoff_event_id: EventId(
-            uuid::Uuid::parse_str(&cid).map_err(|e| ErpError::Storage(e.to_string()))?,
-        ),
-        cutoff_occurred_at: DateTime::parse_from_rfc3339(&cocc)
-            .map_err(|e| ErpError::Storage(e.to_string()))?
-            .with_timezone(&Utc),
-        event_count: cnt as u64,
-        state_hash: hash,
-        state_json: serde_json::from_str(&sjson)?,
-        created_at: DateTime::parse_from_rfc3339(&cat)
-            .map_err(|e| ErpError::Storage(e.to_string()))?
-            .with_timezone(&Utc),
-    }))
+    Ok(Some(row_to_checkpoint(row?)?))
 }
 
 // ============================================================================
@@ -867,10 +948,15 @@ impl SqliteWalServerStore {
         })
     }
 
-    /// One-way solo -> server graduation: replays all canonical Git JSONL events into the server DB.
+    /// One-way solo -> server graduation: replays all canonical Git JSONL events and period-close
+    /// checkpoints into the server DB.
     pub fn graduate_from_jsonl(&self, source: &JsonlSqliteStore) -> ErpResult<usize> {
         let events = source.export_snapshot()?;
         let appended = self.append(&events)?;
+        let checkpoints = source.export_checkpoints()?;
+        for cp in &checkpoints {
+            self.save_checkpoint(cp)?;
+        }
         Ok(appended.len())
     }
 }
@@ -884,7 +970,7 @@ impl EventStore for SqliteWalServerStore {
             .conn
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut appended = Vec::with_capacity(events.len());
         for ev in events {
             if let Some(seq) = insert_event_row(&tx, ev)? {
@@ -973,7 +1059,7 @@ impl EventStore for SqliteWalServerStore {
             .conn
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         upsert_checkpoint(&tx, cp)?;
         tx.commit()?;
         Ok(())

@@ -270,10 +270,10 @@ public struct ErpWorkbenchView: View {
     @State private var model: ErpWorkbenchModel
     @Environment(\.requests) private var environmentRequests
 
-    public init(tab: TabModel) {
+    public init(tab: TabModel, model: ErpWorkbenchModel? = nil) {
         self.tab = tab
         _model = State(
-            initialValue: ErpWorkbenchModel(
+            initialValue: model ?? ErpWorkbenchModel(
                 workspacePath: tab.project.root,
                 requests: .engine(tab.engine)
             ))
@@ -287,11 +287,7 @@ public struct ErpWorkbenchView: View {
             sectionBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task(id: tab.id) {
-            model.requests = environmentRequests ?? .engine(tab.engine)
-            await model.loadCurrentSection()
-        }
-        .task(id: model.section) {
+        .task(id: "\(tab.id.uuidString)-\(model.section.rawValue)") {
             model.requests = environmentRequests ?? .engine(tab.engine)
             await model.loadCurrentSection()
         }
@@ -394,7 +390,7 @@ private struct OverviewSectionView: View {
             }
         case .loaded(let ov):
             ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.l) {
+                VStack(alignment: .leading, spacing: Spacing.m) {
                     kpiStrip(ov)
                     entitiesCard(ov)
                     if let cons = ov.consolidation {
@@ -402,6 +398,9 @@ private struct OverviewSectionView: View {
                     }
                     if let hsm = ov.homesodamachine {
                         homesodamachineCard(hsm)
+                    }
+                    if !ov.plants.isEmpty || ov.ecm.totalEcos > 0 {
+                        plantsAndEcmCard(ov)
                     }
                 }
                 .padding(Spacing.l)
@@ -467,9 +466,9 @@ private struct OverviewSectionView: View {
                     HStack {
                         Text("Entity").frame(width: 72, alignment: .leading)
                         Text("Legal Name").frame(maxWidth: .infinity, alignment: .leading)
-                        Text("Origin").frame(width: 118, alignment: .leading)
-                        Text("Stock Subledger").frame(width: 120, alignment: .trailing)
-                        Text("GL 1300–1390").frame(width: 120, alignment: .trailing)
+                        Text("Origin").frame(width: 130, alignment: .leading)
+                        Text("Stock Subledger").frame(width: 145, alignment: .trailing)
+                        Text("GL 1300–1390").frame(width: 145, alignment: .trailing)
                         Text("Variance").frame(width: 96, alignment: .trailing)
                         Text("Events").frame(width: 64, alignment: .trailing)
                     }
@@ -494,20 +493,20 @@ private struct OverviewSectionView: View {
                             Text(co.originLabel)
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
-                                .frame(width: 118, alignment: .leading)
+                                .frame(width: 130, alignment: .leading)
 
-                            Text("\(co.stockValue) \(co.functionalCurrency)")
+                            Text("\(formatDecimalString(co.stockValue)) \(co.functionalCurrency)")
                                 .numberRole()
-                                .frame(width: 120, alignment: .trailing)
+                                .frame(width: 145, alignment: .trailing)
 
-                            Text("\(co.glInventoryValue) \(co.functionalCurrency)")
+                            Text("\(formatDecimalString(co.glInventoryValue)) \(co.functionalCurrency)")
                                 .numberRole()
-                                .frame(width: 120, alignment: .trailing)
+                                .frame(width: 145, alignment: .trailing)
 
                             HStack(spacing: 4) {
                                 Image(systemName: co.isReconciled ? "checkmark.circle.fill" : "xmark.circle.fill")
                                     .foregroundStyle(co.isReconciled ? Palette.pass : Palette.fail)
-                                Text(co.glVariance).numberRole()
+                                Text(formatDecimalString(co.glVariance)).numberRole()
                             }
                             .frame(width: 96, alignment: .trailing)
 
@@ -517,8 +516,8 @@ private struct OverviewSectionView: View {
                                 .frame(width: 64, alignment: .trailing)
                         }
                         .font(.callout)
-                        .padding(.vertical, Spacing.xs + 2)
-                        Divider()
+                        .padding(.vertical, Spacing.xs + 1)
+                        if co.id != ov.companies.last?.id { Divider() }
                     }
                 }
             }
@@ -530,18 +529,56 @@ private struct OverviewSectionView: View {
             title: "Multi-Entity Consolidation (\(cons.reportingCurrency) · \(cons.from) → \(cons.to))",
             systemImage: "scale.3d"
         ) {
-            HStack(spacing: Spacing.l) {
-                MetricReadout(label: "Revenue", value: "\(cons.totalRevenue) \(cons.reportingCurrency)")
-                MetricReadout(label: "Net Income", value: "\(cons.netIncome) \(cons.reportingCurrency)")
-                MetricReadout(label: "Assets", value: "\(cons.totalAssets) \(cons.reportingCurrency)")
-                MetricReadout(label: "Liabilities", value: "\(cons.totalLiabilities) \(cons.reportingCurrency)")
-                MetricReadout(label: "Equity", value: "\(cons.totalEquity) \(cons.reportingCurrency)")
-                MetricReadout(label: "CTA (3200)", value: "\(cons.ctaTotal) \(cons.reportingCurrency)")
-                MetricReadout(
-                    label: "BS Variance",
-                    value: cons.balanceDifference,
-                    tint: cons.isBalanced ? Palette.pass : Palette.fail
-                )
+            VStack(alignment: .leading, spacing: Spacing.m) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: Spacing.m)], alignment: .leading, spacing: Spacing.s) {
+                    MetricReadout(label: "Revenue", value: "\(formatDecimalString(cons.totalRevenue)) \(cons.reportingCurrency)")
+                    MetricReadout(label: "Net Income", value: "\(formatDecimalString(cons.netIncome)) \(cons.reportingCurrency)")
+                    MetricReadout(label: "Assets", value: "\(formatDecimalString(cons.totalAssets)) \(cons.reportingCurrency)")
+                    MetricReadout(label: "Liabilities", value: "\(formatDecimalString(cons.totalLiabilities)) \(cons.reportingCurrency)")
+                    MetricReadout(label: "Equity", value: "\(formatDecimalString(cons.totalEquity)) \(cons.reportingCurrency)")
+                    MetricReadout(label: "CTA (3200)", value: "\(formatDecimalString(cons.ctaTotal)) \(cons.reportingCurrency)")
+                    MetricReadout(
+                        label: "BS Variance",
+                        value: "\(formatDecimalString(cons.balanceDifference)) \(cons.reportingCurrency)",
+                        tint: cons.isBalanced ? Palette.pass : Palette.fail
+                    )
+                }
+
+                if !cons.entities.isEmpty {
+                    Divider()
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Entity").frame(width: 72, alignment: .leading)
+                            Text("Func. CCY").frame(width: 80, alignment: .leading)
+                            Text("Avg FX").frame(width: 92, alignment: .trailing)
+                            Text("Closing FX").frame(width: 92, alignment: .trailing)
+                            Text("Translated Net Inc.").frame(maxWidth: .infinity, alignment: .trailing)
+                            Text("Translated Assets").frame(maxWidth: .infinity, alignment: .trailing)
+                            Text("Translated Liab.").frame(maxWidth: .infinity, alignment: .trailing)
+                            Text("CTA Adj.").frame(width: 118, alignment: .trailing)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, Spacing.xs)
+                        Divider()
+
+                        ForEach(cons.entities) { ent in
+                            HStack {
+                                Text(ent.company).fontWeight(.semibold).frame(width: 72, alignment: .leading)
+                                Text(ent.functionalCurrency).foregroundStyle(.secondary).frame(width: 80, alignment: .leading)
+                                Text(ent.averageFxRate).numberRole().foregroundStyle(.secondary).frame(width: 92, alignment: .trailing)
+                                Text(ent.closingFxRate).numberRole().foregroundStyle(.secondary).frame(width: 92, alignment: .trailing)
+                                Text("\(formatDecimalString(ent.translatedNetIncome)) \(cons.reportingCurrency)").numberRole().frame(maxWidth: .infinity, alignment: .trailing)
+                                Text("\(formatDecimalString(ent.translatedAssets)) \(cons.reportingCurrency)").numberRole().frame(maxWidth: .infinity, alignment: .trailing)
+                                Text("\(formatDecimalString(ent.translatedLiabilities)) \(cons.reportingCurrency)").numberRole().frame(maxWidth: .infinity, alignment: .trailing)
+                                Text("\(formatDecimalString(ent.ctaAdjustment)) \(cons.reportingCurrency)").numberRole().foregroundStyle(.secondary).frame(width: 118, alignment: .trailing)
+                            }
+                            .font(.callout)
+                            .padding(.vertical, Spacing.xs)
+                            if ent.id != cons.entities.last?.id { Divider() }
+                        }
+                    }
+                }
             }
         }
     }
@@ -558,7 +595,7 @@ private struct OverviewSectionView: View {
                         hsm.bomIsAcyclic ? "Acyclic BOM (depth \(hsm.bomMaxDepth))" : "BOM Cycle",
                         tint: hsm.bomIsAcyclic ? Palette.pass : Palette.fail
                     )
-                    BadgePill("Spend Δ \(hsm.purchaseSpendDelta) \(hsm.currency)", tint: hsm.purchaseSpendDelta == "0.00" ? Palette.pass : Palette.fail)
+                    BadgePill("Spend Δ \(formatDecimalString(hsm.purchaseSpendDelta)) \(hsm.currency)", tint: hsm.purchaseSpendDelta == "0.00" ? Palette.pass : Palette.fail)
                     Spacer()
                     Text("\(hsm.eventsIngested.formatted()) events ingested")
                         .font(.callout)
@@ -566,14 +603,14 @@ private struct OverviewSectionView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: Spacing.m)], spacing: Spacing.s) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: Spacing.m)], alignment: .leading, spacing: Spacing.s) {
                     MetricReadout(label: "Parts Catalog", value: "\(hsm.partsTotal) parts (\(hsm.bomEdges) edges)")
                     MetricReadout(label: "Vendors / Orders", value: "\(hsm.vendorsTotal) / \(hsm.ordersTotal)")
-                    MetricReadout(label: "Computed Spend", value: "\(hsm.purchaseSpendComputed) \(hsm.currency)")
-                    MetricReadout(label: "Declared Spend", value: "\(hsm.purchaseSpendDeclared) \(hsm.currency)")
+                    MetricReadout(label: "Computed Spend", value: "\(formatDecimalString(hsm.purchaseSpendComputed)) \(hsm.currency)")
+                    MetricReadout(label: "Declared Spend", value: "\(formatDecimalString(hsm.purchaseSpendDeclared)) \(hsm.currency)")
                     MetricReadout(label: "Stock Resources", value: "\(hsm.stockResourcesTotal)")
-                    MetricReadout(label: "Labor Minutes", value: "\(hsm.laborTotalMinutes) min")
-                    MetricReadout(label: "Machine Time", value: "\(hsm.machineTimeDeclaredMinutes) min")
+                    MetricReadout(label: "Labor Minutes", value: "\(formatDecimalString(hsm.laborTotalMinutes)) min")
+                    MetricReadout(label: "Machine Time", value: "\(formatDecimalString(hsm.machineTimeDeclaredMinutes)) min")
                     MetricReadout(label: "Fitted Checks", value: "\(hsm.fittedChecksTotal)")
                 }
 
@@ -583,6 +620,48 @@ private struct OverviewSectionView: View {
                             Label(line, systemImage: "exclamationmark.triangle.fill")
                                 .font(.callout)
                                 .foregroundStyle(Palette.fail)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func plantsAndEcmCard(_ ov: ErpOverview) -> some View {
+        ErpCard(title: "Global Manufacturing Footprint & Engineering Change Impact", systemImage: "globe.americas") {
+            HStack(alignment: .top, spacing: Spacing.l) {
+                if !ov.plants.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: Spacing.m)], alignment: .leading, spacing: Spacing.s) {
+                        ForEach(ov.plants) { plant in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(plant.id).idRole(beside: .callout).fontWeight(.semibold)
+                                    BadgePill(plant.company, tint: Palette.marine)
+                                    Text("\(plant.city), \(plant.countryIso2)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(plant.name)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if ov.ecm.totalEcos > 0 {
+                    Divider()
+                        .frame(height: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Active ECO Blast Radius")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: Spacing.s) {
+                            Text("\(ov.ecm.totalEcos) ECO · \(ov.ecm.blastReports) report\(ov.ecm.blastReports == 1 ? "" : "s")")
+                                .font(.callout.weight(.semibold))
+                            BadgePill("\(formatDecimalString(ov.ecm.totalFinancialImpact)) USD exposure", tint: Palette.warning)
                         }
                     }
                 }
@@ -645,6 +724,7 @@ private struct ConfiguratorSectionView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                 ForEach(family.presets) { preset in
+                                    let isActive = preset.selections == model.selections
                                     Button {
                                         Task { await model.applyPreset(preset) }
                                     } label: {
@@ -652,11 +732,19 @@ private struct ConfiguratorSectionView: View {
                                             Image(systemName: preset.id.contains("clash") ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
                                                 .foregroundStyle(preset.id.contains("clash") ? Palette.fail : Palette.pass)
                                             Text(preset.label)
+                                                .fontWeight(isActive ? .semibold : .regular)
                                                 .lineLimit(1)
                                             Spacer()
+                                            if isActive {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(Palette.marine)
+                                            }
                                         }
+                                        .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(.bordered)
+                                    .tint(isActive ? Palette.marine : nil)
                                     .controlSize(.small)
                                 }
                             }
@@ -752,7 +840,7 @@ private struct ConfiguratorSectionView: View {
             }
         case .loaded(let res):
             ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.l) {
+                VStack(alignment: .leading, spacing: Spacing.m) {
                     verdictBanner(res)
                     if !res.constraintViolations.isEmpty {
                         constraintViolationsCard(res.constraintViolations)
@@ -888,10 +976,10 @@ private struct ConfiguratorSectionView: View {
     }
 
     private func pricingStrip(_ res: ErpConfigureResult) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: Spacing.m)], spacing: Spacing.s) {
-            KpiCard(title: "Selling Price", value: "\(res.sellingPrice) \(res.currency)", subtitle: "Margin \(res.marginPct)%", tint: Palette.marine)
-            KpiCard(title: "Unit Cost", value: "\(res.unitCost) \(res.currency)", subtitle: "Mat \(res.materialCost) + Conv \(res.conversionCost)", tint: .secondary)
-            KpiCard(title: "Gross Margin", value: "\(res.grossMargin) \(res.currency)", subtitle: "\(res.bom.count) BOM lines", tint: Palette.pass)
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Spacing.m), count: 4), spacing: Spacing.s) {
+            KpiCard(title: "Selling Price", value: "\(formatDecimalString(res.sellingPrice)) \(res.currency)", subtitle: "Margin \(res.marginPct)%", tint: Palette.marine)
+            KpiCard(title: "Unit Cost", value: "\(formatDecimalString(res.unitCost)) \(res.currency)", subtitle: "Mat \(formatDecimalString(res.materialCost)) + Conv \(formatDecimalString(res.conversionCost))", tint: .secondary)
+            KpiCard(title: "Gross Margin", value: "\(formatDecimalString(res.grossMargin)) \(res.currency)", subtitle: "\(res.bom.count) BOM lines", tint: Palette.pass)
             KpiCard(title: "Total Lead Time", value: "\(res.leadDays) days", subtitle: "Shop \(res.shopLeadDays)d · Proc \(res.procurementLeadDays)d", tint: .secondary)
         }
     }
@@ -901,10 +989,10 @@ private struct ConfiguratorSectionView: View {
             VStack(spacing: 0) {
                 HStack {
                     Text("Check").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Solids").frame(width: 180, alignment: .leading)
-                    Text("Measured").frame(width: 90, alignment: .trailing)
-                    Text("Target").frame(width: 82, alignment: .trailing)
-                    Text("Status").frame(width: 82, alignment: .trailing)
+                    Text("Solids").frame(width: 268, alignment: .leading)
+                    Text("Measured").frame(width: 88, alignment: .trailing)
+                    Text("Target").frame(width: 78, alignment: .trailing)
+                    Text("Status").frame(width: 70, alignment: .trailing)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -919,25 +1007,25 @@ private struct ConfiguratorSectionView: View {
                         Text("\(c.sideA.joined(separator: ",")) ↔ \(c.sideB.joined(separator: ","))")
                             .idRole(beside: .callout)
                             .lineLimit(1)
-                            .frame(width: 180, alignment: .leading)
+                            .frame(width: 268, alignment: .leading)
                         Text(String(format: "%.2f mm", c.gapMm))
                             .numberRole()
                             .foregroundStyle(c.passed ? Color.primary : Palette.fail)
-                            .frame(width: 90, alignment: .trailing)
+                            .frame(width: 88, alignment: .trailing)
                         Text(String(format: "≥ %.1f mm", c.targetMinGapMm))
                             .numberRole()
                             .foregroundStyle(.secondary)
-                            .frame(width: 82, alignment: .trailing)
+                            .frame(width: 78, alignment: .trailing)
                         HStack(spacing: 4) {
                             Image(systemName: c.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
                                 .foregroundStyle(c.passed ? Palette.pass : Palette.fail)
                             Text(c.passed ? "Pass" : "Fail")
                         }
-                        .frame(width: 82, alignment: .trailing)
+                        .frame(width: 70, alignment: .trailing)
                     }
                     .font(.callout)
-                    .padding(.vertical, Spacing.xs + 1)
-                    Divider()
+                    .padding(.vertical, 3)
+                    if c.id != checks.last?.id { Divider() }
                 }
             }
         }
@@ -951,8 +1039,8 @@ private struct ConfiguratorSectionView: View {
                     Text("Part ID").frame(width: 145, alignment: .leading)
                     Text("Description").frame(maxWidth: .infinity, alignment: .leading)
                     Text("Qty").frame(width: 72, alignment: .trailing)
-                    Text("Extended").frame(width: 100, alignment: .trailing)
-                    Text("Lead").frame(width: 56, alignment: .trailing)
+                    Text("Extended").frame(width: 110, alignment: .trailing)
+                    Text("Lead").frame(width: 52, alignment: .trailing)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -965,12 +1053,12 @@ private struct ConfiguratorSectionView: View {
                         Text(line.partId).idRole(beside: .callout).lineLimit(1).frame(width: 145, alignment: .leading)
                         Text(line.description).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                         Text("\(line.qty) \(line.unit)").numberRole().frame(width: 72, alignment: .trailing)
-                        Text("\(line.extendedCost) \(line.currency)").numberRole().frame(width: 100, alignment: .trailing)
-                        Text("\(line.leadTimeDays)d").numberRole().foregroundStyle(.secondary).frame(width: 56, alignment: .trailing)
+                        Text("\(formatDecimalString(line.extendedCost)) \(line.currency)").numberRole().frame(width: 110, alignment: .trailing)
+                        Text("\(line.leadTimeDays)d").numberRole().foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
                     }
                     .font(.callout)
-                    .padding(.vertical, Spacing.xs)
-                    Divider()
+                    .padding(.vertical, 3)
+                    if line.id != res.bom.last?.id { Divider() }
                 }
             }
         }
@@ -999,8 +1087,8 @@ private struct ConfiguratorSectionView: View {
                         Text("\(op.runMinutes) m").numberRole().frame(width: 74, alignment: .trailing)
                     }
                     .font(.callout)
-                    .padding(.vertical, Spacing.xs)
-                    Divider()
+                    .padding(.vertical, 3)
+                    if op.id != ops.last?.id { Divider() }
                 }
             }
         }
@@ -1285,26 +1373,115 @@ private struct AuditComplianceSectionView: View {
                 Task { await model.loadAudit() }
             }
         case .loaded(let report):
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.l) {
+            VStack(alignment: .leading, spacing: Spacing.m) {
+                auditKpiStrip(report)
+                HStack(alignment: .top, spacing: Spacing.l) {
                     sapCard(report.sap)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     complianceCard(report.compliance)
+                        .frame(width: 530, alignment: .top)
+                        .frame(maxHeight: .infinity, alignment: .top)
                 }
-                .padding(Spacing.l)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .padding(Spacing.l)
         }
+    }
+
+    private func auditKpiStrip(_ report: ErpAuditReport) -> some View {
+        let sap = report.sap
+        let comp = report.compliance
+        let countries = Set(comp.artifacts.map { String($0.jurisdiction.prefix(2)).uppercased() }).sorted().joined(separator: " · ")
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Spacing.m), count: 4), spacing: Spacing.m) {
+            KpiCard(
+                title: "SAP Shadow Anomalies",
+                value: "\(sap.summary.totalAnomalies)",
+                subtitle: "\(sap.summary.criticalCount) critical · \(sap.summary.errorCount) error · \(sap.summary.warningCount) warning",
+                tint: sap.summary.criticalCount > 0 ? Palette.fail : Palette.warning
+            )
+            KpiCard(
+                title: "Cross-ERP Rescue STO Plans",
+                value: "\(sap.summary.rescuePlanCount)",
+                subtitle: sap.summary.rescuePlanCount > 0 ? "Rescues \(sap.summary.totalRescuedQty) units across S/4 → B1" : "No regional stockouts",
+                tint: Palette.marine
+            )
+            KpiCard(
+                title: "Statutory Tax & E-Invoice Proof",
+                value: "\(comp.passedCount)/\(comp.totalCount) Valid",
+                subtitle: comp.failedCount == 0 ? "\(countries.isEmpty ? "DE · MX · US" : countries) verified" : "\(comp.failedCount) failed validation",
+                tint: comp.failedCount == 0 ? Palette.pass : Palette.fail
+            )
+            KpiCard(
+                title: "Audit Engine Mode",
+                value: sap.source == "live_csv" ? "Live S/4 + B1 CSVs" : sap.source.capitalized,
+                subtitle: "xmllint XSD + Schematron + OpenSSL",
+                tint: Palette.marine
+            )
+        }
+    }
+
+    private func prioritizedAnomalies(for sap: ErpAuditReport.SapAudit) -> [ErpAuditReport.SapAudit.Anomaly] {
+        model.filteredSapAnomalies.sorted { lhs, rhs in
+            let rank: (ErpAuditReport.SapAudit.Anomaly) -> Int = { a in
+                if a.hasRescuePlan || a.rescuePlan != nil { return 0 }
+                switch a.severity.lowercased() {
+                case "critical": return 1
+                case "error": return 2
+                default: return 3
+                }
+            }
+            return rank(lhs) < rank(rhs)
+        }
+    }
+
+    private func displayFormat(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        switch cleaned.lowercased() {
+        case "mx-cfdi-4.0-xml": return "SAT CFDI 4.0 XML"
+        case "xrechnung-3.0-ubl-2.1": return "XRechnung 3.0 (UBL 2.1)"
+        case "peppol-bis-3.0-ubl-2.1": return "Peppol BIS 3.0 (UBL 2.1)"
+        case "us-sales-tax-json-v1": return "US Sales Tax Invoice JSON"
+        case "ussalestaxreturnjson": return "US Sales Tax Return JSON"
+        case "gobdgdpdupackage": return "DE GoBD / GDPdU Archive"
+        default: return cleaned
+        }
+    }
+
+    private func prioritizedArtifacts(for comp: ErpAuditReport.ComplianceAudit) -> [ErpAuditReport.ComplianceAudit.Artifact] {
+        // Surface verified on-disk artifacts across all three jurisdictions (MX, DE, US) at the top.
+        let order: (ErpAuditReport.ComplianceAudit.Artifact) -> (Int, Int, String) = { art in
+            let hasPathRank = art.path != nil ? 0 : 1
+            let name = art.filename.lowercased()
+            let fmt = displayFormat(art.format).lowercased()
+            let kindRank: Int
+            if art.fiscalUuid != nil && name.contains("domestic") { kindRank = 0 }
+            else if name.contains("de-xrechnung-2026") { kindRank = 1 }
+            else if name.contains("us-sales-tax-return") { kindRank = 2 }
+            else if name.contains("de-peppol") { kindRank = 3 }
+            else if name.contains("us-invoice-01") { kindRank = 4 }
+            else if art.fiscalUuid != nil { kindRank = 5 }
+            else if fmt.contains("gobd") || name.contains("gobd") { kindRank = 6 }
+            else if fmt.contains("xrechnung") { kindRank = 7 }
+            else if fmt.contains("sales tax") { kindRank = 8 }
+            else { kindRank = 9 }
+            return (hasPathRank, kindRank, art.filename)
+        }
+        return comp.artifacts.sorted { order($0) < order($1) }
     }
 
     private func sapCard(_ sap: ErpAuditReport.SapAudit) -> some View {
         @Bindable var model = model
+        let rescuePlans: [ErpAuditReport.SapAudit.RescuePlan] = sap.rescuePlans.isEmpty
+            ? sap.anomalies.compactMap(\.rescuePlan)
+            : sap.rescuePlans
+        let items = prioritizedAnomalies(for: sap)
+
         return ErpCard(title: "SAP S/4HANA + Business One (B1) Shadow-Diff Audit", systemImage: "exclamationmark.shield") {
-            VStack(alignment: .leading, spacing: Spacing.m) {
-                HStack(spacing: Spacing.l) {
-                    MetricReadout(label: "Total Anomalies", value: "\(sap.summary.totalAnomalies)")
-                    MetricReadout(label: "Critical", value: "\(sap.summary.criticalCount)", tint: sap.summary.criticalCount > 0 ? Palette.fail : .secondary)
-                    MetricReadout(label: "Errors", value: "\(sap.summary.errorCount)", tint: sap.summary.errorCount > 0 ? Palette.warning : .secondary)
-                    MetricReadout(label: "Warnings", value: "\(sap.summary.warningCount)")
-                    MetricReadout(label: "Rescue Plans", value: "\(sap.summary.rescuePlanCount)", tint: Palette.marine)
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                HStack(spacing: Spacing.s) {
+                    Text("\(items.count) of \(sap.summary.totalAnomalies) findings")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Picker("Severity", selection: $model.auditSeverityFilter) {
                         Text("All").tag("all")
@@ -1317,7 +1494,38 @@ private struct AuditComplianceSectionView: View {
                     .frame(width: 240)
                 }
 
-                if model.filteredSapAnomalies.isEmpty {
+                if !rescuePlans.isEmpty {
+                    ForEach(rescuePlans) { plan in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: Spacing.s) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .foregroundStyle(Palette.marine)
+                                Text("Automated Cross-ERP Rescue STO Plan · \(plan.b1DocNum)")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(Palette.marine)
+                                Spacer()
+                                BadgePill("Rescued \(plan.rescuedQty)/\(plan.shortfallQty) \(plan.unit)", tint: Palette.pass)
+                            }
+                            Text("Customer \(plan.customerCode) at \(plan.b1Entity)/\(plan.b1Plant) short \(plan.shortfallQty) \(plan.unit) of \(plan.canonicalPartId) (local avail \(plan.localAvailableQty))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(plan.legs) { leg in
+                                Text("↳ Transfer \(leg.transferQty) \(leg.unit) \(leg.canonicalPartId): \(leg.fromCompany)/\(leg.fromPlant) (\(leg.fromStorageLocation)) → \(leg.toCompany)/\(leg.toPlant) (\(leg.toWarehouse)) · \(leg.estimatedLeadDays)d lead")
+                                    .font(.caption.weight(.medium))
+                                    .numberRole()
+                            }
+                        }
+                        .padding(Spacing.s)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Palette.marine.opacity(0.09), in: .rect(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Palette.marine.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+                }
+
+                if items.isEmpty {
                     Text(sap.source == "none"
                         ? "No SAP S/4 or B1 CSV extracts found in this workspace."
                         : "No anomalies match the selected severity filter.")
@@ -1325,112 +1533,158 @@ private struct AuditComplianceSectionView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Divider()
-                    ForEach(model.filteredSapAnomalies) { anomaly in
-                        VStack(alignment: .leading, spacing: Spacing.xs) {
-                            HStack(spacing: Spacing.s) {
-                                BadgePill(
-                                    anomaly.severity.uppercased(),
-                                    tint: anomaly.severity == "critical" ? Palette.fail : (anomaly.severity == "error" ? Palette.warning : .secondary)
-                                )
-                                BadgePill(anomaly.categoryLabel, tint: Palette.marine)
-                                Text(anomaly.code).idRole(beside: .callout)
-                                Text(anomaly.recordId).idRole(beside: .callout)
-                                Spacer()
-                                Text(anomaly.entities.joined(separator: " · "))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(anomaly.description)
-                                .font(.callout)
-                            Text("Remediation: \(anomaly.remediation)")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-
-                            if let plan = anomaly.rescuePlan {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Rescue STO Plan · \(plan.b1DocNum) · Rescued \(plan.rescuedQty)/\(plan.shortfallQty) \(plan.unit)")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Palette.marine)
-                                    ForEach(plan.legs) { leg in
-                                        Text("  Transfer \(leg.transferQty) \(leg.unit) of \(leg.canonicalPartId): \(leg.fromCompany)/\(leg.fromPlant) (\(leg.fromStorageLocation)) → \(leg.toCompany)/\(leg.toPlant) (\(leg.toWarehouse)) · \(leg.estimatedLeadDays)d")
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: Spacing.s) {
+                            ForEach(items) { anomaly in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        BadgePill(
+                                            anomaly.severity.uppercased(),
+                                            tint: anomaly.severity == "critical" ? Palette.fail : (anomaly.severity == "error" ? Palette.warning : .secondary)
+                                        )
+                                        BadgePill(anomaly.categoryLabel, tint: Palette.marine)
+                                        Text(anomaly.code)
+                                            .idRole(beside: .caption)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(anomaly.entities.joined(separator: " · "))
                                             .font(.caption)
-                                            .numberRole()
+                                            .foregroundStyle(.secondary)
                                     }
+                                    Text(anomaly.description)
+                                        .font(.callout)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text("Remediation: \(anomaly.remediation)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                .padding(Spacing.s)
-                                .background(Palette.marine.opacity(0.08), in: .rect(cornerRadius: 6))
+                                if anomaly.id != items.last?.id { Divider() }
                             }
                         }
-                        if anomaly.id != model.filteredSapAnomalies.last?.id { Divider() }
+                        .padding(.trailing, Spacing.xs)
                     }
                 }
             }
+            .frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
     private func complianceCard(_ comp: ErpAuditReport.ComplianceAudit) -> some View {
-        ErpCard(title: "Statutory Tax & E-Invoice Compliance (US / DE / MX)", systemImage: "doc.badge.checkmark") {
-            VStack(alignment: .leading, spacing: Spacing.m) {
-                HStack(spacing: Spacing.l) {
-                    MetricReadout(label: "Artifacts Verified", value: "\(comp.totalCount)")
-                    MetricReadout(label: "Passed", value: "\(comp.passedCount)", tint: Palette.pass)
-                    MetricReadout(label: "Failed", value: "\(comp.failedCount)", tint: comp.failedCount > 0 ? Palette.fail : .secondary)
+        let groupedCounts: [(String, Int, Int)] = Dictionary(grouping: comp.artifacts) {
+            String($0.jurisdiction.prefix(2)).uppercased()
+        }
+            .map { key, list in (key, list.filter(\.valid).count, list.count) }
+            .sorted { $0.0 < $1.0 }
+        let ordered = prioritizedArtifacts(for: comp)
+
+        return ErpCard(title: "Statutory Tax & E-Invoice Compliance (US / DE / MX)", systemImage: "doc.badge.checkmark") {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                HStack(spacing: Spacing.s) {
+                    ForEach(groupedCounts, id: \.0) { jur, passed, total in
+                        BadgePill("\(jur): \(passed)/\(total) valid", tint: passed == total ? Palette.pass : Palette.fail)
+                    }
+                    Spacer()
                 }
 
-                if comp.artifacts.isEmpty {
+                if ordered.isEmpty {
                     Text("No statutory compliance artifacts found under `compliance/` in this workspace.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
                     Divider()
-                    ForEach(comp.artifacts) { art in
-                        HStack(alignment: .top, spacing: Spacing.m) {
-                            Image(systemName: art.valid ? "checkmark.seal.fill" : "xmark.seal.fill")
-                                .font(.title3)
-                                .foregroundStyle(art.valid ? Palette.pass : Palette.fail)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: Spacing.s) {
+                            ForEach(ordered) { art in
+                                HStack(alignment: .top, spacing: Spacing.s) {
+                                    Image(systemName: art.valid ? "checkmark.seal.fill" : "xmark.seal.fill")
+                                        .font(.body)
+                                        .foregroundStyle(art.valid ? Palette.pass : Palette.fail)
+                                        .padding(.top, 2)
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: Spacing.s) {
-                                    BadgePill(art.jurisdiction, tint: Palette.marine)
-                                    Text(art.format).font(.callout.weight(.semibold))
-                                    Text(art.invoiceId).idRole(beside: .callout)
-                                    Text("(\(art.company))").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text(art.validator)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                if let uuid = art.fiscalUuid {
-                                    Text("SAT UUID: \(uuid)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(Palette.marine)
-                                        .textSelection(.enabled)
-                                }
-                                Text(art.summary)
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                ForEach(art.errors, id: \.self) { err in
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(Palette.fail)
-                                }
-                            }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            BadgePill(art.jurisdiction, tint: Palette.marine)
+                                            Text(displayFormat(art.format))
+                                                .font(.callout.weight(.semibold))
+                                                .lineLimit(1)
+                                            Text("(\(art.company))")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        HStack(spacing: 6) {
+                                            Text(art.invoiceId)
+                                                .idRole(beside: .caption)
+                                                .lineLimit(1)
+                                            Text("· \(art.filename)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Text(art.validator)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        if let uuid = art.fiscalUuid {
+                                            Text("SAT UUID: \(uuid)")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(Palette.marine)
+                                                .textSelection(.enabled)
+                                                .lineLimit(1)
+                                        }
+                                        ForEach(art.errors, id: \.self) { err in
+                                            Text(err)
+                                                .font(.caption)
+                                                .foregroundStyle(Palette.fail)
+                                        }
+                                    }
 
-                            Spacer()
+                                    Spacer(minLength: 4)
 
-                            if let path = art.path {
-                                Button("Reveal") {
-                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                                    if let path = art.path {
+                                        Button("Reveal") {
+                                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                if art.id != ordered.last?.id { Divider() }
                             }
                         }
-                        if art.id != comp.artifacts.last?.id { Divider() }
+                        .padding(.trailing, Spacing.xs)
                     }
                 }
             }
+            .frame(maxHeight: .infinity, alignment: .top)
         }
     }
+}
+
+// MARK: - Exact-Precision Decimal Grouping
+
+/// Formats an exact decimal string with thousand separators without floating-point rounding.
+private func formatDecimalString(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return raw }
+    let negative = trimmed.hasPrefix("-")
+    let body = negative ? String(trimmed.dropFirst()) : trimmed
+    let parts = body.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+    let intPart = String(parts[0])
+    guard intPart.allSatisfy(\.isNumber), intPart.count > 3 else { return trimmed }
+    var grouped = ""
+    let chars = Array(intPart)
+    for (idx, ch) in chars.enumerated() {
+        if idx > 0 && (chars.count - idx) % 3 == 0 {
+            grouped.append(",")
+        }
+        grouped.append(ch)
+    }
+    let prefix = negative ? "-" : ""
+    if parts.count == 2 {
+        return "\(prefix)\(grouped).\(parts[1])"
+    }
+    return "\(prefix)\(grouped)"
 }
 
 // MARK: - Reusable Native macOS Components

@@ -34,7 +34,7 @@ use crate::ops_api::{
 };
 use crate::rbac::{authorize, extract_actor, write_permission_for_aggregate};
 use crate::state::AppState;
-use crate::workspace::detect_hsm_root;
+use crate::workspace::{detect_hsm_root, normalize_compliance_rel};
 
 /// Standard API envelope: `{ "ok": true, "data": ... }` or `{ "ok": false, "error": "..." }`.
 pub type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
@@ -1304,7 +1304,7 @@ async fn api_compliance_artifact_xml(
             .unwrap_or_else(|| id.clone())
     };
 
-    let Some(file_path) = safe_join_under(&comp_dir, &filename) else {
+    let Some(file_path) = safe_join_under(&comp_dir, normalize_compliance_rel(&filename)) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "invalid compliance artifact path" })),
@@ -1374,7 +1374,7 @@ async fn api_compliance_validate(
                 continue;
             }
         }
-        let Some(path) = safe_join_under(&comp_dir, &rec.filename) else {
+        let Some(path) = safe_join_under(&comp_dir, normalize_compliance_rel(&rec.filename)) else {
             rec.valid = false;
             rec.errors = vec![format!("invalid artifact path '{}'", rec.filename)];
             failed_count += 1;

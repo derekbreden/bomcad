@@ -647,3 +647,57 @@ private func scriptedRequests(_ replies: [String: String]) -> Requests {
     await model.applyPreset(hsmClash)
     #expect(model.configuration?.value?.status == .blockedByGeometry)
 }
+
+@MainActor
+@Test func erpWorkbenchExecutesAllFiveLiveFfiOpsEndToEnd() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appending(path: "bomcad-swift-erp-all5-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let engine = try Engine(cacheDirectory: tmp)
+    let volttrackPath = "/Users/derekbredensteiner/.gemini/antigravity/brain/e47eb27d-eeb0-49fd-a737-a970bb560845/scratch/volttrack-workspace"
+    let hasVolttrack = FileManager.default.fileExists(atPath: volttrackPath + "/server.sqlite")
+    let workspace = hasVolttrack
+        ? volttrackPath
+        : URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "../../../examples/pump-mount")
+            .standardizedFileURL.path
+
+    let model = ErpWorkbenchModel(workspacePath: workspace, requests: .engine(engine))
+
+    await model.loadOverview()
+    let ov = try #require(model.overview.value)
+    #expect(ov.allLedgersReconciled)
+
+    await model.loadLedger()
+    let ledger = try #require(model.ledger.value)
+    #expect(ledger.allReconciled)
+
+    await model.loadMrp()
+    let mrp = try #require(model.mrp.value)
+
+    await model.loadFamiliesIfNeeded()
+    let cfg = try #require(model.configuration?.value)
+    #expect(cfg.status == .verified)
+    #expect(!cfg.bom.isEmpty)
+    #expect(!cfg.fitResults.isEmpty)
+
+    await model.loadAudit()
+    let audit = try #require(model.audit.value)
+    #expect(audit.compliance.failedCount == 0)
+
+    if hasVolttrack {
+        #expect(ov.mode == "enterprise_server")
+        #expect(Set(ov.companies.map(\.code)) == ["US01", "DE01", "MX01"])
+        #expect(ov.consolidation?.isBalanced == true)
+        #expect(ov.consolidation?.balanceDifference == "0.00")
+        #expect(ov.homesodamachine?.isClean == true)
+        #expect(ov.homesodamachine?.purchaseSpendDelta == "0.00")
+        #expect(mrp.hasMrpData)
+        #expect(!mrp.md04Lists.isEmpty)
+        #expect(audit.sap.summary.totalAnomalies > 0)
+        #expect(audit.sap.summary.rescuePlanCount >= 1)
+        #expect(audit.compliance.passedCount > 0)
+    }
+}
