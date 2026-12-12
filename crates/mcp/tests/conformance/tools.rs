@@ -2,7 +2,7 @@
 //! hook.
 
 use crate::common::*;
-use bomcad_mcp::{Activity, Server, Tool, ToolResult, ToolSet, Transport};
+use bomcad_mcp::{Activity, Resource, ResourceContent, Server, Tool, ToolResult, ToolSet, Transport};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -170,4 +170,78 @@ fn activity_hook_hears_each_call() {
     assert!(heard[1].took.as_millis() >= 50);
     assert!(heard.iter().all(|a| a.transport == Transport::Http));
     assert!(!format!("{heard:?}").contains("secret words"));
+}
+
+struct WithApp;
+
+impl ToolSet for WithApp {
+    fn instructions(&self) -> String {
+        "App test".to_owned()
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        vec![
+            Tool::new("open_view", "Opens a UI.", json!({"type": "object"}))
+                .meta(json!({"ui": {"resourceUri": "ui://demo/app.html"}})),
+        ]
+    }
+
+    fn call(&self, _name: &str, _arguments: &Map<String, Value>) -> ToolResult {
+        ToolResult::Json(json!({"ok": true}))
+    }
+
+    fn resources(&self) -> Vec<Resource> {
+        vec![
+            Resource::new("ui://demo/app.html", "Demo app", "text/html;profile=mcp-app")
+                .title("Demo")
+                .meta(json!({"ui": {"prefersBorder": false}})),
+        ]
+    }
+
+    fn read_resource(&self, uri: &str) -> Option<ResourceContent> {
+        (uri == "ui://demo/app.html").then(|| ResourceContent::Text {
+            text: "<!doctype html><html><body>hi</body></html>".to_owned(),
+            mime_type: "text/html;profile=mcp-app".to_owned(),
+            meta: Some(json!({"ui": {"prefersBorder": false}})),
+        })
+    }
+}
+
+/// Tool `_meta`, `resources/list`, `resources/read`, and MCP App capability advertisement work
+/// across both legacy sessions and 2026-07-28 stateless HTTP.
+#[test]
+fn resources_and_tool_meta_work_in_legacy_and_modern() {
+    let server = Server::new("demo-app", "1.0.0", WithApp).unwrap();
+    let http = start_with(server, limits());
+
+    // Modern 2026-07-28
+    let disc = post_modern(http.port(), &modern(json!(1), "server/discover", json!({}))).json();
+    assert!(disc["result"]["capabilities"]["resources"].is_object(), "{disc}");
+    assert!(disc["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/ui"].is_object(), "{disc}");
+    let listed = post_modern(http.port(), &modern(json!(2), "tools/list", json!({}))).json();
+    assert_eq!(listed["result"]["tools"][0]["_meta"]["ui"]["resourceUri"], "ui://demo/app.html");
+    let res_list = post_modern(http.port(), &modern(json!(3), "resources/list", json!({}))).json();
+    assert_eq!(res_list["result"]["resources"][0]["uri"], "ui://demo/app.html");
+    let read = post_modern(http.port(), &modern(json!(4), "resources/read", json!({"uri": "ui://demo/app.html"}))).json();
+    assert_eq!(read["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
+    assert!(read["result"]["contents"][0]["text"].as_str().unwrap().contains("<body>hi</body>"));
+    let missing = post_modern(http.port(), &modern(json!(5), "resources/read", json!({"uri": "ui://demo/nope.html"})));
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.json()["error"]["code"], -32002);
+
+    // Legacy 2025-11-25
+    let (init, sid) = initialize(http.port(), "2025-11-25");
+    let init_json = init.json();
+    assert!(init_json["result"]["capabilities"]["resources"].is_object(), "{init_json}");
+    assert!(init_json["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/ui"].is_object(), "{init_json}");
+    let leg_read = post_legacy(
+        http.port(),
+        &sid,
+        "2025-11-25",
+        &json!({"jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": {"uri": "ui://demo/app.html"}}),
+    )
+    .json();
+    assert!(leg_read["result"]["contents"][0]["text"].as_str().unwrap().contains("<body>hi</body>"));
+
+    http.stop();
 }

@@ -44,4 +44,9 @@ pub use schema::KEYWORDS;
 pub use server::{Activity, InvalidTool, LEGACY, MODERN, SUPPORTED, Server, Transport};
 pub use setup::{AgentApp, NAME, Paste, SetupLine, setup_lines};
 pub use stdio::{MAX_LINE, serve_lines, serve_stdio};
-pub use tools::{Annotations, Tool, ToolResult, ToolSet};
+pub use tools::{Annotations, Resource, ResourceContent, Tool, ToolResult, ToolSet};
+
+/// Standard base64 (RFC 4648) encoding for binary payloads in MCP tool results.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    base64::encode(bytes)
+}

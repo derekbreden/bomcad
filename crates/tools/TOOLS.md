@@ -28,6 +28,9 @@ mm³, in the world frame with +Z up. Every reply that shows something carries th
 | `checks` | Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; `measure: true` measures now and waits. |
 | `pick` | What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it. |
 | `reference` | The full text of a format: `project` ([`PROJECT.md`](../project/PROJECT.md)), `rules`, `links`, `picks`, `requests` ([`API.md`](../service/API.md)). |
+| `view_3d` | Opens or updates the interactive 3D MCP App side panel (`ui://bomcad/viewer.html`) for a project model or scene file, with pick mode and a link to Bomcad for Mac. |
+| `open_model_file` | Host-invoked custom file viewer (`ui://bomcad/file-viewer.html`) for `.mesh`, `.glb`, and `.stl` files in MCP App hosts (Antigravity, Codex). |
+| `viewer_bytes` | App-only helper (`visibility: ["app"]`) that streams base64 geometry bytes to the interactive 3D viewer iframe without storing large payloads in the chat transcript. |
 
 A failed call is a tool error whose first line says what happened and whose second says what to
 do, with the nearest names when a name found nothing. An argument a tool does not take, or of

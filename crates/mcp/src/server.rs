@@ -4,7 +4,7 @@
 use crate::{
     base64,
     schema,
-    tools::{Tool, ToolResult, ToolSet},
+    tools::{ResourceContent, Tool, ToolResult, ToolSet},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -31,6 +31,7 @@ pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_REQUEST: i64 = -32600;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
+pub(crate) const RESOURCE_NOT_FOUND: i64 = -32002;
 pub(crate) const HEADER_MISMATCH: i64 = -32020;
 pub(crate) const UNSUPPORTED_VERSION: i64 = -32022;
 
@@ -75,6 +76,8 @@ struct Inner {
     set: Box<dyn ToolSet>,
     tools: Vec<Tool>,
     listing: Vec<Value>,
+    resources: Vec<Value>,
+    has_ui_app: bool,
     activity: RwLock<Option<ActivityHook>>,
 }
 
@@ -124,7 +127,34 @@ impl Server {
             if let Some(annotations) = tool.annotations.to_json() {
                 entry["annotations"] = annotations;
             }
+            if let Some(meta) = &tool.meta {
+                entry["_meta"] = meta.clone();
+            }
             listing.push(entry);
+        }
+        let mut resources = Vec::new();
+        let mut has_ui_app = false;
+        for resource in set.resources() {
+            if resource.uri.is_empty() {
+                return Err(InvalidTool("a resource must have a non-empty uri".to_owned()));
+            }
+            if resources.iter().any(|r: &Value| r["uri"] == resource.uri.as_str()) {
+                return Err(InvalidTool(format!("two resources have uri {}", resource.uri)));
+            }
+            if resource.uri.starts_with("ui://") {
+                has_ui_app = true;
+            }
+            let mut entry = json!({"uri": resource.uri, "name": resource.name, "mimeType": resource.mime_type});
+            if let Some(title) = &resource.title {
+                entry["title"] = json!(title);
+            }
+            if let Some(description) = &resource.description {
+                entry["description"] = json!(description);
+            }
+            if let Some(meta) = &resource.meta {
+                entry["_meta"] = meta.clone();
+            }
+            resources.push(entry);
         }
         Ok(Server {
             inner: Arc::new(Inner {
@@ -133,6 +163,8 @@ impl Server {
                 set: Box::new(set),
                 tools,
                 listing,
+                resources,
+                has_ui_app,
                 activity: RwLock::new(None),
             }),
         })
@@ -163,9 +195,16 @@ impl Server {
             return Err(Fault::params("initialize needs params.clientInfo with a name and a version, both strings"));
         }
         let version = LEGACY.iter().find(|v| **v == requested).copied().unwrap_or(LEGACY[0]);
+        let mut capabilities = json!({"tools": {"listChanged": false}});
+        if !self.inner.resources.is_empty() {
+            capabilities["resources"] = json!({"subscribe": false, "listChanged": false});
+        }
+        if self.inner.has_ui_app {
+            capabilities["extensions"] = json!({"io.modelcontextprotocol/ui": {}});
+        }
         let result = json!({
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": capabilities,
             "serverInfo": self.server_info(),
             "instructions": self.inner.set.instructions(),
         });
@@ -181,6 +220,11 @@ impl Server {
                 Ok(json!({"tools": self.inner.listing}))
             }
             "tools/call" => self.call(params, false, via),
+            "resources/list" if !self.inner.resources.is_empty() => {
+                refuse_cursor(params)?;
+                Ok(json!({"resources": self.inner.resources}))
+            }
+            "resources/read" if !self.inner.resources.is_empty() => self.read_resource(params, false),
             "initialize" => Err(Fault::new(INVALID_REQUEST, "this session is already initialized; start a new one to initialize again")),
             other => Err(Fault::method(other)),
         }
@@ -198,23 +242,71 @@ impl Server {
             return Err(Fault::params(&format!("params._meta needs \"{META_CAPABILITIES}\", an object")).status(400));
         }
         let mut result = match method {
-            "server/discover" => json!({
-                "supportedVersions": SUPPORTED,
-                "capabilities": {"tools": {}},
-                "instructions": self.inner.set.instructions(),
-                "ttlMs": TTL_MS,
-                "cacheScope": "private",
-            }),
+            "server/discover" => {
+                let mut capabilities = json!({"tools": {}});
+                if !self.inner.resources.is_empty() {
+                    capabilities["resources"] = json!({});
+                }
+                if self.inner.has_ui_app {
+                    capabilities["extensions"] = json!({"io.modelcontextprotocol/ui": {}});
+                }
+                json!({
+                    "supportedVersions": SUPPORTED,
+                    "capabilities": capabilities,
+                    "instructions": self.inner.set.instructions(),
+                    "ttlMs": TTL_MS,
+                    "cacheScope": "private",
+                })
+            }
             "tools/list" => {
                 refuse_cursor(Some(params))?;
                 json!({"tools": self.inner.listing, "ttlMs": TTL_MS, "cacheScope": "private"})
             }
             "tools/call" => self.call(Some(params), true, via)?,
+            "resources/list" if !self.inner.resources.is_empty() => {
+                refuse_cursor(Some(params))?;
+                json!({"resources": self.inner.resources, "ttlMs": TTL_MS, "cacheScope": "private"})
+            }
+            "resources/read" if !self.inner.resources.is_empty() => self.read_resource(Some(params), true)?,
             other => return Err(Fault::method(other).status(404)),
         };
         result["resultType"] = json!("complete");
         result["_meta"] = json!({META_SERVER: self.server_info()});
         Ok(result)
+    }
+
+    fn read_resource(&self, params: Option<&Map<String, Value>>, modern: bool) -> Result<Value, Fault> {
+        let params = params.ok_or_else(|| Fault::params("resources/read needs params with a uri"))?;
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Fault::params("resources/read needs params.uri, a non-empty string"))?;
+        let Some(content) = self.inner.set.read_resource(uri) else {
+            let mut fault = Fault::new(RESOURCE_NOT_FOUND, &format!("Resource not found: {uri}"))
+                .data(json!({"uri": uri}));
+            if modern {
+                fault = fault.status(404);
+            }
+            return Err(fault);
+        };
+        let item = match content {
+            ResourceContent::Text { text, mime_type, meta } => {
+                let mut obj = json!({"uri": uri, "mimeType": mime_type, "text": text});
+                if let Some(meta) = meta {
+                    obj["_meta"] = meta;
+                }
+                obj
+            }
+            ResourceContent::Blob { data, mime_type, meta } => {
+                let mut obj = json!({"uri": uri, "mimeType": mime_type, "blob": base64::encode(&data)});
+                if let Some(meta) = meta {
+                    obj["_meta"] = meta;
+                }
+                obj
+            }
+        };
+        Ok(json!({"contents": [item]}))
     }
 
     fn call(&self, params: Option<&Map<String, Value>>, modern: bool, via: Transport) -> Result<Value, Fault> {

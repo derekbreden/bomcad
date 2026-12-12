@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$PLUGIN_ROOT/.." && pwd)"
+
+find_bomcad() {
+  if [[ -n "${BOMCAD_BIN:-}" && -x "${BOMCAD_BIN}" ]]; then
+    printf '%s\n' "$BOMCAD_BIN"
+    return 0
+  fi
+  for candidate in \
+    "$HOME/.local/bin/bomcad" \
+    "$HOME/.cargo/bin/bomcad" \
+    "$REPO_ROOT/target/release/bomcad" \
+    "$REPO_ROOT/target/debug/bomcad" \
+    "/opt/homebrew/bin/bomcad" \
+    "/usr/local/bin/bomcad"
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  if command -v bomcad >/dev/null 2>&1; then
+    command -v bomcad
+    return 0
+  fi
+  return 1
+}
+
+if ! BIN="$(find_bomcad)"; then
+  echo "bomcad binary not found. Install it with: cargo install --path crates/cli" >&2
+  exit 1
+fi
+
+exec "$BIN" mcp

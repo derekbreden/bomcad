@@ -164,7 +164,11 @@ pub fn modern(id: Value, method: &str, mut params: Value) -> Value {
 pub fn post_modern(port: u16, body: &Value) -> Reply {
     let version = body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str().unwrap_or("");
     let method = body["method"].as_str().unwrap_or("");
-    let name = if method == "tools/call" { body["params"]["name"].as_str().unwrap_or("") } else { "" };
+    let name = match method {
+        "tools/call" => body["params"]["name"].as_str().unwrap_or(""),
+        "resources/read" => body["params"]["uri"].as_str().unwrap_or(""),
+        _ => "",
+    };
     send(
         port,
         "POST",

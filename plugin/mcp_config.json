@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "bomcad": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/bomcad-mcp"]
+    }
+  }
+}

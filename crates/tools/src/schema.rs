@@ -1,6 +1,7 @@
 //! Every tool as an agent sees it: name, title, description and input schema.
 
 use bomcad_mcp::{Annotations, Tool};
+use crate::viewer::{FILE_URI, PANEL_URI};
 use serde_json::{Map, Value, json};
 
 fn text(description: &str) -> Value {
@@ -110,7 +111,7 @@ fn view_properties() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// Every tool, in the order an agent should meet them.
+/// Every CLI-visible tool, in the order an agent should meet them.
 pub(crate) fn tools() -> Vec<Tool> {
     let reads = Annotations::reads();
     let mut picture = view_properties();
@@ -350,5 +351,111 @@ pub(crate) fn tools() -> Vec<Tool> {
         )
         .title("Format reference")
         .annotations(reads),
+    ]
+}
+
+/// Interactive 3D MCP App tools offered over MCP alongside [`tools`].
+pub(crate) fn app_tools() -> Vec<Tool> {
+    let reads = Annotations::reads();
+    vec![
+        Tool::new(
+            "view_3d",
+            "Show a 3D model interactively in the host's side panel (with orbit, x-ray, face/edge pick mode, and an \
+             Open in Bomcad handoff). Calling it again updates the open panel in place. Leave all arguments empty to \
+             open the panel ready for a model or dropped file. Example: {\"project\": \"/path/to/pump-mount\", \"model\": \"PM-0001\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("scene", scene()),
+                    ("model", model()),
+                    ("units", units()),
+                    ("up", up()),
+                    ("find", text("A body name, body::feature, or pick text to light and frame. Example: \"pump\".")),
+                    ("view", text("Camera direction as \"az,el\" in degrees, azimuth from +X toward +Y and elevation up from level. Example: \"-45,35\".")),
+                    ("highlight", globs("Solids drawn in the selection colour.")),
+                    ("xray", globs("Solids drawn as faint faces and edges.")),
+                    ("only", globs("Solids drawn solid while the rest turn to x-ray.")),
+                ],
+                &[],
+            ),
+        )
+        .title("View in 3D")
+        .annotations(reads)
+        .meta(json!({
+            "ui": { "resourceUri": PANEL_URI },
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    { "type": "aux_pane", "title": "Bomcad 3D" }
+                ]
+            },
+            "openai/ui": {
+                "entrypoints": [
+                    { "type": "thread" }
+                ]
+            }
+        })),
+        Tool::new(
+            "open_model_file",
+            "Custom 3D file viewer invoked by the host when the person opens a .mesh, .glb, or .stl file. \
+             Example: {\"file\": {\"name\": \"bracket.stl\", \"resourceUri\": \"host-resource://bracket\"}}.",
+            object(
+                vec![(
+                    "file",
+                    json!({
+                        "type": "object",
+                        "description": "The file opened by the host: its display name and opaque resourceUri.",
+                        "properties": {
+                            "name": text("The opened file's name including extension."),
+                            "resourceUri": text("Host-provided opaque URI read via resources/read.")
+                        },
+                        "required": ["name", "resourceUri"],
+                        "additionalProperties": true
+                    }),
+                )],
+                &["file"],
+            ),
+        )
+        .title("Bomcad 3D File Viewer")
+        .annotations(reads)
+        .meta(json!({
+            "ui": { "resourceUri": FILE_URI, "visibility": ["app"] },
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {
+                        "type": "file",
+                        "title": "Bomcad 3D",
+                        "extensions": [".mesh", ".glb", ".stl"]
+                    }
+                ]
+            },
+            "openai/ui": {
+                "entrypoints": [
+                    {
+                        "type": "file",
+                        "extensions": [".mesh", ".glb", ".stl"]
+                    }
+                ]
+            }
+        })),
+        Tool::new(
+            "viewer_bytes",
+            "App-only helper called by the Bomcad 3D viewer iframe to fetch geometry bytes for a project model or scene \
+             file without storing megabytes on the conversation trajectory. Example: {\"project\": \"/path/to/pump-mount\", \"model\": \"PM-0001\"}.",
+            object(
+                vec![
+                    ("project", project()),
+                    ("scene", scene()),
+                    ("model", model()),
+                    ("units", units()),
+                    ("up", up()),
+                ],
+                &[],
+            ),
+        )
+        .title("Load 3D viewer geometry")
+        .annotations(reads)
+        .meta(json!({
+            "ui": { "visibility": ["app"] }
+        })),
     ]
 }

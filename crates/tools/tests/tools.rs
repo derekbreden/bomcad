@@ -116,7 +116,13 @@ fn every_tool_is_described_read_only_and_closed() {
     let kit = kit();
     let listed = kit.rpc("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]);
+    assert_eq!(
+        names,
+        [
+            "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
+            "pick", "reference", "view_3d", "open_model_file", "viewer_bytes"
+        ]
+    );
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
     for tool in listed.as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
@@ -626,4 +632,63 @@ fn compare_says_what_changed_and_draws_the_difference() {
     let wipe = kit.call("picture", json!({"project": root, "view": "3d", "name": "PM-0003", "compare": "wipe", "width": 320, "height": 240}));
     assert_eq!(wipe["content"][0]["type"], "image", "{wipe}");
     let _ = std::fs::remove_dir_all(&worktree);
+}
+
+#[test]
+fn mcp_app_viewer_resources_and_tools_work() {
+    let kit = kit();
+    let root = pump_mount();
+
+    // Resources list & read both panel and file-viewer surfaces.
+    let res_list = kit.rpc("resources/list", json!({}))["result"]["resources"].clone();
+    let uris: Vec<&str> = res_list.as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert_eq!(uris, ["ui://bomcad/viewer.html", "ui://bomcad/file-viewer.html"]);
+
+    let panel_html = kit.rpc("resources/read", json!({"uri": "ui://bomcad/viewer.html"}))["result"]["contents"][0].clone();
+    assert_eq!(panel_html["mimeType"], "text/html;profile=mcp-app");
+    let panel_text = panel_html["text"].as_str().unwrap();
+    assert!(panel_text.contains("<bomcad-viewer") && panel_text.contains("data-surface=\"panel\""), "panel html missing viewer");
+    assert!(panel_text.len() < 10 * 1024 * 1024, "panel html exceeds 10 MiB cap");
+
+    let file_html = kit.rpc("resources/read", json!({"uri": "ui://bomcad/file-viewer.html"}))["result"]["contents"][0].clone();
+    assert!(file_html["text"].as_str().unwrap().contains("data-surface=\"file\""), "file html missing file surface");
+
+    // Tool metadata advertises Antigravity and Codex entrypoints.
+    let listed = kit.rpc("tools/list", json!({}))["result"]["tools"].clone();
+    let by_name = |name: &str| listed.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap().clone();
+    let view_meta = &by_name("view_3d")["_meta"];
+    assert_eq!(view_meta["ui"]["resourceUri"], "ui://bomcad/viewer.html");
+    assert_eq!(view_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"], "aux_pane");
+    assert_eq!(view_meta["openai/ui"]["entrypoints"][0]["type"], "thread");
+
+    let file_meta = &by_name("open_model_file")["_meta"];
+    assert_eq!(file_meta["ui"]["resourceUri"], "ui://bomcad/file-viewer.html");
+    assert_eq!(file_meta["com.google.antigravity/ui"]["entrypoints"][0]["extensions"], json!([".mesh", ".glb", ".stl"]));
+    assert_eq!(file_meta["openai/ui"]["entrypoints"][0]["extensions"], json!([".mesh", ".glb", ".stl"]));
+
+    assert_eq!(by_name("viewer_bytes")["_meta"]["ui"]["visibility"], json!(["app"]));
+
+    // Empty launch `{}` for manual side-panel open.
+    let empty = kit.ok("view_3d", json!({}));
+    assert_eq!(empty["empty"], true);
+
+    // Project model launch + app-only geometry fetch.
+    let shown = kit.ok("view_3d", json!({"project": root, "model": "PM-0001", "highlight": ["pump"]}));
+    assert_eq!(shown["file"], "cad/pump-mount.mesh");
+    assert!(link_of(&shown).contains("#3d/PM-0001?"));
+    assert_eq!(shown["options"]["highlight"], json!(["pump"]));
+
+    let payload = kit.ok("viewer_bytes", shown["fetch"].clone());
+    assert_eq!(payload["file"], "cad/pump-mount.mesh");
+    let expected = std::fs::read(repo().join("examples/pump-mount/cad/pump-mount.mesh")).unwrap();
+    assert_eq!(base64(payload["blob"].as_str().unwrap()), expected);
+
+    // 3MF converts to flat `.mesh` v3 on the fly for the inline viewer.
+    let threemf = kit.ok("viewer_bytes", json!({"scene": repo().join("examples/bracket/bracket.3mf")}));
+    assert_eq!(threemf["format"], "mesh");
+    assert!(threemf["bytes"].as_u64().unwrap() > 100);
+
+    // Custom file viewer echoes opaque host file handle.
+    let opened = kit.ok("open_model_file", json!({"file": {"name": "bracket.stl", "resourceUri": "antigravity-file://123/bracket.stl"}}));
+    assert_eq!(opened["file"]["name"], "bracket.stl");
 }

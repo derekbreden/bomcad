@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en" data-surface="panel">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bomcad 3D</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      min-height: 440px;
+      overflow: hidden;
+      background: var(--color-background-primary, #eff3f5);
+      color: var(--color-text-primary, #152429);
+      font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif);
+      font-size: 13px;
+      line-height: 1.35;
+      -webkit-font-smoothing: antialiased;
+    }
+    html[data-theme="dark"], html[data-theme="dark"] body {
+      background: var(--color-background-primary, #1e2328);
+      color: var(--color-text-primary, #eef3f5);
+    }
+
+    .shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      position: relative;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--color-border-primary, rgba(21, 52, 58, 0.14));
+      background: var(--color-background-secondary, rgba(255, 255, 255, 0.9));
+      flex-shrink: 0;
+      min-height: 40px;
+    }
+    html[data-theme="dark"] .topbar {
+      background: var(--color-background-secondary, #252b31);
+      border-bottom-color: var(--color-border-primary, rgba(255, 255, 255, 0.12));
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .brand svg {
+      width: 18px;
+      height: 18px;
+      flex-shrink: 0;
+    }
+    .title {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .meta {
+      font-size: 11px;
+      color: var(--color-text-secondary, #52656a);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    html[data-theme="dark"] .meta {
+      color: var(--color-text-secondary, #a7b8bd);
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--color-border-primary, rgba(21, 52, 58, 0.18));
+      background: var(--color-background-primary, #ffffff);
+      color: var(--color-text-primary, #152429);
+      border-radius: 7px;
+      padding: 4px 10px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+    html[data-theme="dark"] .btn {
+      background: var(--color-background-tertiary, #2f373f);
+      color: var(--color-text-primary, #eef3f5);
+      border-color: var(--color-border-primary, rgba(255, 255, 255, 0.16));
+    }
+    .btn:hover:not(:disabled) {
+      border-color: #007a76;
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .btn-primary {
+      background: #007a76;
+      border-color: #007a76;
+      color: #ffffff;
+    }
+    html[data-theme="dark"] .btn-primary {
+      background: #0f9d94;
+      border-color: #0f9d94;
+      color: #062a29;
+    }
+    .btn-primary:hover:not(:disabled) {
+      filter: brightness(1.06);
+    }
+    .btn-attached {
+      background: rgba(0, 122, 118, 0.14);
+      border-color: #007a76;
+      color: #007a76;
+    }
+    html[data-theme="dark"] .btn-attached {
+      background: rgba(105, 223, 203, 0.16);
+      border-color: #69dfcb;
+      color: #69dfcb;
+    }
+    .hidden { display: none !important; }
+
+    .stage-wrap {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+    }
+    bomcad-viewer {
+      width: 100%;
+      height: 100%;
+      min-height: 240px;
+    }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 24px;
+      text-align: center;
+      background: var(--color-background-primary, #eff3f5);
+      z-index: 4;
+    }
+    html[data-theme="dark"] .overlay {
+      background: var(--color-background-primary, #252b31);
+    }
+    .overlay-card {
+      max-width: 380px;
+      padding: 18px 20px;
+      border-radius: 12px;
+      border: 1px solid var(--color-border-primary, rgba(21, 52, 58, 0.14));
+      background: var(--color-background-secondary, rgba(255, 255, 255, 0.88));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    html[data-theme="dark"] .overlay-card {
+      background: var(--color-background-secondary, #2b323a);
+      border-color: var(--color-border-primary, rgba(255, 255, 255, 0.12));
+    }
+    .overlay-title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .overlay-body {
+      color: var(--color-text-secondary, #4f6368);
+      font-size: 12px;
+      line-height: 1.5;
+      margin: 0;
+    }
+    html[data-theme="dark"] .overlay-body {
+      color: var(--color-text-secondary, #b2c2c7);
+    }
+    .overlay-error {
+      color: var(--color-text-danger, #b42318);
+    }
+    html[data-theme="dark"] .overlay-error {
+      color: var(--color-text-danger, #ff9e95);
+    }
+    .overlay-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .drop-ring {
+      position: absolute;
+      inset: 10px;
+      border: 2px dashed #007a76;
+      border-radius: 12px;
+      background: rgba(0, 122, 118, 0.1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 600;
+      font-size: 14px;
+      color: #007a76;
+      pointer-events: none;
+      z-index: 10;
+    }
+    html[data-theme="dark"] .drop-ring {
+      border-color: #69dfcb;
+      color: #69dfcb;
+      background: rgba(105, 223, 203, 0.1);
+    }
+
+    .pickbar {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 9px 12px;
+      border-top: 1px solid var(--color-border-primary, rgba(21, 52, 58, 0.14));
+      background: var(--color-background-secondary, rgba(255, 255, 255, 0.94));
+      flex-shrink: 0;
+    }
+    html[data-theme="dark"] .pickbar {
+      background: var(--color-background-secondary, #252b31);
+      border-top-color: var(--color-border-primary, rgba(255, 255, 255, 0.12));
+    }
+    .pick-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pick-summary {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      flex: 1 1 160px;
+    }
+    .pick-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ffb224;
+      flex-shrink: 0;
+    }
+    .pick-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ask-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ask-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      border: 1px solid var(--color-border-primary, rgba(21, 52, 58, 0.2));
+      background: var(--color-background-primary, #ffffff);
+      color: var(--color-text-primary, #152429);
+      border-radius: 7px;
+      padding: 5px 9px;
+      font: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    html[data-theme="dark"] .ask-input {
+      background: var(--color-background-primary, #1c2126);
+      color: var(--color-text-primary, #eef3f5);
+      border-color: var(--color-border-primary, rgba(255, 255, 255, 0.16));
+    }
+    .ask-input:focus {
+      border-color: #007a76;
+    }
+    .status-pill {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(0, 122, 118, 0.14);
+      color: #007a76;
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+    html[data-theme="dark"] .status-pill {
+      background: rgba(105, 223, 203, 0.16);
+      color: #69dfcb;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-hidden="true">
+          <path fill="#ffb364" d="M45 3Q50 .5 55 3L92 21Q96 23 96 28V38L50 59 4 38V28Q4 23 8 21Z"/>
+          <ellipse fill="#093e4d" cx="50" cy="23.5" rx="14.5" ry="7.3"/>
+          <path fill="#00847e" d="M4.85 24.35L50 46H51V97.9L50 98Q48 98 45 96.5L8 78.5Q4 76.5 4 72V28Q4 25.7 4.85 24.35"/>
+          <path fill="#093e4d" d="M95.15 24.35L50 46V98Q52 98 55 96.5L92 78.5Q96 76.5 96 72V28Q96 25.7 95.15 24.35"/>
+          <path fill="white" stroke="white" stroke-width="2.1" stroke-linejoin="round" d="M13 39L41 59L29 60L36 75L30 78L23 63L16 72Z"/>
+          <path fill="none" stroke="#abfff4" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M60 54L70 63L60 74M74 71L86 69"/>
+        </svg>
+        <span class="title" id="title">Bomcad 3D</span>
+        <span class="meta" id="meta"></span>
+        <span class="status-pill hidden" id="updated-pill">Updated</span>
+      </div>
+      <div class="actions">
+        <button class="btn hidden" id="btn-reload" title="Reload model from disk">Reload</button>
+        <button class="btn btn-primary hidden" id="btn-open-app" title="Open this view in Bomcad for Mac">Open in Bomcad ↗</button>
+      </div>
+    </header>
+
+    <main class="stage-wrap">
+      <bomcad-viewer id="viewer" no-worker></bomcad-viewer>
+
+      <div class="overlay" id="overlay">
+        <div class="overlay-card">
+          <div class="overlay-title" id="overlay-title">Bomcad 3D Viewer</div>
+          <p class="overlay-body" id="overlay-body">
+            Ask your agent to show a part or model, or drop a <code>.mesh</code>, <code>.glb</code>, or <code>.stl</code> file here.
+          </p>
+          <div class="overlay-actions">
+            <label class="btn" id="btn-browse">
+              Choose file…
+              <input type="file" id="file-input" accept=".mesh,.glb,.stl" hidden />
+            </label>
+            <button class="btn btn-primary hidden" id="overlay-open-app">Open in Bomcad ↗</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="drop-ring hidden" id="drop-ring">Drop .mesh, .glb, or .stl to inspect</div>
+    </main>
+
+    <section class="pickbar hidden" id="pickbar" aria-label="Selected geometry">
+      <div class="pick-row">
+        <div class="pick-summary">
+          <span class="pick-dot" aria-hidden="true"></span>
+          <span class="pick-label" id="pick-label"></span>
+        </div>
+        <div class="actions">
+          <button class="btn hidden" id="btn-attach" title="Attach this pick to your next prompt">Attach to prompt</button>
+          <button class="btn" id="btn-copy" title="Copy pick text">Copy</button>
+          <button class="btn" id="btn-clear-pick" title="Clear selection">×</button>
+        </div>
+      </div>
+      <form class="ask-row hidden" id="ask-form">
+        <input class="ask-input" id="ask-input" type="text" placeholder="Ask about this face or edge…" autocomplete="off" />
+        <button class="btn btn-primary" type="submit" id="btn-send">Send</button>
+      </form>
+    </section>
+  </div>
+
+  <!--__BUNDLE__-->
+</body>
+</html>

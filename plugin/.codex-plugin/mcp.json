@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "bomcad": {
+      "command": "bash",
+      "args": ["./bin/bomcad-mcp"],
+      "cwd": "."
+    }
+  }
+}

@@ -1,11 +1,13 @@
 // Decodes a bomcad scene file into solids in world millimetres, +Z up.
 //
-// Two containers are read:
+// Three containers are read:
 //   - the flat scene file: a little-endian u32 header length, a JSON header, then little-endian
 //     f32/u32 arrays. Each solid names its arrays as [byte offset after the header, element count].
 //   - a GLB. Primitives may carry `extras.bomcad = {faces, face_sources, features}` and the asset
 //     `extras.bomcad = {version, units, up, digest}`. glTF is metres with +Y up; every node
 //     transform is applied and the result is carried back to millimetres with +Z up.
+//   - an STL, binary or ASCII: one solid named by the file stem, in millimetres with +Z up,
+//     identical corners welded.
 //
 // Anything the decoder does not understand is a SceneFileError naming the construct. No solid is
 // ever skipped, so a decoded scene is always the whole file.
@@ -23,12 +25,46 @@ const fail = (message) => { throw new SceneFileError(message); };
 
 const GLB_MAGIC = 0x46546c67;
 
-export function decodeSceneFile(input) {
+export function decodeSceneFile(input, options = {}) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const name = typeof options === "string" ? options : options?.name;
+  if (name && /\.stl$/i.test(String(name).split(/[?#]/)[0])) {
+    return decodeStl(bytes, fileStem(name, "stl"));
+  }
   if (bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === GLB_MAGIC) {
     return decodeGlb(bytes);
   }
+  if (looksLikeStl(bytes)) {
+    return decodeStl(bytes, fileStem(name, "stl"));
+  }
   return decodeFlat(bytes);
+}
+
+function fileStem(path, fallback) {
+  if (!path) return fallback;
+  const base = String(path).split(/[?#]/)[0].split(/[/\\]/).pop() || "";
+  const stem = base.replace(/\.[^.]+$/, "");
+  return stem || fallback;
+}
+
+function looksLikeStl(bytes) {
+  if (bytes.length >= 4) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const headLen = view.getUint32(0, true);
+    if (headLen >= 2 && 4 + headLen <= bytes.length && bytes[4] === 0x7b) return false;
+  }
+  if (bytes.length >= 84) {
+    const count = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(80, true);
+    if (count > 0 && 84 + count * 50 === bytes.length) return true;
+  }
+  let i = 0;
+  while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) i++;
+  if (i + 5 <= bytes.length
+      && bytes[i] === 0x73 && bytes[i + 1] === 0x6f && bytes[i + 2] === 0x6c && bytes[i + 3] === 0x69 && bytes[i + 4] === 0x64
+      && (i + 5 === bytes.length || bytes[i + 5] === 0x20 || bytes[i + 5] === 0x09 || bytes[i + 5] === 0x0a || bytes[i + 5] === 0x0d)) {
+    return true;
+  }
+  return false;
 }
 
 // --- flat scene file ---
@@ -388,6 +424,114 @@ function transformNormals(src, m) {
 
 function determinant3(m) {
   return m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+}
+
+// --- STL ---
+
+export function decodeStl(input, name = "stl") {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const binarySize = bytes.length >= 84 ? 84 + 50 * view.getUint32(80, true) : null;
+  let corners;
+  if (binarySize === bytes.length) {
+    corners = decodeBinaryStl(view, (binarySize - 84) / 50);
+  } else if (startsWithAsciiSolid(bytes)) {
+    corners = decodeAsciiStl(bytes);
+  } else if (binarySize !== null) {
+    fail(`binary STL states ${(binarySize - 84) / 50} triangles (${binarySize} bytes) but the file holds ${bytes.length} bytes`);
+  } else {
+    fail("not an STL: shorter than a binary header and not ASCII `solid`");
+  }
+  if (!corners.length) fail("the STL holds no triangles");
+  const { positions, indices } = weldCorners(corners);
+  const solid = checkSolid({
+    name: name || "stl",
+    color: null,
+    colors: null,
+    positions,
+    normals: null,
+    indices,
+    faces: new Uint32Array(0),
+    faceSources: null,
+    features: [],
+  });
+  return { format: "stl", version: null, units: "mm", up: "z", solids: [solid], meta: {} };
+}
+
+function startsWithAsciiSolid(bytes) {
+  let i = 0;
+  while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) i++;
+  return i + 5 <= bytes.length
+    && bytes[i] === 0x73 && bytes[i + 1] === 0x6f && bytes[i + 2] === 0x6c && bytes[i + 3] === 0x69 && bytes[i + 4] === 0x64;
+}
+
+function decodeBinaryStl(view, count) {
+  const corners = new Float32Array(count * 9);
+  let out = 0;
+  for (let t = 0; t < count; t++) {
+    const base = 84 + t * 50 + 12;
+    for (let k = 0; k < 9; k++) corners[out++] = view.getFloat32(base + k * 4, true);
+  }
+  return corners;
+}
+
+function decodeAsciiStl(bytes) {
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    fail("ASCII STL is not UTF-8 text");
+  }
+  const coords = [];
+  let inLoop = 0;
+  const lines = text.split(/\r?\n/);
+  for (let n = 0; n < lines.length; n++) {
+    const lineNo = n + 1;
+    const trimmed = lines[n].trim();
+    if (!trimmed) continue;
+    const words = trimmed.split(/\s+/);
+    const kw = words[0];
+    if (kw === "solid" || kw === "endsolid" || kw === "facet" || kw === "endfacet") continue;
+    if (kw === "outer") { inLoop = 0; continue; }
+    if (kw === "vertex") {
+      if (words.length !== 4) fail(`line ${lineNo}: vertex has ${words.length - 1} numbers`);
+      const x = Number(words[1]), y = Number(words[2]), z = Number(words[3]);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+        fail(`line ${lineNo}: vertex is not three numbers`);
+      }
+      coords.push(x, y, z);
+      inLoop++;
+      continue;
+    }
+    if (kw === "endloop") {
+      if (inLoop !== 3) fail(`line ${lineNo}: a facet has ${inLoop} vertices (STL facets have 3)`);
+      continue;
+    }
+    fail(`line ${lineNo}: unknown ASCII STL keyword \`${kw}\``);
+  }
+  if (coords.length % 9 !== 0) fail("ASCII STL ends inside a facet");
+  return Float32Array.from(coords);
+}
+
+function weldCorners(corners) {
+  const vertexCount = corners.length / 3;
+  const bits = new Uint32Array(corners.buffer, corners.byteOffset, corners.length);
+  const indexByKey = new Map();
+  const unique = [];
+  const indices = new Uint32Array(vertexCount);
+  const norm = (b) => (b === 0x80000000 ? 0 : b);
+  for (let v = 0; v < vertexCount; v++) {
+    const i = v * 3;
+    const key = `${norm(bits[i])},${norm(bits[i + 1])},${norm(bits[i + 2])}`;
+    let idx = indexByKey.get(key);
+    if (idx === undefined) {
+      idx = unique.length / 3;
+      indexByKey.set(key, idx);
+      unique.push(corners[i], corners[i + 1], corners[i + 2]);
+    }
+    indices[v] = idx;
+  }
+  return { positions: Float32Array.from(unique), indices };
 }
 
 // --- whole-scene facts ---

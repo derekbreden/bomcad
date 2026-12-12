@@ -11,8 +11,9 @@ mod pick;
 pub mod picture;
 mod place;
 mod schema;
+pub mod viewer;
 
-use bomcad_mcp::{ToolResult, ToolSet};
+use bomcad_mcp::{Resource, ResourceContent, ToolResult, ToolSet};
 use bomcad_render::model::Stage;
 use bomcad_service::{Failure, Service};
 use serde_json::{Map, Value};
@@ -75,7 +76,17 @@ impl ToolSet for Tools {
     }
 
     fn tools(&self) -> Vec<bomcad_mcp::Tool> {
-        schema::tools()
+        let mut all = schema::tools();
+        all.extend(schema::app_tools());
+        all
+    }
+
+    fn resources(&self) -> Vec<Resource> {
+        viewer::resources()
+    }
+
+    fn read_resource(&self, uri: &str) -> Option<ResourceContent> {
+        viewer::read_resource(uri)
     }
 
     fn call(&self, name: &str, arguments: &Map<String, Value>) -> ToolResult {
@@ -93,6 +104,9 @@ impl ToolSet for Tools {
             "checks" => answers::checks(self, arguments),
             "pick" => pick::tool(self, arguments),
             "reference" => answers::reference(arguments),
+            "view_3d" => viewer::view_3d(self, arguments),
+            "open_model_file" => viewer::open_model_file(arguments),
+            "viewer_bytes" => viewer::viewer_bytes(self, arguments),
             other => Err(ToolResult::error(format!("no tool named {other}"), "Call tools/list for the tools.")),
         };
         answer.unwrap_or_else(|refused| refused)

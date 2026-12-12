@@ -1,0 +1,18 @@
+{
+  "name": "bomcad",
+  "displayName": "Bomcad",
+  "version": "0.1.0",
+  "description": "Inspect 3D CAD models (.mesh, .glb, .stl) in a custom file viewer or side panel, pick faces straight into prompts, and measure hardware projects with Bomcad.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Derek Bredensteiner",
+    "url": "https://bomcad.com"
+  },
+  "homepage": "https://bomcad.com",
+  "repository": "https://github.com/derekbreden/bomcad",
+  "suggestedPrompts": [
+    "Show the pump mount assembly in the 3D side panel",
+    "Check clearances and fits in this hardware project",
+    "Inspect the bracket model and highlight any overlapping parts"
+  ]
+}

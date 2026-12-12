@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <title>bomcad — a pointer and a command prompt on the same part</title>
+  <style>@media (prefers-color-scheme: dark) { .agent { fill: #155968 } }</style>
+  <path fill="#ffb364" d="M45 3Q50 .5 55 3L92 21Q96 23 96 28V38L50 59 4 38V28Q4 23 8 21Z"/>
+  <ellipse fill="#093e4d" cx="50" cy="23.5" rx="14.5" ry="7.3"/>
+  <path fill="#00847e" d="M4.85 24.35L50 46H51V97.9L50 98Q48 98 45 96.5L8 78.5Q4 76.5 4 72V28Q4 25.7 4.85 24.35"/>
+  <path fill="#093e4d" class="agent" d="M95.15 24.35L50 46V98Q52 98 55 96.5L92 78.5Q96 76.5 96 72V28Q96 25.7 95.15 24.35"/>
+  <path fill="white" stroke="white" stroke-width="2.1" stroke-linejoin="round" d="M13 39L41 59L29 60L36 75L30 78L23 63L16 72Z"/>
+  <path fill="none" stroke="#abfff4" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M60 54L70 63L60 74M74 71L86 69"/>
+</svg>

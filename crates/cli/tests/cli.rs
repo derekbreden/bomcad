@@ -400,7 +400,10 @@ fn mcp_speaks_json_rpc_on_stdio() {
         .collect();
     assert_eq!(
         names,
-        ["project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks", "pick", "reference"]
+        [
+            "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
+            "pick", "reference", "view_3d", "open_model_file", "viewer_bytes"
+        ]
     );
     let reply = &lines[2]["result"];
     assert_eq!(reply["isError"], false, "{reply}");

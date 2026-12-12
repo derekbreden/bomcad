@@ -18,6 +18,62 @@ pub trait ToolSet: Send + Sync + 'static {
 
     /// Runs the tool `name` with arguments that already match its input schema.
     fn call(&self, name: &str, arguments: &Map<String, Value>) -> ToolResult;
+
+    /// Resources advertised by `resources/list`. Empty by default.
+    fn resources(&self) -> Vec<Resource> {
+        Vec::new()
+    }
+
+    /// Reads one resource by URI, or `None` when no resource has that URI.
+    fn read_resource(&self, _uri: &str) -> Option<ResourceContent> {
+        None
+    }
+}
+
+/// One resource advertised in `resources/list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resource {
+    pub uri: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub mime_type: String,
+    pub meta: Option<Value>,
+}
+
+impl Resource {
+    pub fn new(uri: impl Into<String>, name: impl Into<String>, mime_type: impl Into<String>) -> Resource {
+        Resource {
+            uri: uri.into(),
+            name: name.into(),
+            title: None,
+            description: None,
+            mime_type: mime_type.into(),
+            meta: None,
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Resource {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Resource {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn meta(mut self, meta: Value) -> Resource {
+        self.meta = Some(meta);
+        self
+    }
+}
+
+/// One resource's contents, as `resources/read` returns them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResourceContent {
+    Text { text: String, mime_type: String, meta: Option<Value> },
+    Blob { data: Vec<u8>, mime_type: String, meta: Option<Value> },
 }
 
 /// One tool as an agent sees it in `tools/list`.
@@ -33,6 +89,8 @@ pub struct Tool {
     /// A JSON Schema for [`ToolResult::Json`] values; an object schema.
     pub output_schema: Option<Value>,
     pub annotations: Annotations,
+    /// Optional `_meta` object included in `tools/list` (for example, MCP Apps metadata).
+    pub meta: Option<Value>,
 }
 
 impl Tool {
@@ -45,6 +103,7 @@ impl Tool {
             input_schema,
             output_schema: None,
             annotations: Annotations::default(),
+            meta: None,
         }
     }
 
@@ -60,6 +119,11 @@ impl Tool {
 
     pub fn annotations(mut self, annotations: Annotations) -> Tool {
         self.annotations = annotations;
+        self
+    }
+
+    pub fn meta(mut self, meta: Value) -> Tool {
+        self.meta = Some(meta);
         self
     }
 }

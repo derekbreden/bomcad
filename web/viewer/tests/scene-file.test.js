@@ -232,3 +232,46 @@ test("vertex colours all alike become the solid's colour, and colours that vary 
   assert.equal(varied.solids[0].color, null);
   assert.deepEqual(Array.from(varied.solids[0].colors), [1, 0, 0, 0, 1, 0, 0, 0, 1]);
 });
+
+test("binary STL decodes, names its solid by stem, and welds shared corners", () => {
+  const bytes = new Uint8Array(fs.readFileSync(new URL("../../../examples/pump-mount/cad/bracket.stl", import.meta.url)));
+  const decoded = decodeSceneFile(bytes, { name: "cad/bracket.stl" });
+  assert.equal(decoded.format, "stl");
+  assert.equal(decoded.solids.length, 1);
+  assert.equal(decoded.solids[0].name, "bracket");
+  assert.equal(triangleCount(decoded.solids), (bytes.length - 84) / 50);
+  assert.ok(decoded.solids[0].positions.length / 3 < decoded.solids[0].indices.length, "shared corners were welded");
+});
+
+test("ASCII STL decodes and welds shared corners", () => {
+  const ascii = new TextEncoder().encode(`solid plate
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0
+      vertex 10 0 0
+      vertex 10 10 0
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0
+      vertex 10 10 0
+      vertex 0 10 0
+    endloop
+  endfacet
+endsolid plate
+`);
+  const decoded = decodeSceneFile(ascii, { name: "plate.stl" });
+  assert.equal(decoded.format, "stl");
+  assert.equal(decoded.solids[0].name, "plate");
+  assert.equal(triangleCount(decoded.solids), 2);
+  assert.equal(decoded.solids[0].positions.length / 3, 4);
+});
+
+test("refuses malformed binary and ASCII STLs", () => {
+  const truncated = new Uint8Array(100);
+  new DataView(truncated.buffer).setUint32(80, 2, true);
+  assert.throws(() => decodeSceneFile(truncated, { name: "broken.stl" }), /binary STL states 2 triangles/);
+  const emptyAscii = new TextEncoder().encode("solid empty\nendsolid empty\n");
+  assert.throws(() => decodeSceneFile(emptyAscii, { name: "empty.stl" }), /holds no triangles/);
+});

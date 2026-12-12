@@ -1,0 +1,24 @@
+{
+  "name": "bomcad",
+  "version": "0.1.0",
+  "description": "Inspect 3D CAD models (.mesh, .glb, .stl) in a custom file viewer or thread panel, pick faces into prompts, and measure hardware projects with Bomcad.",
+  "author": {
+    "name": "Derek Bredensteiner",
+    "url": "https://bomcad.com"
+  },
+  "homepage": "https://bomcad.com",
+  "repository": "https://github.com/derekbreden/bomcad",
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "Bomcad",
+    "shortDescription": "3D CAD file viewer, face picking, and project checks",
+    "longDescription": "Open .mesh, .glb, and .stl models in an interactive 3D viewer, push updated views to a side panel, attach picked faces straight to your prompt, and jump to Bomcad for Mac for large assemblies, Fit, and Print.",
+    "developerName": "Derek Bredensteiner",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read"],
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg",
+    "defaultPrompt": ["Show the pump mount assembly in the 3D panel"]
+  }
+}

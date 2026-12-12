@@ -241,28 +241,60 @@ class BomcadViewer extends HTMLElement {
       if (!response.ok) throw new Error(`could not fetch ${src}: HTTP ${response.status}`);
       const bytes = await this.#readAll(response, ticket);
       if (ticket !== this.loadTicket) return;
-      this.#status("Reading…");
-      const [digest, decoded] = await Promise.all([sha256Hex(bytes), Promise.resolve().then(() => decodeSceneFile(bytes))]);
-      if (ticket !== this.loadTicket) return;
-      this.#build(decoded, digest, src);
-      delete this.dataset.loading;
-      this.#status("");
-      const b = this.scene.bounds;
-      this.dispatchEvent(new CustomEvent("load", { detail: {
-        digest, solids: this.solids.map((s) => s.name), triangles: this.scene.triangles,
-        bounds: { min: b.min.slice(), max: b.max.slice() }, format: decoded.format,
-      } }));
-      this.#applyFindAndView();
-      this.#computeEdges(ticket);
+      await this.#decodeBytes(bytes, src, ticket);
     } catch (error) {
       if (ticket !== this.loadTicket) return;
-      this.#reset();
-      delete this.dataset.loading;
-      this.dataset.failed = "";
-      const message = `${fileName(src)}: ${error.message || error}`;
-      this.#status(message, true);
-      this.dispatchEvent(new CustomEvent("error", { detail: { message, src } }));
+      this.#failLoad(src, error);
     }
+  }
+
+  async loadBytes(input, options = {}) {
+    if (!this.renderer && this.isConnected) this.#setupRenderer();
+    const label = options.file || options.name || "model";
+    if (options.file) this.setAttribute("file", options.file);
+    else if (options.name) this.setAttribute("file", options.name);
+    const ticket = ++this.loadTicket;
+    this.#reset();
+    this.dataset.loading = "";
+    delete this.dataset.failed;
+    this.#status("Reading…");
+    try {
+      const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+      await this.#decodeBytes(bytes, label, ticket);
+      return this.scene;
+    } catch (error) {
+      if (ticket !== this.loadTicket) return null;
+      this.#failLoad(label, error);
+      throw error;
+    }
+  }
+
+  async #decodeBytes(bytes, label, ticket) {
+    this.#status("Reading…");
+    const [digest, decoded] = await Promise.all([
+      sha256Hex(bytes),
+      Promise.resolve().then(() => decodeSceneFile(bytes, { name: label })),
+    ]);
+    if (ticket !== this.loadTicket) return;
+    this.#build(decoded, digest, label);
+    delete this.dataset.loading;
+    this.#status("");
+    const b = this.scene.bounds;
+    this.dispatchEvent(new CustomEvent("load", { detail: {
+      digest, solids: this.solids.map((s) => s.name), triangles: this.scene.triangles,
+      bounds: { min: b.min.slice(), max: b.max.slice() }, format: decoded.format,
+    } }));
+    this.#applyFindAndView();
+    this.#computeEdges(ticket);
+  }
+
+  #failLoad(src, error) {
+    this.#reset();
+    delete this.dataset.loading;
+    this.dataset.failed = "";
+    const message = `${fileName(src)}: ${error.message || error}`;
+    this.#status(message, true);
+    this.dispatchEvent(new CustomEvent("error", { detail: { message, src } }));
   }
 
   async #readAll(response, ticket) {
@@ -368,6 +400,10 @@ class BomcadViewer extends HTMLElement {
       };
       next();
     };
+    if (this.hasAttribute("no-worker")) {
+      local();
+      return;
+    }
     let worker;
     try {
       worker = new Worker(new URL("./edges-worker.js", import.meta.url), { type: "module" });
@@ -1144,6 +1180,17 @@ class BomcadViewer extends HTMLElement {
   // Lights the named bodies, keeping the rest as they are.
   highlight(names) {
     for (const n of [].concat(names ?? [])) for (const s of this.#solidsNamed(n)) this.state.lit.add(s.index);
+    this.#paintAll();
+  }
+
+  // Turns every solid except the named ones to x-ray.
+  only(names) {
+    const keep = new Set([].concat(names ?? []).flatMap((n) => this.#solidsNamed(n)).map((s) => s.index));
+    if (!keep.size) return;
+    for (const s of this.solids) {
+      if (keep.has(s.index)) this.state.xray.delete(s.index);
+      else this.state.xray.add(s.index);
+    }
     this.#paintAll();
   }
 
