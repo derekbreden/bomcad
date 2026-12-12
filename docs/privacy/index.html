@@ -24,7 +24,7 @@
 <h2>The Mac app</h2>
 <ul>
 <li>The app runs in the macOS sandbox. It remembers the project folders you choose so it can reopen them. You choose where to save pictures and copies of the sample project.</li>
-<li>The app has no permission to make outgoing network connections. When you open a print in another app, that app receives the sliced file.</li>
+<li>Unless you turn on <strong>Remote access</strong>, the app makes no outgoing network connections. When you open a print in another app, that app receives the sliced file.</li>
 <li>The app caches part previews, converted STEP models, earlier versions, file sizes and dates, and check results in <code>~/Library/Containers/com.bomcad.mac.app/Data/Library/Caches</code>. It saves open tabs under <code>Application Support</code> in the same container.</li>
 </ul>
 
@@ -33,6 +33,15 @@
 <li>The connection is off until you turn on <strong>Let agents connect</strong> in Settings › Agents. The app listens only on this Mac at <code>127.0.0.1</code> and requires a token.</li>
 <li>The app stores its token in Keychain. Local builds without Keychain access keep it in the app’s <code>Application Support</code> folder. Choose <strong>New Token</strong> in Settings to revoke the previous setup lines.</li>
 <li>The app’s read-only tools let connected agents inspect projects you have opened. Check your agent’s privacy settings to see how it handles the information it receives.</li>
+</ul>
+
+<h2>Remote access</h2>
+<ul>
+<li>Remote access is off by default. Only when you turn it on in <strong>Settings › Remote</strong> does the Mac app open an outbound WebSocket to <code>relay.bomcad.com</code> (or a relay URL you choose) to coordinate connections with your paired devices.</li>
+<li>Everything between your phone or tablet and your Mac is encrypted end to end (P-256 ECDH, HKDF-SHA256, and AES-256-GCM). The relay forwards only opaque encrypted frames and keeps no persistent storage.</li>
+<li>Pairing links put the room ID, your Mac’s public key, and the one-time pairing secret after <code>#</code> so browsers never send them in HTTP requests to <code>bomcad.com</code>.</li>
+<li><code>bomcad.com/remote/</code> serves only a tiny static bootstrap shell. The remote viewer interface, models, renders, and PDFs are served straight from your Mac over the encrypted tunnel.</li>
+<li>Your Mac stores only cryptographic hashes of pairing secrets and device tokens. You can revoke any device — or all devices — in <strong>Settings › Remote</strong> at any time, immediately disconnecting active sessions and clearing credentials on the device.</li>
 </ul>
 
 <h2>The command</h2>

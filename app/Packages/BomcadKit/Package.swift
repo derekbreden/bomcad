@@ -4,7 +4,7 @@ import PackageDescription
 // The engine is a Rust static library built by cargo into the repository's target folder.
 let engineLibrary = Context.packageDirectory + "/../../../target/release"
 
-let areas = ["Catalog", "Part3D", "PartPrint", "PartFit", "Details", "Places", "Agents"]
+let areas = ["Catalog", "Part3D", "PartPrint", "PartFit", "Details", "Places", "Agents", "Remote"]
 
 let package = Package(
     name: "BomcadKit",
@@ -42,10 +42,11 @@ let package = Package(
         .testTarget(name: "PlacesTests", dependencies: ["Places", "Engine", "Design"]),
         .testTarget(name: "PartPrintTests", dependencies: ["PartPrint", "Engine"]),
         .testTarget(name: "Part3DTests", dependencies: ["Part3D", "Stage", "Engine"]),
+        .testTarget(name: "RemoteTests", dependencies: ["Remote", "Engine"]),
     ]
         + areas.map { area in
             var dependencies: [Target.Dependency] = ["Engine", "Design", "Stage"]
-            if area == "Catalog" { dependencies.append("Agents") }
+            if area == "Catalog" { dependencies.append(contentsOf: ["Agents", "Remote"]) }
             if area == "Details" { dependencies.append("PartFit") }
             if area == "Details" || area == "Places" { dependencies.append("PartPrint") }
             return .target(name: area, dependencies: dependencies)

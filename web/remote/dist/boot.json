@@ -1,0 +1,8 @@
+{
+  "version": "d3630b62a940",
+  "files": {
+    "css": "/app/remote.css",
+    "js": "/app/remote.js",
+    "worker": "/app/edges-worker.js"
+  }
+}

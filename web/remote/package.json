@@ -1,0 +1,15 @@
+{
+  "name": "bomcad-remote-pwa",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Laptop-served touch-native Mobile/Tablet PWA for Bomcad Remote Access.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test tests/remote.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,6 +1,7 @@
 import Agents
 import AppKit
 import Engine
+import Remote
 
 /// Starts the app, and hands it the folders, links and web pages the system opens in it.
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -23,8 +24,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppearanceChoice.applySaved()
         guard let model else { return }
-        // The agent connection the person left on comes back on without a window asking for it.
+        // The agent and remote connections the person left on come back on without a window asking for them.
         _ = AgentsModel.shared(for: model.engine)
+        let remote = RemoteModel.shared(for: model.engine)
+        remote.onOpenView = { [weak model] project, view in
+            guard let model else { return }
+            NSApp.activate()
+            if let session = model.sessions.values.first(where: {
+                $0.info?.project == project
+                    || $0.info?.id == project
+                    || FolderPath.standard($0.root.path(percentEncoded: false)) == FolderPath.standard(project)
+            }) {
+                session.show(view, fromLink: true)
+            } else {
+                model.route(view)
+            }
+        }
         model.restoreWindows()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             if !model.hasProjectWindows, !model.isOpeningSomething { WelcomeWindowController.shared.showWindow(nil) }
@@ -88,6 +103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showSettings(_ sender: Any?) { SettingsWindowController.shared.show(.general) }
 
     @objc func showAgentsSettings(_ sender: Any?) { SettingsWindowController.shared.show(.agents) }
+
+    @objc func showRemoteSettings(_ sender: Any?) { SettingsWindowController.shared.show(.remote) }
 
     @objc func showPrintingSettings(_ sender: Any?) { SettingsWindowController.shared.show(.printing) }
 

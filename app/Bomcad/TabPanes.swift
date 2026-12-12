@@ -6,6 +6,7 @@ import Part3D
 import PartFit
 import PartPrint
 import Places
+import Remote
 import SwiftUI
 
 /// What one tab's panes show: what it is waiting for, why it failed, or the tab itself.
@@ -50,10 +51,13 @@ struct SidebarPane: View {
                     ProjectHeader(name: slot.folderName)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    AgentsStatusButton(engine: AppModel.shared.engine)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                    VStack(spacing: 11) {
+                        AgentsStatusButton(engine: AppModel.shared.engine)
+                        RemoteStatusButton(engine: AppModel.shared.engine)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
                 }
         }
     }

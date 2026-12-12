@@ -2,14 +2,16 @@ import Agents
 import AppKit
 import Engine
 import PartPrint
+import Remote
 import SwiftUI
 
-/// Settings: General, Printing and Agents, as toolbar tabs.
+/// Settings: General, Printing, Agents and Remote, as toolbar tabs.
 final class SettingsWindowController: NSWindowController {
     enum Pane: Int {
         case general
         case printing
         case agents
+        case remote
     }
 
     static let shared = SettingsWindowController()
@@ -21,6 +23,7 @@ final class SettingsWindowController: NSWindowController {
         tabs.addTabViewItem(Self.item("General", symbol: "gearshape", GeneralSettings()))
         tabs.addTabViewItem(Self.item("Printing", symbol: "printer", PrintSettingsView().frame(width: 480).fixedSize(horizontal: false, vertical: true)))
         tabs.addTabViewItem(Self.item("Agents", symbol: "point.3.connected.trianglepath.dotted", AgentsPane()))
+        tabs.addTabViewItem(Self.item("Remote", symbol: "ipad.and.iphone", RemotePane()))
         let window = NSWindow(contentViewController: tabs)
         window.styleMask = [.titled, .closable]
         window.tabbingMode = .disallowed
@@ -82,5 +85,14 @@ struct AgentsPane: View {
         AgentsSettingsView(engine: AppModel.shared.engine)
             .frame(width: 480)
             .frame(minHeight: 360)
+    }
+}
+
+/// Settings › Remote, hosting the Remote area's view.
+struct RemotePane: View {
+    var body: some View {
+        RemoteSettingsView(engine: AppModel.shared.engine)
+            .frame(width: 480)
+            .frame(minHeight: 420)
     }
 }

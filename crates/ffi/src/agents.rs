@@ -20,9 +20,8 @@ use bomcad_mcp::{AgentApp, HttpConfig, HttpServer, Limits, Paste, Server, setup_
 use bomcad_tools::{Folders, Tools};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -33,22 +32,15 @@ use std::{
 /// How many ports past the one asked for `next_free` tries.
 const NEXT_FREE: u16 = 20;
 
-/// The folders of the projects the app has open, by handle.
-#[derive(Default)]
+/// The folders of the projects the app has open, shared with `remote`.
 struct AppFolders {
-    roots: Mutex<HashMap<String, PathBuf>>,
-}
-
-impl AppFolders {
-    fn roots(&self) -> Vec<PathBuf> {
-        self.roots.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
-    }
+    open: Arc<bomcad_remote::OpenProjects>,
 }
 
 impl Folders for AppFolders {
     fn check(&self, path: &Path) -> Result<(), String> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        if self.roots().iter().any(|root| path.starts_with(root)) {
+        if self.open.roots().iter().any(|root| path.starts_with(root)) {
             return Ok(());
         }
         let folder = if path.extension().is_some() { path.parent().unwrap_or(&path) } else { &path };
@@ -70,10 +62,15 @@ struct Running {
 }
 
 /// The connection's state, one per engine.
-#[derive(Default)]
 pub(crate) struct Agents {
     running: Mutex<Option<Running>>,
     folders: Arc<AppFolders>,
+}
+
+impl Agents {
+    pub(crate) fn new(open: Arc<bomcad_remote::OpenProjects>) -> Self {
+        Self { running: Mutex::new(None), folders: Arc::new(AppFolders { open }) }
+    }
 }
 
 type Answer = Result<Value, (&'static str, String)>;
@@ -115,31 +112,6 @@ impl Agents {
             }
             .to_string(),
         )
-    }
-
-    /// Notes a project the app opened or closed, from the request and the service's reply.
-    pub(crate) fn observe(&self, request: &str, reply: &str) {
-        if !request.contains("project.open") && !request.contains("project.close") {
-            return;
-        }
-        let (Ok(request), Ok(reply)) = (serde_json::from_str::<Value>(request), serde_json::from_str::<Value>(reply)) else { return };
-        if reply["ok"] != true {
-            return;
-        }
-        let mut roots = self.folders.roots.lock().unwrap_or_else(|e| e.into_inner());
-        match request["op"].as_str() {
-            Some("project.open") => {
-                if let (Some(handle), Some(root)) = (reply["result"]["project"].as_str(), reply["result"]["root"].as_str()) {
-                    roots.insert(handle.to_owned(), PathBuf::from(root));
-                }
-            }
-            Some("project.close") => {
-                if let Some(handle) = request["project"].as_str() {
-                    roots.remove(handle);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn status(&self) -> Value {

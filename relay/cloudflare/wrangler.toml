@@ -1,0 +1,17 @@
+name = "bomcad-relay"
+main = "src/index.mjs"
+compatibility_date = "2026-01-01"
+
+# Uncomment once bomcad.com DNS is active on Cloudflare:
+# routes = [
+#   { pattern = "relay.bomcad.com", custom_domain = true }
+# ]
+
+[durable_objects]
+bindings = [
+  { name = "RELAY_ROOM", class_name = "RelayRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]

@@ -76,6 +76,13 @@ claude plugin marketplace add derekbreden/bomcad
 claude plugin install bomcad@bomcad-local
 ```
 
+## Phone and tablet remote access
+
+Open **Settings › Remote**, turn on **Allow remote access**, and choose **Pair New Device…** to generate a one-time QR code and link. Scan it on a phone or tablet to open `bomcad.com/remote` and add it to your Home Screen as a PWA.
+
+- Everything — the remote UI, `<bomcad-viewer>`, models, thumbnails, print/fit renders, and guides — is served straight from your Mac and encrypted end-to-end (`P-256 ECDH` + `AES-256-GCM`).
+- `bomcad.com` only coordinates the connection; the pairing secret stays in the URL `#` fragment, is shown once during creation, burns on first scan, and each paired device can be revoked individually at any time.
+
 ## On your project's own site
 
 [`web/viewer`](web/viewer) is `<bomcad-viewer>`, an element that shows a scene in a web page.
@@ -99,6 +106,7 @@ It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/RE
 | `app/` | The Mac app. |
 | `web/viewer` | A web component that shows a scene in a page. |
 | `web/mcp-app` `plugin/` | The first-party MCP App 3D file viewer and side-panel plugin for Antigravity and Codex. |
+| `crates/remote` `web/remote` `relay/` | End-to-end encrypted remote access: laptop asset server, mobile/tablet PWA bundle, and blind coordinator relay (`relay.bomcad.com`). |
 | `step/` | Reads STEP files through OpenCascade. |
 | `examples/` | The pump-mount sample and test scenes. |
 | `docs/` | bomcad.com. `python3 scripts/build-site.py` makes its reference pages and copies the viewer into `docs/viewer/`. |

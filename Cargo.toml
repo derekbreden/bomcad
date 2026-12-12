@@ -3,6 +3,7 @@ members = [
     "crates/scene", "crates/io", "crates/manifold", "crates/query", "crates/pick", "crates/render", "crates/cli", "crates/wasm",
     "crates/print", "crates/project", "crates/link", "crates/service", "crates/fit", "crates/mcp", "crates/ffi",
     "crates/stage-print", "crates/stage-fit", "crates/tools", "crates/compare", "crates/stage-compare",
+    "crates/remote",
 ]
 resolver = "2"
 
@@ -37,6 +38,7 @@ bomcad-stage-fit = { path = "crates/stage-fit" }
 bomcad-tools = { path = "crates/tools" }
 bomcad-compare = { path = "crates/compare" }
 bomcad-stage-compare = { path = "crates/stage-compare" }
+bomcad-remote = { path = "crates/remote" }
 
 [profile.release]
 debug = 0

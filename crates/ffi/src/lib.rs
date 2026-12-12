@@ -19,6 +19,7 @@ use std::{
 };
 
 mod agents;
+mod remote;
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -49,6 +50,7 @@ pub struct BCEngine {
     stage: Arc<Stage>,
     gate: Arc<Gate>,
     agents: agents::Agents,
+    remote: remote::Remote,
 }
 
 pub struct BCView {
@@ -99,8 +101,12 @@ pub unsafe extern "C" fn bc_engine_new(options_json: *const c_char) -> *mut BCEn
             .unwrap_or_else(|| std::env::temp_dir().join("bomcad-cache"));
         match Service::new(&cache_dir) {
             Ok(service) => {
+                let stage = service.stage();
                 let gate = Arc::new(Gate { open: RwLock::new(true), service: service.clone() });
-                Box::into_raw(Box::new(BCEngine { stage: service.stage(), service, gate, agents: agents::Agents::default() }))
+                let open_projects = Arc::new(bomcad_remote::OpenProjects::new());
+                let agents = agents::Agents::new(open_projects.clone());
+                let remote = remote::Remote::new(&service, stage.clone(), gate.clone(), open_projects);
+                Box::into_raw(Box::new(BCEngine { stage, service, gate, agents, remote }))
             }
             Err(_) => std::ptr::null_mut(),
         }
@@ -130,8 +136,11 @@ pub unsafe extern "C" fn bc_call(engine: *mut BCEngine, request_json: *const c_c
         if let Some(reply) = engine.agents.answer(engine, request) {
             return reply_text(reply);
         }
+        if let Some(reply) = engine.remote.answer(request) {
+            return reply_text(reply);
+        }
         let reply = engine.service.call(request);
-        engine.agents.observe(request, &reply);
+        engine.remote.observe(request, &reply);
         reply_text(reply)
     })
 }

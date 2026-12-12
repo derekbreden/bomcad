@@ -1,0 +1,40 @@
+[package]
+name = "bomcad-remote"
+description = "End-to-end encrypted remote access tunnel, device store, asset server, and coordinator relay for Bomcad."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "bomcad_remote"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bomcad-relay"
+path = "src/bin/relay.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+p256 = { version = "0.13", features = ["ecdh"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+getrandom = "0.4"
+base64 = "0.22"
+flate2 = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+
+bomcad-service.workspace = true
+bomcad-render.workspace = true
+bomcad-io.workspace = true
+bomcad-tools.workspace = true
+bomcad-scene.workspace = true
+bomcad-link.workspace = true

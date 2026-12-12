@@ -1,6 +1,7 @@
 import Agents
 import Design
 import Engine
+import Remote
 import SwiftUI
 
 /// Project switcher, navigation, and the browser for the selected section.
@@ -135,6 +136,7 @@ private struct CatalogSidebar: View {
                 }
                 AgentBriefButton(tab: tab, model: model)
                 AgentsStatusButton(engine: tab.engine)
+                RemoteStatusButton(engine: tab.engine)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)

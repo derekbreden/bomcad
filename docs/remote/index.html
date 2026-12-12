@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Remote · bomcad</title>
+<meta name="description" content="Inspect your open Mac CAD projects from your phone or tablet over an end-to-end encrypted tunnel.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="bomcad">
+<meta name="theme-color" content="#fcfdfd" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e171c" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../brand/icon-192.png">
+<style>
+:root {
+  color-scheme: light dark;
+  --ink: #152429;
+  --soft: #4e6267;
+  --ground: #fcfdfd;
+  --panel: #fff;
+  --sunk: #eef4f4;
+  --rule: rgb(21 52 58 / 14%);
+  --link: #006e69;
+  --action: #007670;
+  --action-ink: #fff;
+  --shine: #deefeb;
+  --warn: #b45309;
+  --danger: #b42318;
+  --shadow: 0 0 0 1px rgb(20 43 55 / 9%), 0 3px 6px rgb(13 38 44 / 7%), 0 16px 34px -9px rgb(13 42 49 / 14%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f2f7f7;
+    --soft: #aec2c4;
+    --ground: #0e171c;
+    --panel: #172428;
+    --sunk: #1a2a2e;
+    --rule: rgb(209 239 235 / 17%);
+    --link: #70decf;
+    --action: #69dfcb;
+    --action-ink: #063b3a;
+    --shine: #113c3e;
+    --warn: #f59e0b;
+    --danger: #f87171;
+    --shadow: 0 0 0 1px rgb(205 238 240 / 11%), 0 3px 5px #0003, 0 22px 48px -16px #0009;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--ground);
+  color: var(--ink);
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+a { color: var(--link); text-underline-offset: 0.18em; }
+button, input { font: inherit; }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 3px; border-radius: 6px; }
+[hidden] { display: none !important; }
+
+#remote-app {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--ground);
+}
+
+#boot-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding:
+    calc(1.5rem + env(safe-area-inset-top))
+    calc(1.25rem + env(safe-area-inset-right))
+    calc(1.75rem + env(safe-area-inset-bottom))
+    calc(1.25rem + env(safe-area-inset-left));
+  background: radial-gradient(ellipse 68% 42% at 50% 0%, var(--shine) 0%, transparent 72%);
+}
+
+.card {
+  width: min(29rem, 100%);
+  background: var(--panel);
+  border-radius: 1.15rem;
+  padding: clamp(1.5rem, 4.5vw, 2.25rem);
+  box-shadow: var(--shadow);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--ink);
+  text-decoration: none;
+  margin-bottom: 1.5rem;
+}
+
+.brand img { width: 1.9rem; height: 1.9rem; display: block; }
+.brand .wordmark { width: 5.25rem; height: auto; display: block; }
+
+h1 {
+  margin: 0 0 0.5rem;
+  font-size: clamp(1.45rem, 4.2vw, 1.85rem);
+  line-height: 1.15;
+  letter-spacing: -0.034em;
+  font-weight: 650;
+  text-wrap: balance;
+}
+
+p { margin: 0 0 1rem; }
+p:last-child { margin-bottom: 0; }
+.soft { color: var(--soft); }
+
+.steps {
+  list-style: none;
+  counter-reset: step;
+  margin: 1.35rem 0 1.5rem;
+  padding: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.steps li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 1.75rem minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: start;
+  padding: 0.85rem 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.steps li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 50%;
+  background: var(--sunk);
+  color: var(--link);
+  font-size: 0.85rem;
+  font-weight: 650;
+  margin-top: 0.05rem;
+}
+
+.steps strong { font-weight: 600; color: var(--ink); }
+
+.paste-box {
+  margin-top: 1.25rem;
+}
+
+.paste-box summary {
+  color: var(--link);
+  font-size: 0.94rem;
+  font-weight: 550;
+  cursor: pointer;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding-block: 0.2rem;
+}
+
+.paste-box summary::-webkit-details-marker { display: none; }
+.paste-box summary::after {
+  content: "";
+  width: 0.42em;
+  height: 0.42em;
+  border-right: 1.75px solid currentColor;
+  border-bottom: 1.75px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 140ms ease;
+  margin-top: -0.15em;
+}
+.paste-box[open] summary::after { transform: rotate(225deg); margin-top: 0.15em; }
+
+.paste-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 0.85rem;
+}
+
+.paste-form input {
+  width: 100%;
+  padding: 0.7rem 0.85rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--rule);
+  background: var(--sunk);
+  color: var(--ink);
+  font-size: 0.92rem;
+}
+
+.paste-form input::placeholder { color: var(--soft); }
+
+.feedback {
+  font-size: 0.88rem;
+  color: var(--danger);
+  margin: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  align-items: center;
+  margin-top: 1.35rem;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 2.65rem;
+  padding: 0.55rem 1.25rem;
+  border-radius: 2rem;
+  border: 1px solid rgb(0 0 0 / 6%);
+  background: linear-gradient(rgb(255 255 255 / 5%), transparent) var(--action);
+  color: var(--action-ink);
+  font-weight: 590;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 #ffffff25, 0 1px 3px #092b3318;
+}
+
+.button:hover { filter: brightness(1.06); }
+.button:active { filter: brightness(0.94); }
+
+.button.quiet {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--rule);
+  box-shadow: none;
+}
+
+.button.link-like {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  color: var(--soft);
+  padding-inline: 0.4rem;
+  font-weight: 500;
+  font-size: 0.92rem;
+}
+
+.button.link-like:hover { color: var(--ink); text-decoration: underline; }
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.8rem;
+  border-radius: 999px;
+  background: var(--sunk);
+  color: var(--soft);
+  font-size: 0.88rem;
+  font-weight: 540;
+  margin-bottom: 1.1rem;
+}
+
+.pulse-dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--action);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--action) 55%, transparent);
+  animation: pulse 1.8s ease-out infinite;
+  flex: none;
+}
+
+.pulse-dot.offline {
+  background: var(--warn);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn) 50%, transparent);
+}
+
+.pulse-dot.error {
+  background: var(--danger);
+  animation: none;
+}
+
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--action) 55%, transparent); }
+  70% { box-shadow: 0 0 0 9px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot { animation: none; }
+}
+
+.footnote {
+  margin-top: 1.5rem;
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--rule);
+  font-size: 0.86rem;
+  color: var(--soft);
+  line-height: 1.5;
+}
+</style>
+</head>
+<body>
+<main id="boot-shell">
+  <div class="card">
+    <a class="brand" href="../">
+      <img src="../brand/mark.svg" width="30" height="30" alt="">
+      <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="84" height="19" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg>
+    </a>
+
+    <section id="view-welcome" hidden>
+      <h1>Remote access</h1>
+      <p class="soft">Inspect open CAD projects from your Mac on your phone or tablet.</p>
+      <ol class="steps">
+        <li><span>Open <strong>Settings › Remote</strong> in bomcad on your Mac and turn on remote access.</span></li>
+        <li><span>Scan the QR code with your phone or tablet camera.</span></li>
+        <li><span>Choose <strong>Add to Home Screen</strong> to open bomcad full screen like an app.</span></li>
+      </ol>
+      <details class="paste-box">
+        <summary>Paste a pairing link instead</summary>
+        <form id="pair-form" class="paste-form" novalidate>
+          <input
+            id="pair-input"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="Pairing link"
+            placeholder="https://bomcad.com/remote/#h=…"
+          >
+          <p id="pair-feedback" class="feedback" role="alert" hidden></p>
+          <div>
+            <button class="button" type="submit">Pair this device</button>
+          </div>
+        </form>
+      </details>
+      <p class="footnote">Everything between this browser and your Mac is encrypted end to end. This page holds no project files or accounts. <a href="../reference/remote/">How it works</a></p>
+    </section>
+
+    <section id="view-connecting" hidden>
+      <div class="status-pill"><span class="pulse-dot" aria-hidden="true"></span><span>End-to-end encrypted</span></div>
+      <h1 id="connecting-title">Connecting to your Mac</h1>
+      <p id="connecting-detail" class="soft">Securing end-to-end connection to your Mac…</p>
+      <div class="actions">
+        <button id="btn-connecting-cancel" class="button link-like" type="button">Cancel</button>
+      </div>
+    </section>
+
+    <section id="view-offline" hidden>
+      <div class="status-pill"><span class="pulse-dot offline" aria-hidden="true"></span><span>Retrying automatically…</span></div>
+      <h1 id="offline-title">Your Mac is offline</h1>
+      <p id="offline-detail" class="soft">Open bomcad on your Mac and check that Remote Access is turned on in Settings › Remote.</p>
+      <div class="actions">
+        <button id="btn-retry" class="button" type="button">Retry now</button>
+        <button id="btn-offline-unpair" class="button quiet" type="button">Unpair</button>
+      </div>
+    </section>
+
+    <section id="view-error" hidden>
+      <div class="status-pill"><span class="pulse-dot error" aria-hidden="true"></span><span>Not connected</span></div>
+      <h1 id="error-title">Access revoked</h1>
+      <p id="error-detail" class="soft">This device was revoked on your Mac. Scan a new QR code in Settings › Remote to pair it again.</p>
+      <div class="actions">
+        <button id="btn-error-welcome" class="button" type="button">Pair a new link</button>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="remote-app" hidden></div>
+
+<script type="module" src="./boot.mjs"></script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 import AppKit
 import Engine
 import Part3D
+import Remote
 import Stage
 import SwiftUI
 import UniformTypeIdentifiers
@@ -178,6 +179,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
                     self?.modes = stageModes.contains(current.view) ? stageModes : []
                     self?.updateChrome()
                     self?.resolveTitle()
+                    self?.reportRemoteView()
                     previous = current
                 }
                 AppModel.shared.stateDidChange()
@@ -215,6 +217,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
             readableTitle = readable
             self.modes = stageModes.filter { modes.contains($0) || $0 == view.view }
             updateChrome()
+            reportRemoteView()
         }
     }
 
@@ -290,6 +293,18 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         AppModel.shared.stateDidChange()
+        reportRemoteView()
+    }
+
+    private func reportRemoteView() {
+        guard let tab, window?.isKeyWindow == true || window == NSApp.mainWindow else { return }
+        let view = tab.viewAsItStands
+        let title = readableTitle ?? resolved?.title ?? ViewTitles.placeholder(for: view)
+        RemoteModel.shared(for: session.engine).reportActiveView(
+            project: tab.project.project,
+            view: view,
+            title: title
+        )
     }
 
     // MARK: Actions
