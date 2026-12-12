@@ -56,7 +56,7 @@ pub struct SetupLine {
     pub note: Option<&'static str>,
     /// The line runs the `bomcad` command, so it works only where that is installed.
     pub needs_command: bool,
-    /// Optional commands to install the first-party 3D viewer plugin for this app.
+    /// Optional commands to install the first-party plugin for this app.
     pub plugin_text: Option<&'static str>,
     /// One sentence describing what the first-party plugin adds.
     pub plugin_note: Option<&'static str>,
@@ -111,6 +111,10 @@ pub fn setup_lines(port: u16, token: &str, command: &str) -> Vec<SetupLine> {
             };
             let needs_command = app == AgentApp::ClaudeDesktop;
             let (plugin_text, plugin_note) = match app {
+                AgentApp::ClaudeCode => (
+                    Some("claude plugin marketplace add derekbreden/bomcad\nclaude plugin install bomcad@bomcad-local"),
+                    Some("Adds the bomcad-3d skill, and bomcad's tools keep answering while this app is closed. Claude Code shows pictures and links in place of 3D tabs. Needs the bomcad command installed; start a new Claude Code session afterwards."),
+                ),
                 AgentApp::Codex => (
                     Some("codex plugin marketplace add derekbreden/bomcad\ncodex plugin add bomcad@bomcad-local"),
                     Some("Adds 3D file tabs (.mesh, .glb, .stl), the Bomcad 3D thread panel, and the bomcad-3d skill. Needs the bomcad command installed; start a new Codex session afterwards."),
@@ -157,6 +161,11 @@ mod tests {
         let agy = lines.iter().find(|l| l.app == AgentApp::Antigravity).unwrap();
         assert!(agy.plugin_text.unwrap().contains("agy plugin install"));
         assert!(agy.plugin_note.is_some());
-        assert!(lines[0].plugin_text.is_none());
+        assert!(lines[0].plugin_text.unwrap().contains("claude plugin install bomcad@bomcad-local"));
+        assert!(lines[0].plugin_note.is_some());
+        for line in &lines {
+            let has_plugin = matches!(line.app, AgentApp::ClaudeCode | AgentApp::Codex | AgentApp::Antigravity);
+            assert_eq!(line.plugin_text.is_some(), has_plugin, "{:?}", line.app);
+        }
     }
 }

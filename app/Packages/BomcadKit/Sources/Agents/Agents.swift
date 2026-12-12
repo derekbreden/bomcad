@@ -78,7 +78,7 @@ public struct AgentsSettingsView: View {
                     }
                 }
                 if let line = model.chosenLine, let pluginText = line.pluginText {
-                    Section("First-party 3D plugin") {
+                    Section("First-party plugin") {
                         Text(pluginText)
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)

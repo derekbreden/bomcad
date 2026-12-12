@@ -105,7 +105,7 @@ It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/RE
 | `crates/service` `tools` `mcp` `cli` `ffi` | One set of requests, answered to agents (MCP, command line) and to the app. |
 | `app/` | The Mac app. |
 | `web/viewer` | A web component that shows a scene in a page. |
-| `web/mcp-app` `plugin/` | The first-party MCP App 3D file viewer and side-panel plugin for Antigravity and Codex. |
+| `web/mcp-app` `plugin/` | The first-party plugin: the MCP App 3D file viewer and side panel for Antigravity and Codex, and the tools and skill for Claude Code. |
 | `crates/remote` `web/remote` `relay/` | End-to-end encrypted remote access: laptop asset server, mobile/tablet PWA bundle, and blind coordinator relay (`relay.bomcad.com`). |
 | `step/` | Reads STEP files through OpenCascade. |
 | `examples/` | The pump-mount sample and test scenes. |
