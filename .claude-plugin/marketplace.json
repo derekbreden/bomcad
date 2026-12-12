@@ -1,0 +1,16 @@
+{
+  "name": "bomcad-local",
+  "description": "Bomcad's first-party agent plugin for hardware projects and 3D CAD models.",
+  "owner": {
+    "name": "Derek Bredensteiner",
+    "url": "https://bomcad.com"
+  },
+  "plugins": [
+    {
+      "name": "bomcad",
+      "source": "./plugin",
+      "description": "Measure and check hardware projects with Bomcad: parts, BOM, clearances, fits, prints, pictures of 3D CAD models, and links into Bomcad for Mac.",
+      "category": "development"
+    }
+  ]
+}

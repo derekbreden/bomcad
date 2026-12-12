@@ -17,6 +17,11 @@ Use the `bomcad` MCP server to inspect hardware projects and show live 3D views 
 - Pass `highlight`, `xray`, `only`, `find`, or `view` (`"az,el"`) to frame specific parts or features.
 - Calling `view_3d` again updates the open side panel in place, so refresh it after editing geometry.
 
+## Showing a model where there is no panel
+
+- Claude Code and OpenCode draw no panel: `view_3d` there replies with the model's solids and its link only.
+- Call `picture` with `view: "3d"`, `name` (the model file), and the same `highlight`, `xray`, or `only` to get a PNG of the view, and give the person the link beside it.
+
 ## Handling picks from the viewer
 
 - When the user attaches or sends pick lines (`file:`, `solid:`, `face:`, `edge:`, `click:`), pass the full pick text to the `pick` tool to resolve the exact solid, face geometry, and CAD source records.

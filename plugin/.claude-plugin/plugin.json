@@ -1,0 +1,19 @@
+{
+  "name": "bomcad",
+  "version": "0.1.0",
+  "description": "Measure and check hardware projects with Bomcad: parts, BOM, clearances, fits, prints, pictures of 3D CAD models (.mesh, .glb, .stl, .step, .3mf), and links that open the exact view in Bomcad for Mac.",
+  "author": {
+    "name": "Derek Bredensteiner",
+    "url": "https://bomcad.com"
+  },
+  "homepage": "https://bomcad.com",
+  "repository": "https://github.com/derekbreden/bomcad",
+  "license": "MIT",
+  "keywords": ["cad", "3d", "bom", "hardware", "mcp"],
+  "mcpServers": {
+    "bomcad": {
+      "command": "bash",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/bomcad-mcp"]
+    }
+  }
+}
