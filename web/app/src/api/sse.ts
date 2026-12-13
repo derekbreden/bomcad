@@ -8,7 +8,7 @@
  *   falling back to native `EventSource(..., { withCredentials: true })` for cookie sessions.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { getApiBaseUrl, getStoredBearerToken } from "./client";
 
@@ -17,6 +17,10 @@ export type StreamStatus = "connecting" | "live" | "offline";
 export interface ParsedSseFrame {
   event: string;
   data: string;
+}
+
+export interface TenantEventStreamOptions {
+  onEvent?: (event: { kind: string; seq?: number; payload?: Record<string, unknown> }) => void;
 }
 
 const BOOKS_FINANCE_KEY_ROOTS = [
@@ -171,7 +175,8 @@ export function getInvalidationQueryKeys(
     normalized.startsWith("cad.") ||
     normalized.startsWith("eco.") ||
     normalized.startsWith("ecm.") ||
-    normalized.startsWith("file.")
+    normalized.startsWith("file.") ||
+    normalized.startsWith("files.")
   ) {
     addAll(CAD_ECM_KEY_ROOTS);
   } else if (normalized.startsWith("proposal.") || normalized.startsWith("analyzer.")) {
@@ -271,6 +276,7 @@ export function parseSseBuffer(buffer: string): {
 export function useTenantEventStream(
   tenant: string | null,
   enabled: boolean,
+  options?: TenantEventStreamOptions,
 ): {
   status: StreamStatus;
   lastSeq: number | null;
@@ -280,6 +286,8 @@ export function useTenantEventStream(
   const [status, setStatus] = useState<StreamStatus>("offline");
   const [lastSeq, setLastSeq] = useState<number | null>(null);
   const [lastEventKind, setLastEventKind] = useState<string | null>(null);
+  const onEventRef = useRef(options?.onEvent);
+  onEventRef.current = options?.onEvent;
 
   useEffect(() => {
     if (!enabled || !tenant) {
@@ -311,14 +319,21 @@ export function useTenantEventStream(
           event_type?: string;
           event?: string;
           seq?: number;
+          [key: string]: unknown;
         };
         if (typeof payload.seq === "number") setLastSeq(payload.seq);
         const kind = payload.kind ?? payload.event_type ?? payload.event ?? "tenant.updated";
         setLastEventKind(kind);
         invalidateTenantQueriesForEvent(queryClient, tenant, kind);
+        onEventRef.current?.({
+          kind,
+          seq: typeof payload.seq === "number" ? payload.seq : undefined,
+          payload,
+        });
       } catch {
         setLastEventKind("tenant.updated");
         invalidateTenantQueriesForEvent(queryClient, tenant, "tenant.updated");
+        onEventRef.current?.({ kind: "tenant.updated" });
       }
     };
 

@@ -537,6 +537,7 @@ export function ReportsCpaView() {
     activeTenant,
     tenants,
     isLiveServerConnected,
+    liveAuthenticated,
     authUser,
     setAuthModalOpen,
     inspect,
@@ -545,13 +546,12 @@ export function ReportsCpaView() {
   } = appState;
   const queryClient = useQueryClient();
   const isBkqTenant = isHanaSandboxTenant(activeTenant);
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
 
   const ctxHanaMeta = (appState as { hanaMeta?: HanaTenantMeta | null }).hanaMeta;
   const hanaCoverageProbe = useQuery({
     queryKey: ["hana-coverage", activeTenant],
     queryFn: () => bomcadApi.getHanaCoverage(activeTenant),
-    enabled: liveAuthed && ctxHanaMeta === undefined,
+    enabled: liveAuthenticated && ctxHanaMeta === undefined,
     retry: false,
   });
 
@@ -670,14 +670,14 @@ export function ReportsCpaView() {
   const accountsQuery = useQuery({
     queryKey: ["master-accounts", activeTenant, activeCompany],
     queryFn: () => bomcadApi.listAccounts(activeTenant, activeCompany),
-    enabled: liveAuthed && manualJeOpen,
+    enabled: liveAuthenticated && manualJeOpen,
     retry: false,
   });
 
   const statementsQuery = useQuery({
     queryKey: ["statements", activeTenant, basis, fromDate, toDate],
     queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from: fromDate, to: toDate }),
-    enabled: liveAuthed && reportTab !== "hana-finance",
+    enabled: liveAuthenticated && reportTab !== "hana-finance",
     retry: false,
   });
 
@@ -685,7 +685,7 @@ export function ReportsCpaView() {
     queryKey: ["statements", activeTenant, "accrual", fromDate, toDate],
     queryFn: () =>
       bomcadApi.getStatements(activeTenant, { basis: "accrual", from: fromDate, to: toDate }),
-    enabled: liveAuthed && reportTab === "cash-accrual-bridge",
+    enabled: liveAuthenticated && reportTab === "cash-accrual-bridge",
     retry: false,
   });
 
@@ -693,7 +693,7 @@ export function ReportsCpaView() {
     queryKey: ["statements", activeTenant, "cash", fromDate, toDate],
     queryFn: () =>
       bomcadApi.getStatements(activeTenant, { basis: "cash", from: fromDate, to: toDate }),
-    enabled: liveAuthed && reportTab === "cash-accrual-bridge",
+    enabled: liveAuthenticated && reportTab === "cash-accrual-bridge",
     retry: false,
   });
 
@@ -706,14 +706,14 @@ export function ReportsCpaView() {
         from: fromDate,
         to: toDate,
       }),
-    enabled: liveAuthed && reportTab !== "hana-finance",
+    enabled: liveAuthenticated && reportTab !== "hana-finance",
     retry: false,
   });
 
   const trialBalanceQuery = useQuery({
     queryKey: ["trial-balance", activeTenant, toDate],
     queryFn: () => bomcadApi.getTrialBalance(activeTenant, { as_of: toDate }),
-    enabled: liveAuthed && reportTab !== "hana-finance",
+    enabled: liveAuthenticated && reportTab !== "hana-finance",
     retry: false,
   });
 
@@ -726,7 +726,7 @@ export function ReportsCpaView() {
         ledger: hanaLedger,
         ...(effectiveHanaAsOf ? { as_of: effectiveHanaAsOf } : {}),
       }),
-    enabled: liveAuthed && showHanaTab && reportTab === "hana-finance",
+    enabled: liveAuthenticated && showHanaTab && reportTab === "hana-finance",
     retry: false,
   });
 
@@ -736,7 +736,7 @@ export function ReportsCpaView() {
       bomcadApi.getHanaFinanceGrIr(activeTenant, {
         ...(effectiveHanaCompany ? { company: effectiveHanaCompany } : {}),
       }),
-    enabled: liveAuthed && showHanaTab && reportTab === "hana-finance",
+    enabled: liveAuthenticated && showHanaTab && reportTab === "hana-finance",
     retry: false,
   });
 
@@ -746,7 +746,7 @@ export function ReportsCpaView() {
       bomcadApi.getHanaFinanceControlling(activeTenant, {
         ...(effectiveHanaCompany ? { company: effectiveHanaCompany } : {}),
       }),
-    enabled: liveAuthed && showHanaTab && reportTab === "hana-finance",
+    enabled: liveAuthenticated && showHanaTab && reportTab === "hana-finance",
     retry: false,
   });
 
@@ -757,7 +757,7 @@ export function ReportsCpaView() {
         ...(effectiveHanaCompany ? { company: effectiveHanaCompany } : {}),
       }),
     enabled:
-      liveAuthed &&
+      liveAuthenticated &&
       showHanaTab &&
       reportTab === "hana-finance" &&
       hanaSubView === "treasury",
@@ -773,21 +773,21 @@ export function ReportsCpaView() {
         limit: 100,
       }),
     enabled:
-      liveAuthed &&
+      liveAuthenticated &&
       showHanaTab &&
       reportTab === "hana-finance" &&
       hanaSubView === "change-audit",
     retry: false,
   });
 
-  useQueryErrorToast("Financial statements query", statementsQuery.error, liveAuthed && reportTab !== "hana-finance");
-  useQueryErrorToast("Dimension P&L query", dimensionPnlQuery.error, liveAuthed && reportTab === "dimension");
-  useQueryErrorToast("Trial balance query", trialBalanceQuery.error, liveAuthed && reportTab === "trial-balance");
-  useQueryErrorToast("HANA dual-ledger query", hanaLedgersQuery.error, liveAuthed && showHanaTab && reportTab === "hana-finance");
-  useQueryErrorToast("HANA GR/IR & MRBR query", hanaGrIrQuery.error, liveAuthed && showHanaTab && reportTab === "hana-finance");
-  useQueryErrorToast("HANA controlling query", hanaControllingQuery.error, liveAuthed && showHanaTab && reportTab === "hana-finance");
-  useQueryErrorToast("HANA treasury query", hanaTreasuryQuery.error, liveAuthed && showHanaTab && reportTab === "hana-finance" && hanaSubView === "treasury");
-  useQueryErrorToast("HANA change audit query", hanaChangeAuditQuery.error, liveAuthed && showHanaTab && reportTab === "hana-finance" && hanaSubView === "change-audit");
+  useQueryErrorToast("Financial statements query", statementsQuery.error, liveAuthenticated && reportTab !== "hana-finance");
+  useQueryErrorToast("Dimension P&L query", dimensionPnlQuery.error, liveAuthenticated && reportTab === "dimension");
+  useQueryErrorToast("Trial balance query", trialBalanceQuery.error, liveAuthenticated && reportTab === "trial-balance");
+  useQueryErrorToast("HANA dual-ledger query", hanaLedgersQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
+  useQueryErrorToast("HANA GR/IR & MRBR query", hanaGrIrQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
+  useQueryErrorToast("HANA controlling query", hanaControllingQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
+  useQueryErrorToast("HANA treasury query", hanaTreasuryQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance" && hanaSubView === "treasury");
+  useQueryErrorToast("HANA change audit query", hanaChangeAuditQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance" && hanaSubView === "change-audit");
 
   // Enrich company dropdown with any companies returned by live consolidation entities
   const hanaCompanyOptions = useMemo<string[]>(() => {
@@ -1433,7 +1433,7 @@ export function ReportsCpaView() {
         pushToast({
           tone: "info",
           title: `Parsed ${lineCount} CPA adjusting lines from ${file.name} (Preview)`,
-          detail: "Ready to post to /exports/accountant/adjustments when connected.",
+          detail: "Ready to post adjusting journal entries once connected to a live workspace.",
         });
       }
     }
@@ -1492,7 +1492,7 @@ export function ReportsCpaView() {
         pushToast({
           tone: "info",
           title: `Validated balanced JE (${formatMoney(jeTotals.dr)}) in Preview`,
-          detail: "Connect live server to post to /finance/journal.",
+          detail: "Connect a live workspace to post this journal entry.",
         });
         return;
       }
@@ -1784,16 +1784,16 @@ export function ReportsCpaView() {
         </span>
       </div>
 
-      <div className="subtabs" role="tablist">
+      <div className="subtabs" role="tablist" style={{ flexWrap: "wrap" }}>
         <button type="button" className={`subtab${reportTab === "pnl" ? " active" : ""}`} onClick={() => setReportTab("pnl")}>
           <FileBarChart2 size={13} />
-          <span>Profit & Loss ({basis === "cash" ? "Cash" : "Accrual"})</span>
+          <span>Profit &amp; Loss</span>
         </button>
         <button type="button" className={`subtab${reportTab === "balance-sheet" ? " active" : ""}`} onClick={() => setReportTab("balance-sheet")}>
-          <span>Balance Sheet (Full Expanded)</span>
+          <span>Balance Sheet</span>
         </button>
         <button type="button" className={`subtab${reportTab === "dimension" ? " active" : ""}`} onClick={() => setReportTab("dimension")}>
-          <span>Enterprise / Dimension P&L</span>
+          <span>By Enterprise</span>
         </button>
         <button type="button" className={`subtab${reportTab === "cash-flow" ? " active" : ""}`} onClick={() => setReportTab("cash-flow")}>
           <span>Cash Flow</span>
@@ -1805,7 +1805,7 @@ export function ReportsCpaView() {
           data-testid="cash-accrual-bridge-tab"
         >
           <ArrowLeftRight size={13} />
-          <span>Cash-to-Accrual Bridge</span>
+          <span>Cash vs Accrual</span>
         </button>
         <button type="button" className={`subtab${reportTab === "trial-balance" ? " active" : ""}`} onClick={() => setReportTab("trial-balance")}>
           <span>Trial Balance</span>
@@ -1818,7 +1818,7 @@ export function ReportsCpaView() {
             data-testid="hana-finance-tab"
           >
             <Database size={13} />
-            <span>SAP HANA Dual-Ledger (ACDOCA / Treasury / Audit)</span>
+            <span>SAP HANA</span>
           </button>
         )}
       </div>

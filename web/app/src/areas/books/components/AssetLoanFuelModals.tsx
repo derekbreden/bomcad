@@ -997,10 +997,10 @@ export interface LoanActivityModalProps {
 }
 
 export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProps) {
-  const { activeTenant, isLiveServerConnected, authUser, pushToast, reportApiError } =
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
+  const liveAuthed = liveAuthenticated;
 
   const [tab, setTab] = useState<"pay" | "draw" | "amortization">("pay");
   const [date, setDate] = useState(todayIsoDate);

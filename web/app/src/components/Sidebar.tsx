@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   Activity,
   ArrowDownLeft,
@@ -6,7 +6,7 @@ import {
   BookOpen,
   Boxes,
   Box,
-  CheckCircle2,
+  Columns2,
   Cpu,
   Database,
   Eye,
@@ -19,11 +19,16 @@ import {
   Layers,
   LayoutDashboard,
   Link2,
+  Moon,
   Plus,
+  Rows3,
   Ruler,
   Scale,
+  Search,
   ShieldCheck,
   ShoppingCart,
+  Sun,
+  Terminal,
   Wrench,
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
@@ -83,6 +88,13 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
     setArea,
     destination,
     navigate,
+    theme,
+    setTheme,
+    density,
+    setDensity,
+    setSidebarOpen,
+    setCommandPaletteOpen,
+    setAgentConnectOpen,
     tenants,
     activeTenant,
     activeTenantObj,
@@ -94,6 +106,17 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
     showAllWorkspaces,
     setShowAllWorkspaces,
   } = useAppState();
+
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 780 : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setIsMobileViewport(window.innerWidth <= 780);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const currentAreaMeta = AREA_META.find((a) => a.id === area) ?? AREA_META[0];
   const isOfflineHana = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
@@ -140,7 +163,57 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
 
   return (
     <aside className="sidebar" aria-label="Primary workspace navigation">
-      {/* Level 1: Unified Area Switcher (All 3 areas always present) */}
+      {/* Level 1: Canonical Company Switcher at the very top */}
+      <div className="sidebar-level2 sidebar-company-top">
+        <div className="scope-label-row">
+          <span>Company</span>
+          <span className="mono">{activeTenantObj?.companies?.[0] ?? "US01"}</span>
+        </div>
+        <div className="scope-select-row">
+          <select
+            className="scope-select"
+            aria-label="Company scope selector"
+            value={activeTenant}
+            onChange={(e) => handleScopeChange(e.target.value)}
+          >
+            {tenants.map((t) => (
+              <option key={t.slug} value={t.slug}>
+                {t.legal_name ? `${t.legal_name}` : t.slug}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn btn-icon"
+            title="New Company"
+            aria-label="Create Company or Tenant"
+            onClick={() => setCreateTenantOpen(true)}
+          >
+            <Plus size={14} />
+          </button>
+        </div>
+        <div className="scope-meta">
+          <span className="mono" title="Workspace ID">
+            {activeTenant}
+          </span>
+          <span>{profileConfig.shortLabel}</span>
+        </div>
+        {hanaMeta.active && (
+          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
+            <span className="badge badge-teal mono" data-testid="sidebar-hana-mandt">
+              {hanaMeta.sourceSystem} · MANDT {hanaMeta.mandt}
+            </span>
+            <span
+              className={`badge ${hanaMeta.piiMasked ? "badge-green" : "badge-orange"}`}
+              data-testid="sidebar-pii-masked"
+            >
+              {hanaMeta.piiMasked ? "PII MASKED" : "PII UNMASKED"}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Level 2: Area Switcher (Engineering | Operations | Books) */}
       <div className="sidebar-level1">
         <div className="area-switcher" role="tablist" aria-label="Bomcad Areas">
           {AREA_META.map((item) => {
@@ -163,56 +236,6 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
         </div>
       </div>
 
-      {/* Level 2: Scope Selector (Project / Workspace / Company) */}
-      <div className="sidebar-level2">
-        <div className="scope-label-row">
-          <span>{currentAreaMeta.scopeLabel}</span>
-          <span className="mono">{activeTenantObj?.companies?.[0] ?? "US01"}</span>
-        </div>
-        <div className="scope-select-row">
-          <select
-            className="scope-select"
-            aria-label={`${currentAreaMeta.scopeLabel} scope selector`}
-            value={activeTenant}
-            onChange={(e) => handleScopeChange(e.target.value)}
-          >
-            {tenants.map((t) => (
-              <option key={t.slug} value={t.slug}>
-                {t.legal_name ? `${t.legal_name}` : t.slug}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn btn-icon"
-            title="Create Company / Tenant"
-            aria-label="Create Company or Tenant"
-            onClick={() => setCreateTenantOpen(true)}
-          >
-            <Plus size={14} />
-          </button>
-        </div>
-        <div className="scope-meta">
-          <span className="mono" title="Tenant vault slug">
-            {activeTenant}
-          </span>
-          <span>{profileConfig.shortLabel}</span>
-        </div>
-        {hanaMeta.active && (
-          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
-            <span className="badge badge-teal mono" data-testid="sidebar-hana-mandt">
-              {hanaMeta.sourceSystem} · MANDT {hanaMeta.mandt}
-            </span>
-            <span
-              className={`badge ${hanaMeta.piiMasked ? "badge-green" : "badge-orange"}`}
-              data-testid="sidebar-pii-masked"
-            >
-              {hanaMeta.piiMasked ? "PII MASKED" : "PII UNMASKED"}
-            </span>
-          </div>
-        )}
-      </div>
-
       {/* Level 3: Profile-Aware Area Destinations */}
       <nav className="sidebar-level3" aria-label={`${currentAreaMeta.label} destinations`}>
         <div className="nav-section-title">{currentAreaMeta.label}</div>
@@ -232,8 +255,8 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
             }}
           >
             <div>
-              {currentAreaMeta.label} workspaces are hidden by default for{" "}
-              <strong>{profileConfig.shortLabel}</strong> vaults.
+              {currentAreaMeta.label} modules are tucked away by default for{" "}
+              <strong>{profileConfig.shortLabel}</strong> workspaces.
             </div>
             <button
               type="button"
@@ -242,7 +265,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
               onClick={() => setShowAllWorkspaces(true)}
             >
               <Eye size={12} />
-              <span>Show all workspaces</span>
+              <span>More modules</span>
             </button>
           </div>
         ) : (
@@ -271,7 +294,10 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
                 type="button"
                 className={`nav-item${active ? " active" : ""}`}
                 aria-current={active ? "page" : undefined}
-                onClick={() => navigate(dest.id)}
+                onClick={() => {
+                  navigate(dest.id);
+                  if (isMobileViewport) setSidebarOpen(false);
+                }}
                 title={dest.description}
               >
                 <span className="nav-item-label">
@@ -302,8 +328,8 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
               onClick={() => setShowAllWorkspaces(!showAllWorkspaces)}
               title={
                 showAllWorkspaces
-                  ? "Return to workspaces tailored for this business profile"
-                  : "Reveal manufacturing, CAD, planning, and quality workspaces"
+                  ? "Return to modules tailored for this business profile"
+                  : "Reveal engineering, planning, and manufacturing modules"
               }
               style={{
                 border: "1px dashed var(--border-hairline)",
@@ -313,7 +339,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
             >
               <span className="nav-item-label">
                 {showAllWorkspaces ? <EyeOff size={13} /> : <Eye size={13} />}
-                <span>{showAllWorkspaces ? "Hide advanced workspaces" : "Show all workspaces"}</span>
+                <span>{showAllWorkspaces ? "Hide extra modules" : "More modules"}</span>
               </span>
               {!showAllWorkspaces && (
                 <span className="nav-badge">
@@ -325,21 +351,99 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
         )}
       </nav>
 
-      {/* Subtle Vault Footer */}
-      <div className="sidebar-footer">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-            <CheckCircle2
-              size={12}
-              style={{ color: isLiveServerConnected ? "var(--status-green)" : "var(--status-orange)" }}
-            />
-            {isLiveServerConnected ? "SQLite WAL Live" : "Local Studio Preview"}
-          </span>
-          <span className="mono">v2.0</span>
+      {/* Mobile-only controls inside Sidebar drawer (Theme, Density, Search, Agents) */}
+      {isMobileViewport && (
+        <div className="sidebar-mobile-controls" data-testid="sidebar-mobile-controls">
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ flex: 1 }}
+              onClick={() => {
+                setSidebarOpen(false);
+                setCommandPaletteOpen(true);
+              }}
+            >
+              <Search size={12} />
+              <span>Search</span>
+              <span className="kbd" style={{ marginLeft: "auto" }}>⌘K</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setSidebarOpen(false);
+                setAgentConnectOpen(true);
+              }}
+            >
+              <Terminal size={12} style={{ color: "var(--accent)" }} />
+              <span>Agents</span>
+            </button>
+          </div>
+
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <div className="segmented" role="group" aria-label="Mobile color theme" style={{ flex: 1 }}>
+              <button
+                type="button"
+                style={{ flex: 1, justifyContent: "center" }}
+                className={theme === "light" ? "active" : ""}
+                onClick={() => setTheme("light")}
+              >
+                <Sun size={11} />
+                <span>Light</span>
+              </button>
+              <button
+                type="button"
+                style={{ flex: 1, justifyContent: "center" }}
+                className={theme === "dark" ? "active" : ""}
+                onClick={() => setTheme("dark")}
+              >
+                <Moon size={11} />
+                <span>Dark</span>
+              </button>
+            </div>
+
+            <div className="segmented" role="group" aria-label="Mobile display density" style={{ flex: 1 }}>
+              <button
+                type="button"
+                style={{ flex: 1, justifyContent: "center" }}
+                className={density === "comfortable" ? "active" : ""}
+                onClick={() => setDensity("comfortable")}
+              >
+                <Columns2 size={11} />
+                <span>Comfy</span>
+              </button>
+              <button
+                type="button"
+                style={{ flex: 1, justifyContent: "center" }}
+                className={density === "dense" ? "active" : ""}
+                onClick={() => setDensity("dense")}
+              >
+                <Rows3 size={11} />
+                <span>Dense</span>
+              </button>
+            </div>
+          </div>
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", opacity: 0.85 }}>
-          <span>Seq #{activeTenantObj?.last_seq ?? 0}</span>
-          <span>⌃⌘1·2·3 · ⌘K</span>
+      )}
+
+      {/* Clean Plain-English Local Storage Status Footer */}
+      <div className="sidebar-footer" data-testid="sidebar-connection-status">
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span
+              aria-hidden="true"
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                flexShrink: 0,
+                background: isLiveServerConnected ? "var(--status-green)" : "var(--status-orange)",
+              }}
+            />
+            <span>{isLiveServerConnected ? "Saved locally" : "Preview mode"}</span>
+          </span>
+          <span style={{ opacity: 0.85 }}>Open files · ⌘K</span>
         </div>
       </div>
     </aside>

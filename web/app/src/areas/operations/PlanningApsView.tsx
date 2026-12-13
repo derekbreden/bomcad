@@ -889,6 +889,7 @@ export function PlanningApsView() {
     activeTenantProfile,
     hanaMeta,
     isLiveServerConnected,
+    liveAuthenticated,
     inspect,
     pushToast,
     reportApiError,
@@ -987,7 +988,7 @@ export function PlanningApsView() {
   const plantsQuery = useQuery({
     queryKey: ["master-plants", activeTenant],
     queryFn: () => bomcadApi.listMaster(activeTenant, "plants", { company: activeCompany }),
-    enabled: isLiveServerConnected && subtab !== "hana-mrp",
+    enabled: liveAuthenticated && subtab !== "hana-mrp",
     retry: false,
   });
 
@@ -999,7 +1000,7 @@ export function PlanningApsView() {
         plant: plantFilter || undefined,
         planning_date: planningDate || undefined,
       }),
-    enabled: isLiveServerConnected && subtab !== "hana-mrp",
+    enabled: liveAuthenticated && subtab !== "hana-mrp",
     retry: false,
   });
 
@@ -1012,7 +1013,7 @@ export function PlanningApsView() {
         controller: controllerFilter || undefined,
         planning_date: planningDate || undefined,
       }),
-    enabled: isLiveServerConnected && subtab !== "hana-mrp",
+    enabled: liveAuthenticated && subtab !== "hana-mrp",
     retry: false,
   });
 
@@ -1024,7 +1025,7 @@ export function PlanningApsView() {
         plant: plantFilter || undefined,
         planning_date: planningDate || undefined,
       }),
-    enabled: isLiveServerConnected && (subtab === "cm25" || subtab === "whatif"),
+    enabled: liveAuthenticated && (subtab === "cm25" || subtab === "whatif"),
     retry: false,
   });
 
@@ -1035,7 +1036,7 @@ export function PlanningApsView() {
         company: activeCompany,
         plant: plantFilter || undefined,
       }),
-    enabled: isLiveServerConnected && subtab === "cm25",
+    enabled: liveAuthenticated && subtab === "cm25",
     retry: false,
   });
 
@@ -1046,14 +1047,14 @@ export function PlanningApsView() {
         company: activeCompany,
         plant: plantFilter || undefined,
       }),
-    enabled: isLiveServerConnected && subtab === "md07",
+    enabled: liveAuthenticated && subtab === "md07",
     retry: false,
   });
 
   const peggingQuery = useQuery({
     queryKey: ["mrp-pegging", activeTenant, peggingDocId],
     queryFn: () => bomcadApi.getMrpPegging(activeTenant, peggingDocId!, { company: activeCompany }),
-    enabled: isLiveServerConnected && Boolean(peggingDocId),
+    enabled: liveAuthenticated && Boolean(peggingDocId),
     retry: false,
   });
 
@@ -1065,14 +1066,14 @@ export function PlanningApsView() {
         plant: hanaPlant || undefined,
         as_of: hanaAsOf || undefined,
       }),
-    enabled: isLiveServerConnected && subtab === "hana-mrp",
+    enabled: liveAuthenticated && subtab === "hana-mrp",
     retry: false,
   });
 
   const hanaProcureQuery = useQuery({
     queryKey: ["hana-procure-orders", activeTenant],
     queryFn: () => bomcadApi.getHanaProcureOrders(activeTenant),
-    enabled: isLiveServerConnected && subtab === "hana-mrp",
+    enabled: liveAuthenticated && subtab === "hana-mrp",
     retry: false,
   });
 
@@ -1082,14 +1083,14 @@ export function PlanningApsView() {
       bomcadApi.getHanaWmPmQm(activeTenant, {
         plant: hanaPlant || undefined,
       }),
-    enabled: isLiveServerConnected && subtab === "hana-mrp",
+    enabled: liveAuthenticated && subtab === "hana-mrp",
     retry: false,
   });
 
-  useQueryErrorToast("MD04 MRP query", md04Query.error, isLiveServerConnected && subtab === "md04");
-  useQueryErrorToast("MD07 cockpit query", md07Query.error, isLiveServerConnected && subtab === "md07");
-  useQueryErrorToast("HANA MRP explosion query", hanaMrpQuery.error, isLiveServerConnected && subtab === "hana-mrp");
-  useQueryErrorToast("HANA procurement orders query", hanaProcureQuery.error, isLiveServerConnected && subtab === "hana-mrp");
+  useQueryErrorToast("MD04 MRP query", md04Query.error, liveAuthenticated && subtab === "md04");
+  useQueryErrorToast("MD07 cockpit query", md07Query.error, liveAuthenticated && subtab === "md07");
+  useQueryErrorToast("HANA MRP explosion query", hanaMrpQuery.error, liveAuthenticated && subtab === "hana-mrp");
+  useQueryErrorToast("HANA procurement orders query", hanaProcureQuery.error, liveAuthenticated && subtab === "hana-mrp");
 
   const availablePlants = useMemo<string[]>(() => {
     const set = new Set<string>();
@@ -1820,8 +1821,8 @@ export function PlanningApsView() {
         });
         pushToast({
           tone: "ok",
-          title: "Live Forked What-If simulation completed",
-          detail: `Sent ${deltas.length} real delta(s) via /mrp/what-if on isolated store fork.`,
+          title: "What-If simulation completed",
+          detail: `Evaluated ${deltas.length} scenario change(s) in an isolated planning copy.`,
         });
       } catch (err) {
         reportApiError("Forked What-If simulation", err);
@@ -1850,8 +1851,8 @@ export function PlanningApsView() {
     setSimRunning(false);
     pushToast({
       tone: "info",
-      title: "Forked What-If simulation completed",
-      detail: "Zero production database writes — executed in isolated InMemoryEventStore fork.",
+      title: "What-If simulation completed",
+      detail: "Zero production writes — evaluated in an isolated planning scenario.",
     });
   };
 
@@ -2212,14 +2213,14 @@ export function PlanningApsView() {
         )}
       </div>
 
-      <div className="subtabs" role="tablist">
+      <div className="subtabs" role="tablist" style={{ flexWrap: "wrap" }}>
         <button type="button" className={`subtab${subtab === "cm25" ? " active" : ""}`} onClick={() => setSubtab("cm25")}>
           <Wrench size={13} />
-          <span>CM25 Capacity Gantt</span>
+          <span>CM25 Capacity</span>
         </button>
         <button type="button" className={`subtab${subtab === "md04" ? " active" : ""}`} onClick={() => setSubtab("md04")}>
           <Activity size={13} />
-          <span>MD04 Pegged Supply / Demand</span>
+          <span>MD04 Pegging</span>
         </button>
         <button type="button" className={`subtab${subtab === "md07" ? " active" : ""}`} onClick={() => setSubtab("md07")}>
           <AlertTriangle size={13} />
@@ -2227,7 +2228,7 @@ export function PlanningApsView() {
         </button>
         <button type="button" className={`subtab${subtab === "whatif" ? " active" : ""}`} onClick={() => setSubtab("whatif")}>
           <Play size={13} />
-          <span>Forked What-If Simulator</span>
+          <span>What-If</span>
         </button>
         {profileConfig.showHanaTabs && (
           <button
@@ -2237,7 +2238,7 @@ export function PlanningApsView() {
             data-testid="hana-mrp-tab"
           >
             <Database size={13} />
-            <span>HANA MD04 & EKBE / EORD</span>
+            <span>SAP HANA MRP</span>
           </button>
         )}
       </div>
@@ -2322,103 +2323,202 @@ export function PlanningApsView() {
                 No active work-center outages or finite-capacity dispatches recorded in this tenant yet. Create work centers &amp; work orders or log a PM breakdown to level capacity.
               </div>
             ) : (
-              ganttRows.map((wc) => (
-                <div className="gantt-row" key={wc.workCenterId}>
-                  <div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <span className="mono" style={{ fontWeight: 700, fontSize: "var(--text-xs)" }}>
-                        {wc.workCenterId}
-                      </span>
-                      {wc.isBottleneck && <span className="badge badge-red">Bottleneck</span>}
-                    </div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                      {wc.name} ({wc.plant})
-                    </div>
-                  </div>
-                  <div className="gantt-track" aria-label={`${wc.name} schedule`}>
-                    {wc.bars.map((bar) => (
+              ganttRows.map((wc) => {
+                const jobBars = wc.bars.filter((b) => b.kind === "job");
+                const outageBars = wc.bars.filter((b) => b.kind === "pm-outage");
+                const renderSwimlaneBar = (bar: Cm25Bar) => {
+                  const isOutage = bar.kind === "pm-outage";
+                  const barLeft = Math.max(0, Math.min(92, bar.startPct));
+                  const barWidth = Math.max(8, Math.min(100 - barLeft, bar.widthPct));
+                  const onInspectBar = () => {
+                    setSelectedId(bar.id);
+                    inspect({
+                      id: bar.id,
+                      kind: isOutage ? "Maintenance Breakdown" : "Scheduled Operation",
+                      area: "operations",
+                      title: bar.label,
+                      status: {
+                        label: isOutage ? "Machine Down" : "Scheduled",
+                        tone: isOutage ? "red" : "teal",
+                      },
+                      deepLink: `bomcad://${activeTenant}/operations/planning/cm25/${bar.id}`,
+                      sections: [
+                        {
+                          title: "Work Center Capacity",
+                          items: [
+                            { label: "Work Center", value: wc.workCenterId, mono: true },
+                            { label: "Plant", value: wc.plant, mono: true },
+                            { label: "Utilization", value: `${wc.utilizationPct}%`, mono: true },
+                            { label: "Detail", value: bar.detail },
+                          ],
+                        },
+                      ],
+                    });
+                  };
+                  return (
+                    <div
+                      key={bar.id}
+                      onClick={onInspectBar}
+                      title={bar.detail}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        padding: "5px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        border:
+                          selectedId === bar.id
+                            ? "1.5px solid var(--selection-amber)"
+                            : isOutage
+                              ? "1px solid var(--status-red)"
+                              : "1px solid var(--border-hairline)",
+                        background: isOutage ? "var(--bg-elevated)" : "var(--bg-card)",
+                        cursor: "pointer",
+                      }}
+                    >
                       <div
-                        key={bar.id}
-                        className={`gantt-bar ${bar.kind}${selectedId === bar.id ? " selected" : ""}`}
-                        style={{ left: `${bar.startPct}%`, width: `${bar.widthPct}%` }}
-                        title={bar.detail}
-                        onClick={() => {
-                          setSelectedId(bar.id);
-                          inspect({
-                            id: bar.id,
-                            kind: bar.kind === "pm-outage" ? "Persistent PM Breakdown" : "APS Scheduled Op",
-                            area: "operations",
-                            title: bar.label,
-                            status: {
-                              label: bar.kind === "pm-outage" ? "Machine Down" : "Scheduled",
-                              tone: bar.kind === "pm-outage" ? "red" : "teal",
-                            },
-                            deepLink: `bomcad://${activeTenant}/operations/planning/cm25/${bar.id}`,
-                            sections: [
-                              {
-                                title: "Work Center Capacity",
-                                items: [
-                                  { label: "Work Center", value: wc.workCenterId, mono: true },
-                                  { label: "Plant", value: wc.plant, mono: true },
-                                  { label: "Utilization", value: `${wc.utilizationPct}%`, mono: true },
-                                  { label: "Detail", value: bar.detail },
-                                ],
-                              },
-                            ],
-                          });
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
                         }}
                       >
-                        <span>{bar.label}</span>
-                        {isLiveServerConnected && bar.kind === "pm-outage" && bar.outageId && (
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ marginLeft: 8, padding: "1px 6px", fontSize: "10px" }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleResolveBreakdown(bar.outageId!);
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                          <span
+                            className={`badge ${isOutage ? "badge-red" : "badge-teal"}`}
+                            style={{ flexShrink: 0, fontSize: 10 }}
+                          >
+                            {isOutage ? "Outage" : "Job"}
+                          </span>
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: "var(--text-xs)",
+                              fontWeight: 650,
+                              color: "var(--text-primary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
                             }}
                           >
-                            Resolve
-                          </button>
-                        )}
-                        {isLiveServerConnected && bar.kind === "job" && (bar.workOrderId || bar.plannedOrderId) && (
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ marginLeft: 8, padding: "1px 6px", fontSize: "10px" }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setDispatchTarget({
-                                workOrderId: bar.workOrderId,
-                                plannedOrderId: bar.plannedOrderId,
-                                opSeq: bar.opSeq ?? 10,
-                                currentWc: wc.workCenterId,
-                                startDate: bar.startDate ?? planningDate,
-                                dueDate: bar.dueDate ?? planningDate,
-                              });
-                              const alt = liveWorkCenterIds.find((id) => id !== wc.workCenterId) ?? "";
-                              setDispatchAltWc(alt);
-                            }}
-                          >
-                            Dispatch Alt WC
-                          </button>
-                        )}
+                            {bar.label}
+                          </span>
+                        </div>
+                        <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+                          {isLiveServerConnected && isOutage && bar.outageId && (
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleResolveBreakdown(bar.outageId!);
+                              }}
+                            >
+                              Resolve
+                            </button>
+                          )}
+                          {isLiveServerConnected && !isOutage && (bar.workOrderId || bar.plannedOrderId) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDispatchTarget({
+                                  workOrderId: bar.workOrderId,
+                                  plannedOrderId: bar.plannedOrderId,
+                                  opSeq: bar.opSeq ?? 10,
+                                  currentWc: wc.workCenterId,
+                                  startDate: bar.startDate ?? planningDate,
+                                  dueDate: bar.dueDate ?? planningDate,
+                                });
+                                const alt = liveWorkCenterIds.find((id) => id !== wc.workCenterId) ?? "";
+                                setDispatchAltWc(alt);
+                              }}
+                            >
+                              Dispatch Alt WC
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    ))}
+                      <div
+                        className="gantt-track"
+                        style={{ height: 12 }}
+                        aria-label={`${wc.name} ${bar.label} timeline`}
+                      >
+                        <div
+                          className={`gantt-bar ${bar.kind}${selectedId === bar.id ? " selected" : ""}`}
+                          style={{
+                            left: `${barLeft}%`,
+                            width: `${barWidth}%`,
+                            top: 1,
+                            bottom: 1,
+                            padding: 0,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                };
+
+                return (
+                  <div className="gantt-row" key={wc.workCenterId} style={{ alignItems: "start" }}>
+                    <div style={{ paddingTop: 4 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className="mono" style={{ fontWeight: 700, fontSize: "var(--text-xs)" }}>
+                          {wc.workCenterId}
+                        </span>
+                        {wc.isBottleneck && <span className="badge badge-red">Bottleneck</span>}
+                      </div>
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        {wc.name} ({wc.plant})
+                      </div>
+                    </div>
+                    <div
+                      style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}
+                      aria-label={`${wc.name} schedule`}
+                    >
+                      {jobBars.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                          {jobBars.map(renderSwimlaneBar)}
+                        </div>
+                      )}
+                      {outageBars.length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 5,
+                            paddingTop: jobBars.length > 0 ? 5 : 0,
+                            borderTop: jobBars.length > 0 ? "1px dashed var(--border-hairline)" : undefined,
+                          }}
+                        >
+                          {outageBars.map(renderSwimlaneBar)}
+                        </div>
+                      )}
+                      {wc.bars.length === 0 && (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", padding: "4px 0" }}>
+                          No scheduled operations or breakdowns
+                        </div>
+                      )}
+                    </div>
+                    <div
+                      className="mono num"
+                      style={{
+                        textAlign: "right",
+                        fontWeight: 700,
+                        paddingTop: 4,
+                        color: wc.utilizationPct >= 95 ? "var(--status-red)" : undefined,
+                      }}
+                    >
+                      {wc.utilizationPct}%
+                    </div>
                   </div>
-                  <div
-                    className="mono num"
-                    style={{
-                      textAlign: "right",
-                      fontWeight: 700,
-                      color: wc.utilizationPct >= 95 ? "var(--status-red)" : undefined,
-                    }}
-                  >
-                    {wc.utilizationPct}%
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -3494,7 +3594,7 @@ export function PlanningApsView() {
         open={breakdownDrawerOpen}
         onClose={() => setBreakdownDrawerOpen(false)}
         title="Log Plant Maintenance Breakdown"
-        subtitle="Persists a pm.breakdown_reported outage and immediately recalculates CM25 finite capacity."
+        subtitle="Records a machine maintenance outage and immediately recalculates CM25 finite capacity."
         width="md"
         testId="pm-breakdown-drawer"
         footer={

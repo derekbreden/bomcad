@@ -300,7 +300,7 @@ export function NewVendorBillModal({
                 key={line.id}
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "130px 115px 1fr 130px auto",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
                   gap: 6,
                   alignItems: "end",
                 }}
@@ -444,7 +444,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       pushToast({
         tone: "ok",
         title: `Paid Vendor Bill ${bill.id} (${formatMoney(amtNum)})`,
-        detail: `Dr 2100 AP / Cr ${payFromAccount} via books.bills.pay.`,
+        detail: `Dr 2100 Accounts Payable / Cr ${payFromAccount}.`,
       });
       onClose();
     } catch (err) {
@@ -635,8 +635,8 @@ export function PurchaseOrderModal({
             : `Posted Goods Receipt ${receiptId} for ${poId}`,
         detail:
           mode === "create"
-            ? "Committed via books.po.create."
-            : "Dr 1300 Inventory / Cr 2110 GR/IR Clearing via books.po.receive.",
+            ? "Purchase order saved and ready for receiving."
+            : "Dr 1300 Inventory / Cr 2110 GR/IR Clearing.",
       });
       onClose();
     } catch (err) {

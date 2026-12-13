@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { formatApiError, listenTauriEvent, type HanaCoverageResponse } from "../api/client";
 import {
   DESTINATIONS,
@@ -162,6 +162,18 @@ interface AppStateContextValue {
   setCreateTenantOpen: React.Dispatch<React.SetStateAction<boolean>>;
   authModalOpen: boolean;
   setAuthModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  agentConnectOpen: boolean;
+  setAgentConnectOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  needsSetup: boolean;
+  setNeedsSetup: (v: boolean) => void;
+  selectedPartId: string | null;
+  setSelectedPartId: (id: string | null) => void;
+  selectedCadFileId: string | null;
+  setSelectedCadFileId: (id: string | null) => void;
+  focusedProposalId: string | null;
+  setFocusedProposalId: (id: string | null) => void;
+  liveAuthenticated: boolean;
+  isNativeEmbed: boolean;
   tenants: TenantSummary[];
   setTenants: React.Dispatch<React.SetStateAction<TenantSummary[]>>;
   activeTenant: string;
@@ -251,7 +263,29 @@ function readInitialTenant(): string {
   }
 }
 
-function readInitialDestination(): DestinationId {
+function readInitialNativeEmbed(): boolean {
+  if (typeof window !== "undefined") {
+    const q = new URLSearchParams(window.location.search).get("embed");
+    if (q === "native") return true;
+  }
+  if (typeof document !== "undefined") {
+    return document.documentElement.dataset.embed === "native";
+  }
+  return false;
+}
+
+export function hasExplicitInitialRoute(): boolean {
+  if (typeof window === "undefined") return false;
+  const params = new URLSearchParams(window.location.search);
+  const hasHash = window.location.hash.length > 1;
+  const hasRouteParam = Boolean(params.get("route")?.trim());
+  const hasAreaParam = Boolean(params.get("area")?.trim());
+  const hasDataRoute = Boolean(document.documentElement.dataset.route?.trim());
+  const hasDataArea = Boolean(document.documentElement.dataset.area?.trim());
+  return hasHash || hasRouteParam || hasAreaParam || hasDataRoute || hasDataArea;
+}
+
+function readInitialNavigation(): { destination: DestinationId; focusedProposalId: string | null } {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
     const areaHint = params.get("area") || document.documentElement.dataset.area || undefined;
@@ -262,10 +296,17 @@ function readInitialDestination(): DestinationId {
       "";
     const resolved = resolveRouteTarget(rawRoute, areaHint);
     if (resolved.destination) {
-      return resolved.destination;
+      const proposalFromQuery = params.get("proposal")?.trim() || null;
+      const focusedProposalId =
+        resolved.destination === "ops.review" ? (resolved.recordId ?? proposalFromQuery) : null;
+      return { destination: resolved.destination, focusedProposalId };
     }
   }
-  return "books.reports";
+  return { destination: "books.overview", focusedProposalId: null };
+}
+
+function readInitialDestination(): DestinationId {
+  return readInitialNavigation().destination;
 }
 
 export function AppStateProvider({ children }: { children: React.ReactNode }) {
@@ -279,6 +320,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     readStorage("bomcad.units", ["dual", "in", "mm"] as const, "dual"),
   );
 
+  const [isNativeEmbed] = useState<boolean>(readInitialNativeEmbed);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
     typeof window === "undefined" ? true : window.innerWidth >= 1024,
   );
@@ -288,9 +330,18 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [createTenantOpen, setCreateTenantOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [agentConnectOpen, setAgentConnectOpen] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
+  const [selectedCadFileId, setSelectedCadFileId] = useState<string | null>(null);
+  const [focusedProposalId, setFocusedProposalId] = useState<string | null>(
+    () => readInitialNavigation().focusedProposalId,
+  );
 
   const [tenants, setTenants] = useState<TenantSummary[]>(DEMO_TENANTS);
   const [activeTenant, setActiveTenantState] = useState<string>(readInitialTenant);
+  const activeTenantRef = useRef(activeTenant);
+  activeTenantRef.current = activeTenant;
   const [isLiveServerConnected, setIsLiveServerConnected] = useState(false);
   const [authUser, setAuthUser] = useState<{ email: string; display_name: string } | null>(null);
   const [inspected, setInspected] = useState<InspectedRecord | null>(null);
@@ -306,8 +357,17 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const activeTenantObj = useMemo(
-    () => tenants.find((t) => t.slug === activeTenant) ?? tenants[0],
+    () => (activeTenant ? tenants.find((t) => t.slug === activeTenant) : undefined) ?? tenants[0],
     [tenants, activeTenant],
+  );
+
+  const liveAuthenticated = useMemo(
+    () =>
+      isLiveServerConnected &&
+      Boolean(authUser) &&
+      Boolean(activeTenant) &&
+      tenants.some((t) => t.slug === activeTenant),
+    [isLiveServerConnected, authUser, activeTenant, tenants],
   );
 
   const activeTenantProfile = useMemo<BusinessProfile>(
@@ -402,9 +462,16 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setActiveTenant = useCallback((slug: string) => {
+    if (activeTenantRef.current !== slug) {
+      activeTenantRef.current = slug;
+      setSelectedPartId(null);
+      setSelectedCadFileId(null);
+      setFocusedProposalId(null);
+    }
     setActiveTenantState(slug);
     try {
-      localStorage.setItem("bomcad.tenant", slug);
+      if (slug) localStorage.setItem("bomcad.tenant", slug);
+      else localStorage.removeItem("bomcad.tenant");
     } catch {
       // ignore
     }
@@ -417,6 +484,34 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     document.documentElement.dataset.density = density;
   }, [density]);
+
+  useEffect(() => {
+    if (isNativeEmbed) {
+      document.documentElement.dataset.embed = "native";
+    }
+  }, [isNativeEmbed]);
+
+  // Collapse or restore overlay panes cleanly when viewport crosses tablet/mobile breakpoints.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let prevWidth = window.innerWidth;
+    const onResize = () => {
+      const nextWidth = window.innerWidth;
+      if (prevWidth >= 1024 && nextWidth < 1024) {
+        setInspectorOpen(false);
+      } else if (prevWidth < 1024 && nextWidth >= 1024) {
+        setInspectorOpen(true);
+      }
+      if (prevWidth >= 780 && nextWidth < 780) {
+        setSidebarOpen(false);
+      } else if (prevWidth < 780 && nextWidth >= 780) {
+        setSidebarOpen(true);
+      }
+      prevWidth = nextWidth;
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const navigate = useCallback((nextDest: DestinationId) => {
     setDestination(nextDest);
@@ -445,7 +540,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pushToast = useCallback(
     (toast: Omit<ToastItem, "id">) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+      setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
       const durationMs = toast.tone === "error" ? 7500 : 4500;
       window.setTimeout(() => dismissToast(id), durationMs);
     },
@@ -501,10 +596,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (parsed.destination) {
         navigate(parsed.destination);
       }
+      if (parsed.destination === "ops.review" && parsed.recordId) {
+        setFocusedProposalId(parsed.recordId);
+      }
       if (parsed.recordId) {
         inspect({
           id: parsed.recordId,
-          kind: "Deep Link Record",
+          kind: parsed.destination === "ops.review" ? "Draft Proposal" : "Deep Link Record",
           area: parsed.area ?? "operations",
           title: `Linked Record · ${parsed.recordId}`,
           status: { label: "Opened via Deep Link", tone: "teal" },
@@ -513,9 +611,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             {
               title: "Navigation Target",
               items: [
-                ...(parsed.tenant ? [{ label: "Tenant", value: parsed.tenant, mono: true }] : []),
+                ...(parsed.tenant ? [{ label: "Company", value: parsed.tenant, mono: true }] : []),
                 ...(parsed.destination
-                  ? [{ label: "Destination", value: parsed.destination, mono: true }]
+                  ? [{ label: "View", value: parsed.destination, mono: true }]
                   : []),
                 { label: "Record ID", value: parsed.recordId, mono: true },
               ],
@@ -550,6 +648,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (resolved.destination) {
         navigate(resolved.destination);
       }
+      if (resolved.destination === "ops.review" && resolved.recordId) {
+        setFocusedProposalId(resolved.recordId);
+      }
     },
     [handleDeepLink, navigate, setActiveTenant, setDensity, setTheme],
   );
@@ -582,6 +683,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
       if (resolved.destination) {
         navigate(resolved.destination);
+      }
+      if (resolved.destination === "ops.review" && resolved.recordId) {
+        setFocusedProposalId(resolved.recordId);
       }
     };
 
@@ -706,6 +810,18 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setCreateTenantOpen,
       authModalOpen,
       setAuthModalOpen,
+      agentConnectOpen,
+      setAgentConnectOpen,
+      needsSetup,
+      setNeedsSetup,
+      selectedPartId,
+      setSelectedPartId,
+      selectedCadFileId,
+      setSelectedCadFileId,
+      focusedProposalId,
+      setFocusedProposalId,
+      liveAuthenticated,
+      isNativeEmbed,
       tenants,
       setTenants,
       activeTenant,
@@ -751,6 +867,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       commandPaletteOpen,
       createTenantOpen,
       authModalOpen,
+      agentConnectOpen,
+      needsSetup,
+      selectedPartId,
+      selectedCadFileId,
+      focusedProposalId,
+      liveAuthenticated,
+      isNativeEmbed,
       tenants,
       activeTenant,
       activeTenantObj,

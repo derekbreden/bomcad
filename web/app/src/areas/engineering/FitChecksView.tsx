@@ -1,13 +1,38 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, Play, Ruler, TriangleAlert, XCircle } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { CheckCircle2, Play, Ruler, TriangleAlert, Upload, XCircle } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
-import { formatDualLength } from "../../lib/format";
+import { arrayBufferToBase64, formatDualLength } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { ItemRecord, TenantFileMeta } from "../../types/domain";
+
+function extractSolidNamesFromMeshBuffer(buffer: ArrayBuffer): string[] {
+  if (buffer.byteLength < 6) return [];
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const headLen = view.getUint32(0, true);
+  if (headLen < 2 || 4 + headLen > bytes.byteLength || bytes[4] !== 0x7b) return [];
+  try {
+    const jsonText = new TextDecoder("utf-8").decode(bytes.subarray(4, 4 + headLen));
+    const head = JSON.parse(jsonText) as { meshes?: Array<{ name?: unknown }> };
+    if (!Array.isArray(head.meshes)) return [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const m of head.meshes) {
+      const name = typeof m?.name === "string" ? m.name.trim() : "";
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    return names;
+  } catch {
+    return [];
+  }
+}
 
 interface FitCheckPair {
   id: string;
@@ -198,31 +223,42 @@ function parseLiveFitResponse(
 }
 
 export function FitChecksView() {
-  const { activeTenant, isLiveServerConnected, unitDisplay, inspect, pushToast, reportApiError } =
-    useAppState();
+  const queryClient = useQueryClient();
+  const {
+    activeTenant,
+    isLiveServerConnected,
+    liveAuthenticated,
+    selectedCadFileId: ctxSelectedCadFileId,
+    setSelectedCadFileId: setCtxSelectedCadFileId,
+    unitDisplay,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const [pose, setPose] = useState<"seated" | "apart">("seated");
   const [selectedId, setSelectedId] = useState<string>(OFFLINE_FIT_PAIRS[0].id);
 
-  // Live POST /cad/fit form & results
+  // Live clearance fit check form & results
   const [partA, setPartA] = useState("");
   const [partB, setPartB] = useState("");
   const [minClearanceMm, setMinClearanceMm] = useState("0.15");
   const [selectedFileId, setSelectedFileId] = useState("");
   const [runningFit, setRunningFit] = useState(false);
+  const [uploadingModel, setUploadingModel] = useState(false);
   const [liveResults, setLiveResults] = useState<FitCheckPair[]>([]);
 
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
     queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Master items query", itemsQuery.error, isLiveServerConnected);
+  useQueryErrorToast("Master items query", itemsQuery.error, liveAuthenticated);
 
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
     queryFn: () => bomcadApi.listTenantFiles(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -238,6 +274,20 @@ export function FitChecksView() {
     [filesQuery.data],
   );
 
+  // Extract actual solid names from the selected CAD model's converted `.mesh` header
+  const solidsQuery = useQuery({
+    queryKey: ["cad-model-solids", activeTenant, selectedFileId],
+    queryFn: async () => {
+      const buf = await bomcadApi.fetchBinary(bomcadApi.getCadModelUrl(activeTenant, selectedFileId));
+      return extractSolidNamesFromMeshBuffer(buf);
+    },
+    enabled: liveAuthenticated && Boolean(selectedFileId),
+    retry: false,
+    staleTime: 5 * 60_000,
+  });
+
+  const solidNames = useMemo<string[]>(() => solidsQuery.data ?? [], [solidsQuery.data]);
+
   // Reset live results when switching tenants
   useEffect(() => {
     setLiveResults([]);
@@ -246,18 +296,42 @@ export function FitChecksView() {
     setPartB("");
   }, [activeTenant]);
 
-  // Auto-populate Part A / Part B defaults from live items when empty
+  // Auto-select uploaded CAD file (preferring context selectedCadFileId) to prevent empty-scene 422s
   useEffect(() => {
-    if (!isLiveServerConnected) return;
+    if (!liveAuthenticated || liveCadFiles.length === 0) return;
+    if (selectedFileId && liveCadFiles.some((f) => f.file_id === selectedFileId)) return;
+    const preferred =
+      (ctxSelectedCadFileId ? liveCadFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
+      liveCadFiles[0];
+    if (preferred) {
+      setSelectedFileId(preferred.file_id);
+      if (ctxSelectedCadFileId !== preferred.file_id) {
+        setCtxSelectedCadFileId(preferred.file_id);
+      }
+    }
+  }, [ctxSelectedCadFileId, liveAuthenticated, liveCadFiles, selectedFileId, setCtxSelectedCadFileId]);
+
+  // Auto-fill real solid names whenever a CAD model's solids load
+  useEffect(() => {
+    if (!liveAuthenticated) return;
+    if (solidNames.length >= 2) {
+      setPartA((prev) => (solidNames.includes(prev) ? prev : solidNames[0]));
+      setPartB((prev) =>
+        solidNames.includes(prev) && prev !== solidNames[0] ? prev : solidNames[1],
+      );
+      return;
+    }
+    if (solidNames.length === 1) {
+      setPartA((prev) => (prev && solidNames.includes(prev) ? prev : solidNames[0]));
+      return;
+    }
     if (!partA && liveItems.length > 0) {
       setPartA(liveItems[0].id);
     }
     if (!partB && liveItems.length > 1) {
       setPartB(liveItems[1].id);
-    } else if (!partB && liveItems.length === 1) {
-      setPartB(`${liveItems[0].id}-HOUSING`);
     }
-  }, [isLiveServerConnected, liveItems, partA, partB]);
+  }, [liveAuthenticated, liveItems, partA, partB, solidNames]);
 
   const displayedPairs = useMemo<FitCheckPair[]>(() => {
     if (!isLiveServerConnected) return OFFLINE_FIT_PAIRS;
@@ -334,14 +408,63 @@ export function FitChecksView() {
     });
   };
 
+  const handleUploadAssembly = async (file: File | null) => {
+    if (!file) return;
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to upload a 3D assembly for clearance checking.",
+      });
+      return;
+    }
+    setUploadingModel(true);
+    try {
+      const buffer = await file.arrayBuffer();
+      const uploaded = await bomcadApi.uploadTenantFile(activeTenant, {
+        filename: file.name,
+        mime_type: file.type || "application/octet-stream",
+        content_base64: arrayBufferToBase64(buffer),
+      });
+      await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
+      setSelectedFileId(uploaded.file_id);
+      setCtxSelectedCadFileId(uploaded.file_id);
+      pushToast({
+        tone: "ok",
+        title: `Uploaded ${uploaded.filename}`,
+        detail: "Detecting assembly solids for fit and clearance checks.",
+      });
+    } catch (err) {
+      reportApiError(`Upload ${file.name}`, err);
+    } finally {
+      setUploadingModel(false);
+    }
+  };
+
   const handleRunLiveFit = async () => {
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to run 3D clearance fit checks.",
+      });
+      return;
+    }
+    if (!selectedFileId) {
+      pushToast({
+        tone: "warn",
+        title: "Upload or select a 3D assembly first",
+        detail: "Choose an uploaded .step, .3mf, .glb, or .mesh assembly to measure clearance between solids.",
+      });
+      return;
+    }
     const a = partA.trim();
     const b = partB.trim();
     if (!a || !b) {
       pushToast({
         tone: "warn",
-        title: "Enter both Part A and Part B",
-        detail: "Select or type solid / part names for both sides of the clearance check.",
+        title: "Select both Solid A and Solid B",
+        detail: "Choose solid names for both sides of the clearance check.",
       });
       return;
     }
@@ -351,7 +474,7 @@ export function FitChecksView() {
     setRunningFit(true);
     try {
       const res = await bomcadApi.postCadFit(activeTenant, {
-        ...(selectedFileId ? { file_id: selectedFileId } : {}),
+        file_id: selectedFileId,
         part_a: a,
         part_b: b,
         min_clearance_mm: minClSafe,
@@ -390,7 +513,7 @@ export function FitChecksView() {
         <div>
           <h1 className="view-title">Fit & Verification Checks</h1>
           <p className="view-subtitle">
-            Failures listed first in plain sentences — color-coded interference, tight, and in-range clearance checks powered by Rust bomcad-fit.
+            Failures listed first in plain sentences — automated 3D interference, tight, and in-range clearance checks across assembly solids.
           </p>
         </div>
         <div className="view-actions">
@@ -405,15 +528,37 @@ export function FitChecksView() {
         </div>
       </div>
 
-      {/* Live Rust bomcad-fit Runner */}
+      {/* Live Clearance Fit Check Runner */}
       {isLiveServerConnected && (
         <div className="card" data-testid="live-cad-fit-runner">
           <div className="card-header">
             <h2 className="card-title">
               <Ruler size={14} />
-              <span>Run Clearance Fit Check (bomcad-fit)</span>
+              <span>Run Clearance Fit Check</span>
             </h2>
-            <span className="badge badge-teal mono">POST /cad/fit</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="badge badge-teal mono">
+                {solidsQuery.isLoading
+                  ? "Reading solids…"
+                  : solidNames.length > 0
+                    ? `${solidNames.length} ${solidNames.length === 1 ? "solid" : "solids"}`
+                    : `${liveCadFiles.length} ${liveCadFiles.length === 1 ? "model" : "models"}`}
+              </span>
+              <label className="btn" style={{ cursor: uploadingModel ? "wait" : "pointer" }}>
+                <Upload size={13} />
+                <span>{uploadingModel ? "Uploading…" : "Upload Assembly"}</span>
+                <input
+                  type="file"
+                  accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+                  hidden
+                  disabled={uploadingModel}
+                  onChange={(e) => {
+                    void handleUploadAssembly(e.target.files?.[0] ?? null);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+            </div>
           </div>
           <div
             className="card-body"
@@ -425,26 +570,79 @@ export function FitChecksView() {
             }}
           >
             <label className="form-field">
-              <span>Part A (Moving)</span>
-              <input
-                className="input mono"
-                list="fit-part-options"
-                value={partA}
-                onChange={(e) => setPartA(e.target.value)}
-                placeholder="e.g. ENCLOSURE-TOP"
-                aria-label="Part A moving side"
-              />
+              <span>Uploaded 3D Assembly</span>
+              <select
+                className="select mono"
+                value={selectedFileId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedFileId(nextId);
+                  setCtxSelectedCadFileId(nextId || null);
+                }}
+                aria-label="Uploaded 3D model file"
+              >
+                {liveCadFiles.length === 0 ? (
+                  <option value="">No 3D models uploaded yet</option>
+                ) : (
+                  liveCadFiles.map((f) => (
+                    <option key={f.file_id} value={f.file_id}>
+                      {f.filename}
+                    </option>
+                  ))
+                )}
+              </select>
             </label>
             <label className="form-field">
-              <span>Part B (Fixed)</span>
-              <input
-                className="input mono"
-                list="fit-part-options"
-                value={partB}
-                onChange={(e) => setPartB(e.target.value)}
-                placeholder="e.g. ENCLOSURE-BASE"
-                aria-label="Part B fixed side"
-              />
+              <span>Solid A (Moving)</span>
+              {solidNames.length >= 2 ? (
+                <select
+                  className="select mono"
+                  value={partA}
+                  onChange={(e) => setPartA(e.target.value)}
+                  aria-label="Part A moving side"
+                >
+                  {solidNames.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input mono"
+                  list="fit-part-options"
+                  value={partA}
+                  onChange={(e) => setPartA(e.target.value)}
+                  placeholder="Select or enter solid A"
+                  aria-label="Part A moving side"
+                />
+              )}
+            </label>
+            <label className="form-field">
+              <span>Solid B (Fixed)</span>
+              {solidNames.length >= 2 ? (
+                <select
+                  className="select mono"
+                  value={partB}
+                  onChange={(e) => setPartB(e.target.value)}
+                  aria-label="Part B fixed side"
+                >
+                  {solidNames.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input mono"
+                  list="fit-part-options"
+                  value={partB}
+                  onChange={(e) => setPartB(e.target.value)}
+                  placeholder="Select or enter solid B"
+                  aria-label="Part B fixed side"
+                />
+              )}
             </label>
             <label className="form-field">
               <span>Min Clearance (mm)</span>
@@ -457,29 +655,13 @@ export function FitChecksView() {
                 aria-label="Minimum clearance mm"
               />
             </label>
-            <label className="form-field">
-              <span>Uploaded 3D Model (opt)</span>
-              <select
-                className="select mono"
-                value={selectedFileId}
-                onChange={(e) => setSelectedFileId(e.target.value)}
-                aria-label="Uploaded 3D model file"
-              >
-                <option value="">Active Part / Default Scene</option>
-                {liveCadFiles.map((f) => (
-                  <option key={f.file_id} value={f.file_id}>
-                    {f.filename} ({f.file_id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
             <div>
               <button
                 type="button"
                 className="btn btn-primary"
                 data-testid="run-cad-fit-btn"
                 style={{ width: "100%" }}
-                disabled={runningFit}
+                disabled={runningFit || !selectedFileId}
                 onClick={() => void handleRunLiveFit()}
               >
                 <Play size={13} />
@@ -487,9 +669,24 @@ export function FitChecksView() {
               </button>
             </div>
           </div>
+          {liveCadFiles.length === 0 && (
+            <div className="card-body" style={{ paddingTop: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Upload a multi-solid 3D assembly (<span className="mono">.step</span>, <span className="mono">.3mf</span>, <span className="mono">.glb</span>, or <span className="mono">.mesh</span>) to run automated clearance and interference checks.
+            </div>
+          )}
+          {selectedFileId && !solidsQuery.isLoading && solidNames.length === 1 && (
+            <div className="card-body" style={{ paddingTop: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              This model contains 1 solid (<span className="mono">{solidNames[0]}</span>). Upload a multi-solid assembly to measure clearance between two distinct parts.
+            </div>
+          )}
           <datalist id="fit-part-options">
+            {solidNames.map((name) => (
+              <option key={`solid-${name}`} value={name}>
+                {name}
+              </option>
+            ))}
             {liveItems.map((it) => (
-              <option key={it.id} value={it.id}>
+              <option key={`item-${it.id}`} value={it.id}>
                 {it.name}
               </option>
             ))}

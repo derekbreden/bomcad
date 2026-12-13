@@ -75,6 +75,25 @@ textarea {
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* Native Embed Mode (Mac Bomcad.app & iOS WKWebView — ZERO duplicate chrome) */
+[data-embed="native"] .topbar,
+[data-embed="native"] .sidebar {
+  display: none !important;
+}
+
+[data-embed="native"] .app-shell {
+  grid-template-columns: minmax(0, 1fr) var(--inspector-width);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+[data-embed="native"] .app-shell.inspector-closed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-embed="native"] .toast-stack {
+  top: 12px;
+}
+
 /* Top Toolbar */
 .topbar {
   grid-column: 1 / -1;
@@ -150,8 +169,11 @@ textarea {
   border: 1px solid var(--border-hairline);
   background: var(--bg-card);
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
 }
 
 .cmd-trigger:hover {
@@ -196,7 +218,7 @@ textarea {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
 }
 
 .segmented button.active {
@@ -220,7 +242,7 @@ textarea {
 }
 
 .sidebar-level1 {
-  padding: var(--panel-pad) var(--panel-pad) var(--gap-sm);
+  padding: var(--gap-sm) var(--panel-pad);
   border-bottom: 1px solid var(--border-hairline);
 }
 
@@ -247,7 +269,7 @@ textarea {
   flex-direction: column;
   align-items: center;
   gap: 3px;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
 }
 
 .area-btn:hover:not(.active) {
@@ -267,6 +289,10 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.sidebar-company-top {
+  padding-top: var(--panel-pad);
 }
 
 .scope-label-row {
@@ -341,7 +367,7 @@ textarea {
   text-align: left;
   font-size: var(--text-sm);
   font-weight: 500;
-  transition: background 0.1s ease, color 0.1s ease;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
 }
 
 .nav-item:hover {
@@ -360,9 +386,19 @@ textarea {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.nav-item-label svg {
+  flex-shrink: 0;
+}
+
+.nav-item-label > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .nav-badge {
@@ -384,6 +420,15 @@ textarea {
 .nav-badge.warn {
   background: var(--status-orange-bg);
   color: var(--status-orange);
+}
+
+.sidebar-mobile-controls {
+  padding: var(--gap-sm) var(--panel-pad);
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-elevated);
 }
 
 .sidebar-footer {
@@ -787,7 +832,7 @@ textarea {
   font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
 }
 
 .btn:hover:not(:disabled) {
@@ -890,6 +935,11 @@ textarea {
 .table-wrap {
   width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.nowrap {
+  white-space: nowrap;
 }
 
 .data-table {
@@ -950,6 +1000,32 @@ textarea {
   color: var(--text-primary);
 }
 
+.data-table tbody td.nowrap,
+.data-table tbody td.money {
+  white-space: nowrap;
+}
+
+.table-sticky-col th:first-child,
+.table-sticky-col td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--bg-card);
+}
+
+.table-sticky-col thead th:first-child {
+  z-index: 3;
+  background: var(--bg-elevated);
+}
+
+.table-sticky-col tbody tr:hover td:first-child {
+  background: var(--bg-hover);
+}
+
+.table-sticky-col tbody tr.selected td:first-child {
+  background: var(--bg-selection);
+}
+
 .data-table tfoot td {
   padding: var(--cell-py) var(--cell-px);
   font-weight: 700;
@@ -960,10 +1036,10 @@ textarea {
 /* Sub-tabs inside views */
 .subtabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   border-bottom: 1px solid var(--border-hairline);
-  overflow-x: auto;
 }
 
 .subtab {
@@ -999,6 +1075,13 @@ textarea {
   gap: var(--gap-sm);
 }
 
+.form-line-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--gap-xs);
+  align-items: end;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -1021,6 +1104,13 @@ textarea {
   background: var(--bg-card);
   color: var(--text-primary);
   font-size: var(--text-sm);
+}
+
+.toolbar .select,
+.view-actions .select,
+.inline-select {
+  width: auto;
+  max-width: 100%;
 }
 
 .input:focus,
@@ -1271,16 +1361,110 @@ textarea {
   background: var(--accent-subtle);
 }
 
-/* Toast Stack */
+/* Welcome Setup & Agent Connect */
+.welcome-shell {
+  min-height: calc(100vh - var(--topbar-height) - 48px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 0;
+}
+
+.welcome-auth-card {
+  width: 100%;
+  max-width: 460px;
+  padding: 24px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.welcome-trust-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-subtle);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+.welcome-onboarding {
+  width: 100%;
+  max-width: 1040px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-md);
+}
+
+.welcome-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap-md);
+  align-items: start;
+}
+
+.sample-card {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.sample-card:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.sample-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.sample-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.code-block {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+  overflow-x: auto;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+/* Toast Stack — Top-Right Below Topbar (never covers bottom totals or Inspector deep link) */
 .toast-stack {
   position: fixed;
-  bottom: 16px;
+  top: calc(var(--topbar-height) + 12px);
   right: 16px;
+  bottom: auto;
   z-index: 120;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: 380px;
+  max-width: min(340px, calc(100vw - 32px));
 }
 
 .toast {
@@ -1310,10 +1494,18 @@ textarea {
   border-color: var(--status-green);
 }
 
+/* Mobile & Tablet Overlay Click-Outside Scrim */
+.drawer-scrim {
+  display: none;
+}
+
 /* Responsive Breakpoints */
-@media (max-width: 1120px) {
+@media (max-width: 1023px) {
   .app-shell {
     grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  }
+  [data-embed="native"] .app-shell {
+    grid-template-columns: minmax(0, 1fr);
   }
   .inspector {
     position: fixed;
@@ -1324,8 +1516,23 @@ textarea {
     z-index: 40;
     box-shadow: var(--shadow-modal);
   }
+  [data-embed="native"] .inspector {
+    top: 0;
+  }
+  .drawer-scrim {
+    display: block;
+    position: fixed;
+    inset: var(--topbar-height) 0 0 0;
+    background: rgba(10, 14, 18, 0.38);
+    backdrop-filter: blur(1px);
+    z-index: 35;
+  }
+  [data-embed="native"] .drawer-scrim {
+    inset: 0;
+  }
   .grid-2,
-  .grid-3 {
+  .grid-3,
+  .welcome-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1334,12 +1541,15 @@ textarea {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
   }
+  .main-pane {
+    padding: 12px 14px;
+  }
   .sidebar {
     position: fixed;
     top: var(--topbar-height);
     left: 0;
     bottom: 0;
-    width: min(272px, 86vw);
+    width: min(280px, 86vw);
     z-index: 45;
     box-shadow: var(--shadow-modal);
   }
@@ -1359,8 +1569,18 @@ textarea {
     gap: 4px;
   }
   .topbar .segmented,
-  [data-testid="topbar-profile-pill"],
-  .topbar .breadcrumb {
+  .topbar .breadcrumb-pill,
+  [data-testid="topbar-agents-btn"] {
     display: none;
+  }
+  .gantt-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .form-line-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .welcome-auth-card {
+    padding: 18px 16px;
   }
 }

@@ -329,6 +329,23 @@ export interface HanaTenantMeta {
   tablesImported?: number;
 }
 
+export interface SeedSampleTenantRequest {
+  sample: BusinessProfile;
+  slug?: string;
+  legal_name?: string;
+  reuse_existing?: boolean;
+}
+
+export interface SeedSampleTenantResponse {
+  slug: string;
+  legal_name?: string;
+  business_profile?: BusinessProfile | string;
+  reused?: boolean;
+  coa_accounts_seeded?: number;
+  health?: TenantSummary;
+  [key: string]: unknown;
+}
+
 export interface TenantSummary {
   slug: string;
   legal_name?: string;
@@ -1382,6 +1399,9 @@ export interface CadPrintRequest {
   material?: string;
   nozzle_mm?: number;
   layer_height_mm?: number;
+  filament_cost_per_kg?: number;
+  machine_rate_per_hr?: number;
+  parts_per_bed?: number;
 }
 
 export interface CadMaterialsOverlayResponse {

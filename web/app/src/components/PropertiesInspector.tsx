@@ -23,8 +23,9 @@ import {
   X,
 } from "lucide-react";
 import { bomcadApi, type HanaLineageResponse } from "../api/client";
+import { getDestinationDisplayLabel } from "../lib/profiles";
 import { useAppState } from "../state/AppStateContext";
-import type { InspectedRecord, StatusTone } from "../types/domain";
+import { DESTINATIONS, type InspectedRecord, type StatusTone } from "../types/domain";
 
 function badgeClass(tone: StatusTone): string {
   switch (tone) {
@@ -232,10 +233,12 @@ export function PropertiesInspector() {
     inspectorOpen,
     setInspectorOpen,
     activeTenant,
+    activeTenantObj,
+    activeTenantProfile,
     area,
     destination,
     isLiveServerConnected,
-    authUser,
+    liveAuthenticated,
     hanaMeta,
   } = useAppState();
   const [copied, setCopied] = useState(false);
@@ -248,9 +251,7 @@ export function PropertiesInspector() {
 
   const shouldFetchLiveLineage =
     inspectorOpen &&
-    isLiveServerConnected &&
-    Boolean(authUser) &&
-    Boolean(activeTenant) &&
+    liveAuthenticated &&
     Boolean(lineageTarget) &&
     (Boolean(inspected?.hanaLineageRef) || hanaMeta.active);
 
@@ -319,8 +320,15 @@ export function PropertiesInspector() {
 
   if (!inspectorOpen) return null;
 
-  const deepLink =
-    inspected?.deepLink ?? `bomcad://${activeTenant}/${area}/${destination.replace(".", "/")}`;
+  const destMeta = DESTINATIONS.find((d) => d.id === destination);
+  const viewLabel = destMeta
+    ? getDestinationDisplayLabel(destMeta.id, destMeta.label, activeTenantProfile, isLiveServerConnected)
+    : destination;
+  const fallbackRoute = destMeta?.route
+    ? destMeta.route.replace(/^\/+/, "")
+    : `${area}/${destination.includes(".") ? destination.split(".")[1] : destination}`;
+  const deepLink = inspected?.deepLink ?? `bomcad://${activeTenant}/${fallbackRoute}`;
+  const companyDisplayName = activeTenantObj?.legal_name || activeTenant;
 
   const handleCopyDeepLink = async () => {
     try {
@@ -341,7 +349,7 @@ export function PropertiesInspector() {
       <div className="inspector-header">
         <div className="inspector-eyebrow">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-            <SlidersHorizontal size={12} />
+            <SlidersHorizontal size={12} style={{ flexShrink: 0 }} />
             <span>Properties Inspector</span>
           </span>
           <button
@@ -352,7 +360,7 @@ export function PropertiesInspector() {
             title="Hide Inspector (⌥⌘I)"
             style={{ width: 22, height: 22 }}
           >
-            <X size={13} />
+            <X size={13} style={{ flexShrink: 0 }} />
           </button>
         </div>
 
@@ -388,7 +396,7 @@ export function PropertiesInspector() {
           </>
         ) : (
           <>
-            <div className="inspector-record-id">{activeTenant}</div>
+            <div className="inspector-record-id">{companyDisplayName}</div>
             <div className="inspector-title">Select any record to inspect</div>
             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
               Click any table row, 3D solid, planned order, bank feed line, check, remnant, or
@@ -409,7 +417,7 @@ export function PropertiesInspector() {
               >
                 <div className="inspector-sap-lineage-title">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <Database size={12} />
+                    <Database size={12} style={{ flexShrink: 0 }} />
                     <span>Loading SAP HANA Lineage…</span>
                   </span>
                 </div>
@@ -424,7 +432,7 @@ export function PropertiesInspector() {
               >
                 <div className="inspector-sap-lineage-title">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <Database size={12} />
+                    <Database size={12} style={{ flexShrink: 0 }} />
                     <span>SAP Source Lineage & Custom ZZ_* Extensions</span>
                   </span>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -487,9 +495,9 @@ export function PropertiesInspector() {
                         }}
                       >
                         {rawColumnsExpanded ? (
-                          <ChevronDown size={12} />
+                          <ChevronDown size={12} style={{ flexShrink: 0 }} />
                         ) : (
-                          <ChevronRight size={12} />
+                          <ChevronRight size={12} style={{ flexShrink: 0 }} />
                         )}
                         <span className="mono num">
                           {resolvedLineage.rawColumnCount} preserved
@@ -589,8 +597,8 @@ export function PropertiesInspector() {
           <section className="inspector-section">
             <div className="inspector-section-title">Active Workspace Context</div>
             <div className="inspector-kv">
-              <span className="inspector-k">Tenant Vault</span>
-              <span className="inspector-v mono">{activeTenant}</span>
+              <span className="inspector-k">Company</span>
+              <span className="inspector-v">{companyDisplayName}</span>
             </div>
             <div className="inspector-kv">
               <span className="inspector-k">Area</span>
@@ -599,8 +607,8 @@ export function PropertiesInspector() {
               </span>
             </div>
             <div className="inspector-kv">
-              <span className="inspector-k">Destination</span>
-              <span className="inspector-v mono">{destination}</span>
+              <span className="inspector-k">View</span>
+              <span className="inspector-v">{viewLabel}</span>
             </div>
           </section>
         )}
@@ -619,7 +627,7 @@ export function PropertiesInspector() {
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <LinkIcon size={11} />
+            <LinkIcon size={11} style={{ flexShrink: 0 }} />
             <span>Canonical Deep-Link</span>
           </span>
           {inspected?.updatedAt && <span className="mono">{inspected.updatedAt}</span>}

@@ -251,7 +251,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     // Test fail-closed Plant 2010 MARC.MMSTA=04 block
     await page.getByTestId("validate-plant-2010-order-btn").click();
     await expect(page.getByTestId("mmsta-fail-closed-banner")).toContainText("MARC.MMSTA = 04");
-    await expect(page.getByTestId("toast-error").first()).toContainText("422 MARC.MMSTA=04");
+    await expect(page.getByTestId("toast-error").first()).toContainText("MARC.MMSTA=04");
 
     // Changes & ECO: ECM 5000000412 (+18,450 mm³, 3 Scrap WIP / 7 Zero-Cost Cutover, ECM-STALE-ORDER-REV)
     await engNav.getByRole("button", { name: /Changes & ECO/i }).click();
@@ -414,7 +414,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     });
 
     await page.goto("/#operations/integrations?tenant=brenner-kessler-bkq");
-    await expect(page.getByText("SQLite WAL Live")).toBeVisible();
+    await expect(page.getByText("Saved locally")).toBeVisible();
     await expect(page.getByTestId("hana-coverage-scorecard")).toContainText("52/64 Mapped");
     await expect(page.getByTestId("hana-extension-search")).toContainText("Live HANA match for 2B201");
 

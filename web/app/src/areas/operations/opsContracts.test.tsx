@@ -313,7 +313,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(row.textContent).toContain("3");
 
     // What-If simulator sends real non-empty `deltas[]`
-    fireEvent.click(screen.getByRole("button", { name: /Forked What-If Simulator/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^What-If$/i }));
     fireEvent.click(await screen.findByTestId("run-whatif-btn"));
 
     await waitFor(() => {
@@ -751,7 +751,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     // 4 honest lifecycle states — NEVER mislabel unexecuted `approved` as "Approved & Executed"!
     expect(screen.getByTestId("proposal-status-PROP-PEND")).toHaveTextContent(
-      "Verified · Pending Approval",
+      "Verified",
     );
     const approvedBadge = screen.getByTestId("proposal-status-PROP-APPR");
     expect(approvedBadge).toHaveTextContent("Approved — Ready to Execute");

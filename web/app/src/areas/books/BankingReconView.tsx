@@ -267,6 +267,7 @@ export function BankingReconView() {
   const {
     activeTenant,
     isLiveServerConnected,
+    liveAuthenticated,
     authUser,
     setAuthModalOpen,
     inspect,
@@ -318,8 +319,6 @@ export function BankingReconView() {
   const [reconEndingBal, setReconEndingBal] = useState("0.00");
   const [syncingPlaid, setSyncingPlaid] = useState(false);
 
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
-
   // Keep account selector valid when switching between offline preview and live server
   useEffect(() => {
     if (isLiveServerConnected && selectedAccount === "ALL") {
@@ -330,7 +329,7 @@ export function BankingReconView() {
   const accountsQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -362,21 +361,21 @@ export function BankingReconView() {
       bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", {
         account_code: activeAccountCode,
       }),
-    enabled: liveAuthed && activeAccountCode !== "ALL",
+    enabled: liveAuthenticated && activeAccountCode !== "ALL",
     retry: false,
   });
 
   const undepositedQuery = useQuery({
     queryKey: ["books-undeposited", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.statements.undeposited_list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const payeeRulesQuery = useQuery({
     queryKey: ["books-payee-rules", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.statements.rules.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -386,7 +385,7 @@ export function BankingReconView() {
       bomcadApi.booksOp<unknown>(activeTenant, "books.statements.suggest", {
         account_code: activeAccountCode,
       }),
-    enabled: liveAuthed && activeAccountCode !== "ALL",
+    enabled: liveAuthenticated && activeAccountCode !== "ALL",
     retry: false,
   });
 
@@ -410,25 +409,25 @@ export function BankingReconView() {
           ? { statement_closing: parseDecimal(reconEndingBal).toFixed(2) }
           : {}),
       }),
-    enabled: liveAuthed && activeAccountCode !== "ALL",
+    enabled: liveAuthenticated && activeAccountCode !== "ALL",
     retry: false,
   });
 
   const integrationsStatusQuery = useQuery({
     queryKey: ["integrations-status", activeTenant],
     queryFn: () => bomcadApi.getIntegrationsStatus(activeTenant),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const credentialsQuery = useQuery({
     queryKey: ["integrations-credentials", activeTenant],
     queryFn: () => bomcadApi.listIntegrationCredentials(activeTenant),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast("Bank statement feed query", statementsQuery.error, liveAuthed);
+  useQueryErrorToast("Bank statement feed query", statementsQuery.error, liveAuthenticated);
 
   const plaidConfigured = useMemo(() => {
     const fromCreds = credentialsQuery.data?.credentials?.some(
@@ -675,7 +674,7 @@ export function BankingReconView() {
         pushToast({
           tone: "ok",
           title: `Imported ${file.name} into GL ${targetAccount}`,
-          detail: `${importedCount} transaction(s) imported as ${format.toUpperCase()} via books.statements.import.`,
+          detail: `${importedCount} transaction(s) imported from ${format.toUpperCase()} statement.`,
         });
       } catch (err) {
         reportApiError(`Import ${file.name}`, err);
@@ -683,10 +682,11 @@ export function BankingReconView() {
       return;
     }
 
+    const sizeLabel = file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`;
     pushToast({
       tone: "ok",
       title: `Imported bank statement ${file.name} (${format.toUpperCase()})`,
-      detail: `${(file.size / 1024).toFixed(1)} KB parsed for account ${targetAccount} in Local Studio Preview.`,
+      detail: `${sizeLabel} parsed for account ${targetAccount} in preview mode.`,
     });
   };
 
@@ -1010,7 +1010,7 @@ export function BankingReconView() {
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <select
             className="select mono"
-            style={{ minWidth: 230 }}
+            style={{ width: "auto", minWidth: 200, maxWidth: 260 }}
             aria-label="Reconcile account selector"
             data-testid="banking-account-select"
             value={activeAccountCode}
@@ -1023,7 +1023,7 @@ export function BankingReconView() {
               </option>
             ))}
           </select>
-          {liveAuthed && (
+          {liveAuthenticated && (
             <>
               <button
                 type="button"
@@ -1093,7 +1093,7 @@ export function BankingReconView() {
         </div>
       )}
 
-      {liveAuthed && statementsQuery.error && (
+      {liveAuthenticated && statementsQuery.error && (
         <div
           className="banner banner-error"
           data-testid="banking-error-banner"
@@ -1113,7 +1113,7 @@ export function BankingReconView() {
         </div>
       )}
 
-      {liveAuthed && reconReport && activeAccountCode !== "ALL" && (
+      {liveAuthenticated && reconReport && activeAccountCode !== "ALL" && (
         <div
           className={`banner ${
             Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
@@ -1173,7 +1173,7 @@ export function BankingReconView() {
             </span>
           </h2>
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            {liveAuthed && undepositedReceipts.length > 0 && (
+            {liveAuthenticated && undepositedReceipts.length > 0 && (
               <span className="badge badge-teal mono">
                 {undepositedReceipts.length} in GL 1120
               </span>
@@ -1366,7 +1366,7 @@ export function BankingReconView() {
                   key={row.id}
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "150px 130px 1fr auto",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
                     gap: 8,
                     alignItems: "end",
                   }}

@@ -80,7 +80,7 @@ export function CreateTenantModal() {
     const cleanName = legalName.trim();
     const cleanSlug = (slug || slugifyTenant(cleanName)).trim();
     if (!cleanName || !cleanSlug) {
-      setError("Company legal name and tenant slug are required.");
+      setError("Company legal name and workspace ID are required.");
       return;
     }
 
@@ -133,8 +133,8 @@ export function CreateTenantModal() {
       void queryClient.invalidateQueries();
       pushToast({
         tone: "ok",
-        title: `Created vault ${cleanName}`,
-        detail: `${created.coa_accounts_seeded} COA accounts seeded for ${BUSINESS_PROFILE_META[profile].label}.`,
+        title: `Created company ${cleanName}`,
+        detail: `${created.coa_accounts_seeded} starter accounts configured for ${BUSINESS_PROFILE_META[profile].label}.`,
       });
       resetFormAndClose();
     } catch (err) {
@@ -163,8 +163,8 @@ export function CreateTenantModal() {
         navigate(postCreateDest);
         pushToast({
           tone: "warn",
-          title: `Provisioned local preview vault ${cleanSlug}`,
-          detail: "Local Studio Preview mode — start bomcad serve to persist to SQLite WAL.",
+          title: `Created preview company ${cleanName}`,
+          detail: "Preview mode — start your local Bomcad server to save changes to disk.",
         });
         resetFormAndClose();
       }
@@ -188,8 +188,8 @@ export function CreateTenantModal() {
       >
         <div className="modal-header">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
-            <Building2 size={16} style={{ color: "var(--accent)" }} />
-            <span>Create Company / Tenant Vault</span>
+            <Building2 size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <span>New Company</span>
           </div>
           <button
             type="button"
@@ -218,7 +218,7 @@ export function CreateTenantModal() {
                 />
               </div>
               <div className="field">
-                <label htmlFor="tenant-slug">Vault Slug (isolated SQLite WAL)</label>
+                <label htmlFor="tenant-slug">Workspace ID</label>
                 <input
                   id="tenant-slug"
                   className="input mono"
@@ -327,7 +327,7 @@ export function CreateTenantModal() {
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <ChevronDown size={13} />
-                  <span>Advanced Vault Settings (Company Code, Currency, Fiscal Year)</span>
+                  <span>Advanced Settings (Company Code, Currency, Fiscal Year)</span>
                 </span>
                 <span className="mono" style={{ color: "var(--text-muted)" }}>
                   {companyCode.trim().toUpperCase() || "US01"} · {currency} · FY M{fiscalStartMonth} ·{" "}
@@ -416,7 +416,7 @@ export function CreateTenantModal() {
               Cancel
             </button>
             <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? "Provisioning…" : "Create Vault & Seed COA"}
+              {submitting ? "Creating…" : "Create Company"}
             </button>
           </div>
         </form>

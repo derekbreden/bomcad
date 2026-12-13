@@ -338,7 +338,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(resultCard.textContent).toContain("$640.00");
     expect(resultCard.textContent).toContain("$1,840.00");
     expect(resultCard.textContent).toContain("WO-771");
-    expect(resultCard.textContent).toContain("rework_in_place");
+    expect(resultCard.textContent).toContain("Rework in Place");
     expect(resultCard.textContent).toContain("Relief cut salvable at Op 20");
 
     const ecoReq = requests.find((r) => r.path.endsWith("/cad/compare-eco"))!;

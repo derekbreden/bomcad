@@ -87,6 +87,8 @@ export function MaterialsBomView() {
     activeTenant,
     activeTenantObj,
     isLiveServerConnected,
+    liveAuthenticated,
+    selectedPartId: ctxSelectedPartId,
     inspect,
     navigate,
     pushToast,
@@ -102,34 +104,38 @@ export function MaterialsBomView() {
   const [poExpectedDate, setPoExpectedDate] = useState(() => addDaysIso(14));
   const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
+  const [analyzerResult, setAnalyzerResult] = useState<{
+    shortagesAnalyzed: number;
+    stagedCount: number;
+  } | null>(null);
 
   const bomsQuery = useQuery({
     queryKey: ["master", activeTenant, "boms"],
     queryFn: () => bomcadApi.listMaster<BomRecord>(activeTenant, "boms", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("BOM master query", bomsQuery.error, isLiveServerConnected);
+  useQueryErrorToast("BOM master query", bomsQuery.error, liveAuthenticated);
 
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
     queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Items master query", itemsQuery.error, isLiveServerConnected);
+  useQueryErrorToast("Items master query", itemsQuery.error, liveAuthenticated);
 
   const stockQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant],
     queryFn: () => bomcadApi.getStockLedger(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const cadOverlayQuery = useQuery({
     queryKey: ["cad-materials-overlay", activeTenant, activeCompany],
     queryFn: () => bomcadApi.getCadMaterialsOverlay(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -139,7 +145,7 @@ export function MaterialsBomView() {
       bomcadApi.listMaster<PurchaseOrderRecord>(activeTenant, "purchase-orders", {
         include_archived: false,
       }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -147,7 +153,7 @@ export function MaterialsBomView() {
     queryKey: ["master", activeTenant, "vendors"],
     queryFn: () =>
       bomcadApi.listMaster<VendorRecord>(activeTenant, "vendors", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -165,12 +171,21 @@ export function MaterialsBomView() {
   );
 
   useEffect(() => {
-    if (liveBoms.length > 0 && !liveBoms.some((b) => b.id === selectedBomId)) {
-      setSelectedBomId(liveBoms[0].id);
-    } else if (liveBoms.length === 0 && selectedBomId !== "") {
-      setSelectedBomId("");
+    setAnalyzerResult(null);
+  }, [activeTenant]);
+
+  useEffect(() => {
+    if (liveBoms.length === 0) {
+      if (selectedBomId !== "") setSelectedBomId("");
+      return;
     }
-  }, [liveBoms, selectedBomId]);
+    if (!liveBoms.some((b) => b.id === selectedBomId)) {
+      const matchingPartBom = ctxSelectedPartId
+        ? liveBoms.find((b) => b.parent_item_id === ctxSelectedPartId)
+        : undefined;
+      setSelectedBomId((matchingPartBom ?? liveBoms[0]).id);
+    }
+  }, [ctxSelectedPartId, liveBoms, selectedBomId]);
 
   useEffect(() => {
     if (liveVendors.length > 0 && !poVendorId) {
@@ -446,6 +461,9 @@ export function MaterialsBomView() {
 
   const totalCost = lines.reduce((sum, l) => sum + l.extendedCost, 0);
   const shortageLines = lines.filter((l) => l.shortageQty > 0);
+  const buyShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Buy");
+  const makeShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Make");
+  const buyShortageValue = buyShortageLines.reduce((acc, l) => acc + l.shortageQty * l.unitCost, 0);
   const { limitingCoverage, limitingPartId } = useMemo(() => {
     if (lines.length === 0) return { limitingCoverage: 0, limitingPartId: null as string | null };
     let minCov = Number.POSITIVE_INFINITY;
@@ -469,7 +487,15 @@ export function MaterialsBomView() {
       pushToast({
         tone: "info",
         title: `Preview shortage scan: ${shortageLines.length} lines short`,
-        detail: "Connect to bomcad serve to stage deterministic PO proposals in ProposalBus.",
+        detail: "Connect to your Bomcad workspace to stage purchase proposals for approval.",
+      });
+      return;
+    }
+    if (!liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to analyze material shortages and stage proposals for review.",
       });
       return;
     }
@@ -477,19 +503,53 @@ export function MaterialsBomView() {
     try {
       const res = await bomcadApi.runShortageAnalyzer(activeTenant, {
         company: activeCompany,
+        stage_proposals: true,
+        ...(activeBom?.plant_id ? { plant: activeBom.plant_id } : {}),
+        ...(activeBom?.parent_item_id
+          ? { rush_part_id: activeBom.parent_item_id, rush_qty: String(buildQty) }
+          : {}),
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
-      const staged = Number(res.proposals_created ?? res.staged_count ?? res.count ?? 0);
+      const report = (
+        res.report && typeof res.report === "object" ? res.report : res
+      ) as Record<string, unknown>;
+      const stagedArr = Array.isArray(report.staged_proposals)
+        ? (report.staged_proposals as unknown[])
+        : Array.isArray(res.staged_proposals)
+          ? (res.staged_proposals as unknown[])
+          : [];
+      const stagedCount =
+        stagedArr.length > 0
+          ? stagedArr.length
+          : Number(
+              report.proposals_created ??
+                report.staged_count ??
+                res.proposals_created ??
+                res.staged_count ??
+                0,
+            );
+      const shortagesArr = Array.isArray(report.shortages)
+        ? (report.shortages as unknown[])
+        : Array.isArray(report.recommendations)
+          ? (report.recommendations as unknown[])
+          : [];
+      const shortagesAnalyzed = Number(
+        report.shortages_analyzed ?? shortagesArr.length ?? 0,
+      );
+      setAnalyzerResult({ shortagesAnalyzed, stagedCount });
       pushToast({
         tone: "ok",
-        title: "Shortage Analyzer completed",
+        title: "Shortage analysis complete",
         detail:
-          staged > 0
-            ? `Staged ${staged} deterministic proposal(s) in Pending Review.`
-            : "Stock shortages evaluated against live MRP / inventory ledger.",
+          stagedCount > 0
+            ? `Analyzed ${shortagesAnalyzed} shortage(s) and staged ${stagedCount} proposal(s) for review in Approvals.`
+            : shortagesAnalyzed > 0
+              ? `Analyzed ${shortagesAnalyzed} shortage(s); no new purchase proposals needed staging.`
+              : "All BOM requirements checked against current inventory and open orders.",
       });
     } catch (err) {
       reportApiError("Shortage Analyzer", err);
@@ -499,16 +559,33 @@ export function MaterialsBomView() {
   };
 
   const handleCreateShortagePo = async () => {
-    if (shortageLines.length === 0) return;
+    if (buyShortageLines.length === 0) {
+      pushToast({
+        tone: "info",
+        title: "No purchased shortage lines to order",
+        detail:
+          makeShortageLines.length > 0
+            ? `${makeShortageLines.length} in-house Make part(s) are short and need a Work Order in Planning.`
+            : "All purchased BOM components are covered by available stock.",
+      });
+      setPoModalOpen(false);
+      return;
+    }
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Preview Shortage PO (${shortageLines.length} lines)`,
-        detail: `Total shortage value ${formatMoney(
-          shortageLines.reduce((acc, l) => acc + l.shortageQty * l.unitCost, 0),
-        )}. Connect live server to persist draft PO.`,
+        title: `Preview Shortage PO (${buyShortageLines.length} purchased lines)`,
+        detail: `Total purchased shortage value ${formatMoney(buyShortageValue)}. Connect to your Bomcad workspace to save this draft PO.`,
       });
       setPoModalOpen(false);
+      return;
+    }
+    if (!liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to create a draft purchase order.",
+      });
       return;
     }
 
@@ -526,7 +603,7 @@ export function MaterialsBomView() {
         expected_date: poExpectedDate || addDaysIso(14),
         currency: "USD",
         status: "draft",
-        lines: shortageLines.map((l, idx) => ({
+        lines: buyShortageLines.map((l, idx) => ({
           line_no: idx + 1,
           item_id: l.id,
           description: l.name,
@@ -542,7 +619,11 @@ export function MaterialsBomView() {
       pushToast({
         tone: "ok",
         title: `Created Shortage PO ${poId}`,
-        detail: `${shortageLines.length} shortage component line(s) for vendor ${vendorId}.`,
+        detail: `${buyShortageLines.length} purchased component line(s) for vendor ${vendorId}.${
+          makeShortageLines.length > 0
+            ? ` (${makeShortageLines.length} Make part(s) skipped — schedule a Work Order.)`
+            : ""
+        }`,
       });
       setPoModalOpen(false);
     } catch (err) {
@@ -689,11 +770,18 @@ export function MaterialsBomView() {
             type="button"
             className="btn btn-primary"
             data-testid="create-shortage-po-btn"
-            disabled={shortageLines.length === 0}
+            disabled={buyShortageLines.length === 0}
+            title={
+              buyShortageLines.length === 0 && makeShortageLines.length > 0
+                ? "Shortages are in-house Make parts — schedule a Work Order in Planning"
+                : "Create a draft purchase order for purchased component shortages"
+            }
             onClick={() => setPoModalOpen(true)}
           >
             <ShoppingCart size={13} />
-            <span>Create Shortage PO</span>
+            <span>
+              Create Shortage PO{buyShortageLines.length > 0 ? ` (${buyShortageLines.length} Buy)` : ""}
+            </span>
           </button>
 
           {isLiveServerConnected && (
@@ -714,6 +802,48 @@ export function MaterialsBomView() {
           </button>
         </div>
       </div>
+
+      {analyzerResult && (
+        <div
+          className="banner banner-ok"
+          data-testid="shortage-analyzer-result-banner"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <span>
+            <strong>Shortage analysis complete:</strong> Evaluated {analyzerResult.shortagesAnalyzed} shortage(s)
+            {analyzerResult.stagedCount > 0
+              ? ` and staged ${analyzerResult.stagedCount} purchase proposal(s) for review.`
+              : "."}
+          </span>
+          {analyzerResult.stagedCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="open-approvals-from-bom-btn"
+              onClick={() => navigate("ops.review")}
+            >
+              <ArrowUpRight size={13} />
+              <span>Review in Approvals</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {buyShortageLines.length === 0 && makeShortageLines.length > 0 && (
+        <div
+          className="banner banner-info"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <span>
+            All {makeShortageLines.length} shortage component(s) are manufactured in-house (<strong>Make</strong>:{" "}
+            <span className="mono">{makeShortageLines.map((l) => l.id).join(", ")}</span>) and need a Work Order rather than a supplier PO.
+          </span>
+          <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
+            <ArrowUpRight size={13} />
+            <span>Plan Work Orders</span>
+          </button>
+        </div>
+      )}
 
       {isLiveServerConnected && !bomsQuery.isLoading && liveBoms.length === 0 && lines.length > 0 && (
         <div className="banner banner-info">
@@ -748,7 +878,7 @@ export function MaterialsBomView() {
           </span>
           <span className="kpi-sub">
             {shortageLines.length > 0
-              ? `${formatMoney(shortageLines.reduce((acc, l) => acc + l.shortageQty * l.unitCost, 0))} shortage buy value`
+              ? `${buyShortageLines.length} Buy (${formatMoney(buyShortageValue)}) · ${makeShortageLines.length} Make`
               : "All components covered by free stock"}
           </span>
         </div>
@@ -834,12 +964,12 @@ export function MaterialsBomView() {
         )}
       </div>
 
-      {/* Create Shortage PO Drawer */}
+      {/* Create Shortage PO Drawer (Purchased / Buy components only) */}
       <DrawerModal
         open={poModalOpen}
         onClose={() => setPoModalOpen(false)}
         title="Create Shortage Purchase Order"
-        subtitle={`Convert ${shortageLines.length} BOM shortage line(s) for Build Qty ${buildQty.toLocaleString()} into a draft PO.`}
+        subtitle={`Convert ${buyShortageLines.length} purchased (Buy) shortage line(s) for Build Qty ${buildQty.toLocaleString()} into a draft PO.`}
         variant="drawer"
         width="md"
         testId="create-shortage-po-drawer"
@@ -851,16 +981,25 @@ export function MaterialsBomView() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={creatingPo || shortageLines.length === 0}
+              disabled={creatingPo || buyShortageLines.length === 0}
               onClick={() => void handleCreateShortagePo()}
             >
               <ShoppingCart size={13} />
-              <span>{creatingPo ? "Creating PO…" : "Create Draft PO"}</span>
+              <span>{creatingPo ? "Creating PO…" : `Create Draft PO (${buyShortageLines.length})`}</span>
             </button>
           </div>
         }
       >
         <div className="form-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {makeShortageLines.length > 0 && (
+            <div className="banner banner-info" data-testid="make-shortage-skip-note">
+              <span>
+                Skipping {makeShortageLines.length} in-house <strong>Make</strong> component(s) (
+                <span className="mono">{makeShortageLines.map((l) => l.id).join(", ")}</span>) — manufactured parts require a Work Order rather than a supplier PO.
+              </span>
+            </div>
+          )}
+
           <label className="form-field">
             <span>Supplier / Vendor</span>
             {liveVendors.length > 0 ? (
@@ -899,14 +1038,14 @@ export function MaterialsBomView() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Part</th>
+                  <th>Purchased Part</th>
                   <th className="align-right">Order Qty</th>
                   <th className="align-right">Unit Cost</th>
                   <th className="align-right">Line Total</th>
                 </tr>
               </thead>
               <tbody>
-                {shortageLines.map((l) => {
+                {buyShortageLines.map((l) => {
                   const qty = l.moqRoundedOrderQty || l.shortageQty;
                   return (
                     <tr key={l.id}>

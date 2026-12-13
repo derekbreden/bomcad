@@ -67,15 +67,43 @@ function createViewerStaticMiddleware() {
   };
 }
 
+const VIEWER_EXCLUDED_ROOT_ENTRIES = new Set(["tests", "demo.html"]);
+
+function copyViewerDirectory(srcDir: string, destDir: string, isRoot = true): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    if (isRoot && VIEWER_EXCLUDED_ROOT_ENTRIES.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyViewerDirectory(srcPath, destPath, false);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
 function serveBomcadViewerPlugin(): Plugin {
   const middleware = createViewerStaticMiddleware();
+  let outDir = path.resolve(__dirname, "dist");
   return {
     name: "bomcad-serve-local-viewer",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
     configureServer(server) {
       server.middlewares.use(middleware);
     },
     configurePreviewServer(server) {
       server.middlewares.use(middleware);
+    },
+    closeBundle() {
+      if (!fs.existsSync(viewerDir)) return;
+      const targetDir = path.join(outDir, "viewer");
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      copyViewerDirectory(viewerDir, targetDir, true);
     },
   };
 }

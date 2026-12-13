@@ -72,7 +72,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(ag.hiddenByDefaultRoutes).toContain("eng.cnc");
     expect(ag.hiddenByDefaultRoutes).toContain("ops.planning");
     expect(getDestinationDisplayLabel("books.assets-tax", "Assets & Tax", "ag_farm", true)).toBe(
-      "Equipment, Livestock, Loans & Tax",
+      "Equipment, Loans & Tax",
     );
     expect(getDestinationDisplayLabel("books.assets-tax", "Assets & Tax", "ag_farm", false)).toBe(
       "Assets & Tax",
@@ -124,7 +124,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(ent.cpaZipProfileParam).toBe("enterprise_mfg");
     expect(ent.defaultCpaProfile).toBe("enterprise");
     expect(ent.hiddenByDefaultRoutes).toHaveLength(0);
-    expect(ent.showHanaTabs).toBe(true);
+    expect(ent.showHanaTabs).toBe(false);
 
     const smb = getProfileConfig("general", { isLive: true, hasHanaSandbox: false });
     expect(smb.profile).toBe("smb_general");
@@ -137,7 +137,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(smb.showHanaTabs).toBe(false);
   });
 
-  it("gates showHanaTabs strictly by live HANA sandbox, offline HANA tenant, or enterprise_mfg profile", () => {
+  it("gates showHanaTabs strictly by live HANA sandbox or offline HANA tenant", () => {
     const nonEnterprise: BusinessProfile[] = [
       "ag_farm",
       "local_service",
@@ -168,9 +168,13 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
       ).toBe(true);
     }
 
-    // Enterprise manufacturing always exposes HANA tabs
+    // Enterprise manufacturing without an active HANA sandbox keeps Planning/Reports clean
+    // (Integrations still allows connecting a brand-new HANA source)
     expect(
       getProfileConfig("enterprise_mfg", { isLive: true, hasHanaSandbox: false }).showHanaTabs,
+    ).toBe(false);
+    expect(
+      getProfileConfig("enterprise_mfg", { isLive: true, hasHanaSandbox: true }).showHanaTabs,
     ).toBe(true);
   });
 

@@ -1301,14 +1301,22 @@ function normalizeLiveMasterItems(
       name,
       status: item.archived ? "archived" : String(d.status ?? "active"),
       version: Number(item.version ?? 1),
-      meta: metaParts.join(" · ") || "Live SQLite WAL MasterStore",
+      meta: metaParts.join(" · ") || "Active record",
       rawData: d,
     };
   });
 }
 
 export function MasterDataView() {
-  const { activeTenant, tenants, isLiveServerConnected, inspect, pushToast, reportApiError } = useAppState();
+  const {
+    activeTenant,
+    tenants,
+    isLiveServerConnected,
+    liveAuthenticated,
+    inspect,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
 
   const activeTenantObj = useMemo(
@@ -1342,11 +1350,11 @@ export function MasterDataView() {
   const masterQuery = useQuery({
     queryKey: ["master", activeTenant, kind],
     queryFn: () => bomcadApi.listMaster(activeTenant, kind, { include_archived: true }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast(`Master data (${kind})`, masterQuery.error, isLiveServerConnected);
+  useQueryErrorToast(`Master data (${kind})`, masterQuery.error, liveAuthenticated);
 
   const currentKindMeta = MASTER_ENTITY_KINDS.find((k) => k.slug === kind) ?? MASTER_ENTITY_KINDS[0];
   const currentSchema = ENTITY_FORM_SCHEMA[kind];
@@ -1406,7 +1414,7 @@ export function MasterDataView() {
       name: newName.trim(),
       status: "active",
       version: 1,
-      meta: `Co ${activeCompany} · Created via Master Data CRUD (CAS v1)`,
+      meta: `Company ${activeCompany} · v1`,
       rawData: payload,
     };
     setPreviewRowsByKind((prev) => ({ ...prev, [kind]: [created, ...(prev[kind] ?? [])] }));
@@ -1472,7 +1480,7 @@ export function MasterDataView() {
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
         pushToast({
           tone: "ok",
-          title: `Updated ${editingRow.id} (CAS v${editingRow.version} → v${editingRow.version + 1})`,
+          title: `Updated ${editingRow.id} (v${editingRow.version} → v${editingRow.version + 1})`,
         });
         setEditingRow(null);
       } catch (err) {
@@ -1491,7 +1499,7 @@ export function MasterDataView() {
     }));
     pushToast({
       tone: "ok",
-      title: `Updated ${editingRow.id} (CAS v${editingRow.version} → v${editingRow.version + 1})`,
+      title: `Updated ${editingRow.id} (v${editingRow.version} → v${editingRow.version + 1})`,
     });
     setEditingRow(null);
   };
@@ -1503,7 +1511,7 @@ export function MasterDataView() {
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
         pushToast({
           tone: "info",
-          title: `Archived ${row.id} (CAS v${row.version} → v${row.version + 1})`,
+          title: `Archived ${row.id} (v${row.version} → v${row.version + 1})`,
         });
       } catch (err) {
         reportApiError(`Archive ${row.id}`, err);
@@ -1519,7 +1527,7 @@ export function MasterDataView() {
     }));
     pushToast({
       tone: "info",
-      title: `Archived ${row.id} (CAS v${row.version} → v${row.version + 1})`,
+      title: `Archived ${row.id} (v${row.version} → v${row.version + 1})`,
     });
   };
 
@@ -1537,7 +1545,7 @@ export function MasterDataView() {
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
         pushToast({
           tone: "ok",
-          title: `Restored ${row.id} (CAS v${row.version} → v${row.version + 1})`,
+          title: `Restored ${row.id} (v${row.version} → v${row.version + 1})`,
         });
       } catch (err) {
         reportApiError(`Restore ${row.id}`, err);
@@ -1553,7 +1561,7 @@ export function MasterDataView() {
     }));
     pushToast({
       tone: "ok",
-      title: `Restored ${row.id} (CAS v${row.version} → v${row.version + 1})`,
+      title: `Restored ${row.id} (v${row.version} → v${row.version + 1})`,
     });
   };
 
@@ -1583,7 +1591,7 @@ export function MasterDataView() {
       },
       {
         accessorKey: "version",
-        header: "CAS Ver",
+        header: "Version",
         meta: { align: "right" },
         cell: ({ row }) => <span className="mono">v{row.original.version}</span>,
       },
@@ -1609,7 +1617,7 @@ export function MasterDataView() {
                 type="button"
                 className="btn btn-ghost"
                 onClick={() => openEditDrawer(row.original)}
-                title="Edit record (CAS PUT)"
+                title="Edit record"
                 aria-label={`Edit ${row.original.id}`}
               >
                 <Pencil size={12} />
@@ -1715,9 +1723,9 @@ export function MasterDataView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Master Data Registry (All 21 Entities)</h1>
+          <h1 className="view-title">Master Data &amp; Contacts</h1>
           <p className="view-subtitle">
-            Unified transactional CRUD with optimistic CAS concurrency across all 21 master data entities (Company {activeCompany}).
+            Manage customers, vendors, parts, accounts, and plant records for Company {activeCompany} with versioned edit protection.
           </p>
         </div>
       </div>
@@ -1798,7 +1806,7 @@ export function MasterDataView() {
         title={editingRow ? `Edit ${currentKindMeta.label} · ${editingRow.id}` : "Edit Record"}
         subtitle={
           editingRow
-            ? `Optimistic CAS PUT (expected_version = ${editingRow.version}) · Company ${activeCompany}`
+            ? `Version ${editingRow.version} · Company ${activeCompany}`
             : undefined
         }
         width="md"
@@ -1808,7 +1816,7 @@ export function MasterDataView() {
               Cancel
             </button>
             <button type="submit" form="md-edit-form" className="btn btn-primary">
-              Save Update (PUT)
+              Save Changes
             </button>
           </>
         }
@@ -1816,7 +1824,7 @@ export function MasterDataView() {
         {editingRow && (
           <form id="md-edit-form" onSubmit={handleSaveEdit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="badge badge-neutral mono">CAS v{editingRow.version}</span>
+              <span className="badge badge-neutral mono">v{editingRow.version}</span>
               <div className="segmented" role="group" aria-label="Edit mode">
                 <button
                   type="button"
@@ -1877,9 +1885,7 @@ export function MasterDataView() {
         <div className="card-header">
           <h2 className="card-title">
             <Database size={14} />
-            <span>
-              {currentKindMeta.label} (<span className="mono">/master/{kind}</span>)
-            </span>
+            <span>{currentKindMeta.label}</span>
           </h2>
           <span className="badge badge-neutral mono">{rows.length} rows</span>
         </div>
@@ -1910,7 +1916,7 @@ export function MasterDataView() {
                   items: [
                     { label: "Entity Kind", value: kind, mono: true },
                     { label: "Code", value: row.code, mono: true },
-                    { label: "CAS Version", value: `v${row.version}`, mono: true },
+                    { label: "Version", value: `v${row.version}`, mono: true },
                     { label: "Details", value: row.meta },
                   ],
                 },

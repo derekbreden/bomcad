@@ -592,6 +592,7 @@ export function SalesCpqView() {
     activeTenantProfile,
     hanaMeta,
     isLiveServerConnected,
+    liveAuthenticated,
     inspect,
     pushToast,
     reportApiError,
@@ -690,7 +691,7 @@ export function SalesCpqView() {
   const quotesQuery = useQuery({
     queryKey: ["sales-quotes", activeTenant],
     queryFn: () => bomcadApi.listSalesQuotes(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected && subtab === "cpq",
+    enabled: liveAuthenticated && subtab === "cpq",
     retry: false,
   });
 
@@ -700,28 +701,28 @@ export function SalesCpqView() {
       bomcadApi.listMaster<SalesOrderRecord>(activeTenant, "sales-orders", {
         company: activeCompany,
       }),
-    enabled: isLiveServerConnected && subtab === "cpq",
+    enabled: liveAuthenticated && subtab === "cpq",
     retry: false,
   });
 
   const customersQuery = useQuery({
     queryKey: ["master-customers-cpq", activeTenant],
     queryFn: () => bomcadApi.listMaster(activeTenant, "customers", { company: activeCompany }),
-    enabled: isLiveServerConnected && subtab === "cpq",
+    enabled: liveAuthenticated && subtab === "cpq",
     retry: false,
   });
 
   const hanaSalesQuery = useQuery({
     queryKey: ["hana-sales-orders", activeTenant],
     queryFn: () => bomcadApi.getHanaSalesOrders(activeTenant),
-    enabled: isLiveServerConnected && subtab === "hana-sd",
+    enabled: liveAuthenticated && subtab === "hana-sd",
     retry: false,
   });
 
   useQueryErrorToast(
     "HANA sales orders query",
     hanaSalesQuery.error,
-    isLiveServerConnected && subtab === "hana-sd",
+    liveAuthenticated && subtab === "hana-sd",
   );
 
   // 100% LIVE HANA SD orders (NEVER discarding onto BKQ_SALES_ORDERS when live!)

@@ -96,6 +96,22 @@ interface DraftAddOn {
   taxable: boolean;
 }
 
+function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): string {
+  if (inv.estimate_id) return "Estimate";
+  if (inv.shipment_id) return "Shipment";
+  if (invoiceId.toUpperCase().startsWith("BATCH-") || inv.batch_id) return "Batch";
+  const revAcct = String(inv.revenue_account ?? "").trim();
+  if (revAcct === "4050" || revAcct === "4010") return "Service";
+  if (revAcct === "4100") return "Ag Sale";
+  if (revAcct === "4000" || /^\d{4}$/.test(revAcct)) return "Sales";
+  if (typeof inv.source === "string" && inv.source.trim().length > 0) return inv.source.trim();
+  return "Sales";
+}
+
+function formatFileSize(bytes: number): string {
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
 function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   if (!raw || typeof raw !== "object") return null;
   const list = Array.isArray(raw)
@@ -113,9 +129,10 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
         : rawStatus.includes("credit")
           ? "Credit Memo"
           : "Open";
+    const id = String(inv.invoice_id ?? inv.id ?? `INV-${idx + 1}`);
     const total = String(inv.grand_total ?? inv.total ?? inv.subtotal ?? "0.00");
     return {
-      id: String(inv.invoice_id ?? inv.id ?? `INV-${idx + 1}`),
+      id,
       customerId: typeof inv.customer_id === "string" ? inv.customer_id : undefined,
       customer: String(inv.customer_name ?? inv.customer_id ?? "Customer"),
       issueDate: String(inv.date ?? inv.issue_date ?? ""),
@@ -126,7 +143,7 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
         inv.open_amount ?? inv.balance_due ?? (status === "Paid" ? "0.00" : total),
       ),
       status,
-      source: String(inv.estimate_id ?? inv.shipment_id ?? inv.revenue_account ?? "Books Invoice"),
+      source: formatInvoiceSource(inv, id),
       paymentLinkUrl:
         typeof inv.payment_link_url === "string" ? inv.payment_link_url : undefined,
     };
@@ -309,7 +326,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     activeTenantProfile,
     hanaMeta,
     isLiveServerConnected,
-    authUser,
+    liveAuthenticated,
     inspect,
     pushToast,
     reportApiError,
@@ -349,40 +366,41 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
   const [creditInvoice, setCreditInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
 
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
-
   const invoicesQuery = useQuery({
     queryKey: ["books-invoices", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {}),
-    enabled: liveAuthed,
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {
+        as_of: todayIsoDate(),
+      }),
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const estimatesQuery = useQuery({
     queryKey: ["books-estimates", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.routes.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const visitsQuery = useQuery({
     queryKey: ["books-visits", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.visits.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const customersQuery = useQuery({
     queryKey: ["books-service-customers", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.customers.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -397,19 +415,19 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     [estimatesQuery.data],
   );
 
-  // Persist live service routes/customers into `bomcad_route_cache_v1` for offline field crews
+  // Persist live service routes/customers into local offline cache for field crews
   useEffect(() => {
-    if (!liveAuthed || !liveRawRoutes) return;
+    if (!liveAuthenticated || !liveRawRoutes) return;
     void saveOfflineRouteCache(
       activeTenant,
       liveRawRoutes as unknown as Array<Record<string, unknown>>,
       liveCustomers as unknown as Array<Record<string, unknown>>,
     ).catch(() => {});
-  }, [activeTenant, liveAuthed, liveRawRoutes, liveCustomers]);
+  }, [activeTenant, liveAuthenticated, liveRawRoutes, liveCustomers]);
 
   // Hydrate cached offline routes when disconnected
   useEffect(() => {
-    if (liveAuthed) return;
+    if (liveAuthenticated) return;
     void loadOfflineRouteCache(activeTenant).then((snap) => {
       if (!snap) return;
       const parsedRoutes = extractRawRoutes(snap.routes);
@@ -420,30 +438,30 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         setCachedOfflineCustomers(extractLiveServiceCustomers(snap.customers));
       }
     });
-  }, [activeTenant, liveAuthed]);
+  }, [activeTenant, liveAuthenticated]);
 
   const invoices = useMemo<RichInvoiceRow[]>(() => {
     const live = extractLiveInvoices(invoicesQuery.data);
     if (live) return live;
-    return liveAuthed ? [] : previewInvoices;
-  }, [invoicesQuery.data, liveAuthed, previewInvoices]);
+    return liveAuthenticated ? [] : previewInvoices;
+  }, [invoicesQuery.data, liveAuthenticated, previewInvoices]);
 
   const effectiveRawRoutes = useMemo<LiveServiceRouteRaw[]>(() => {
     if (liveRawRoutes) return liveRawRoutes;
-    if (liveAuthed) return [];
+    if (liveAuthenticated) return [];
     return cachedOfflineRoutes;
-  }, [liveRawRoutes, liveAuthed, cachedOfflineRoutes]);
+  }, [liveRawRoutes, liveAuthenticated, cachedOfflineRoutes]);
 
   const effectiveCustomers = useMemo<LiveServiceCustomer[]>(() => {
-    if (liveAuthed) return liveCustomers;
+    if (liveAuthenticated) return liveCustomers;
     return cachedOfflineCustomers;
-  }, [liveAuthed, liveCustomers, cachedOfflineCustomers]);
+  }, [liveAuthenticated, liveCustomers, cachedOfflineCustomers]);
 
   const routes = useMemo<DemoRecurringRoute[]>(() => {
     if (liveRawRoutes) {
       return buildRouteRowsFromLive(liveRawRoutes, liveVisits, liveCustomers);
     }
-    if (liveAuthed) return [];
+    if (liveAuthenticated) return [];
     if (!offlineSync.isOnline && cachedOfflineRoutes.length > 0) {
       return buildRouteRowsFromLive(cachedOfflineRoutes, [], cachedOfflineCustomers);
     }
@@ -452,7 +470,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     liveRawRoutes,
     liveVisits,
     liveCustomers,
-    liveAuthed,
+    liveAuthenticated,
     offlineSync.isOnline,
     cachedOfflineRoutes,
     cachedOfflineCustomers,
@@ -498,7 +516,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const unbilledRoutes = useMemo(() => routes.filter((r) => r.unbilledVisits > 0), [routes]);
 
   const batchTotal = useMemo(() => {
-    if (liveAuthed && unbilledCompletedVisits.length > 0) {
+    if (liveAuthenticated && unbilledCompletedVisits.length > 0) {
       const rateByRoute = new Map(routes.map((r) => [r.routeId, parseDecimal(r.rate)]));
       return unbilledCompletedVisits.reduce((sum, v) => {
         const base = rateByRoute.get(v.route_id) ?? 0;
@@ -510,9 +528,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       }, 0);
     }
     return unbilledRoutes.reduce((sum, r) => sum + parseDecimal(r.rate) * r.unbilledVisits, 0);
-  }, [liveAuthed, unbilledCompletedVisits, routes, unbilledRoutes]);
+  }, [liveAuthenticated, unbilledCompletedVisits, routes, unbilledRoutes]);
 
-  const batchReadyCount = liveAuthed
+  const batchReadyCount = liveAuthenticated
     ? unbilledVisitIds.length > 0
       ? unbilledVisitIds.length
       : unbilledRoutes.length
@@ -530,6 +548,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             : unbilledRoutes.map((r) => r.routeId);
         await bomcadApi.booksOp(activeTenant, "books.service.batch_invoice", {
           batch_id: batchId,
+          invoice_prefix: batchId,
           invoice_date: invDate,
           through_date: invDate,
           mode: unbilledVisitIds.length > 0 ? "completed_visits" : "recurring_due",
@@ -547,7 +566,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         pushToast({
           tone: "ok",
           title: `Batched ${filterIds.length} completed visit(s) in 1 click (${formatMoney(batchTotal)})`,
-          detail: `Batch ${batchId} committed via books.service.batch_invoice.`,
+          detail: `Batch ${batchId} posted to customer invoices.`,
         });
       } catch (err) {
         reportApiError("Friday batch invoicing", err);
@@ -617,8 +636,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     });
     pushToast({
       tone: "info",
-      title: `Attached binary photo receipt: ${file.name}`,
-      detail: `${(file.size / 1024).toFixed(1)} KB stored via ArrayBuffer->base64.`,
+      title: `Attached photo: ${file.name}`,
+      detail: `${formatFileSize(file.size)} — ready to submit with this visit.`,
     });
   };
 
@@ -634,8 +653,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       });
       pushToast({
         tone: "ok",
-        title: `Captured native photo: ${captured.filename}`,
-        detail: `${(captured.byteLength / 1024).toFixed(1)} KB ready to submit with visit.`,
+        title: `Captured photo: ${captured.filename}`,
+        detail: `${formatFileSize(captured.byteLength)} — ready to submit with this visit.`,
       });
     } catch (err) {
       reportApiError("Capture field visit photo", err);
@@ -696,12 +715,12 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         tone: res.mode === "online" ? "ok" : "warn",
         title:
           res.mode === "online"
-            ? `Synced visit ${res.id}`
-            : `Saved offline to IndexedDB (${res.id})`,
+            ? `Saved visit ${res.id}`
+            : `Saved offline (${res.id})`,
         detail:
           res.mode === "online"
-            ? "Delivered directly to books.service.visits.record."
-            : "Queued in bomcad_offline_v1 — auto-flushes idempotently when online.",
+            ? "Recorded and ready for billing."
+            : "Saved locally — syncs automatically when back online.",
       });
     } finally {
       setSavingVisit(false);
@@ -712,46 +731,70 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     () => [
       {
         accessorKey: "id",
-        header: "Invoice / CM",
+        header: "Invoice",
         cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
-            {row.original.id}
-          </span>
+          <div style={{ whiteSpace: "nowrap" }}>
+            <div className="mono" style={{ fontWeight: 700 }}>
+              {row.original.id}
+            </div>
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+              {row.original.source}
+            </div>
+          </div>
         ),
       },
-      { accessorKey: "customer", header: "Customer" },
       {
-        accessorKey: "issueDate",
-        header: "Issued",
-        cell: ({ row }) => <span className="mono">{row.original.issueDate}</span>,
+        accessorKey: "customer",
+        header: "Customer",
+        cell: ({ row }) => (
+          <span
+            style={{
+              display: "inline-block",
+              maxWidth: 155,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              verticalAlign: "bottom",
+            }}
+            title={row.original.customer}
+          >
+            {row.original.customer}
+          </span>
+        ),
       },
       {
         accessorKey: "dueDate",
         header: "Due",
-        cell: ({ row }) => <span className="mono">{row.original.dueDate}</span>,
-      },
-      {
-        accessorKey: "source",
-        header: "Source",
         cell: ({ row }) => (
-          <span style={{ color: "var(--text-secondary)" }}>{row.original.source}</span>
+          <div style={{ whiteSpace: "nowrap" }}>
+            <div className="mono">{row.original.dueDate}</div>
+            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+              Iss {row.original.issueDate}
+            </div>
+          </div>
         ),
-      },
-      {
-        accessorKey: "total",
-        header: "Grand Total",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="money">{formatMoney(row.original.total)}</span>,
       },
       {
         accessorKey: "balanceDue",
         header: "Balance",
         meta: { align: "right" },
-        cell: ({ row }) => (
-          <span className="money" style={{ fontWeight: 650 }}>
-            {formatMoney(row.original.balanceDue)}
-          </span>
-        ),
+        cell: ({ row }) => {
+          const bal = parseDecimal(row.original.balanceDue);
+          const tot = parseDecimal(row.original.total);
+          const partial = Math.abs(bal - tot) > 0.005 && bal > 0;
+          return (
+            <div style={{ whiteSpace: "nowrap" }}>
+              <div className="money" style={{ fontWeight: 650 }}>
+                {formatMoney(bal > 0 ? row.original.balanceDue : row.original.total)}
+              </div>
+              {partial && (
+                <div className="money" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  of {formatMoney(row.original.total)}
+                </div>
+              )}
+            </div>
+          );
+        },
       },
       {
         accessorKey: "status",
@@ -767,6 +810,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     ? "badge-blue"
                     : "badge-teal"
             }`}
+            style={{ whiteSpace: "nowrap" }}
           >
             {row.original.status}
           </span>
@@ -779,11 +823,16 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         cell: ({ row }) => {
           const inv = row.original;
           return (
-            <div style={{ display: "inline-flex", gap: 4 }} onClick={(e) => e.stopPropagation()}>
+            <div
+              style={{ display: "inline-flex", gap: 3, alignItems: "center", whiteSpace: "nowrap" }}
+              onClick={(e) => e.stopPropagation()}
+            >
               {inv.status !== "Paid" && inv.status !== "Credit Memo" && (
                 <button
                   type="button"
                   className="btn btn-primary"
+                  style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+                  title="Record Payment or Share Payment Link"
                   onClick={() =>
                     setPaymentInvoice({
                       id: inv.id,
@@ -796,14 +845,16 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   }
                 >
                   <CreditCard size={11} />
-                  <span>Pay / Link</span>
+                  <span>Pay</span>
                 </button>
               )}
               {inv.status !== "Credit Memo" && (
                 <button
                   type="button"
                   className="btn btn-ghost"
+                  style={{ padding: "3px 6px", fontSize: "var(--text-xs)" }}
                   title="Issue Credit Memo or $0 Warranty RMA"
+                  aria-label={`Credit ${inv.id}`}
                   onClick={() => {
                     setCreditInvoice({
                       id: inv.id,
@@ -821,7 +872,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               <button
                 type="button"
                 className="btn btn-ghost"
+                style={{ padding: "3px 6px", fontSize: "var(--text-xs)" }}
                 title="Download Invoice PDF"
+                aria-label={`Download PDF ${inv.id}`}
                 onClick={() => void handleDownloadInvoicePdf(inv)}
               >
                 <Download size={12} />
@@ -1163,7 +1216,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 <span>Log Field Service Visit (Offline PWA Ready)</span>
               </h2>
               <span className={`badge ${offlineSync.isOnline ? "badge-green" : "badge-orange"}`}>
-                {offlineSync.isOnline ? "Online" : "Offline · IndexedDB"}
+                {offlineSync.isOnline ? "Online" : "Offline Mode"}
               </span>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1275,7 +1328,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     key={a.id}
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 64px 88px auto auto",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
                       gap: 6,
                       alignItems: "center",
                     }}
@@ -1445,7 +1498,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="card-header">
               <h2 className="card-title">
                 <CloudOff size={14} />
-                <span>IndexedDB Offline Queue (bomcad_offline_v1)</span>
+                <span>Offline Visit Queue</span>
               </h2>
               <button
                 type="button"
@@ -1460,7 +1513,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {offlineSync.queued.length === 0 ? (
                 <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                  Queue is empty — all field visits have synced idempotently to the server.
+                  Queue is empty — all field visits have synced.
                 </div>
               ) : (
                 offlineSync.queued.map((item) => (

@@ -142,9 +142,9 @@
   --inspector-width: 320px;
   --topbar-height: 46px;
 
-  --row-height: 38px;
-  --cell-px: 12px;
-  --cell-py: 8px;
+  --row-height: 36px;
+  --cell-px: 10px;
+  --cell-py: 7px;
   --card-pad: 16px;
   --panel-pad: 14px;
   --gap-xs: 6px;

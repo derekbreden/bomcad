@@ -5,12 +5,16 @@ import {
   AlertTriangle,
   Ban,
   Box,
+  Calculator,
   CheckCircle2,
   Crosshair,
+  Download,
   Eye,
   FileText,
   FolderSync,
   Layers,
+  ListTree,
+  Maximize2,
   MousePointerClick,
   RotateCw,
   Ruler,
@@ -22,10 +26,13 @@ import {
   isLocalDirectCadFormat,
   requiresServerCadConversion,
   supportsWebGL2,
+  type BomcadViewerBounds,
+  type BomcadViewerFeatureRef,
   type BomcadViewerLoadDetail,
   type BomcadViewerPickDetail,
 } from "../../components/BomcadViewer3D";
 import { DataTable } from "../../components/DataTable";
+import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ENGINEERING_PARTS, type EngineeringPart } from "../../data/demoWorkspace";
@@ -114,6 +121,53 @@ interface LiveQmelRow {
 
 function isCadModelFilename(filename: string): boolean {
   return isLocalDirectCadFormat(filename) || requiresServerCadConversion(filename);
+}
+
+function formatVector3(vec?: [number, number, number]): string | null {
+  if (!vec || vec.length < 3 || !vec.every((n) => typeof n === "number" && Number.isFinite(n))) {
+    return null;
+  }
+  return `(${vec[0].toFixed(3)}, ${vec[1].toFixed(3)}, ${vec[2].toFixed(3)})`;
+}
+
+function formatFeatureName(feature: string | BomcadViewerFeatureRef): string {
+  if (typeof feature === "string") return feature.trim();
+  if (feature && typeof feature === "object") {
+    return feature.label?.trim() || feature.id?.trim() || feature.key?.trim() || "";
+  }
+  return "";
+}
+
+function formatPickKindLabel(kind?: string): string {
+  switch ((kind ?? "").toLowerCase()) {
+    case "plane":
+      return "Planar Face";
+    case "cylinder":
+      return "Cylindrical Face";
+    case "curved":
+      return "Curved Surface";
+    case "circle":
+      return "Circular Edge";
+    case "arc":
+      return "Arc Edge";
+    case "straight":
+      return "Straight Edge";
+    case "curve":
+      return "Curved Edge";
+    case "click":
+      return "Surface Point";
+    default:
+      return kind ? kind.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) : "Surface Pick";
+  }
+}
+
+function boundsDimensionsMm(bounds?: BomcadViewerBounds): [number, number, number] | null {
+  if (!bounds) return null;
+  const dx = Math.abs(bounds.max[0] - bounds.min[0]);
+  const dy = Math.abs(bounds.max[1] - bounds.min[1]);
+  const dz = Math.abs(bounds.max[2] - bounds.min[2]);
+  if (![dx, dy, dz].every(Number.isFinite)) return null;
+  return [dx, dy, dz];
 }
 
 function projectPoint(p: Point3D, yawDeg: number, pitchDeg: number, scale: number, cx: number, cy: number) {
@@ -358,12 +412,18 @@ export function PartsStageView() {
     activeTenant,
     activeTenantObj,
     isLiveServerConnected,
+    liveAuthenticated,
+    selectedPartId: ctxSelectedPartId,
+    setSelectedPartId: setCtxSelectedPartId,
+    selectedCadFileId: ctxSelectedCadFileId,
+    setSelectedCadFileId: setCtxSelectedCadFileId,
     hanaMeta,
     theme,
     unitDisplay,
     setUnitDisplay,
     inspected,
     inspect,
+    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -372,36 +432,36 @@ export function PartsStageView() {
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
   const showHanaPlm = isLiveServerConnected ? hanaMeta.active : isOfflineBkq;
 
-  // Live Master Data items, stock positions, and uploaded tenant files
+  // Live Master Data items, stock positions, and uploaded tenant files (gated on liveAuthenticated)
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
     queryFn: () => bomcadApi.listMaster(activeTenant, "items", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Master items query", itemsQuery.error, isLiveServerConnected);
+  useQueryErrorToast("Master items query", itemsQuery.error, liveAuthenticated);
 
   const stockQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant],
     queryFn: () => bomcadApi.getStockLedger(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
     queryFn: () => bomcadApi.listTenantFiles(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const hanaPlmQuery = useQuery({
     queryKey: ["hana-engineering-plm-parts", activeTenant],
     queryFn: () => bomcadApi.getHanaEngineeringPlm(activeTenant),
-    enabled: isLiveServerConnected && showHanaPlm,
+    enabled: liveAuthenticated && showHanaPlm,
     retry: false,
   });
-  useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, isLiveServerConnected && showHanaPlm);
+  useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, liveAuthenticated && showHanaPlm);
 
   // Stock summary map keyed by part_id
   const stockByPart = useMemo(() => {
@@ -496,7 +556,7 @@ export function PartsStageView() {
   );
 
   const [selectedPartId, setSelectedPartId] = useState<string>(
-    () => activeParts[0]?.id ?? "",
+    () => ctxSelectedPartId || activeParts[0]?.id || "",
   );
   const [yaw, setYaw] = useState(34);
   const [pitch, setPitch] = useState(26);
@@ -504,12 +564,19 @@ export function PartsStageView() {
   const [showBilletObb, setShowBilletObb] = useState(true);
   const [showStockOverlay, setShowStockOverlay] = useState(true);
   const [dragging, setDragging] = useState<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
-  const [syncRoot, setSyncRoot] = useState("./examples/pump-mount");
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [syncRoot, setSyncRoot] = useState("");
   const [syncing, setSyncing] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
 
-  // Real 3D WebGL viewer state (C15: local bytes for .mesh/.glb/.stl; server URL for .step/.stp/.3mf)
-  const [viewportMode, setViewportMode] = useState<"schematic" | "webgl">("schematic");
+  // Real 3D WebGL viewer state: default to real 3D stage on live workspaces (never fake SVG boxes by default)
+  const [viewportMode, setViewportMode] = useState<"schematic" | "webgl">(() =>
+    isLiveServerConnected ? "webgl" : "schematic",
+  );
+  const [userChoseSchematic, setUserChoseSchematic] = useState(false);
   const [viewerPickMode, setViewerPickMode] = useState<"select" | "pick">("select");
+  const [frameSignal, setFrameSignal] = useState(0);
   const [localModelBytes, setLocalModelBytes] = useState<Uint8Array | null>(null);
   const [localModelName, setLocalModelName] = useState<string>("");
   const [remoteModelFileId, setRemoteModelFileId] = useState<string | null>(null);
@@ -549,17 +616,58 @@ export function PartsStageView() {
     setViewerMeta(null);
     setViewerError(null);
     setSelectedWebglSolid(null);
-    setViewportMode("schematic");
-  }, [activeTenant]);
+    setUserChoseSchematic(false);
+    setViewportMode(isLiveServerConnected ? "webgl" : "schematic");
+  }, [activeTenant, isLiveServerConnected]);
 
-  // Keep selectedPartId synced when parts load
+  // Auto-load real uploaded 3D model when available (respecting context selectedCadFileId)
   useEffect(() => {
-    if (activeParts.length > 0 && !activeParts.some((p) => p.id === selectedPartId)) {
-      setSelectedPartId(activeParts[0].id);
-    } else if (activeParts.length === 0 && selectedPartId !== "") {
-      setSelectedPartId("");
+    if (!liveAuthenticated || cadFiles.length === 0 || localModelBytes) return;
+    const preferred =
+      (remoteModelFileId ? cadFiles.find((f) => f.file_id === remoteModelFileId) : undefined) ??
+      (ctxSelectedCadFileId ? cadFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
+      cadFiles[0];
+    if (!preferred) return;
+    if (remoteModelFileId !== preferred.file_id) {
+      setRemoteModelFileId(preferred.file_id);
+      setRemoteModelName(preferred.filename);
+      setViewerError(null);
     }
-  }, [activeParts, selectedPartId]);
+    if (ctxSelectedCadFileId !== preferred.file_id) {
+      setCtxSelectedCadFileId(preferred.file_id);
+    }
+    if (!userChoseSchematic && viewportMode !== "webgl") {
+      setViewportMode("webgl");
+    }
+  }, [
+    cadFiles,
+    ctxSelectedCadFileId,
+    liveAuthenticated,
+    localModelBytes,
+    remoteModelFileId,
+    setCtxSelectedCadFileId,
+    userChoseSchematic,
+    viewportMode,
+  ]);
+
+  // Keep selectedPartId synced with activeParts and AppStateContext
+  useEffect(() => {
+    if (activeParts.length === 0) {
+      if (selectedPartId !== "") setSelectedPartId("");
+      return;
+    }
+    if (ctxSelectedPartId && activeParts.some((p) => p.id === ctxSelectedPartId)) {
+      if (selectedPartId !== ctxSelectedPartId) {
+        setSelectedPartId(ctxSelectedPartId);
+      }
+      return;
+    }
+    if (!activeParts.some((p) => p.id === selectedPartId)) {
+      const firstId = activeParts[0].id;
+      setSelectedPartId(firstId);
+      setCtxSelectedPartId(firstId);
+    }
+  }, [activeParts, ctxSelectedPartId, selectedPartId, setCtxSelectedPartId]);
 
   // Auto-prefill Plant Material Status Validator from first blocked live row (T9)
   useEffect(() => {
@@ -735,7 +843,7 @@ export function PartsStageView() {
             ],
           },
           {
-            title: "Live cad-bridge Stock & Costing",
+            title: "Inventory & Costing",
             items: [
               { label: "Material Alloy", value: part.material },
               { label: "Heat / MTR Lot", value: part.heatLot, mono: true },
@@ -789,6 +897,7 @@ export function PartsStageView() {
 
   const selectPart = (part: EngineeringPart) => {
     setSelectedPartId(part.id);
+    setCtxSelectedPartId(part.id);
     inspectPart(part);
   };
 
@@ -799,10 +908,27 @@ export function PartsStageView() {
   }, [inspected?.id, inspectPart, selectedPart]);
 
   const handleCadSync = async () => {
+    const trimmedRoot = syncRoot.trim();
+    if (!trimmedRoot) {
+      pushToast({
+        tone: "warn",
+        title: "Enter a local folder path",
+        detail: "Provide the folder path containing your CAD project files to sync.",
+      });
+      return;
+    }
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to sync a local CAD folder into this workspace.",
+      });
+      return;
+    }
     setSyncing(true);
     try {
       const report = await bomcadApi.cadSync(activeTenant, {
-        project_root: syncRoot,
+        project_root: trimmedRoot,
         company: activeCompany,
       });
       await Promise.all([
@@ -812,17 +938,18 @@ export function PartsStageView() {
       ]);
       pushToast({
         tone: "ok",
-        title: "CAD-to-ERP bridge synced",
+        title: "CAD folder synced",
         detail: `Items created: ${String(report.items_created ?? 0)}, updated: ${String(report.items_updated ?? 0)}.`,
       });
+      setSyncModalOpen(false);
     } catch (err) {
       if (isLiveServerConnected) {
-        reportApiError("CAD bridge sync", err);
+        reportApiError("CAD folder sync", err);
       } else {
         pushToast({
           tone: "warn",
-          title: "CAD sync preview mode",
-          detail: "Local Studio Preview — start bomcad serve with a valid CAD project_root.",
+          title: "Local preview mode",
+          detail: "Connect to your Bomcad workspace to sync local CAD folders.",
         });
       }
     } finally {
@@ -830,12 +957,6 @@ export function PartsStageView() {
     }
   };
 
-  /**
-   * C15 CAD Upload handler:
-   * - `.mesh` / `.glb` / `.stl`: immediately previews via local `loadBytes`, then persists via `POST /files` in background.
-   * - `.step` / `.stp` / `.3mf`: uploads via `POST /files` and renders `<BomcadViewer3D src={getCadModelUrl(tenant, fileId)} />`.
-   * - `.pdf`: uploads 2D engineering drawing to tenant SHA-256 vault.
-   */
   const handleUploadCadFile = async (file: File | null) => {
     if (!file) return;
     setViewerError(null);
@@ -851,13 +972,14 @@ export function PartsStageView() {
       setLocalModelName(filename);
       setRemoteModelFileId(null);
       setRemoteModelName("");
+      setUserChoseSchematic(false);
       setViewportMode("webgl");
       pushToast({
         tone: "ok",
         title: `Loaded ${filename} in 3D viewer`,
-        detail: isLiveServerConnected
-          ? "Rendering locally via WebGL while archiving SHA-256 copy to tenant file vault."
-          : "Rendering locally in WebGL preview mode.",
+        detail: liveAuthenticated
+          ? "Previewing locally while saving a verified copy to your file vault."
+          : "Previewing locally in the 3D stage.",
       });
     }
 
@@ -865,16 +987,25 @@ export function PartsStageView() {
       if (needsServerConversion) {
         pushToast({
           tone: "info",
-          title: `${filename} requires live server STEP / 3MF conversion`,
-          detail: "Connect to bomcad serve to upload via POST /files and stream binary .mesh geometry.",
+          title: `${filename} requires workspace conversion`,
+          detail: "Connect to your Bomcad workspace to convert STEP and 3MF models for 3D viewing.",
         });
       } else if (!isDirect) {
         pushToast({
           tone: "info",
           title: `Selected ${filename} (offline preview)`,
-          detail: "Connect to bomcad serve to persist drawings in the tenant SHA-256 file vault.",
+          detail: "Connect to your Bomcad workspace to save drawings to the file vault.",
         });
       }
+      return;
+    }
+
+    if (!liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in to save files",
+        detail: "Sign in to upload and store CAD models or drawings in this workspace.",
+      });
       return;
     }
 
@@ -896,20 +1027,23 @@ export function PartsStageView() {
         setLocalModelName("");
         setRemoteModelFileId(uploaded.file_id);
         setRemoteModelName(uploaded.filename);
+        setCtxSelectedCadFileId(uploaded.file_id);
+        setUserChoseSchematic(false);
         setViewportMode("webgl");
         pushToast({
           tone: "ok",
-          title: `Uploaded ${uploaded.filename} for 3D conversion`,
-          detail: `File ${uploaded.file_id} (SHA-256 ${uploaded.sha256.slice(0, 12)}…) streaming via /cad/models/${uploaded.file_id}.`,
+          title: `Uploaded ${uploaded.filename}`,
+          detail: `Verified copy saved (${uploaded.sha256.slice(0, 12)}…) — converting 3D geometry now.`,
         });
       } else if (isDirect) {
         setRemoteModelFileId(uploaded.file_id);
         setRemoteModelName(uploaded.filename);
+        setCtxSelectedCadFileId(uploaded.file_id);
       } else {
         pushToast({
           tone: "ok",
-          title: `Archived ${uploaded.filename} in tenant vault`,
-          detail: `SHA-256 ${uploaded.sha256.slice(0, 16)}… (${uploaded.size_bytes.toLocaleString()} bytes).`,
+          title: `Saved ${uploaded.filename} to file vault`,
+          detail: `Fingerprint ${uploaded.sha256.slice(0, 16)}… (${uploaded.size_bytes.toLocaleString()} bytes).`,
         });
       }
     } catch (err) {
@@ -925,61 +1059,239 @@ export function PartsStageView() {
     setLocalModelName("");
     setRemoteModelFileId(file.file_id);
     setRemoteModelName(file.filename);
+    setCtxSelectedCadFileId(file.file_id);
+    setUserChoseSchematic(false);
     setViewportMode("webgl");
     pushToast({
       tone: "info",
-      title: `Streaming ${file.filename}`,
-      detail: `Loading converted 3D geometry from /cad/models/${file.file_id}.`,
+      title: `Opening ${file.filename}`,
+      detail: "Loading 3D geometry into the interactive stage.",
     });
   };
+
+  const handleDownloadVaultFile = async (file: TenantFileMeta) => {
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to download files from this workspace.",
+      });
+      return;
+    }
+    setDownloadingFileId(file.file_id);
+    try {
+      const buffer = await bomcadApi.fetchBinary(bomcadApi.getTenantFileUrl(activeTenant, file.file_id));
+      const blob = new Blob([buffer], { type: file.mime_type || "application/octet-stream" });
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = file.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    } catch (err) {
+      reportApiError(`Download ${file.filename}`, err);
+    } finally {
+      setDownloadingFileId(null);
+    }
+  };
+
+  const handleViewerLoad = useCallback(
+    (detail: BomcadViewerLoadDetail) => {
+      setViewerMeta(detail);
+      setViewerError(null);
+      const modelLabel = localModelName || remoteModelName || selectedPart?.name || "3D Model";
+      const dims = boundsDimensionsMm(detail.bounds);
+      const items: Array<{ label: string; value: string; mono?: boolean }> = [
+        { label: "Model File", value: modelLabel, mono: true },
+        ...(detail.solids
+          ? [{ label: "Solids", value: `${detail.solids.length} (${detail.solids.slice(0, 4).join(", ")}${detail.solids.length > 4 ? "…" : ""})` }]
+          : []),
+        ...(detail.triangles !== undefined
+          ? [{ label: "Triangles", value: detail.triangles.toLocaleString(), mono: true }]
+          : []),
+        ...(dims
+          ? [
+              { label: "Size X", value: formatDualLength(dims[0], unitDisplay), mono: true },
+              { label: "Size Y", value: formatDualLength(dims[1], unitDisplay), mono: true },
+              { label: "Size Z", value: formatDualLength(dims[2], unitDisplay), mono: true },
+            ]
+          : []),
+        ...(detail.digest
+          ? [{ label: "Model SHA-256", value: `${detail.digest.slice(0, 16)}…`, mono: true }]
+          : []),
+      ];
+      inspect({
+        id: remoteModelFileId || modelLabel,
+        kind: "3D CAD Model",
+        area: "engineering",
+        title: modelLabel,
+        status: { label: "3D Geometry Loaded", tone: "green" },
+        deepLink: `bomcad://${activeTenant}/engineering/parts/${encodeURIComponent(remoteModelFileId || modelLabel)}`,
+        sections: [{ title: "Measured Model Bounds", items }],
+      });
+    },
+    [activeTenant, inspect, localModelName, remoteModelFileId, remoteModelName, selectedPart?.name, unitDisplay],
+  );
 
   const handleViewerPick = useCallback(
     (detail: BomcadViewerPickDetail) => {
       const solidName = detail.solid || selectedPart?.id || remoteModelName || localModelName || "3D Solid";
       const pt = detail.point;
-      const faceVal =
-        Array.isArray(detail.face)
-          ? `Edge (${detail.face[0]}, ${detail.face[1]})`
-          : detail.face !== undefined && detail.face !== null
-            ? `Face #${detail.face}`
-            : "Surface Pick";
-      const items = [
+      const pick = detail.pick;
+      const pickKindLabel = formatPickKindLabel(pick?.kind);
+
+      let faceLabel: string | null = null;
+      if (Array.isArray(detail.face)) {
+        const validFaces = detail.face.filter((f) => typeof f === "number" && Number.isFinite(f) && f >= 0);
+        if (validFaces.length === 2) {
+          faceLabel = `Edge (Faces #${validFaces[0]}, #${validFaces[1]})`;
+        } else if (validFaces.length === 1) {
+          faceLabel = `Edge (Face #${validFaces[0]})`;
+        }
+      } else if (typeof detail.face === "number" && Number.isFinite(detail.face) && detail.face >= 0) {
+        faceLabel = `Face #${detail.face}`;
+      }
+
+      const entityTitle = faceLabel ? `${pickKindLabel} · ${faceLabel}` : pickKindLabel;
+
+      const diameterMm =
+        typeof pick?.d === "number" && Number.isFinite(pick.d)
+          ? pick.d
+          : typeof pick?.diameter === "number" && Number.isFinite(pick.diameter)
+            ? pick.diameter
+            : typeof pick?.r === "number" && Number.isFinite(pick.r)
+              ? pick.r * 2
+              : typeof pick?.radius === "number" && Number.isFinite(pick.radius)
+                ? pick.radius * 2
+                : null;
+      const radiusMm =
+        typeof pick?.r === "number" && Number.isFinite(pick.r)
+          ? pick.r
+          : typeof pick?.radius === "number" && Number.isFinite(pick.radius)
+            ? pick.radius
+            : diameterMm !== null
+              ? diameterMm / 2
+              : null;
+      const lengthMm =
+        typeof pick?.length === "number" && Number.isFinite(pick.length)
+          ? pick.length
+          : typeof pick?.circumference === "number" && Number.isFinite(pick.circumference)
+            ? pick.circumference
+            : null;
+      const areaMm2 = typeof pick?.area === "number" && Number.isFinite(pick.area) ? pick.area : null;
+      const normalStr = formatVector3(pick?.n);
+      const axisDirStr =
+        pick?.kind === "cylinder"
+          ? formatVector3(pick?.dir)
+          : formatVector3(pick?.axis) ?? formatVector3(pick?.dir);
+      const centerPt = pick?.center ?? (pick?.kind === "cylinder" ? pick?.axis : pick?.thru);
+
+      const featureLabels = Array.isArray(detail.features)
+        ? detail.features.map(formatFeatureName).filter((label) => label.length > 0)
+        : [];
+
+      const items: Array<{ label: string; value: string; mono?: boolean }> = [
         { label: "Solid", value: String(solidName), mono: true },
-        { label: "Entity", value: faceVal, mono: true },
+        { label: "Geometry", value: pickKindLabel },
+        ...(faceLabel ? [{ label: "Entity", value: faceLabel, mono: true }] : []),
+        ...(diameterMm !== null
+          ? [{ label: "Diameter", value: formatDualLength(diameterMm, unitDisplay), mono: true }]
+          : []),
+        ...(radiusMm !== null
+          ? [{ label: "Radius", value: formatDualLength(radiusMm, unitDisplay), mono: true }]
+          : []),
+        ...(lengthMm !== null
+          ? [
+              {
+                label: pick?.circumference !== undefined ? "Circumference" : "Length",
+                value: formatDualLength(lengthMm, unitDisplay),
+                mono: true,
+              },
+            ]
+          : []),
+        ...(areaMm2 !== null
+          ? [{ label: "Surface Area", value: `${areaMm2.toFixed(2)} mm²`, mono: true }]
+          : []),
+        ...(normalStr ? [{ label: "Surface Normal", value: normalStr, mono: true }] : []),
+        ...(axisDirStr ? [{ label: "Axis / Direction", value: axisDirStr, mono: true }] : []),
+        ...(centerPt && centerPt.length === 3
+          ? [
+              {
+                label: pick?.center ? "Center (X, Y, Z)" : "Axis Point (X, Y, Z)",
+                value: `${formatDualLength(centerPt[0], unitDisplay)}, ${formatDualLength(centerPt[1], unitDisplay)}, ${formatDualLength(centerPt[2], unitDisplay)}`,
+                mono: true,
+              },
+            ]
+          : []),
         ...(pt
           ? [
               {
-                label: "Coordinates (X, Y, Z)",
+                label: "Hit Point (X, Y, Z)",
                 value: `${formatDualLength(pt[0], unitDisplay)}, ${formatDualLength(pt[1], unitDisplay)}, ${formatDualLength(pt[2], unitDisplay)}`,
                 mono: true,
               },
             ]
           : []),
-        ...(detail.features && detail.features.length > 0
-          ? [{ label: "CAD Features", value: detail.features.join(", "), mono: true }]
+        ...(featureLabels.length > 0
+          ? [{ label: "CAD Features", value: featureLabels.join(", "), mono: true }]
           : []),
         ...(detail.digest
-          ? [{ label: "Model Digest", value: `${detail.digest.slice(0, 16)}…`, mono: true }]
+          ? [{ label: "Model SHA-256", value: `${detail.digest.slice(0, 16)}…`, mono: true }]
           : []),
       ];
+
+      const modelDims = boundsDimensionsMm(viewerMeta?.bounds);
+      const sections: Array<{
+        title: string;
+        items: Array<{ label: string; value: string; mono?: boolean }>;
+      }> = [{ title: "Measured 3D Pick", items }];
+      if (modelDims) {
+        sections.push({
+          title: "Model Bounding Box",
+          items: [
+            { label: "Size X", value: formatDualLength(modelDims[0], unitDisplay), mono: true },
+            { label: "Size Y", value: formatDualLength(modelDims[1], unitDisplay), mono: true },
+            { label: "Size Z", value: formatDualLength(modelDims[2], unitDisplay), mono: true },
+          ],
+        });
+      }
 
       inspect({
         id: String(solidName),
         kind: "3D Face / Edge Inspection",
         area: "engineering",
-        title: `${solidName} · ${faceVal}`,
-        status: { label: "3D Geometry Picked", tone: "teal" },
+        title: `${solidName} · ${entityTitle}`,
+        status: { label: pickKindLabel, tone: "teal" },
         deepLink: `bomcad://${activeTenant}/engineering/parts/${encodeURIComponent(String(solidName))}`,
         hanaLineageRef: showHanaPlm ? { entity: "material", id: String(solidName) } : undefined,
-        sections: [{ title: "Measured 3D Pick", items }],
+        sections,
       });
     },
-    [activeTenant, inspect, localModelName, remoteModelName, selectedPart?.id, showHanaPlm, unitDisplay],
+    [
+      activeTenant,
+      inspect,
+      localModelName,
+      remoteModelName,
+      selectedPart?.id,
+      showHanaPlm,
+      unitDisplay,
+      viewerMeta?.bounds,
+    ],
   );
 
   const handleValidatePlantOrder = async () => {
     const mat = validatorMaterial.trim() || (isOfflineBkq ? BKQ_PLANT_GOVERNANCE.material : "MAT-001");
     const plt = validatorPlant.trim() || (isOfflineBkq ? "2010" : hanaMeta.plants[0] || "1000");
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to validate plant material status against live rules.",
+      });
+      return;
+    }
     setValidatingOrder(true);
     setOrderBlockMsg(null);
     setOrderAllowedMsg(null);
@@ -995,7 +1307,7 @@ export function PartsStageView() {
         const msg =
           warnings.length > 0
             ? `Order allowed for ${mat} in Plant ${plt} with warnings: ${warnings.join("; ")}`
-            : `Order allowed by live server for ${mat} in Plant ${plt} (${validatorOrderType} qty ${validatorQty || "10"}).`;
+            : `Order allowed for ${mat} in Plant ${plt} (${validatorOrderType} qty ${validatorQty || "10"}).`;
         setOrderAllowedMsg(msg);
         pushToast({
           tone: "ok",
@@ -1003,17 +1315,17 @@ export function PartsStageView() {
           detail: msg,
         });
       } else {
-        const msg = `422 PLANT_MATERIAL_BLOCKED: Blocked by MARC.MMSTA = 04 (T141: Blocked for Procurement & Production, effective 2026-05-01) for ${mat} in Plant ${plt}.`;
+        const msg = `Blocked by MARC.MMSTA = 04 (T141: Blocked for Procurement & Production, effective 2026-05-01) for ${mat} in Plant ${plt}.`;
         setOrderBlockMsg(msg);
         pushToast({
           tone: "error",
-          title: "Order Creation Blocked (422 MARC.MMSTA=04)",
+          title: "Order Creation Blocked (MARC.MMSTA=04)",
           detail: msg,
         });
       }
     } catch (err) {
       const formatted = formatApiError(err);
-      const msg = `${formatted.title}: ${formatted.message}`;
+      const msg = formatted.message;
       setOrderBlockMsg(msg);
       reportApiError(`Validate Plant ${plt} Order (${mat})`, err);
     } finally {
@@ -1235,14 +1547,17 @@ export function PartsStageView() {
         </div>
 
         <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-          {hasLoaded3dModel && (
+          {(hasLoaded3dModel || isLiveServerConnected) && (
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => setViewportMode("webgl")}
+              onClick={() => {
+                setUserChoseSchematic(false);
+                setViewportMode("webgl");
+              }}
             >
               <Box size={12} />
-              <span>3D WebGL</span>
+              <span>3D Stage</span>
             </button>
           )}
           <button
@@ -1337,7 +1652,7 @@ export function PartsStageView() {
                   points={f.points}
                   fill={part.colorHex}
                   fillOpacity={xray ? 0.24 : 0.72 + f.shade * 0.2}
-                  stroke={isSelected ? "#FFB224" : "#141B21"}
+                  stroke={isSelected ? "#FFB224" : "var(--text-primary)"}
                   strokeWidth={isSelected ? 2.2 : 1}
                   strokeOpacity={isSelected ? 1 : 0.45}
                 />
@@ -1396,16 +1711,24 @@ export function PartsStageView() {
     </div>
   );
 
+  const loadedModelDims = useMemo(() => boundsDimensionsMm(viewerMeta?.bounds), [viewerMeta?.bounds]);
+
+  const handleHandoff = (dest: "eng.cnc" | "eng.fit" | "eng.materials") => {
+    if (selectedPart?.id) setCtxSelectedPartId(selectedPart.id);
+    if (remoteModelFileId) setCtxSelectedCadFileId(remoteModelFileId);
+    navigate(dest);
+  };
+
   return (
     <>
       <div className="view-header">
         <div>
           <h1 className="view-title">Parts & 3D Studio Stage</h1>
           <p className="view-subtitle">
-            Orbit real Three.js 3D solids (.mesh, .glb, .stl, .step, .3mf), inspect OBB/billet envelopes, and verify live stock & PLM governance.
+            Inspect interactive 3D CAD assemblies (.mesh, .glb, .stl, .step, .3mf), measure faces and edges, and check live inventory coverage.
           </p>
         </div>
-        <div className="view-actions">
+        <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <div className="segmented" role="group" aria-label="Engineering units">
             {(["dual", "in", "mm"] as const).map((u) => (
               <button
@@ -1419,7 +1742,7 @@ export function PartsStageView() {
               </button>
             ))}
           </div>
-          <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+          <label className="btn btn-primary" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
             <Upload size={13} />
             <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
             <input
@@ -1435,21 +1758,46 @@ export function PartsStageView() {
               }}
             />
           </label>
-          <input
-            className="input mono"
-            style={{ width: 175 }}
-            value={syncRoot}
-            onChange={(e) => setSyncRoot(e.target.value)}
-            aria-label="CAD project root path"
-          />
-          <button type="button" className="btn btn-primary" onClick={handleCadSync} disabled={syncing}>
-            <FolderSync size={14} />
-            <span>{syncing ? "Syncing…" : "Sync CAD Bridge"}</span>
+          <button
+            type="button"
+            className="btn"
+            data-testid="open-sync-folder-modal-btn"
+            onClick={() => setSyncModalOpen(true)}
+          >
+            <FolderSync size={13} />
+            <span>Sync Folder</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => handleHandoff("eng.cnc")}
+            title="Estimate CNC machining or 3D printing cost for the active part & CAD file"
+          >
+            <Calculator size={13} />
+            <span>Cost in CNC / 3D Print</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => handleHandoff("eng.fit")}
+            title="Run assembly clearance and interference checks"
+          >
+            <Ruler size={13} />
+            <span>Check Fit</span>
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => handleHandoff("eng.materials")}
+            title="Inspect assembly BOM and stock shortages"
+          >
+            <ListTree size={13} />
+            <span>View BOM</span>
           </button>
         </div>
       </div>
 
-      {/* Real WebGL <BomcadViewer3D> OR Schematic SVG Fallback */}
+      {/* Real 3D Stage (Loaded Model OR Clean Drag-and-Drop Empty Stage) OR Optional Schematic View */}
       {viewportMode === "webgl" && hasLoaded3dModel ? (
         <div className="card" data-testid="webgl-3d-stage-card">
           <div className="card-header">
@@ -1458,14 +1806,19 @@ export function PartsStageView() {
                 <Box size={12} style={{ color: "var(--accent)" }} />
                 <strong className="mono">{active3dLabel}</strong>
                 {viewerMeta?.solids && (
-                  <span>· {viewerMeta.solids.length} solids</span>
+                  <span>· {viewerMeta.solids.length} {viewerMeta.solids.length === 1 ? "solid" : "solids"}</span>
                 )}
                 {viewerMeta?.triangles && (
                   <span className="mono">· {viewerMeta.triangles.toLocaleString()} tris</span>
                 )}
+                {loadedModelDims && (
+                  <span className="mono num">
+                    · {formatDualLength(loadedModelDims[0], unitDisplay)} × {formatDualLength(loadedModelDims[1], unitDisplay)} × {formatDualLength(loadedModelDims[2], unitDisplay)}
+                  </span>
+                )}
               </span>
               {!webglSupported && (
-                <span className="badge badge-amber">Software / No-WebGL Fallback</span>
+                <span className="badge badge-amber">Software Viewport Fallback</span>
               )}
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1498,9 +1851,21 @@ export function PartsStageView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() => setViewportMode("schematic")}
+                onClick={() => setFrameSignal((n) => n + 1)}
+                title="Frame entire assembly (F)"
               >
-                <span>Schematic SVG</span>
+                <Maximize2 size={12} />
+                <span>Frame</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setUserChoseSchematic(true);
+                  setViewportMode("schematic");
+                }}
+              >
+                <span>Schematic View</span>
               </button>
             </div>
           </div>
@@ -1525,38 +1890,64 @@ export function PartsStageView() {
               theme={theme}
               selectedSolid={selectedWebglSolid}
               xray={xray}
+              hideBuiltinToolbar
+              frameSignal={frameSignal}
               height={390}
               fallback={schematicSvgStage}
-              onLoad={(detail) => {
-                setViewerMeta(detail);
-                setViewerError(null);
-              }}
+              onLoad={handleViewerLoad}
               onSelectSolid={(detail) => {
                 setSelectedWebglSolid(detail.solid);
                 if (detail.solid) {
                   const matched = activeParts.find(
                     (p) => p.id === detail.solid || p.name === detail.solid,
                   );
-                  if (matched) {
+                  const solidDims = boundsDimensionsMm(detail.bounds);
+                  if (matched && !solidDims) {
                     selectPart(matched);
                   } else {
+                    if (matched) {
+                      setSelectedPartId(matched.id);
+                      setCtxSelectedPartId(matched.id);
+                    }
                     inspect({
-                      id: detail.solid,
+                      id: matched ? matched.id : detail.solid,
                       kind: "3D CAD Solid",
                       area: "engineering",
-                      title: detail.solid,
+                      title: matched ? `${matched.name} (Rev ${matched.revision})` : detail.solid,
                       status: { label: "Selected in 3D", tone: "teal" },
-                      deepLink: `bomcad://${activeTenant}/engineering/parts/${encodeURIComponent(detail.solid)}`,
+                      deepLink: `bomcad://${activeTenant}/engineering/parts/${encodeURIComponent(matched ? matched.id : detail.solid)}`,
+                      hanaLineageRef: showHanaPlm
+                        ? { entity: "material", id: matched ? matched.id : detail.solid }
+                        : undefined,
                       sections: [
                         {
-                          title: "Mesh Metadata",
+                          title: "Solid Geometry",
                           items: [
                             { label: "Solid Name", value: detail.solid, mono: true },
                             ...(detail.triangles !== undefined
                               ? [{ label: "Triangles", value: detail.triangles.toLocaleString(), mono: true }]
                               : []),
+                            ...(solidDims
+                              ? [
+                                  { label: "Size X", value: formatDualLength(solidDims[0], unitDisplay), mono: true },
+                                  { label: "Size Y", value: formatDualLength(solidDims[1], unitDisplay), mono: true },
+                                  { label: "Size Z", value: formatDualLength(solidDims[2], unitDisplay), mono: true },
+                                ]
+                              : []),
                           ],
                         },
+                        ...(matched
+                          ? [
+                              {
+                                title: "Inventory & Costing",
+                                items: [
+                                  { label: "Material", value: matched.material },
+                                  { label: "On Hand / Reserved", value: `${matched.stockOnHand} / ${matched.stockReserved} EA`, mono: true },
+                                  { label: "Standard Cost", value: formatMoney(matched.unitCost), mono: true },
+                                ],
+                              },
+                            ]
+                          : []),
                       ],
                     });
                   }
@@ -1569,6 +1960,116 @@ export function PartsStageView() {
             />
           </div>
         </div>
+      ) : viewportMode === "webgl" && !hasLoaded3dModel ? (
+        <div
+          className="card"
+          data-testid="cad-stage-empty-dropzone"
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragOver) setIsDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) setIsDragOver(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragOver(false);
+            const dropped = e.dataTransfer.files?.[0] ?? null;
+            void handleUploadCadFile(dropped);
+          }}
+          style={{
+            borderColor: isDragOver ? "var(--accent)" : undefined,
+            boxShadow: isDragOver ? "0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent)" : undefined,
+          }}
+        >
+          <div className="card-header">
+            <h2 className="card-title">
+              <Box size={14} />
+              <span>Interactive 3D CAD Stage</span>
+            </h2>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setUserChoseSchematic(true);
+                setViewportMode("schematic");
+              }}
+            >
+              <span>Schematic View</span>
+            </button>
+          </div>
+          <div
+            className="card-body"
+            style={{
+              minHeight: 280,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 12,
+              textAlign: "center",
+              padding: "36px 24px",
+              background: isDragOver
+                ? "color-mix(in srgb, var(--accent) 6%, var(--bg-panel))"
+                : "var(--bg-panel)",
+              borderRadius: "0 0 var(--radius-md) var(--radius-md)",
+            }}
+          >
+            <div
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: "50%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                background: "color-mix(in srgb, var(--accent) 12%, transparent)",
+                color: "var(--accent)",
+              }}
+            >
+              <Upload size={22} />
+            </div>
+            <div>
+              <h3 style={{ margin: 0, fontSize: "var(--text-md)", color: "var(--text-primary)" }}>
+                {filesQuery.isLoading ? "Checking workspace CAD vault…" : "Drop a 3D CAD model here to inspect it"}
+              </h3>
+              <p
+                style={{
+                  margin: "6px auto 0",
+                  maxWidth: 460,
+                  fontSize: "var(--text-sm)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                Supports <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
+                <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
+                <span className="mono">.3mf</span>, and <span className="mono">.mesh</span> files. Measure faces,
+                diameters, bounding boxes, and linked stock right in 3D.
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <label className="btn btn-primary" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+                <Upload size={14} />
+                <span>{uploadingCad ? "Uploading…" : "Choose 3D CAD File"}</span>
+                <input
+                  type="file"
+                  accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+                  hidden
+                  disabled={uploadingCad}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    void handleUploadCadFile(f);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+              <button type="button" className="btn" onClick={() => setSyncModalOpen(true)}>
+                <FolderSync size={14} />
+                <span>Sync Local CAD Folder</span>
+              </button>
+            </div>
+          </div>
+        </div>
       ) : (
         schematicSvgStage
       )}
@@ -1579,7 +2080,7 @@ export function PartsStageView() {
           <div className="card-header">
             <h2 className="card-title">
               <FileText size={14} />
-              <span>Uploaded CAD Models & Drawings (SHA-256 Vault)</span>
+              <span>Uploaded CAD Models & Drawings</span>
             </h2>
             <span className="badge badge-teal mono">{tenantFiles.length} files ({cadFiles.length} 3D)</span>
           </div>
@@ -1612,18 +2113,19 @@ export function PartsStageView() {
                       style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
                       onClick={() => handleLoadVaultFile(f)}
                     >
-                      Load 3D
+                      {isActive ? "Viewing 3D" : "Load 3D"}
                     </button>
                   ) : (
-                    <a
-                      href={bomcadApi.getTenantFileUrl(activeTenant, f.file_id)}
-                      target="_blank"
-                      rel="noreferrer"
+                    <button
+                      type="button"
                       className="btn"
-                      style={{ padding: "2px 8px", fontSize: "var(--text-xs)", textDecoration: "none" }}
+                      disabled={downloadingFileId === f.file_id}
+                      style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={() => void handleDownloadVaultFile(f)}
                     >
-                      Open
-                    </a>
+                      <Download size={11} />
+                      <span>{downloadingFileId === f.file_id ? "Downloading…" : "Download"}</span>
+                    </button>
                   )}
                 </div>
               );
@@ -1637,12 +2139,12 @@ export function PartsStageView() {
         <div className="card-header">
           <h2 className="card-title">Assembly Catalog & Live Stock Coverage</h2>
           <span className="badge badge-teal mono">
-            {isLiveServerConnected && itemsQuery.isLoading ? "Loading…" : `${activeParts.length} solids`}
+            {isLiveServerConnected && itemsQuery.isLoading ? "Loading…" : `${activeParts.length} parts`}
           </span>
         </div>
         {isLiveServerConnected && !itemsQuery.isLoading && activeParts.length === 0 ? (
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            No items in Master Data for <strong className="mono">{activeTenant}</strong> yet. Upload a CAD model above, run Sync CAD Bridge, or create items in Master Data.
+            No parts in this workspace yet. Upload a 3D CAD model above, sync a local CAD folder, or add parts in Master Data.
           </div>
         ) : (
           <DataTable
@@ -2013,7 +2515,7 @@ export function PartsStageView() {
                                 {isOfflineBkq ? "Unblocked (Drift Risk)" : "Allowed"}
                               </span>
                             ) : (
-                              <span className="badge badge-red mono">Fail-Closed (422)</span>
+                              <span className="badge badge-red">Blocked</span>
                             )}
                           </td>
                         </tr>
@@ -2095,6 +2597,47 @@ export function PartsStageView() {
           )}
         </div>
       )}
+      <DrawerModal
+        open={syncModalOpen}
+        onClose={() => setSyncModalOpen(false)}
+        title="Sync Local CAD Folder"
+        subtitle="Scan a local project directory to import parts, assemblies, and BOM structure into this workspace."
+        variant="modal"
+        width="sm"
+        testId="sync-cad-folder-modal"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setSyncModalOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={syncing || !syncRoot.trim()}
+              onClick={() => void handleCadSync()}
+            >
+              <FolderSync size={13} />
+              <span>{syncing ? "Syncing…" : "Sync Folder"}</span>
+            </button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <label className="form-field">
+            <span>Local CAD Folder Path</span>
+            <input
+              className="input mono"
+              value={syncRoot}
+              onChange={(e) => setSyncRoot(e.target.value)}
+              placeholder="/path/to/cad-project"
+              aria-label="CAD project root path"
+            />
+          </label>
+          <p style={{ margin: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+            Reads supported CAD assemblies in the folder and updates part revisions, BOM relationships, and material metadata for <strong className="mono">{activeCompany}</strong>.
+          </p>
+        </div>
+      </DrawerModal>
     </>
   );
 }

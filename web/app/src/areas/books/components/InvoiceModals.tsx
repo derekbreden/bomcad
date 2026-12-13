@@ -489,7 +489,7 @@ export function CreateInvoiceModal({
                 key={line.id}
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "1.6fr 74px 100px 92px 92px auto",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
                   gap: 6,
                   alignItems: "end",
                 }}
@@ -1009,7 +1009,7 @@ export function RecordPaymentModal({
         pushToast({
           tone: "ok",
           title: `Recorded Payment ${formatMoney(amtNum)} on ${invoice.id}`,
-          detail: `Deposited to GL ${depositAccount} via books.payments.collect.`,
+          detail: `Deposited to account ${depositAccount}.`,
         });
         onClose();
       } catch (err) {
@@ -1990,10 +1990,16 @@ export function AgDomainQuickPanel() {
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
+      const labelByAction: Record<NonNullable<typeof activeAction>, string> = {
+        scale_ticket: "Grain Scale Ticket",
+        deferred: "Deferred Payment Contract",
+        patronage: "Co-op Patronage Dividend",
+        ccc_loan: "CCC Commodity Loan",
+      };
       pushToast({
         tone: "ok",
-        title: `Posted ${opByAction[activeAction]}`,
-        detail: "Committed to Schedule F Books vault.",
+        title: `Posted ${labelByAction[activeAction]}`,
+        detail: "Recorded in your Schedule F books.",
       });
       setActiveAction(null);
     } catch (err) {

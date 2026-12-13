@@ -14,7 +14,7 @@ export function ToastStack() {
           data-toast-tone={t.tone}
           data-testid={`toast-${t.tone}`}
         >
-          <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
             {t.tone === "ok" ? (
               <CheckCircle2 size={15} style={{ color: "var(--status-green)", marginTop: 2, flexShrink: 0 }} />
             ) : t.tone === "error" ? (
@@ -24,7 +24,7 @@ export function ToastStack() {
             ) : (
               <Info size={15} style={{ color: "var(--accent)", marginTop: 2, flexShrink: 0 }} />
             )}
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 600 }}>{t.title}</div>
               {t.detail && (
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
@@ -38,6 +38,7 @@ export function ToastStack() {
             className="btn btn-icon btn-ghost"
             onClick={() => dismissToast(t.id)}
             aria-label="Dismiss notification"
+            style={{ flexShrink: 0 }}
           >
             <X size={13} />
           </button>

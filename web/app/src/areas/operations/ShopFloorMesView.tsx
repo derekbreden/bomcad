@@ -192,6 +192,7 @@ export function ShopFloorMesView() {
     tenants,
     authUser,
     isLiveServerConnected,
+    liveAuthenticated,
     navigate,
     inspect,
     pushToast,
@@ -217,29 +218,29 @@ export function ShopFloorMesView() {
   const workOrdersQuery = useQuery({
     queryKey: ["master", activeTenant, "work-orders"],
     queryFn: () => bomcadApi.listMaster(activeTenant, "work-orders", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const opsWorkOrdersQuery = useQuery({
     queryKey: ["ops-work-orders", activeTenant],
     queryFn: () => bomcadApi.listWorkOrders(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const executionsQuery = useQuery({
     queryKey: ["mes-executions", activeTenant],
     queryFn: () => bomcadApi.listMesExecutions(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast("Work orders", workOrdersQuery.error, isLiveServerConnected);
-  useQueryErrorToast("Ops work orders", opsWorkOrdersQuery.error, isLiveServerConnected, {
+  useQueryErrorToast("Work orders", workOrdersQuery.error, liveAuthenticated);
+  useQueryErrorToast("Ops work orders", opsWorkOrdersQuery.error, liveAuthenticated, {
     ignoreStatuses: [404, 405],
   });
-  useQueryErrorToast("MES executions", executionsQuery.error, isLiveServerConnected, {
+  useQueryErrorToast("MES executions", executionsQuery.error, liveAuthenticated, {
     ignoreStatuses: [404, 405],
   });
 
@@ -317,14 +318,14 @@ export function ShopFloorMesView() {
       bomcadApi.getWorkOrderCosting(activeTenant, selectedJob!.workOrderId, {
         company: activeCompany,
       }),
-    enabled: isLiveServerConnected && Boolean(selectedJob?.workOrderId),
+    enabled: liveAuthenticated && Boolean(selectedJob?.workOrderId),
     retry: false,
   });
 
   useQueryErrorToast(
     `Job costing (${selectedJob?.workOrderId ?? ""})`,
     costingQuery.error,
-    isLiveServerConnected && Boolean(selectedJob?.workOrderId),
+    liveAuthenticated && Boolean(selectedJob?.workOrderId),
     { ignoreStatuses: [404] },
   );
 
@@ -868,8 +869,8 @@ export function ShopFloorMesView() {
                 Quoted-vs-Actual Job Costing Sheet · <span className="mono">{selectedJob.workOrderId}</span>
               </span>
             </h2>
-            <span className="badge badge-neutral mono">
-              {isLiveServerConnected ? "Live /ops/work-orders/costing" : "Preview Breakdown"}
+            <span className="badge badge-neutral">
+              {isLiveServerConnected ? "Live Job Costing" : "Preview Breakdown"}
             </span>
           </div>
           <div className="card-body">

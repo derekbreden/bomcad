@@ -53,6 +53,8 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "approvals": "ops.review",
   "review": "ops.review",
   "proposals": "ops.review",
+  "copilots": "ops.review",
+  "operations/copilots": "ops.review",
   "ops.planning": "ops.planning",
   "operations/planning": "ops.planning",
   "operations/mrp": "ops.planning",
@@ -67,6 +69,8 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "inventory": "ops.inventory",
   "remnants": "ops.inventory",
   "wms": "ops.inventory",
+  "wms-pm": "ops.inventory",
+  "operations/wms-pm": "ops.inventory",
   "warehouse": "ops.inventory",
   "ops.mes": "ops.mes",
   "operations/mes": "ops.mes",
@@ -82,6 +86,8 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "ops.sales": "ops.sales",
   "operations/sales": "ops.sales",
   "sales": "ops.sales",
+  "sap-atp": "ops.sales",
+  "operations/sap-atp": "ops.sales",
   "cpq": "ops.sales",
   "configurator": "ops.sales",
   "ops.master": "ops.master",
@@ -123,6 +129,8 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "books/review": "books.reports",
   "books/accounts": "books.reports",
   "reports": "books.reports",
+  "ledger": "books.reports",
+  "books/ledger": "books.reports",
   "finance": "books.reports",
   "journal": "books.reports",
   "books.assets-tax": "books.assets-tax",
@@ -156,49 +164,84 @@ export function resolveRouteTarget(
   rawArea?: string | null,
 ): ResolvedNavigation {
   const areaHint = normalizeArea(rawArea);
-  const cleaned = (rawRoute ?? "")
-    .trim()
-    .replace(/^#/, "")
-    .replace(/^\/+/, "")
-    .split("?")[0]
-    .replace(/\/+$/, "");
+  const withoutHash = (rawRoute ?? "").trim().replace(/^#/, "");
+  const [rawPathPart, rawQueryPart = ""] = withoutHash.split("?", 2);
+  const queryParams = new URLSearchParams(rawQueryPart);
+  const queryTenant = queryParams.get("tenant")?.trim() || undefined;
+  const queryRecordId =
+    queryParams.get("proposal")?.trim() ||
+    queryParams.get("id")?.trim() ||
+    queryParams.get("part")?.trim() ||
+    queryParams.get("account")?.trim() ||
+    undefined;
+
+  const cleaned = rawPathPart.trim().replace(/^\/+/, "").replace(/\/+$/, "");
 
   if (!cleaned) {
     return areaHint
-      ? { area: areaHint, destination: DEFAULT_BY_AREA[areaHint] }
-      : {};
+      ? {
+          area: areaHint,
+          destination: DEFAULT_BY_AREA[areaHint],
+          tenant: queryTenant,
+          recordId: queryRecordId,
+        }
+      : { tenant: queryTenant, recordId: queryRecordId };
   }
 
   const lower = cleaned.toLowerCase();
   if (VALID_DESTINATIONS.has(lower)) {
     const dest = lower as DestinationId;
     const meta = DESTINATIONS.find((d) => d.id === dest);
-    return { destination: dest, area: meta?.area ?? areaHint, rawPath: cleaned };
+    return {
+      destination: dest,
+      area: meta?.area ?? areaHint,
+      tenant: queryTenant,
+      recordId: queryRecordId,
+      rawPath: cleaned,
+    };
   }
 
-  // Exact alias match (e.g. `mrp`, `books/money-out`, `approvals`, `eto-ecm`)
+  // Exact alias match (e.g. `mrp`, `books/money-out`, `approvals`, `eto-ecm`, `copilots`, `ledger`)
   const direct = ROUTE_ALIAS_MAP[lower];
   if (direct) {
     if (lower === "overview" && areaHint === "books") {
-      return { destination: "books.overview", area: "books", rawPath: cleaned };
+      return {
+        destination: "books.overview",
+        area: "books",
+        tenant: queryTenant,
+        recordId: queryRecordId,
+        rawPath: cleaned,
+      };
     }
     const meta = DESTINATIONS.find((d) => d.id === direct);
-    return { destination: direct, area: meta?.area ?? areaHint, rawPath: cleaned };
+    return {
+      destination: direct,
+      area: meta?.area ?? areaHint,
+      tenant: queryTenant,
+      recordId: queryRecordId,
+      rawPath: cleaned,
+    };
   }
 
   // Area-prefixed alias match (e.g. area="books", route="review" -> books.reports)
   if (areaHint) {
     const combined = ROUTE_ALIAS_MAP[`${areaHint}/${lower}`];
     if (combined) {
-      return { destination: combined, area: areaHint, rawPath: cleaned };
+      return {
+        destination: combined,
+        area: areaHint,
+        tenant: queryTenant,
+        recordId: queryRecordId,
+        rawPath: cleaned,
+      };
     }
   }
 
   // Multi-segment path parsing:
   // Supports `tenants/<slug>/<area>/<dest>/<record?>`, `<slug>/<area>/<dest>/<record?>`,
-  // and `<area>/<dest>/<record?>`.
+  // `<area>/<company>/proposals/<id>`, and `<area>/<dest>/<record?>`.
   const parts = cleaned.split("/").filter(Boolean);
-  let tenant: string | undefined;
+  let tenant: string | undefined = queryTenant;
   let cursor = 0;
 
   if (parts[0]?.toLowerCase() === "tenants" && parts.length >= 2) {
@@ -215,12 +258,26 @@ export function resolveRouteTarget(
   }
 
   const rest = parts.slice(cursor);
+
+  // Proposal deep links: `{area}/{company}/proposals/{id}` or `{area}/proposals/{id}` or `proposals/{id}`
+  const proposalsIdx = rest.findIndex((seg) => seg.toLowerCase() === "proposals");
+  if (proposalsIdx !== -1) {
+    const recordFromPath = rest.slice(proposalsIdx + 1).map((s) => decodeURIComponent(s)).join("/") || undefined;
+    return {
+      destination: "ops.review",
+      area: "operations",
+      tenant,
+      recordId: recordFromPath ?? queryRecordId,
+      rawPath: cleaned,
+    };
+  }
+
   if (rest.length >= 2) {
     const twoSeg = `${rest[0].toLowerCase()}/${rest[1].toLowerCase()}`;
     if (ROUTE_ALIAS_MAP[twoSeg]) {
       const dest = ROUTE_ALIAS_MAP[twoSeg];
       const meta = DESTINATIONS.find((d) => d.id === dest);
-      const recordId = rest.slice(2).join("/") || undefined;
+      const recordId = rest.slice(2).map((s) => decodeURIComponent(s)).join("/") || queryRecordId;
       return { destination: dest, area: meta?.area ?? areaHint, tenant, recordId, rawPath: cleaned };
     }
   }
@@ -229,15 +286,21 @@ export function resolveRouteTarget(
     if (ROUTE_ALIAS_MAP[oneSeg]) {
       const dest = ROUTE_ALIAS_MAP[oneSeg];
       const meta = DESTINATIONS.find((d) => d.id === dest);
-      const recordId = rest.slice(1).join("/") || undefined;
+      const recordId = rest.slice(1).map((s) => decodeURIComponent(s)).join("/") || queryRecordId;
       return { destination: dest, area: meta?.area ?? areaHint, tenant, recordId, rawPath: cleaned };
     }
   }
 
   if (areaHint) {
-    return { area: areaHint, destination: DEFAULT_BY_AREA[areaHint], tenant, rawPath: cleaned };
+    return {
+      area: areaHint,
+      destination: DEFAULT_BY_AREA[areaHint],
+      tenant,
+      recordId: queryRecordId,
+      rawPath: cleaned,
+    };
   }
-  return { tenant, rawPath: cleaned };
+  return { tenant, recordId: queryRecordId, rawPath: cleaned };
 }
 
 /**
@@ -245,8 +308,9 @@ export function resolveRouteTarget(
  *
  * Examples:
  * - `bomcad://tenants/acme/books/invoices/INV-1001`
+ * - `bomcad://operations/US01/proposals/PROP-42?tenant=acme`
  * - `bomcad://acme/operations/planning/md04/PLO-5012`
- * - `bomcad://open#books/money-out`
+ * - `bomcad://open#operations/review?proposal=PROP-42&tenant=acme`
  * - `bomcad://3d/PM-0003`
  * - `bomcad://parts/PM-0001`
  */
@@ -258,22 +322,24 @@ export function parseBomcadDeepLink(rawUrl: string): ResolvedNavigation | null {
   const [beforeHash, hashPart = ""] = afterScheme.split("#", 2);
   const [pathPart, queryPart = ""] = beforeHash.split("?", 2);
   const queryParams = new URLSearchParams(queryPart);
+  const recordFromQuery =
+    queryParams.get("proposal") ||
+    queryParams.get("part") ||
+    queryParams.get("account") ||
+    queryParams.get("id") ||
+    undefined;
 
-  // `bomcad://open#books/review` style
+  // `bomcad://open#books/review` or `bomcad://open#operations/review?proposal=PROP-1` style
   if (pathPart.toLowerCase() === "open" && hashPart) {
     const fromHash = resolveRouteTarget(hashPart, queryParams.get("area"));
     return {
       ...fromHash,
       tenant: fromHash.tenant ?? queryParams.get("tenant") ?? undefined,
+      recordId: fromHash.recordId ?? recordFromQuery,
     };
   }
 
   const resolved = resolveRouteTarget(pathPart, queryParams.get("area"));
-  const recordFromQuery =
-    queryParams.get("part") ||
-    queryParams.get("account") ||
-    queryParams.get("id") ||
-    undefined;
 
   return {
     ...resolved,

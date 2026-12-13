@@ -1,5 +1,5 @@
 {
-  "version": "13f98d4ec8a9",
+  "version": "8f865905d8f9",
   "files": {
     "css": "/app/remote.css",
     "js": "/app/remote.js",
@@ -10,15 +10,33 @@
     "entry": "/app/web-app/index.html",
     "e2eeFrame": "/app/web-app/e2ee-frame.html",
     "files": [
-      "/app/web-app/assets/index-C3jhtmvy.js",
-      "/app/web-app/assets/index-b9jEzoC3.css",
-      "/app/web-app/assets/vendor-icons-C53WYt7r.js",
+      "/app/web-app/assets/index-DCcjNqIC.css",
+      "/app/web-app/assets/index-Dq3u2l_T.js",
+      "/app/web-app/assets/vendor-icons-DJJDmQPc.js",
       "/app/web-app/assets/vendor-react-4vRT9Rwt.js",
       "/app/web-app/assets/vendor-tanstack-Ba1nPGsO.js",
       "/app/web-app/icon.svg",
       "/app/web-app/index.html",
       "/app/web-app/manifest.webmanifest",
-      "/app/web-app/sw.js"
+      "/app/web-app/sw.js",
+      "/app/web-app/viewer/README.md",
+      "/app/web-app/viewer/bomcad-viewer.js",
+      "/app/web-app/viewer/digest.js",
+      "/app/web-app/viewer/edges-worker.js",
+      "/app/web-app/viewer/edges.js",
+      "/app/web-app/viewer/fit.js",
+      "/app/web-app/viewer/pick-text.js",
+      "/app/web-app/viewer/regions.js",
+      "/app/web-app/viewer/scene-file.js",
+      "/app/web-app/viewer/surface.js",
+      "/app/web-app/viewer/vendor/three/LICENSE",
+      "/app/web-app/viewer/vendor/three/addons/LineMaterial.js",
+      "/app/web-app/viewer/vendor/three/addons/LineSegments2.js",
+      "/app/web-app/viewer/vendor/three/addons/LineSegmentsGeometry.js",
+      "/app/web-app/viewer/vendor/three/addons/RoomEnvironment.js",
+      "/app/web-app/viewer/vendor/three/addons/TrackballControls.js",
+      "/app/web-app/viewer/vendor/three/three.core.js",
+      "/app/web-app/viewer/vendor/three/three.module.js"
     ]
   }
 }

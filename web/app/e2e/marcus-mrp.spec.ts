@@ -19,16 +19,14 @@ test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review,
     // CM25 finite-capacity Gantt bars including persistent PM outage alert
     await expect(page.getByText("WC-HAAS-VF4")).toBeVisible();
     await expect(page.locator(".gantt-bar.job").first()).toBeVisible();
-    const pmOutageBar = page.locator(".gantt-bar.pm-outage", {
-      hasText: "PM BREAKDOWN: Spindle Drawbar",
-    });
-    await expect(pmOutageBar).toBeVisible();
-    await pmOutageBar.click();
+    const pmOutageRow = page.getByText(/PM BREAKDOWN: Spindle Drawbar/i).first();
+    await expect(pmOutageRow).toBeVisible();
+    await pmOutageRow.click();
     await expect(page.getByTestId("inspector-record-id")).toHaveText("PM-BD-404");
     await expect(page.getByTestId("properties-inspector")).toContainText("Machine Down");
 
     // MD04 Pegged Supply / Demand
-    await page.getByRole("button", { name: /MD04 Pegged Supply \/ Demand/i }).click();
+    await page.getByRole("button", { name: /MD04 Pegging/i }).click();
     await expect(page.getByText("MD04 Stock / Requirements Pegging")).toBeVisible();
     await expect(page.getByText("SO-2026-112").first()).toBeVisible();
     await expect(page.getByText("PLO-5012")).toBeVisible();
@@ -43,7 +41,7 @@ test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review,
     await expect(page.getByText("EXPEDITE 4d")).toBeVisible();
 
     // Forked What-If simulator
-    await page.getByRole("button", { name: /Forked What-If Simulator/i }).click();
+    await page.getByRole("button", { name: /^What-If$/i }).click();
     await page.getByRole("button", { name: /Run Forked What-If/i }).click();
     await expect(page.getByText("Simulated Shortages")).toBeVisible();
     await expect(page.getByText("Jobs Pushed")).toBeVisible();
@@ -68,7 +66,7 @@ test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review,
     // 3. Operations -> Master Data (21) -> verify entity switching
     await opsNav.getByRole("button", { name: /Master Data/i }).click();
     await expect(
-      page.getByRole("heading", { name: /Master Data Registry \(All 21 Entities\)/i }),
+      page.getByRole("heading", { name: /Master Data & Contacts/i }),
     ).toBeVisible();
 
     const entityButtons = [
@@ -103,11 +101,9 @@ test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review,
 
     // Switch between entities and verify table + inspector update cleanly
     await page.locator("main").getByRole("button", { name: /^Work Centers\s*\(/ }).click();
-    await expect(page.getByText("/master/work-centers")).toBeVisible();
     await expect(page.getByText("WC-HAAS-VF4").first()).toBeVisible();
 
     await page.locator("main").getByRole("button", { name: /^Purchase Orders\s*\(/ }).click();
-    await expect(page.getByText("/master/purchase-orders")).toBeVisible();
     await page.locator("tr", { hasText: "PO-4418" }).click();
     await expect(page.getByTestId("inspector-record-id")).toHaveText("PO-4418");
 

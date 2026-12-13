@@ -306,6 +306,7 @@ export function InventoryRemnantsView() {
     activeTenantProfile,
     hanaMeta,
     isLiveServerConnected,
+    liveAuthenticated,
     inspect,
     pushToast,
     reportApiError,
@@ -403,45 +404,45 @@ export function InventoryRemnantsView() {
   const stockQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant],
     queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected && subtab === "ledger-remnants",
+    enabled: liveAuthenticated && subtab === "ledger-remnants",
     retry: false,
   });
 
   const remnantsQuery = useQuery({
     queryKey: ["ledger-remnants", activeTenant],
     queryFn: () => bomcadApi.getRemnants(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected && subtab === "ledger-remnants",
+    enabled: liveAuthenticated && subtab === "ledger-remnants",
     retry: false,
   });
 
   const hanaSpecialStockQuery = useQuery({
     queryKey: ["hana-special-stock", activeTenant],
     queryFn: () => bomcadApi.getHanaSpecialStock(activeTenant),
-    enabled: isLiveServerConnected && subtab === "hana-mmbe",
+    enabled: liveAuthenticated && subtab === "hana-mmbe",
     retry: false,
   });
 
   const hanaWmPmQmQuery = useQuery({
     queryKey: ["hana-wm-pm-qm-inv", activeTenant],
     queryFn: () => bomcadApi.getHanaWmPmQm(activeTenant),
-    enabled: isLiveServerConnected && subtab === "hana-mmbe",
+    enabled: liveAuthenticated && subtab === "hana-mmbe",
     retry: false,
   });
 
   useQueryErrorToast(
     "Stock ledger query",
     stockQuery.error,
-    isLiveServerConnected && subtab === "ledger-remnants",
+    liveAuthenticated && subtab === "ledger-remnants",
   );
   useQueryErrorToast(
     "Bar remnants query",
     remnantsQuery.error,
-    isLiveServerConnected && subtab === "ledger-remnants",
+    liveAuthenticated && subtab === "ledger-remnants",
   );
   useQueryErrorToast(
     "HANA special stock query",
     hanaSpecialStockQuery.error,
-    isLiveServerConnected && subtab === "hana-mmbe",
+    liveAuthenticated && subtab === "hana-mmbe",
   );
 
   const stockPositions = useMemo<StockPositionRow[]>(() => {

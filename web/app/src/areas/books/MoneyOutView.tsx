@@ -200,7 +200,7 @@ export function MoneyOutView() {
     activeTenantProfile,
     hanaMeta,
     isLiveServerConnected,
-    authUser,
+    liveAuthenticated,
     inspect,
     pushToast,
     reportApiError,
@@ -258,12 +258,13 @@ export function MoneyOutView() {
   const [postingLanded, setPostingLanded] = useState(false);
   const [exportingIris, setExportingIris] = useState(false);
 
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
-
   const billsQuery = useQuery({
     queryKey: ["books-bills", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", {}),
-    enabled: liveAuthed,
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", {
+        as_of: todayIsoDate(),
+      }),
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -273,14 +274,14 @@ export function MoneyOutView() {
       bomcadApi.booksOp<unknown>(activeTenant, "books.1099.summary", {
         year: new Date().getFullYear(),
       }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const checksQuery = useQuery({
     queryKey: ["books-checks", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.checks.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -290,28 +291,28 @@ export function MoneyOutView() {
       bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.checks.next_number", {
         bank_account_code: checkBankAccount,
       }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const accountsQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const posQuery = useQuery({
     queryKey: ["books-pos", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.po.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const grsQuery = useQuery({
     queryKey: ["books-po-receipts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts_po.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -324,21 +325,21 @@ export function MoneyOutView() {
 
   useEffect(() => {
     const nextNum = nextCheckNumQuery.data?.next_check_number;
-    if (liveAuthed && typeof nextNum === "string" && nextNum.trim().length > 0) {
+    if (liveAuthenticated && typeof nextNum === "string" && nextNum.trim().length > 0) {
       setCheckNumber(nextNum.trim());
     }
-  }, [liveAuthed, nextCheckNumQuery.data]);
+  }, [liveAuthenticated, nextCheckNumQuery.data]);
 
   const bills = useMemo<RichBillRow[]>(() => {
     const live = extractLiveBills(billsQuery.data);
     if (live) return live;
-    return liveAuthed
+    return liveAuthenticated
       ? []
       : DEMO_BILLS.map((b) => ({
           ...b,
           openAmount: b.status === "Paid" ? "0.00" : b.amount,
         }));
-  }, [billsQuery.data, liveAuthed]);
+  }, [billsQuery.data, liveAuthenticated]);
 
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
   const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
@@ -347,7 +348,7 @@ export function MoneyOutView() {
   const liveGrs = useMemo(() => extractLiveGoodsReceipts(grsQuery.data), [grsQuery.data]);
 
   useEffect(() => {
-    if (!liveAuthed) return;
+    if (!liveAuthenticated) return;
     if (livePos.length > 0 && landedPo === "PO-4418") {
       setLandedPo(livePos[0].po_id);
     }
@@ -355,12 +356,12 @@ export function MoneyOutView() {
       setLandedGrId(liveGrs[0].receipt_id);
       if (liveGrs[0].po_id) setLandedPo(liveGrs[0].po_id);
     }
-  }, [liveAuthed, livePos, liveGrs, landedPo, landedGrId]);
+  }, [liveAuthenticated, livePos, liveGrs, landedPo, landedGrId]);
 
   const vendors1099 = useMemo<Vendor1099Row[]>(() => {
     const live = extractLive1099(summary1099Query.data);
     if (live) return live;
-    if (liveAuthed) return [];
+    if (liveAuthenticated) return [];
     return DEMO_BILLS.filter((b) => b.is1099).map((b) => ({
       id: b.id,
       vendor: b.vendor,
@@ -368,7 +369,7 @@ export function MoneyOutView() {
       amount: b.amount,
       boxLabel: "1099-NEC Required",
     }));
-  }, [summary1099Query.data, liveAuthed]);
+  }, [summary1099Query.data, liveAuthenticated]);
 
   // Proper binary receipt upload using ArrayBuffer -> base64 (NEVER file.text() on PDFs!)
   const handleReceiptUpload = async (file: File | null) => {
@@ -417,10 +418,11 @@ export function MoneyOutView() {
       },
       ...prev,
     ]);
+    const sizeLabel = file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`;
     pushToast({
       tone: "ok",
-      title: `Uploaded binary receipt ${file.name}`,
-      detail: `${(file.size / 1024).toFixed(1)} KB encoded cleanly via ArrayBuffer->base64.`,
+      title: `Uploaded receipt ${file.name}`,
+      detail: `${sizeLabel} — staged in Receipt Inbox.`,
     });
   };
 
@@ -1130,7 +1132,7 @@ export function MoneyOutView() {
             </div>
           </form>
 
-          {liveAuthed && (
+          {liveAuthenticated && (
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">Check Register ({liveChecks.length})</h2>
@@ -1364,7 +1366,7 @@ export function MoneyOutView() {
             </div>
           </form>
 
-          {liveAuthed && (livePos.length > 0 || liveGrs.length > 0) && (
+          {liveAuthenticated && (livePos.length > 0 || liveGrs.length > 0) && (
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">

@@ -111,6 +111,7 @@ export function QualityCertsView() {
     activeTenantObj,
     authUser,
     isLiveServerConnected,
+    liveAuthenticated,
     inspect,
     pushToast,
     reportApiError,
@@ -123,7 +124,7 @@ export function QualityCertsView() {
   const [lastCocError, setLastCocError] = useState<string | null>(() =>
     isLiveServerConnected
       ? null
-      : "WO-8824 (PRT-SHF-405) failed closed with COC_EVIDENCE_MISSING — 0 physical QA inspections recorded.",
+      : "WO-8824 (PRT-SHF-405) requires physical QA inspection measurements before a Certificate of Conformance can be released.",
   );
 
   // Drawer 1: Register / Calibrate Gauge (`POST /quality/gauges` or `PUT /quality/gauges/{id}`)
@@ -184,28 +185,28 @@ export function QualityCertsView() {
   const gaugesQuery = useQuery({
     queryKey: ["quality-gauges", activeTenant],
     queryFn: () => bomcadApi.listQualityGauges(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const plansQuery = useQuery({
     queryKey: ["quality-plans", activeTenant],
     queryFn: () => bomcadApi.listQualityPlans(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const inspectionsQuery = useQuery({
     queryKey: ["quality-inspections", activeTenant],
     queryFn: () => bomcadApi.listQualityInspections(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const ncrsQuery = useQuery({
     queryKey: ["quality-ncrs", activeTenant],
     queryFn: () => bomcadApi.listQualityNcrs(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -215,12 +216,12 @@ export function QualityCertsView() {
       bomcadApi.listMaster<WorkOrderRecord>(activeTenant, "work-orders", {
         company: activeCompany,
       }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast("Quality gauges query", gaugesQuery.error, isLiveServerConnected);
-  useQueryErrorToast("Quality inspections query", inspectionsQuery.error, isLiveServerConnected);
+  useQueryErrorToast("Quality gauges query", gaugesQuery.error, liveAuthenticated);
+  useQueryErrorToast("Quality inspections query", inspectionsQuery.error, liveAuthenticated);
 
   const livePlans: QualityPlanDto[] = plansQuery.data?.plans ?? [];
   const liveInspections: QualityInspectionDto[] = inspectionsQuery.data?.inspections ?? [];
@@ -313,15 +314,15 @@ export function QualityCertsView() {
     [gaugeRows],
   );
 
-  // Proper binary PDF upload using ArrayBuffer -> base64 (NEVER file.text() on PDFs!)
   const handleAttachMtrPdf = async (file: File | null) => {
     if (!file) return;
     const b64 = await fileToBase64(file);
+    const sizeLabel = file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`;
     setMtrBase64List((prev) => [...prev, { name: file.name, size: file.size, b64 }]);
     pushToast({
       tone: "ok",
-      title: `Staged binary MTR PDF: ${file.name}`,
-      detail: `${(file.size / 1024).toFixed(1)} KB encoded via ArrayBuffer (zero UTF-8 corruption).`,
+      title: `Attached MTR PDF: ${file.name}`,
+      detail: `${sizeLabel} — ready for merged cert packets.`,
     });
   };
 
@@ -570,15 +571,15 @@ export function QualityCertsView() {
   const handleDownloadCoc = async (cert: QualityCertRow) => {
     if (!isLiveServerConnected) {
       if (cert.cocStatus === "COC_EVIDENCE_MISSING" || cert.measurementCount === 0) {
-        const msg = `422 COC_EVIDENCE_MISSING: Cannot generate CoC for ${cert.workOrderId} with 0 recorded physical QA inspections.`;
+        const msg = `Cannot generate CoC for ${cert.workOrderId} until at least one physical QA inspection is recorded.`;
         setLastCocError(msg);
-        pushToast({ tone: "error", title: "Fail-Closed CoC Block (422)", detail: msg });
+        pushToast({ tone: "error", title: "Inspection Required", detail: msg });
         return;
       }
       pushToast({
         tone: "info",
         title: `Certificate of Conformance ready for ${cert.workOrderId}`,
-        detail: "Local Studio Preview — connect live server to stream binary PDF.",
+        detail: "Preview mode — connect a live workspace to download the signed PDF.",
       });
       return;
     }
@@ -591,9 +592,9 @@ export function QualityCertsView() {
       pushToast({ tone: "ok", title: `Downloaded signed CoC PDF (${res.filename})` });
     } catch (err) {
       if (err instanceof BomcadApiError && (err.code === "COC_EVIDENCE_MISSING" || err.status === 422)) {
-        const msg = `${err.status} ${err.code}: ${err.message}`;
+        const msg = `Inspection required: ${err.message}`;
         setLastCocError(msg);
-        pushToast({ tone: "error", title: `${err.status} ${err.code}`, detail: err.message });
+        pushToast({ tone: "error", title: "Inspection Required", detail: err.message });
       } else {
         reportApiError(`CoC PDF for ${cert.workOrderId}`, err);
       }
@@ -603,15 +604,15 @@ export function QualityCertsView() {
   const handleDownloadCertPacket = async (cert: QualityCertRow) => {
     if (!isLiveServerConnected) {
       if (cert.cocStatus === "COC_EVIDENCE_MISSING" || cert.measurementCount === 0) {
-        const msg = `422 COC_EVIDENCE_MISSING: Cannot generate CoC or Cert Packet for ${cert.workOrderId} with 0 recorded physical QA inspections.`;
+        const msg = `Cannot generate a Cert Packet for ${cert.workOrderId} until at least one physical QA inspection is recorded.`;
         setLastCocError(msg);
-        pushToast({ tone: "error", title: "Fail-Closed CoC Block (422)", detail: msg });
+        pushToast({ tone: "error", title: "Inspection Required", detail: msg });
         return;
       }
       pushToast({
         tone: "info",
         title: `Merged Cert Packet prepared for ${cert.workOrderId}`,
-        detail: `${mtrBase64List.length} binary MTR PDF(s) included.`,
+        detail: `${mtrBase64List.length} MTR PDF(s) included.`,
       });
       return;
     }
@@ -625,9 +626,9 @@ export function QualityCertsView() {
       pushToast({ tone: "ok", title: `Downloaded Merged Cert Packet (${res.filename})` });
     } catch (err) {
       if (err instanceof BomcadApiError && (err.code === "COC_EVIDENCE_MISSING" || err.status === 422)) {
-        const msg = `${err.status} ${err.code}: ${err.message}`;
+        const msg = `Inspection required: ${err.message}`;
         setLastCocError(msg);
-        pushToast({ tone: "error", title: `${err.status} ${err.code}`, detail: err.message });
+        pushToast({ tone: "error", title: "Inspection Required", detail: err.message });
       } else {
         reportApiError(`Cert Packet for ${cert.workOrderId}`, err);
       }
@@ -640,7 +641,7 @@ export function QualityCertsView() {
         accessorKey: "workOrderId",
         header: "Work Order",
         cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
+          <span className="mono" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
             {row.original.workOrderId}
           </span>
         ),
@@ -648,16 +649,35 @@ export function QualityCertsView() {
       {
         accessorKey: "partId",
         header: "Part",
-        cell: ({ row }) => <span className="mono">{row.original.partId}</span>,
+        cell: ({ row }) => (
+          <span className="mono" style={{ whiteSpace: "nowrap" }}>
+            {row.original.partId}
+          </span>
+        ),
       },
       {
         accessorKey: "lotId",
-        header: "Heat / Lot",
-        cell: ({ row }) => <span className="mono">{row.original.lotId}</span>,
+        header: "Lot",
+        cell: ({ row }) => (
+          <span
+            className="mono"
+            style={{
+              display: "inline-block",
+              maxWidth: 112,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              verticalAlign: "bottom",
+            }}
+            title={row.original.lotId}
+          >
+            {row.original.lotId}
+          </span>
+        ),
       },
       {
         accessorKey: "measurementCount",
-        header: "QA Inspections",
+        header: "QA",
         meta: { align: "right" },
         cell: ({ row }) => (
           <span
@@ -673,52 +693,72 @@ export function QualityCertsView() {
       },
       {
         accessorKey: "cocStatus",
-        header: "CoC Verification",
+        header: "CoC Status",
         cell: ({ row }) =>
           row.original.cocStatus === "PASS" ? (
             <span className="badge badge-green" data-testid="coc-pass-verified-badge">
               <ShieldCheck size={11} />
-              <span>PASS · Verified</span>
+              <span>Verified</span>
             </span>
           ) : (
-            <span className="badge badge-red mono" data-testid="coc-evidence-missing-badge">
+            <span
+              className="badge badge-red"
+              data-testid="coc-evidence-missing-badge"
+              data-status="COC_EVIDENCE_MISSING"
+              title="COC_EVIDENCE_MISSING — physical QA measurements required"
+            >
               <ShieldAlert size={11} />
-              <span>COC_EVIDENCE_MISSING</span>
+              <span>Inspection Required</span>
             </span>
           ),
       },
-      { accessorKey: "faiStatus", header: "AS9102 FAI" },
+      { accessorKey: "faiStatus", header: "FAI" },
       {
         id: "actions",
-        header: "Inspection & Exports",
+        header: "Exports",
         meta: { align: "right" },
         cell: ({ row }) => (
-          <div style={{ display: "inline-flex", gap: 5, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
+          <div
+            style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}
+            onClick={(e) => e.stopPropagation()}
+          >
             {isLiveServerConnected && (
               <button
                 type="button"
                 className="btn"
+                style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
                 onClick={() => openInspectionDrawerForWo(row.original.workOrderId, row.original.partId)}
               >
                 <Ruler size={11} />
-                <span>Log Meas.</span>
+                <span>Meas.</span>
               </button>
             )}
-            <button type="button" className="btn" onClick={() => void handleDownloadFai(row.original)}>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+              onClick={() => void handleDownloadFai(row.original)}
+            >
               <Download size={11} />
               <span>FAI</span>
             </button>
-            <button type="button" className="btn" onClick={() => void handleDownloadCoc(row.original)}>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
+              onClick={() => void handleDownloadCoc(row.original)}
+            >
               <ShieldCheck size={11} />
               <span>CoC</span>
             </button>
             <button
               type="button"
               className={`btn ${row.original.cocStatus === "PASS" ? "btn-primary" : ""}`}
+              style={{ padding: "3px 7px", fontSize: "var(--text-xs)" }}
               onClick={() => void handleDownloadCertPacket(row.original)}
             >
               <FileCheck2 size={11} />
-              <span>Cert Packet</span>
+              <span>Packet</span>
             </button>
           </div>
         ),
@@ -747,12 +787,12 @@ export function QualityCertsView() {
       {
         accessorKey: "lastCalDate",
         header: "Last Cal",
-        cell: ({ row }) => <span className="mono">{row.original.lastCalDate}</span>,
+        cell: ({ row }) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{row.original.lastCalDate}</span>,
       },
       {
         accessorKey: "nextCalDue",
         header: "Next Due",
-        cell: ({ row }) => <span className="mono">{row.original.nextCalDue}</span>,
+        cell: ({ row }) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{row.original.nextCalDue}</span>,
       },
       {
         accessorKey: "status",
@@ -807,9 +847,9 @@ export function QualityCertsView() {
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Quality, Fail-Closed CoC & Cert Packets</h1>
+          <h1 className="view-title">Quality, CoC &amp; Cert Packets</h1>
           <p className="view-subtitle">
-            Strict evidence enforcement: zero QA inspections returns 422 COC_EVIDENCE_MISSING — register calibrated gauges, plans, and physical measurements to unlock signed CoC packets.
+            Certificates of Conformance remain locked until calibrated gauges, inspection plans, and physical measurements are recorded.
           </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
@@ -864,7 +904,7 @@ export function QualityCertsView() {
           </button>
           <label className="btn" style={{ cursor: "pointer" }}>
             <Upload size={13} />
-            <span>Attach Binary MTR PDF ({mtrBase64List.length})</span>
+            <span>Attach MTR PDF ({mtrBase64List.length})</span>
             <input
               type="file"
               accept="application/pdf,.pdf"
@@ -879,8 +919,8 @@ export function QualityCertsView() {
         <div className="banner banner-error" role="alert">
           <ShieldAlert size={16} style={{ color: "var(--status-red)", flexShrink: 0, marginTop: 2 }} />
           <div>
-            <strong>Honest Fail-Closed Compliance Guard Active</strong>
-            <div className="mono" style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
+            <strong>Inspection Evidence Required</strong>
+            <div style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
               {lastCocError}
             </div>
           </div>
@@ -889,13 +929,13 @@ export function QualityCertsView() {
 
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title">Certificate of Conformance, AS9102 FAI & Merged Cert Packets</h2>
+          <h2 className="card-title">Certificate of Conformance, AS9102 FAI &amp; Merged Cert Packets</h2>
           {blockedCertCount > 0 ? (
-            <span className="badge badge-red mono">
-              {blockedCertCount} Blocked · COC_EVIDENCE_MISSING
+            <span className="badge badge-red" data-status="COC_EVIDENCE_MISSING">
+              {blockedCertCount} Locked · Inspection Required
             </span>
           ) : (
-            <span className="badge badge-green mono">
+            <span className="badge badge-green">
               {certRows.length} Verified · All CoC Eligible
             </span>
           )}
@@ -913,7 +953,7 @@ export function QualityCertsView() {
               area: "operations",
               title: `${cert.workOrderId} · ${cert.partId}`,
               status: {
-                label: cert.cocStatus,
+                label: cert.cocStatus === "PASS" ? "Verified" : "Inspection Required",
                 tone: cert.cocStatus === "PASS" ? "green" : "red",
               },
               deepLink: `bomcad://${activeTenant}/operations/quality/${cert.workOrderId}`,
@@ -1013,7 +1053,17 @@ export function QualityCertsView() {
                       <tr key={p.plan_id}>
                         <td className="mono" style={{ fontWeight: 700 }}>{p.plan_id}</td>
                         <td className="mono">{p.part_id} Rev {p.revision}</td>
-                        <td><span className="badge badge-teal">{p.stage ?? "final"}</span></td>
+                        <td>
+                          <span className="badge badge-teal">
+                            {p.stage === "final_fat"
+                              ? "Final FAT"
+                              : p.stage === "in_process"
+                                ? "In-Process"
+                                : p.stage === "incoming"
+                                  ? "Incoming"
+                                  : (p.stage ?? "Final").replace(/_/g, " ")}
+                          </span>
+                        </td>
                         <td className="align-right mono num">{p.characteristics.length}</td>
                       </tr>
                     ))}
@@ -1264,7 +1314,7 @@ export function QualityCertsView() {
             {planChars.map((ch, idx) => (
               <div
                 key={`char-${idx}`}
-                style={{ display: "grid", gridTemplateColumns: "68px 1.6fr 90px 80px 80px 32px", gap: 6, alignItems: "center" }}
+                style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 6, alignItems: "center" }}
               >
                 <input
                   className="input mono"
@@ -1487,7 +1537,7 @@ export function QualityCertsView() {
                   key={`meas-${idx}`}
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "64px 1.2fr 1.2fr 95px 60px 80px",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
                     gap: 6,
                     alignItems: "center",
                   }}

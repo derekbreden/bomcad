@@ -117,7 +117,7 @@ export function DrawerModal({
           </div>
           <button
             type="button"
-            className="btn-icon"
+            className="btn btn-icon btn-ghost"
             onClick={onClose}
             aria-label="Close"
             title="Close (Esc)"

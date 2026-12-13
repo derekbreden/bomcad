@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  Box,
   CheckCircle2,
   Database,
   GitCompare,
@@ -12,7 +13,11 @@ import {
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
-import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
+import {
+  BomcadViewer3D,
+  isLocalDirectCadFormat,
+  requiresServerCadConversion,
+} from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatMoney, parseDecimal } from "../../lib/format";
@@ -144,6 +149,53 @@ function buildWatertightBoxScene(
     digest,
     solids: [{ name, positions, indices }],
   };
+}
+
+function humanizeEnumFallback(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatProcessKind(raw?: string): string {
+  const key = (raw ?? "").trim().toLowerCase();
+  if (key === "subtractive_cnc" || key === "subtractive") return "CNC Machining";
+  if (key === "additive_fff" || key === "additive_print" || key === "additive") return "3D Printing";
+  return key ? humanizeEnumFallback(key) : "CNC Machining";
+}
+
+function formatDisposition(raw?: string): string {
+  const key = (raw ?? "").trim().toLowerCase();
+  switch (key) {
+    case "continue_old_rev":
+      return "Continue Current Rev";
+    case "rework_in_place":
+      return "Rework in Place";
+    case "scrap_wip":
+      return "Scrap WIP";
+    case "scrap_and_remake":
+      return "Scrap & Remake";
+    case "cutover_unstarted":
+    case "zero_cost_cutover":
+      return "Zero-Cost Cutover";
+    case "hold_for_review":
+      return "Hold for Review";
+    default:
+      return key ? humanizeEnumFallback(key) : "Continue Current Rev";
+  }
+}
+
+function formatEcoStatus(raw?: string): string {
+  const key = (raw ?? "draft").trim().toLowerCase();
+  if (key === "draft") return "Draft";
+  if (key === "approved") return "Approved";
+  if (key === "implemented") return "Implemented";
+  return humanizeEnumFallback(key);
+}
+
+function defaultLiveEcoId(): string {
+  return `ECO-${new Date().getFullYear()}-01`;
 }
 
 function formatMoneyObj(raw: unknown, fallbackCcy = "USD"): string {
@@ -373,6 +425,11 @@ export function ChangesEcoView() {
     activeTenant,
     activeTenantObj,
     isLiveServerConnected,
+    liveAuthenticated,
+    selectedPartId: ctxSelectedPartId,
+    selectedCadFileId: ctxSelectedCadFileId,
+    setSelectedCadFileId: setCtxSelectedCadFileId,
+    theme,
     hanaMeta,
     inspect,
     pushToast,
@@ -386,15 +443,16 @@ export function ChangesEcoView() {
   const [subtab, setSubtab] = useState<"cnc-eco" | "hana-ecm">(
     showHanaEcm ? "hana-ecm" : "cnc-eco",
   );
+  const [compareViewMode, setCompareViewMode] = useState<"3d" | "schematic">("3d");
   const [wipePct, setWipePct] = useState(52);
   const [hanaWipePct, setHanaWipePct] = useState(50);
   const [running, setRunning] = useState(false);
 
-  // Live Compare-ECO parameters
-  const [ecoId, setEcoId] = useState("ECO-2026-09");
-  const [partId, setPartId] = useState("PRT-SHF-405");
-  const [fromRev, setFromRev] = useState("D");
-  const [toRev, setToRev] = useState("E");
+  // Live Compare-ECO parameters (never leak demo ECO-2026-09 / PRT-SHF-405 on live tenants)
+  const [ecoId, setEcoId] = useState(() => (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09"));
+  const [partId, setPartId] = useState(() => (isLiveServerConnected ? (ctxSelectedPartId || "") : "PRT-SHF-405"));
+  const [fromRev, setFromRev] = useState(() => (isLiveServerConnected ? "A" : "D"));
+  const [toRev, setToRev] = useState(() => (isLiveServerConnected ? "B" : "E"));
   const [processKind, setProcessKind] = useState<"subtractive_cnc" | "additive_fff">("subtractive_cnc");
   const [deltaMode, setDeltaMode] = useState<"subtractive_relief" | "additive_boss">("subtractive_relief");
   const [affectedOpSeq, setAffectedOpSeq] = useState("20");
@@ -420,39 +478,52 @@ export function ChangesEcoView() {
     setCompareResult(null);
     setImplementResult(null);
     setSelectedHanaIdx(0);
-  }, [activeTenant, showHanaEcm]);
+    setBeforeFileId("");
+    setAfterFileId("");
+    if (isLiveServerConnected) {
+      setEcoId(defaultLiveEcoId());
+      setPartId(ctxSelectedPartId || "");
+      setFromRev("A");
+      setToRev("B");
+    } else {
+      setEcoId("ECO-2026-09");
+      setPartId("PRT-SHF-405");
+      setFromRev("D");
+      setToRev("E");
+    }
+  }, [activeTenant, ctxSelectedPartId, isLiveServerConnected, showHanaEcm]);
 
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
     queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
     queryFn: () => bomcadApi.listTenantFiles(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const ecosQuery = useQuery({
     queryKey: ["ecm-ecos", activeTenant],
     queryFn: () => bomcadApi.listEcos(activeTenant, { company: activeCompany }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const hanaPlmQuery = useQuery({
     queryKey: ["hana-engineering-plm", activeTenant],
     queryFn: () => bomcadApi.getHanaEngineeringPlm(activeTenant),
-    enabled: isLiveServerConnected && showHanaEcm && subtab === "hana-ecm",
+    enabled: liveAuthenticated && showHanaEcm && subtab === "hana-ecm",
     retry: false,
   });
   useQueryErrorToast(
     "HANA PLM query",
     hanaPlmQuery.error,
-    isLiveServerConnected && showHanaEcm && subtab === "hana-ecm",
+    liveAuthenticated && showHanaEcm && subtab === "hana-ecm",
   );
 
   const liveItems = useMemo<ItemRecord[]>(
@@ -472,12 +543,28 @@ export function ChangesEcoView() {
   );
 
   useEffect(() => {
-    if (isLiveServerConnected && liveItems.length > 0 && partId === "PRT-SHF-405") {
-      setPartId(liveItems[0].id);
-      setFromRev("A");
-      setToRev("B");
+    if (!liveAuthenticated || liveItems.length === 0) return;
+    if (!partId || !liveItems.some((it) => it.id === partId)) {
+      const preferred =
+        (ctxSelectedPartId ? liveItems.find((it) => it.id === ctxSelectedPartId) : undefined) ??
+        liveItems[0];
+      if (preferred) setPartId(preferred.id);
     }
-  }, [isLiveServerConnected, liveItems, partId]);
+  }, [ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
+
+  // Auto-select uploaded CAD file for 3D revision inspection when present in tenant vault
+  useEffect(() => {
+    if (!liveAuthenticated || liveCadFiles.length === 0) return;
+    if (!beforeFileId) {
+      const preferred =
+        (ctxSelectedCadFileId ? liveCadFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
+        liveCadFiles[0];
+      if (preferred) {
+        setBeforeFileId(preferred.file_id);
+        setCompareViewMode("3d");
+      }
+    }
+  }, [beforeFileId, ctxSelectedCadFileId, liveAuthenticated, liveCadFiles]);
 
   const offlineBlastRadius = {
     ecoId: "ECO-2026-09",
@@ -546,9 +633,19 @@ export function ChangesEcoView() {
     : offlineBkqEcm;
 
   const handleComputeEco = async () => {
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to run live 3D revision comparison and ECO impact analysis.",
+      });
+      return;
+    }
     setRunning(true);
-    const activePartName = partId.trim() || "PRT-SHF-405";
-    const activeEco = ecoId.trim() || "ECO-2026-09";
+    const activePartName =
+      partId.trim() || (isLiveServerConnected ? liveItems[0]?.id || "PART-001" : "PRT-SHF-405");
+    const activeEco =
+      ecoId.trim() || (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09");
     const beforeDims: [number, number, number] = [100, 60, 25];
     const afterDims: [number, number, number] =
       deltaMode === "additive_boss" ? [100, 60, 29.5] : [100, 58, 25];
@@ -677,7 +774,7 @@ export function ChangesEcoView() {
           {
             title: "3D Compare & Financial Blast Radius",
             items: [
-              { label: "Process Kind", value: parsed.processKind, mono: true },
+              { label: "Process", value: formatProcessKind(parsed.processKind) },
               { label: "Added Volume", value: `${parsed.addedMm3.toFixed(1)} mm³`, mono: true },
               { label: "Removed Volume", value: `${parsed.removedMm3.toFixed(1)} mm³`, mono: true },
               { label: "Scrap Write-Off", value: parsed.scrapWriteoff, mono: true },
@@ -696,6 +793,10 @@ export function ChangesEcoView() {
   };
 
   const handleCreateEco = async () => {
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({ tone: "info", title: "Sign in required", detail: "Sign in to create an Engineering Change Order." });
+      return;
+    }
     const pId = partId.trim();
     const title = newEcoTitle.trim() || `${pId} Rev ${fromRev} → ${toRev} Engineering Change`;
     if (!pId) {
@@ -720,7 +821,7 @@ export function ChangesEcoView() {
       pushToast({
         tone: "ok",
         title: `Created ECO ${created.eco.eco_id}`,
-        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${created.eco.status}).`,
+        detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${formatEcoStatus(created.eco.status)}).`,
       });
       setCreateOpen(false);
       setNewEcoTitle("");
@@ -829,10 +930,78 @@ export function ChangesEcoView() {
     });
   };
 
-  const displayedAddedMm3 = compareResult ? compareResult.addedMm3 : offlineBlastRadius.materialAddedMm3;
+  const displayedAddedMm3 = compareResult
+    ? compareResult.addedMm3
+    : isLiveServerConnected
+      ? 0
+      : offlineBlastRadius.materialAddedMm3;
   const displayedRemovedMm3 = compareResult
     ? compareResult.removedMm3
-    : offlineBlastRadius.materialRemovedMm3;
+    : isLiveServerConnected
+      ? 0
+      : offlineBlastRadius.materialRemovedMm3;
+
+  const beforeCadFile = liveCadFiles.find((f) => f.file_id === beforeFileId) ?? null;
+  const afterCadFile = liveCadFiles.find((f) => f.file_id === afterFileId) ?? null;
+  const hasReal3dCompareFiles = isLiveServerConnected && Boolean(beforeCadFile || afterCadFile);
+  const displayPartLabel =
+    compareResult?.partId || (isLiveServerConnected ? partId || liveItems[0]?.id || "Selected Part" : offlineBlastRadius.partId);
+  const displayFromRev = compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : offlineBlastRadius.fromRev;
+  const displayToRev = compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : offlineBlastRadius.toRev;
+
+  const schematicCompareStage = (
+    <>
+      <div className="studio-stage" style={{ minHeight: 220, justifyContent: "center", alignItems: "center" }}>
+        <svg viewBox="0 0 640 200" style={{ width: "100%", height: 200 }}>
+          <defs>
+            <clipPath id="rev-d-clip">
+              <rect x="0" y="0" width={6.4 * wipePct} height="200" />
+            </clipPath>
+            <clipPath id="rev-e-clip">
+              <rect x={6.4 * wipePct} y="0" width={640 - 6.4 * wipePct} height="200" />
+            </clipPath>
+          </defs>
+
+          <g clipPath="url(#rev-d-clip)">
+            <rect x="110" y="65" width="420" height="70" rx="6" fill="#3589AF" fillOpacity="0.82" stroke="var(--text-primary)" />
+            <rect x="260" y="48" width="120" height="104" rx="4" fill="#FB7C45" fillOpacity="0.85" stroke="var(--text-primary)" />
+          </g>
+
+          <g clipPath="url(#rev-e-clip)">
+            <rect x="110" y="65" width="420" height="70" rx="6" fill="#007A76" fillOpacity="0.82" stroke="var(--text-primary)" />
+            <rect x="264" y="54" width="112" height="92" rx="4" fill="#38BDF8" fillOpacity="0.35" stroke="#007A76" strokeDasharray="4 3" />
+          </g>
+
+          <line x1={6.4 * wipePct} y1="10" x2={6.4 * wipePct} y2="190" stroke="#FFB224" strokeWidth="2.5" />
+
+          {/* Keep labels outside clipPath so dragging the wipe slider never slices text in half */}
+          <text x="114" y="34" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
+            REV {displayFromRev} (BASELINE)
+          </text>
+          <text x="526" y="34" textAnchor="end" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
+            REV {displayToRev} (PROPOSED)
+          </text>
+        </svg>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
+        <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+          Rev {displayFromRev}
+        </span>
+        <input
+          type="range"
+          min={10}
+          max={90}
+          value={wipePct}
+          onChange={(e) => setWipePct(Number(e.target.value))}
+          style={{ flex: 1, accentColor: "var(--accent)" }}
+          aria-label="Revision compare wipe position"
+        />
+        <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
+          Rev {displayToRev}
+        </span>
+      </div>
+    </>
+  );
 
   return (
     <>
@@ -926,9 +1095,9 @@ export function ChangesEcoView() {
               <div className="card-header">
                 <h2 className="card-title">
                   <GitCompare size={14} />
-                  <span>3D Revision Compare & Blast-Radius Inputs</span>
+                  <span>3D Revision Compare & Impact Inputs</span>
                 </h2>
-                <span className="badge badge-teal mono">POST /cad/compare-eco</span>
+                <span className="badge badge-teal">{formatProcessKind(processKind)}</span>
               </div>
               <div
                 className="card-body"
@@ -954,6 +1123,7 @@ export function ChangesEcoView() {
                     list="eco-part-options"
                     value={partId}
                     onChange={(e) => setPartId(e.target.value)}
+                    placeholder="Select or enter part ID"
                     aria-label="ECO part ID"
                   />
                 </label>
@@ -977,7 +1147,7 @@ export function ChangesEcoView() {
                   </div>
                 </label>
                 <label className="form-field">
-                  <span>Process Kind</span>
+                  <span>Manufacturing Process</span>
                   <select
                     className="select"
                     value={processKind}
@@ -986,8 +1156,8 @@ export function ChangesEcoView() {
                     }
                     aria-label="Manufacturing process kind"
                   >
-                    <option value="subtractive_cnc">Subtractive CNC (subtractive_cnc)</option>
-                    <option value="additive_fff">Additive / 3D Print (additive_fff)</option>
+                    <option value="subtractive_cnc">CNC Machining</option>
+                    <option value="additive_fff">3D Printing</option>
                   </select>
                 </label>
                 <label className="form-field">
@@ -1000,8 +1170,8 @@ export function ChangesEcoView() {
                     }
                     aria-label="Geometry change type"
                   >
-                    <option value="subtractive_relief">Subtractive Relief (Material Removed)</option>
-                    <option value="additive_boss">Additive Boss (Material Added)</option>
+                    <option value="subtractive_relief">Material Removed (Relief / Cut)</option>
+                    <option value="additive_boss">Material Added (Boss / Wall)</option>
                   </select>
                 </label>
                 <label className="form-field">
@@ -1035,13 +1205,19 @@ export function ChangesEcoView() {
                 {liveCadFiles.length > 0 && (
                   <>
                     <label className="form-field">
-                      <span>Before 3D File (opt)</span>
+                      <span>Baseline 3D Model</span>
                       <select
                         className="select mono"
                         value={beforeFileId}
-                        onChange={(e) => setBeforeFileId(e.target.value)}
+                        onChange={(e) => {
+                          setBeforeFileId(e.target.value);
+                          if (e.target.value) {
+                            setCtxSelectedCadFileId(e.target.value);
+                            setCompareViewMode("3d");
+                          }
+                        }}
                       >
-                        <option value="">Inline Part Geometry</option>
+                        <option value="">Parametric Part Geometry</option>
                         {liveCadFiles.map((f) => (
                           <option key={f.file_id} value={f.file_id}>
                             {f.filename}
@@ -1050,13 +1226,16 @@ export function ChangesEcoView() {
                       </select>
                     </label>
                     <label className="form-field">
-                      <span>After 3D File (opt)</span>
+                      <span>Proposed 3D Model</span>
                       <select
                         className="select mono"
                         value={afterFileId}
-                        onChange={(e) => setAfterFileId(e.target.value)}
+                        onChange={(e) => {
+                          setAfterFileId(e.target.value);
+                          if (e.target.value) setCompareViewMode("3d");
+                        }}
                       >
-                        <option value="">Inline Revised Geometry</option>
+                        <option value="">Parametric Revised Geometry</option>
                         {liveCadFiles.map((f) => (
                           <option key={f.file_id} value={f.file_id}>
                             {f.filename}
@@ -1077,70 +1256,89 @@ export function ChangesEcoView() {
             </div>
           )}
 
-          {/* Visual Revision Wipe Stage */}
+          {/* Visual 3D Revision Inspection OR Schematic Wipe Stage */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
                 <GitCompare size={14} />
                 <span>
-                  3D Revision Compare · {compareResult ? compareResult.partId : isLiveServerConnected ? partId : offlineBlastRadius.partId}{" "}
-                  Rev {compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : offlineBlastRadius.fromRev} vs{" "}
-                  Rev {compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : offlineBlastRadius.toRev}
+                  3D Revision Compare · {displayPartLabel} Rev {displayFromRev} vs Rev {displayToRev}
                 </span>
               </h2>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                 <span className="badge badge-blue">Added: {displayedAddedMm3.toFixed(1)} mm³</span>
                 <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
+                {hasReal3dCompareFiles && (
+                  <div className="segmented" role="group" aria-label="Revision compare display mode">
+                    <button
+                      type="button"
+                      className={compareViewMode === "3d" ? "active" : ""}
+                      onClick={() => setCompareViewMode("3d")}
+                    >
+                      <Box size={11} />
+                      <span>3D Viewer</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={compareViewMode === "schematic" ? "active" : ""}
+                      onClick={() => setCompareViewMode("schematic")}
+                    >
+                      <span>Schematic Wipe</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
             <div className="card-body">
-              <div className="studio-stage" style={{ minHeight: 220, justifyContent: "center", alignItems: "center" }}>
-                <svg viewBox="0 0 640 200" style={{ width: "100%", height: 200 }}>
-                  <defs>
-                    <clipPath id="rev-d-clip">
-                      <rect x="0" y="0" width={6.4 * wipePct} height="200" />
-                    </clipPath>
-                    <clipPath id="rev-e-clip">
-                      <rect x={6.4 * wipePct} y="0" width={640 - 6.4 * wipePct} height="200" />
-                    </clipPath>
-                  </defs>
-
-                  <g clipPath="url(#rev-d-clip)">
-                    <rect x="110" y="65" width="420" height="70" rx="6" fill="#3589AF" fillOpacity="0.82" stroke="#141B21" />
-                    <rect x="260" y="48" width="120" height="104" rx="4" fill="#FB7C45" fillOpacity="0.85" stroke="#141B21" />
-                    <text x="126" y="42" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
-                      REV {compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : "D"} (BASELINE)
-                    </text>
-                  </g>
-
-                  <g clipPath="url(#rev-e-clip)">
-                    <rect x="110" y="65" width="420" height="70" rx="6" fill="#007A76" fillOpacity="0.82" stroke="#141B21" />
-                    <rect x="264" y="54" width="112" height="92" rx="4" fill="#38BDF8" fillOpacity="0.35" stroke="#007A76" strokeDasharray="4 3" />
-                    <text x="396" y="42" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
-                      REV {compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : "E"} (PROPOSED)
-                    </text>
-                  </g>
-
-                  <line x1={6.4 * wipePct} y1="10" x2={6.4 * wipePct} y2="190" stroke="#FFB224" strokeWidth="2.5" />
-                </svg>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
-                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                  Rev {compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : "D"}
-                </span>
-                <input
-                  type="range"
-                  min={10}
-                  max={90}
-                  value={wipePct}
-                  onChange={(e) => setWipePct(Number(e.target.value))}
-                  style={{ flex: 1, accentColor: "var(--accent)" }}
-                  aria-label="Revision compare wipe position"
-                />
-                <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                  Rev {compareResult ? compareResult.toRev : isLiveServerConnected ? toRev : "E"}
-                </span>
-              </div>
+              {hasReal3dCompareFiles && compareViewMode === "3d" ? (
+                beforeCadFile && afterCadFile && beforeCadFile.file_id !== afterCadFile.file_id ? (
+                  <div className="grid-2" data-testid="eco-3d-side-by-side">
+                    <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
+                      <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
+                        <strong className="mono">Rev {displayFromRev} (Baseline)</strong> · <span className="mono">{beforeCadFile.filename}</span>
+                      </div>
+                      <BomcadViewer3D
+                        src={bomcadApi.getCadModelUrl(activeTenant, beforeCadFile.file_id)}
+                        fileName={beforeCadFile.filename}
+                        theme={theme}
+                        hideBuiltinToolbar
+                        height={300}
+                        fallback={schematicCompareStage}
+                      />
+                    </div>
+                    <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
+                      <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
+                        <strong className="mono" style={{ color: "var(--accent)" }}>Rev {displayToRev} (Proposed)</strong> · <span className="mono">{afterCadFile.filename}</span>
+                      </div>
+                      <BomcadViewer3D
+                        src={bomcadApi.getCadModelUrl(activeTenant, afterCadFile.file_id)}
+                        fileName={afterCadFile.filename}
+                        theme={theme}
+                        hideBuiltinToolbar
+                        height={300}
+                        fallback={schematicCompareStage}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div data-testid="eco-3d-viewer-stage" style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
+                    <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
+                      <strong className="mono">{afterCadFile ? `Rev ${displayToRev} (Proposed)` : `Rev ${displayFromRev} (Baseline)`}</strong> ·{" "}
+                      <span className="mono">{(afterCadFile ?? beforeCadFile)!.filename}</span>
+                    </div>
+                    <BomcadViewer3D
+                      src={bomcadApi.getCadModelUrl(activeTenant, (afterCadFile ?? beforeCadFile)!.file_id)}
+                      fileName={(afterCadFile ?? beforeCadFile)!.filename}
+                      theme={theme}
+                      hideBuiltinToolbar
+                      height={320}
+                      fallback={schematicCompareStage}
+                    />
+                  </div>
+                )
+              ) : (
+                schematicCompareStage
+              )}
             </div>
           </div>
 
@@ -1168,7 +1366,7 @@ export function ChangesEcoView() {
                     {compareResult.affectedWorkOrders.length} WOs · {compareResult.affectedStockCount} Stock
                   </span>
                   <span className="kpi-sub">
-                    Process: {compareResult.processKind} · {compareResult.compareMs.toFixed(1)} ms
+                    Process: {formatProcessKind(compareResult.processKind)} · {compareResult.compareMs.toFixed(1)} ms
                   </span>
                 </div>
                 {compareResult.changeOrderDelta && (
@@ -1227,9 +1425,9 @@ export function ChangesEcoView() {
                                     : wo.disposition.includes("rework")
                                       ? "badge-orange"
                                       : "badge-green"
-                                } mono`}
+                                }`}
                               >
-                                {wo.disposition}
+                                {formatDisposition(wo.disposition)}
                               </span>
                             </td>
                             <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
@@ -1276,7 +1474,7 @@ export function ChangesEcoView() {
           ) : (
             <div className="banner banner-info">
               <span>
-                Click <strong>Compute ECO Blast-Radius</strong> above to run live Rust 3D compare and ERP WIP/stock/PO impact analysis via POST /cad/compare-eco.
+                Click <strong>Compute ECO Blast-Radius</strong> above to compare revisions and evaluate open work orders, stock, and purchase order exposure.
               </span>
             </div>
           )}
@@ -1326,7 +1524,7 @@ export function ChangesEcoView() {
               <div className="card-header">
                 <h2 className="card-title">
                   <Layers size={14} />
-                  <span>Persisted Engineering Change Orders (/ecm/ecos)</span>
+                  <span>Engineering Change Orders</span>
                 </h2>
                 <span className="badge badge-teal mono">
                   {ecosQuery.isLoading ? "Loading…" : `${persistedEcos.length} ECOs`}
@@ -1363,7 +1561,7 @@ export function ChangesEcoView() {
                                 area: "engineering",
                                 title: eco.title,
                                 status: {
-                                  label: eco.status,
+                                  label: formatEcoStatus(eco.status),
                                   tone:
                                     statusLower === "implemented"
                                       ? "green"
@@ -1378,7 +1576,7 @@ export function ChangesEcoView() {
                                     items: [
                                       { label: "Part ID", value: eco.part_id, mono: true },
                                       { label: "Revision", value: `${eco.from_rev} → ${eco.to_rev}`, mono: true },
-                                      { label: "Process", value: String(eco.process_kind ?? "subtractive_cnc"), mono: true },
+                                      { label: "Process", value: formatProcessKind(eco.process_kind) },
                                       ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
                                     ],
                                   },
@@ -1392,8 +1590,8 @@ export function ChangesEcoView() {
                             </td>
                             <td>
                               <div style={{ fontWeight: 600 }}>{eco.title}</div>
-                              <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                                {eco.process_kind ?? "subtractive_cnc"}
+                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                {formatProcessKind(eco.process_kind)}
                                 {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
                               </div>
                             </td>
@@ -1405,9 +1603,9 @@ export function ChangesEcoView() {
                                     : statusLower === "approved"
                                       ? "badge-teal"
                                       : "badge-amber"
-                                } mono`}
+                                }`}
                               >
-                                {eco.status}
+                                {formatEcoStatus(eco.status)}
                               </span>
                             </td>
                             <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -1517,22 +1715,24 @@ export function ChangesEcoView() {
                       </defs>
 
                       <g clipPath="url(#hana-rev-from-clip)">
-                        <rect x="130" y="64" width="380" height="84" rx="8" fill="#3589AF" fillOpacity="0.82" stroke="#141B21" />
+                        <rect x="130" y="64" width="380" height="84" rx="8" fill="#3589AF" fillOpacity="0.82" stroke="var(--text-primary)" />
                         <rect x="240" y="48" width="160" height="16" rx="3" fill="#4B5A66" fillOpacity="0.8" />
-                        <text x="136" y="34" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
-                          REV {activeEcm.fromRev} (CURRENT BASELINE)
-                        </text>
                       </g>
 
                       <g clipPath="url(#hana-rev-to-clip)">
-                        <rect x="130" y="64" width="380" height="84" rx="8" fill="#007A76" fillOpacity="0.85" stroke="#141B21" />
+                        <rect x="130" y="64" width="380" height="84" rx="8" fill="#007A76" fillOpacity="0.85" stroke="var(--text-primary)" />
                         <rect x="222" y="36" width="196" height="28" rx="4" fill="#38BDF8" fillOpacity="0.85" stroke="#0C6A94" strokeWidth="1.6" />
-                        <text x="355" y="28" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
-                          REV {activeEcm.toRev} (+{activeEcm.addedMm3.toLocaleString()} mm³)
-                        </text>
                       </g>
 
                       <line x1={6.4 * hanaWipePct} y1="10" x2={6.4 * hanaWipePct} y2="190" stroke="#FFB224" strokeWidth="2.5" />
+
+                      {/* Keep labels outside clipPath so dragging the wipe slider never slices text */}
+                      <text x="130" y="28" fontSize="11" fontFamily="var(--font-mono)" fill="var(--text-secondary)">
+                        REV {activeEcm.fromRev} (BASELINE)
+                      </text>
+                      <text x="510" y="28" textAnchor="end" fontSize="11" fontFamily="var(--font-mono)" fill="var(--accent)">
+                        REV {activeEcm.toRev} (+{activeEcm.addedMm3.toLocaleString()} mm³)
+                      </text>
                     </svg>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10 }}>
@@ -1747,7 +1947,7 @@ export function ChangesEcoView() {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         title="Create Engineering Change Order"
-        subtitle="Persist a new ECO in /ecm/ecos with approval and stop-work hold execution."
+        subtitle="Save a new engineering change order with approval and shop-floor stop-work holds."
         variant="drawer"
         width="md"
         testId="create-eco-drawer"
@@ -1815,7 +2015,7 @@ export function ChangesEcoView() {
             />
           </label>
           <label className="form-field">
-            <span>Process Kind</span>
+            <span>Manufacturing Process</span>
             <select
               className="select"
               value={processKind}
@@ -1823,8 +2023,8 @@ export function ChangesEcoView() {
                 setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
               }
             >
-              <option value="subtractive_cnc">Subtractive CNC (subtractive_cnc)</option>
-              <option value="additive_fff">Additive / 3D Print (additive_fff)</option>
+              <option value="subtractive_cnc">CNC Machining</option>
+              <option value="additive_fff">3D Printing</option>
             </select>
           </label>
         </div>

@@ -207,7 +207,7 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
     showServiceCrmRoutes: false,
     showAdditive3dPrintTab: false,
     destinationLabelOverrides: {
-      "books.assets-tax": "Equipment, Livestock, Loans & Tax",
+      "books.assets-tax": "Equipment, Loans & Tax",
       "ops.master": "Contacts & Accounts",
     },
     copy: {
@@ -445,12 +445,8 @@ export function getProfileConfig(
     ...books.secondary,
   ];
 
-  // HANA tabs are strictly gated: visible ONLY when a live HANA sandbox is active,
-  // OR in offline preview on a HANA sandbox tenant, OR on enterprise_mfg profile.
-  const showHanaTabs =
-    hasHanaSandbox ||
-    (!isLive && isOfflineHanaTenant) ||
-    profile === "enterprise_mfg";
+  // HANA tabs are visible ONLY when a live HANA sandbox is active or in offline HANA preview.
+  const showHanaTabs = hasHanaSandbox || (!isLive && isOfflineHanaTenant);
 
   // Preserve offline preview default `"batch"` / `"routes"` on Money In for existing tests.
   const defaultMoneyInTab = !isLive ? "routes" : spec.defaultMoneyInTab;

@@ -72,8 +72,8 @@ test.describe("Priya Gizmo — 3D Parts Stage, Dual Units, Materials & BOM, Land
       buffer: Buffer.from(rawBinaryPdf),
     });
 
-    await expect(page.getByText("1 binary receipt(s) ingested via ArrayBuffer → Base64")).toBeVisible();
-    await expect(page.getByText("JVBERi0xLjQK/wD+")).toBeVisible();
+    await expect(page.getByText("1 receipt(s) staged for review")).toBeVisible();
+    await expect(page.getByText(/supplier-invoice\.pdf/i).first()).toBeVisible();
 
     // Switch to POs & Landed Cost subtab and capitalize freight + duty onto PO-4418
     await page.getByRole("button", { name: /POs & Landed Cost/i }).click();

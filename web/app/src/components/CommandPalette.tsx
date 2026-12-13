@@ -6,7 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Plus, Search, SlidersHorizontal, SunMoon } from "lucide-react";
+import { ArrowRight, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
 import { bomcadApi } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
 import { DESTINATIONS, type DestinationId } from "../types/domain";
@@ -40,11 +40,12 @@ export function CommandPalette() {
     setDensity,
     setInspectorOpen,
     setCreateTenantOpen,
+    setAgentConnectOpen,
     inspect,
     activeTenant,
     activeTenantProfile,
     isLiveServerConnected,
-    authUser,
+    liveAuthenticated,
     hanaMeta,
     showAllWorkspaces,
     setShowAllWorkspaces,
@@ -54,7 +55,7 @@ export function CommandPalette() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const liveSearchEnabled = commandPaletteOpen && isLiveServerConnected && Boolean(authUser) && Boolean(activeTenant);
+  const liveSearchEnabled = commandPaletteOpen && liveAuthenticated;
 
   const liveItemsQuery = useQuery({
     queryKey: ["cmd-items", activeTenant],
@@ -368,12 +369,23 @@ export function CommandPalette() {
       {
         id: "act-create-tenant",
         group: "ACTIONS",
-        label: "Create New Company / Tenant Vault",
-        detail: "Provision isolated SQLite WAL vault with industry COA template",
-        keywords: "create company tenant new vault schedule f farm cnc smb",
+        label: "Create New Company",
+        detail: "Start a new company workspace with industry starter accounts",
+        keywords: "create company tenant new workspace schedule f farm cnc smb",
         run: () => {
           setCommandPaletteOpen(false);
           setCreateTenantOpen(true);
+        },
+      },
+      {
+        id: "act-connect-agent",
+        group: "ACTIONS",
+        label: "Connect AI Agent (MCP)",
+        detail: "Create a draft-only agent token and copy MCP commands for Claude Code, Codex, Antigravity, or OpenCode",
+        keywords: "connect ai agent mcp claude codex antigravity opencode token approvals",
+        run: () => {
+          setCommandPaletteOpen(false);
+          setAgentConnectOpen(true);
         },
       },
       ...(baseProfileConfig.hiddenByDefaultRoutes.length > 0
@@ -381,13 +393,11 @@ export function CommandPalette() {
             {
               id: "act-toggle-workspaces",
               group: "ACTIONS",
-              label: showAllWorkspaces
-                ? "Hide Advanced / Manufacturing Workspaces"
-                : "Show All Workspaces",
+              label: showAllWorkspaces ? "Hide Extra Modules" : "More Modules",
               detail: showAllWorkspaces
-                ? `Return to routes tailored for ${profileConfig.shortLabel}`
+                ? `Return to modules tailored for ${profileConfig.shortLabel}`
                 : "Reveal CAD, CNC, MRP planning, shop floor, and quality modules",
-              keywords: "show all workspaces hide advanced manufacturing cad cnc modules",
+              keywords: "more modules show all workspaces hide extra advanced manufacturing cad cnc",
               run: () => {
                 setShowAllWorkspaces(!showAllWorkspaces);
                 setCommandPaletteOpen(false);
@@ -442,6 +452,7 @@ export function CommandPalette() {
     liveItemsQuery.data,
     liveProposalsQuery.data,
     navigate,
+    setAgentConnectOpen,
     setCommandPaletteOpen,
     setCreateTenantOpen,
     setDensity,
@@ -563,6 +574,8 @@ export function CommandPalette() {
                   <span className="badge badge-neutral">{item.group}</span>
                   {item.id.startsWith("act-create") ? (
                     <Plus size={12} />
+                  ) : item.id.startsWith("act-connect-agent") ? (
+                    <Terminal size={12} />
                   ) : item.id.startsWith("act-theme") ? (
                     <SunMoon size={12} />
                   ) : item.id.startsWith("act-inspector") || item.id.startsWith("act-toggle") ? (

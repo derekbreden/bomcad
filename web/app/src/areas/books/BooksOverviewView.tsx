@@ -29,11 +29,11 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     activeTenant,
     tenants,
     isLiveServerConnected,
+    liveAuthenticated,
     authUser,
     setAuthModalOpen,
   } = useAppState();
 
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
     isLive: isLiveServerConnected,
@@ -43,7 +43,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   const overviewQuery = useQuery({
     queryKey: ["overview", activeTenant, "books"],
     queryFn: () => bomcadApi.getOverview(activeTenant, { area: "books" }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -55,12 +55,12 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         from: yearStartIsoDate(),
         to: todayIsoDate(),
       }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast("Books overview query", overviewQuery.error, liveAuthed);
-  useQueryErrorToast("Books statements query", statementsQuery.error, liveAuthed);
+  useQueryErrorToast("Books overview query", overviewQuery.error, liveAuthenticated);
+  useQueryErrorToast("Books statements query", statementsQuery.error, liveAuthenticated);
 
   const liveStatements = statementsQuery.data;
   const liveOverview = overviewQuery.data;
@@ -178,13 +178,13 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
       )
     : 0;
 
-  const liveError = liveAuthed ? (overviewQuery.error ?? statementsQuery.error) : null;
+  const liveError = liveAuthenticated ? (overviewQuery.error ?? statementsQuery.error) : null;
   const liveLoading =
-    liveAuthed &&
+    liveAuthenticated &&
     !liveError &&
     ((overviewQuery.isLoading && !liveOverview) || (statementsQuery.isLoading && !liveStatements));
   const liveEmpty =
-    liveAuthed &&
+    liveAuthenticated &&
     !liveError &&
     !liveLoading &&
     checking === 0 &&
@@ -276,16 +276,37 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
       )}
 
       {liveEmpty && (
-        <div className="banner banner-info" data-testid="books-overview-empty">
-          <CheckCircle2 size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
-          <div>
-            <strong>No posted ledger activity yet for {activeTenant}</strong> — ledger is balanced at $0.00. Record an
-            opening balance, invoice, vendor bill, or bank import to populate live metrics.
+        <div
+          className="banner banner-info"
+          data-testid="books-overview-empty"
+          style={{ justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <CheckCircle2 size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <div>
+              <strong>Your books for {activeTenant} are ready ($0.00 balanced)</strong>
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                Import existing accounts from QuickBooks or a bank CSV, or issue your first invoice to start tracking live balances.
+              </div>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button type="button" className="btn" onClick={() => navigate("ops.integrations")}>
+              <span>Import QuickBooks</span>
+            </button>
+            <button type="button" className="btn" onClick={() => navigate("books.banking")}>
+              <Landmark size={13} />
+              <span>Import Bank CSV</span>
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => navigate("books.money-in")}>
+              <ArrowDownLeft size={13} />
+              <span>Create First Invoice</span>
+            </button>
           </div>
         </div>
       )}
 
-      {(!isLiveServerConnected || (liveAuthed && !liveError && !liveLoading)) && (
+      {(!isLiveServerConnected || (liveAuthenticated && !liveError && !liveLoading)) && (
         <div className="kpi-grid">
           <div
             className="kpi-card"
@@ -341,8 +362,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         <div className="banner banner-warn">
           <WifiOff size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
           <div>
-            <strong>{offlineQueuedCount} offline field visit(s) queued in IndexedDB</strong> — will sync automatically to{" "}
-            <span className="mono">books.service.visits.record</span> when back online.
+            <strong>{offlineQueuedCount} offline field visit(s) saved locally</strong> — will sync automatically when you&apos;re back online.
           </div>
         </div>
       )}

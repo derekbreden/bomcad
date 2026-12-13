@@ -53,7 +53,9 @@ export function AuthModal() {
     authUser,
     setAuthUser,
     isLiveServerConnected,
+    liveAuthenticated,
     setBackendLive,
+    setNeedsSetup,
     tenants,
     setTenants,
     activeTenant,
@@ -88,15 +90,14 @@ export function AuthModal() {
     if (!authModalOpen) return;
     setError(null);
     setNewlyMintedSecret(null);
-    if (authUser && isLiveServerConnected) {
+    if (liveAuthenticated) {
       setMode("tokens");
     } else {
       setMode((prev) => (prev === "tokens" ? "login" : prev));
     }
-  }, [authModalOpen, authUser, isLiveServerConnected]);
+  }, [authModalOpen, liveAuthenticated]);
 
-  const tokensQueryEnabled =
-    authModalOpen && Boolean(authUser) && isLiveServerConnected && mode === "tokens";
+  const tokensQueryEnabled = authModalOpen && liveAuthenticated && mode === "tokens";
 
   const tokensQuery = useQuery({
     queryKey: ["auth-tokens", activeTenant],
@@ -115,12 +116,16 @@ export function AuthModal() {
     const meEmail = me.email || me.user?.email || "";
     const meName = me.display_name || me.user?.display_name || meEmail || "Owner";
     setAuthUser({ email: meEmail, display_name: meName });
+    setNeedsSetup(false);
     setBackendLive(true);
     if (Array.isArray(tenantRes.tenants) && tenantRes.tenants.length > 0) {
       setTenants(tenantRes.tenants);
       if (!tenantRes.tenants.some((t) => t.slug === activeTenant)) {
         setActiveTenant(tenantRes.tenants[0].slug);
       }
+    } else {
+      setTenants([]);
+      setActiveTenant("");
     }
     void queryClient.invalidateQueries();
   };
@@ -142,7 +147,7 @@ export function AuthModal() {
       }
       await bomcadApi.login(email.trim(), password);
       await hydrateAfterAuth();
-      pushToast({ tone: "ok", title: "Signed in to Bomcad v2 server" });
+      pushToast({ tone: "ok", title: "Signed in" });
       setAuthModalOpen(false);
     } catch (err) {
       const formatted = formatApiError(err);
@@ -160,6 +165,10 @@ export function AuthModal() {
     }
     setStoredBearerToken(null);
     setAuthUser(null);
+    if (isLiveServerConnected) {
+      setTenants([]);
+      setActiveTenant("");
+    }
     setNewlyMintedSecret(null);
     void queryClient.invalidateQueries();
     pushToast({ tone: "info", title: "Signed out" });
@@ -280,8 +289,8 @@ export function AuthModal() {
       >
         <div className="modal-header">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
-            <ShieldCheck size={16} style={{ color: "var(--accent)" }} />
-            <span>Bomcad v2 Session & API Tokens</span>
+            <ShieldCheck size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <span>Account & Access</span>
           </div>
           <button
             type="button"
@@ -310,7 +319,7 @@ export function AuthModal() {
           ) : null}
 
           <div className="segmented" style={{ alignSelf: "flex-start", flexWrap: "wrap" }}>
-            {authUser && isLiveServerConnected && (
+            {liveAuthenticated && (
               <button
                 type="button"
                 className={mode === "tokens" ? "active" : ""}
@@ -358,7 +367,7 @@ export function AuthModal() {
 
           {error && <div className="banner banner-error">{error}</div>}
 
-          {mode === "tokens" && authUser && isLiveServerConnected ? (
+          {mode === "tokens" && liveAuthenticated ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               {newlyMintedSecret && (
                 <div
@@ -464,8 +473,8 @@ export function AuthModal() {
                   </div>
                   <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                     {tokenKind === "agent"
-                      ? "Enforces Role::Agent — read + draft proposals only, cannot approve/execute."
-                      : "Scoped human/integration API token with explicit RBAC roles."}
+                      ? "Draft-only access (read & propose; human approval required)"
+                      : "Scoped human or integration token with explicit permissions."}
                   </span>
                 </div>
 
@@ -621,7 +630,7 @@ export function AuthModal() {
                         className="input"
                         value={displayName}
                         onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Derek B."
+                        placeholder="Your Name"
                         required
                       />
                     </div>

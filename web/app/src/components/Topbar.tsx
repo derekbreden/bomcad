@@ -1,5 +1,4 @@
 import {
-  Building2,
   ChevronRight,
   CloudOff,
   Columns2,
@@ -10,11 +9,12 @@ import {
   Rows3,
   Search,
   Sun,
+  Terminal,
   UserCheck,
   Wifi,
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
-import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
+import { getDestinationDisplayLabel } from "../lib/profiles";
 import { DESTINATIONS } from "../types/domain";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -22,9 +22,10 @@ import type { StreamStatus } from "../api/sse";
 interface TopbarProps {
   offlineSync: OfflineSyncState;
   streamStatus: StreamStatus;
+  isColdStartGate?: boolean;
 }
 
-export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
+export function Topbar({ offlineSync, streamStatus, isColdStartGate = false }: TopbarProps) {
   const {
     area,
     destination,
@@ -37,14 +38,11 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
     inspectorOpen,
     setInspectorOpen,
     setCommandPaletteOpen,
-    setCreateTenantOpen,
     setAuthModalOpen,
+    setAgentConnectOpen,
     authUser,
-    activeTenant,
-    activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
-    hanaMeta,
     pushToast,
   } = useAppState();
 
@@ -52,11 +50,6 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
   const destLabel = destMeta
     ? getDestinationDisplayLabel(destMeta.id, destMeta.shortLabel, activeTenantProfile, isLiveServerConnected)
     : destination;
-  const profileConfig = getProfileConfig(activeTenantProfile, {
-    isLive: isLiveServerConnected,
-    hasHanaSandbox: hanaMeta.active,
-  });
-  const tenantDisplayName = activeTenantObj?.legal_name || activeTenant;
   const queuedCount = offlineSync.queued.length;
 
   const handleManualSync = async () => {
@@ -71,16 +64,18 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <button
-          type="button"
-          className="btn btn-icon btn-ghost"
-          aria-label="Toggle navigation sidebar"
-          title="Toggle Sidebar (⌃⌘S)"
-          onClick={() => setSidebarOpen((v) => !v)}
-          style={{ color: sidebarOpen ? "var(--accent)" : "var(--text-secondary)" }}
-        >
-          <PanelLeft size={16} />
-        </button>
+        {!isColdStartGate && (
+          <button
+            type="button"
+            className="btn btn-icon btn-ghost"
+            aria-label="Toggle navigation sidebar"
+            title="Toggle Sidebar (⌃⌘S)"
+            onClick={() => setSidebarOpen((v) => !v)}
+            style={{ color: sidebarOpen ? "var(--accent)" : "var(--text-secondary)" }}
+          >
+            <PanelLeft size={16} />
+          </button>
+        )}
 
         <div className="brand-mark">
           <span className="brand-dot" aria-hidden="true">
@@ -97,62 +92,48 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
           <span>Bomcad</span>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-ghost"
-          data-testid="topbar-tenant-pill"
-          aria-label={`Active workspace ${tenantDisplayName} (${profileConfig.shortLabel}) — create new company vault`}
-          title={`${tenantDisplayName} · ${profileConfig.label} — click to create a new company vault`}
-          onClick={() => setCreateTenantOpen(true)}
-          style={{
-            padding: "3px 7px",
-            gap: 6,
-            border: "1px solid var(--border-hairline)",
-            background: "var(--bg-card)",
-            maxWidth: 260,
-            minWidth: 0,
-          }}
-        >
-          <Building2 size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
-          <span
-            style={{
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              fontSize: "var(--text-xs)",
-              fontWeight: 600,
-              color: "var(--text-primary)",
-            }}
+        {!isColdStartGate && (
+          <span className="breadcrumb-pill" aria-label="Current location">
+            <ChevronRight size={13} style={{ flexShrink: 0 }} />
+            <span style={{ textTransform: "capitalize" }}>{area}</span>
+            <ChevronRight size={13} style={{ flexShrink: 0 }} />
+            <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>{destLabel}</strong>
+          </span>
+        )}
+      </div>
+
+      {!isColdStartGate && (
+        <div className="topbar-center">
+          <button
+            type="button"
+            className="cmd-trigger"
+            onClick={() => setCommandPaletteOpen(true)}
+            aria-label="Open Command Palette"
           >
-            {tenantDisplayName}
-          </span>
-          <span className="badge badge-teal" data-testid="topbar-profile-pill">
-            {profileConfig.shortLabel}
-          </span>
-        </button>
-
-        <span className="breadcrumb-pill" aria-label="Current location">
-          <ChevronRight size={13} />
-          <span style={{ textTransform: "capitalize" }}>{area}</span>
-          <ChevronRight size={13} />
-          <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>{destLabel}</strong>
-        </span>
-      </div>
-
-      <div className="topbar-center">
-        <button
-          type="button"
-          className="cmd-trigger"
-          onClick={() => setCommandPaletteOpen(true)}
-          aria-label="Open Command Palette"
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-            <Search size={13} />
-            <span>Jump to view, part, invoice, or action…</span>
-          </span>
-          <span className="kbd">⌘K</span>
-        </button>
-      </div>
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 7,
+                minWidth: 0,
+                overflow: "hidden",
+              }}
+            >
+              <Search size={13} style={{ flexShrink: 0 }} />
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Jump to view, part, invoice, or action…
+              </span>
+            </span>
+            <span className="kbd">⌘K</span>
+          </button>
+        </div>
+      )}
 
       <div className="topbar-right">
         {/* Honest Offline / Queued PWA Pill */}
@@ -164,8 +145,8 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
             onClick={offlineSync.isOnline ? handleManualSync : undefined}
             title={
               offlineSync.isOnline
-                ? "Click to flush queued IndexedDB field mutations now"
-                : "Offline mode active — new service visits are safely saved in IndexedDB"
+                ? "Click to sync queued field updates now"
+                : "Offline mode active — new field visits are saved locally until you reconnect"
             }
             style={{ cursor: offlineSync.isOnline ? "pointer" : "default" }}
           >
@@ -186,16 +167,42 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
           </button>
         ) : (
           <span
-            className={`badge ${streamStatus === "live" ? "badge-green" : "badge-neutral"}`}
+            className={`badge ${
+              streamStatus === "live" || isLiveServerConnected ? "badge-green" : "badge-neutral"
+            }`}
             title={
               streamStatus === "live"
-                ? `Live SSE connected to /api/v2/tenants/${activeTenant}/stream`
-                : "Online (local preview ready — sign in or start bomcad serve for live SSE)"
+                ? "Live updates connected to your local Bomcad workspace"
+                : isLiveServerConnected
+                  ? "Connected to your local Bomcad workspace"
+                  : "Local preview mode"
             }
           >
             <Wifi size={11} />
-            <span>{streamStatus === "live" ? "Live SSE" : "Online"}</span>
+            <span>
+              {streamStatus === "live"
+                ? "Live"
+                : isLiveServerConnected
+                  ? "Connected"
+                  : "Online"}
+            </span>
           </span>
+        )}
+
+        {/* Connect External AI Agent (MCP) */}
+        {!isColdStartGate && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-testid="topbar-agents-btn"
+            aria-label="Connect Agent"
+            title="Connect Claude Code, Codex, Antigravity, or OpenCode via MCP"
+            onClick={() => setAgentConnectOpen(true)}
+            style={{ border: "1px solid var(--border-hairline)" }}
+          >
+            <Terminal size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <span>Agents</span>
+          </button>
         )}
 
         {/* Density Segmented Switch: Comfortable | Dense */}
@@ -249,27 +256,29 @@ export function Topbar({ offlineSync, streamStatus }: TopbarProps) {
           type="button"
           className="btn"
           onClick={() => setAuthModalOpen(true)}
-          title={authUser ? `Signed in as ${authUser.email}` : "Sign in or connect API token"}
+          title={authUser ? `Signed in as ${authUser.email}` : "Sign in or connect access token"}
         >
-          <UserCheck size={13} />
+          <UserCheck size={13} style={{ flexShrink: 0 }} />
           <span>{authUser ? authUser.display_name : "Sign In"}</span>
         </button>
 
         {/* Right-Side Properties Inspector Toggle */}
-        <button
-          type="button"
-          className="btn btn-icon"
-          aria-label="Toggle Properties Inspector"
-          aria-pressed={inspectorOpen}
-          title="Properties Inspector (⌥⌘I)"
-          onClick={() => setInspectorOpen((v) => !v)}
-          style={{
-            color: inspectorOpen ? "var(--accent)" : "var(--text-secondary)",
-            borderColor: inspectorOpen ? "var(--accent-border)" : undefined,
-          }}
-        >
-          <PanelRight size={15} />
-        </button>
+        {!isColdStartGate && (
+          <button
+            type="button"
+            className="btn btn-icon"
+            aria-label="Toggle Properties Inspector"
+            aria-pressed={inspectorOpen}
+            title="Properties Inspector (⌥⌘I)"
+            onClick={() => setInspectorOpen((v) => !v)}
+            style={{
+              color: inspectorOpen ? "var(--accent)" : "var(--text-secondary)",
+              borderColor: inspectorOpen ? "var(--accent-border)" : undefined,
+            }}
+          >
+            <PanelRight size={15} />
+          </button>
+        )}
       </div>
     </header>
   );

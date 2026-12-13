@@ -143,6 +143,8 @@ export function IntegrationsImportView() {
     activeTenantObj,
     hanaMeta,
     isLiveServerConnected,
+    liveAuthenticated,
+    setAgentConnectOpen,
     inspect,
     pushToast,
     reportApiError,
@@ -158,7 +160,8 @@ export function IntegrationsImportView() {
     hasHanaSandbox: hanaMeta.active,
     isOfflineHanaTenant: isBkqTenant,
   });
-  const showHanaTab = profileConfig.showHanaTabs;
+  const showHanaTab =
+    profileConfig.showHanaTabs || profileConfig.profile === "enterprise_mfg";
 
   const [activeTab, setActiveTab] = useState<"adapters" | "hana">(
     showHanaTab && (hanaMeta.active || isBkqTenant) ? "hana" : "adapters",
@@ -207,11 +210,12 @@ export function IntegrationsImportView() {
   const CUSTOM_TABLE_LIMIT = 50;
 
   useEffect(() => {
-    const nextShowHana = getProfileConfig(activeTenantObj?.business_profile, {
+    const nextCfg = getProfileConfig(activeTenantObj?.business_profile, {
       isLive: isLiveServerConnected,
       hasHanaSandbox: hanaMeta.active,
       isOfflineHanaTenant: isHanaSandboxTenant(activeTenant),
-    }).showHanaTabs;
+    });
+    const nextShowHana = nextCfg.showHanaTabs || nextCfg.profile === "enterprise_mfg";
     setActiveTab(
       nextShowHana && (hanaMeta.active || isHanaSandboxTenant(activeTenant)) ? "hana" : "adapters",
     );
@@ -238,19 +242,19 @@ export function IntegrationsImportView() {
   const integrationsQuery = useQuery({
     queryKey: ["integrations-status", activeTenant],
     queryFn: () => bomcadApi.getIntegrationsStatus(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const credentialsQuery = useQuery({
     queryKey: ["integration-credentials", activeTenant],
     queryFn: () => bomcadApi.listIntegrationCredentials(activeTenant),
-    enabled: isLiveServerConnected && activeTab === "adapters",
+    enabled: liveAuthenticated && activeTab === "adapters",
     retry: false,
   });
 
   const canQueryHanaSandbox =
-    isLiveServerConnected &&
+    liveAuthenticated &&
     showHanaTab &&
     activeTab === "hana" &&
     (hanaMeta.active || activeTenantObj?.has_hana_sandbox !== false);
@@ -263,7 +267,7 @@ export function IntegrationsImportView() {
   });
 
   const liveHanaHasData =
-    isLiveServerConnected && isHanaActiveFromCoverage(hanaCoverageQuery.data);
+    liveAuthenticated && isHanaActiveFromCoverage(hanaCoverageQuery.data);
 
   const hanaCompareQuery = useQuery({
     queryKey: ["hana-compare-source", activeTenant],
@@ -294,7 +298,7 @@ export function IntegrationsImportView() {
         limit: CUSTOM_TABLE_LIMIT,
         offset: customTableOffset,
       }),
-    enabled: isLiveServerConnected && customTableDrawer !== null,
+    enabled: liveAuthenticated && customTableDrawer !== null,
     retry: false,
   });
 
@@ -303,17 +307,17 @@ export function IntegrationsImportView() {
   useQueryErrorToast(
     "HANA coverage query",
     isCoverage404 ? null : hanaCoverageQuery.error,
-    isLiveServerConnected && activeTab === "hana",
+    liveAuthenticated && activeTab === "hana",
   );
   useQueryErrorToast(
     "HANA source comparison",
     isCoverage404 ? null : hanaCompareQuery.error,
-    isLiveServerConnected && activeTab === "hana" && liveHanaHasData,
+    liveAuthenticated && activeTab === "hana" && liveHanaHasData,
   );
   useQueryErrorToast(
     "HANA extension search",
     isCoverage404 ? null : hanaSearchQuery.error,
-    isLiveServerConnected && activeTab === "hana" && liveHanaHasData,
+    liveAuthenticated && activeTab === "hana" && liveHanaHasData,
   );
 
   const connectors = useMemo<ConnectorItem[]>(() => {
@@ -918,7 +922,7 @@ export function IntegrationsImportView() {
         pushToast({
           tone: "ok",
           title: `HANA snapshot committed (MANDT ${String(res.mandt ?? payload.mandt)})`,
-          detail: `${imported}/${discovered} tables imported cleanly into TenantDb.`,
+          detail: `${imported}/${discovered} tables imported cleanly into this workspace.`,
         });
       }
     } catch (err) {
@@ -1085,9 +1089,11 @@ export function IntegrationsImportView() {
           canCommit: true,
           committed: false,
         });
+        const sizeLabel =
+          firstFile.size < 1024 ? `${firstFile.size} B` : `${(firstFile.size / 1024).toFixed(1)} KB`;
         setImportLog({
           tone: "info",
-          text: `Validated payload ${firstFile.name} (${(firstFile.size / 1024).toFixed(1)} KB) in Local Studio Preview. Connect live server to commit /migrations/${kind}.`,
+          text: `Validated ${firstFile.name} (${sizeLabel}) in Preview mode. Connect a live workspace to commit this ${kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} import.`,
         });
         pushToast({ tone: "info", title: `Validated ${firstFile.name} for ${kind} migration (Preview)` });
       }
@@ -1106,7 +1112,7 @@ export function IntegrationsImportView() {
         pushToast({
           tone: "info",
           title: "Preview commit simulated",
-          detail: "Connect live Bomcad server to commit migration to SQLite WAL ledger.",
+          detail: "Connect a live workspace to commit this migration to your books.",
         });
         return;
       }
@@ -1233,6 +1239,43 @@ export function IntegrationsImportView() {
 
       {activeTab === "adapters" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          {/* AI Agents & MCP Bridge Card */}
+          <div className="card" data-testid="integrations-agent-mcp-card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <Plug size={14} />
+                <span>AI Agents &amp; MCP (Claude, Codex, Antigravity, OpenCode)</span>
+              </h2>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setAgentConnectOpen(true)}
+                data-testid="integrations-connect-agent-btn"
+              >
+                <Plug size={13} />
+                <span>Connect Agent</span>
+              </button>
+            </div>
+            <div
+              className="card-body"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+                fontSize: "var(--text-sm)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span>
+                Connect your preferred AI agent over MCP using a scoped workspace token. Agents can read books, engineering, and inventory data and stage drafts in{" "}
+                <strong>Approvals</strong> — nothing posts until you approve.
+              </span>
+              <span className="badge badge-teal">Review-Gated MCP</span>
+            </div>
+          </div>
+
           <div className="grid-2">
             {/* Adapter Readiness Catalog */}
             <div className="card">
@@ -1249,7 +1292,7 @@ export function IntegrationsImportView() {
                 {connectors.length === 0 ? (
                   <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
                     {integrationsQuery.isLoading
-                      ? "Checking adapter readiness from /integrations/status…"
+                      ? "Checking connected integrations…"
                       : "No integration adapters returned."}
                   </div>
                 ) : (
@@ -1832,7 +1875,7 @@ export function IntegrationsImportView() {
                                     kind: `SAP ${m.entityKind}`,
                                     area: "operations",
                                     title: `${m.table}.${m.column} = ${m.value}`,
-                                    status: { label: "Persisted in TenantDb", tone: "teal" },
+                                    status: { label: "Stored in Workspace", tone: "teal" },
                                     deepLink: `bomcad://${activeTenant}/operations/integrations/lineage/${encodeURIComponent(m.entityId)}`,
                                     hanaLineageRef: {
                                       entity: m.entityKind === "Custom Z* Table" ? "table" : m.entityKind,
@@ -2235,7 +2278,7 @@ export function IntegrationsImportView() {
         open={hanaConnectOpen}
         onClose={() => setHanaConnectOpen(false)}
         title="Connect & Sync SAP HANA Sandbox Source"
-        subtitle="Read-only SQL/CSV mirror ingestion into TenantDb with deterministic PII masking and MANDT isolation."
+        subtitle="Read-only SQL/CSV mirror ingestion into this workspace with PII masking and MANDT isolation."
         variant="drawer"
         width="md"
         testId="hana-connect-drawer"
@@ -2464,7 +2507,7 @@ export function IntegrationsImportView() {
         open={customTableDrawer !== null}
         onClose={() => setCustomTableDrawer(null)}
         title={`Custom SAP Table Explorer · ${customTableDrawer ?? ""}`}
-        subtitle="Preserved raw rows stored losslessly in TenantDb (paginated 50 rows/page)."
+        subtitle="Preserved raw rows stored in this workspace (paginated 50 rows/page)."
         variant="drawer"
         width="xl"
         testId="hana-custom-table-drawer"

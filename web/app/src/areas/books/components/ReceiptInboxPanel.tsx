@@ -105,15 +105,14 @@ export function ReceiptInboxPanel({
   stagedPreviewReceipts,
   coaAccounts = [],
 }: ReceiptInboxPanelProps) {
-  const { activeTenant, isLiveServerConnected, authUser, pushToast, reportApiError } =
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
 
   const receiptsQuery = useQuery({
     queryKey: ["books-receipts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -169,10 +168,10 @@ export function ReceiptInboxPanel({
       }
       pushToast({
         tone: "ok",
-        title: `Captured native camera receipt: ${captured.filename}`,
+        title: `Captured receipt photo: ${captured.filename}`,
         detail: captured.ocrText
-          ? "On-device OCR text extracted and ingested to Receipt Inbox."
-          : `${(captured.byteLength / 1024).toFixed(1)} KB ingested to Receipt Inbox.`,
+          ? "On-device text extracted and added to Receipt Inbox."
+          : `${captured.byteLength < 1024 ? `${captured.byteLength} B` : `${(captured.byteLength / 1024).toFixed(1)} KB`} added to Receipt Inbox.`,
       });
     } catch (err) {
       reportApiError("Capture native receipt photo", err);
@@ -248,18 +247,20 @@ export function ReceiptInboxPanel({
         <div className="banner banner-ok">
           <div>
             <strong>
-              {stagedPreviewReceipts.length} binary receipt(s) ingested via ArrayBuffer → Base64
+              {stagedPreviewReceipts.length} receipt(s) staged for review
             </strong>
-            <div className="mono" style={{ fontSize: "var(--text-xs)" }}>
-              Latest: {stagedPreviewReceipts[0].filename} ({stagedPreviewReceipts[0].mimeType},{" "}
-              {stagedPreviewReceipts[0].sizeBytes} bytes, b64:{" "}
-              {stagedPreviewReceipts[0].base64Prefix}…)
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Latest: {stagedPreviewReceipts[0].filename} (
+              {stagedPreviewReceipts[0].sizeBytes < 1024
+                ? `${stagedPreviewReceipts[0].sizeBytes} B`
+                : `${(stagedPreviewReceipts[0].sizeBytes / 1024).toFixed(1)} KB`}
+              )
             </div>
           </div>
         </div>
       )}
 
-      {(liveAuthed || nativeCameraAvailable) && (
+      {(liveAuthenticated || nativeCameraAvailable) && (
         <div className="card" data-testid="receipt-inbox-panel">
           <div className="card-header">
             <h2 className="card-title">
@@ -515,7 +516,7 @@ export function ReceiptInboxPanel({
                       key={s.id}
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "130px 110px 130px 1fr auto",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
                         gap: 6,
                         alignItems: "end",
                       }}

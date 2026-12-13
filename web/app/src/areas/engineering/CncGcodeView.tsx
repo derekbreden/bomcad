@@ -1,17 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { Box, CheckCircle2, Cpu, Layers, Play, Printer, TriangleAlert, Upload } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
 import {
   DEMO_ENGINEERING_PARTS,
   DEMO_NC_TOOLS,
   SAMPLE_HAAS_NC,
   type EngineeringPart,
 } from "../../data/demoWorkspace";
-import { formatDualLength, formatMoney } from "../../lib/format";
+import { arrayBufferToBase64, formatDualLength, formatMoney } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 
@@ -121,8 +122,24 @@ interface FffPrintEstimate {
   machineEnergyCostPerUnit: number;
   unitPrintCost: number;
   bedTotalMinutes: number;
+  ratedFilamentCostPerKg: number;
+  ratedMachineRatePerHr: number;
   fromLiveServer: boolean;
+  isBoundingBoxEstimate?: boolean;
   note?: string;
+}
+
+function roundCents(value: number): number {
+  return Math.round(Math.max(0, value) * 100) / 100;
+}
+
+function parseFiniteNonNegative(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
 }
 
 function formatDurationMinutes(totalMinutes: number): string {
@@ -143,6 +160,7 @@ function estimateLocalFffPrint(params: {
   partsPerBed: number;
   filamentCostPerKg: number;
   machineRatePerHr: number;
+  isBoundingBoxEstimate?: boolean;
 }): FffPrintEstimate {
   const spec = FFF_MATERIALS[params.material];
   const [lx, ly, lz] = params.obbMm.map((v) => (Number.isFinite(v) && v > 0 ? v : 80));
@@ -158,9 +176,9 @@ function estimateLocalFffPrint(params: {
     Math.max(12, ((partVolCm3 * 1000) / volumetricFlowMm3s / 60) * 1.42).toFixed(1),
   );
   const layerCount = Math.max(1, Math.round(lz / Math.max(0.08, params.layerHeightMm)));
-  const materialCostPerUnit = (filamentGrams / 1000) * params.filamentCostPerKg;
-  const machineEnergyCostPerUnit = (printTimeMinutes / 60) * params.machineRatePerHr;
-  const unitPrintCost = materialCostPerUnit + machineEnergyCostPerUnit;
+  const materialCostPerUnit = roundCents((filamentGrams / 1000) * params.filamentCostPerKg);
+  const machineEnergyCostPerUnit = roundCents((printTimeMinutes / 60) * params.machineRatePerHr);
+  const unitPrintCost = Number((materialCostPerUnit + machineEnergyCostPerUnit).toFixed(2));
   return {
     sourceLabel: params.label,
     material: params.material,
@@ -176,7 +194,10 @@ function estimateLocalFffPrint(params: {
     machineEnergyCostPerUnit,
     unitPrintCost,
     bedTotalMinutes: printTimeMinutes * params.partsPerBed * 0.94,
+    ratedFilamentCostPerKg: params.filamentCostPerKg,
+    ratedMachineRatePerHr: params.machineRatePerHr,
     fromLiveServer: false,
+    isBoundingBoxEstimate: params.isBoundingBoxEstimate,
   };
 }
 
@@ -203,65 +224,72 @@ function parseLivePrintResponse(
         : res
   ) as Record<string, unknown>;
 
-  const rawGrams =
+  const parsedGrams = parseFiniteNonNegative(
     summaryObj.filament_grams ??
-    summaryObj.filament_g ??
-    summaryObj.mass_g ??
-    res.filament_grams ??
-    res.filament_g ??
-    res.mass_g;
-  const filamentGrams =
-    typeof rawGrams === "number" && Number.isFinite(rawGrams) && rawGrams > 0
-      ? rawGrams
-      : typeof rawGrams === "string" && Number(rawGrams) > 0
-        ? Number(rawGrams)
-        : localBaseline.filamentGrams;
+      summaryObj.filament_g ??
+      summaryObj.mass_g ??
+      res.filament_grams ??
+      res.filament_g ??
+      res.mass_g,
+  );
+  const filamentGrams = parsedGrams !== null && parsedGrams > 0 ? parsedGrams : localBaseline.filamentGrams;
 
-  const rawMinutes =
+  const parsedMinutes = parseFiniteNonNegative(
     summaryObj.print_time_minutes ??
-    summaryObj.estimated_minutes ??
-    res.print_time_minutes ??
-    res.estimated_minutes;
-  const rawHours = summaryObj.print_time_hours ?? res.print_time_hours;
-  const rawSeconds = summaryObj.seconds ?? summaryObj.print_time_seconds ?? res.seconds;
+      summaryObj.estimated_minutes ??
+      res.print_time_minutes ??
+      res.estimated_minutes,
+  );
+  const parsedHours = parseFiniteNonNegative(summaryObj.print_time_hours ?? res.print_time_hours);
+  const parsedSeconds = parseFiniteNonNegative(
+    summaryObj.seconds ?? summaryObj.print_time_seconds ?? res.seconds,
+  );
 
   let printTimeMinutes = localBaseline.printTimeMinutes;
-  if (typeof rawMinutes === "number" && Number.isFinite(rawMinutes) && rawMinutes > 0) {
-    printTimeMinutes = rawMinutes;
-  } else if (typeof rawMinutes === "string" && Number(rawMinutes) > 0) {
-    printTimeMinutes = Number(rawMinutes);
-  } else if (typeof rawHours === "number" && Number.isFinite(rawHours) && rawHours > 0) {
-    printTimeMinutes = rawHours * 60;
-  } else if (typeof rawSeconds === "number" && Number.isFinite(rawSeconds) && rawSeconds > 0) {
-    printTimeMinutes = rawSeconds / 60;
+  if (parsedMinutes !== null && parsedMinutes > 0) {
+    printTimeMinutes = parsedMinutes;
+  } else if (parsedHours !== null && parsedHours > 0) {
+    printTimeMinutes = parsedHours * 60;
+  } else if (parsedSeconds !== null && parsedSeconds > 0) {
+    printTimeMinutes = parsedSeconds / 60;
   }
 
-  const rawLayers = summaryObj.layer_count ?? summaryObj.layers ?? res.layer_count ?? res.layers;
-  const layerCount =
-    typeof rawLayers === "number" && Number.isFinite(rawLayers) && rawLayers > 0
-      ? Math.round(rawLayers)
-      : localBaseline.layerCount;
+  const parsedLayers = parseFiniteNonNegative(
+    summaryObj.layer_count ?? summaryObj.layers ?? res.layer_count ?? res.layers,
+  );
+  const layerCount = parsedLayers !== null && parsedLayers > 0 ? Math.round(parsedLayers) : localBaseline.layerCount;
 
-  const rawMeters = summaryObj.filament_length_m ?? summaryObj.filament_m ?? res.filament_length_m;
+  const parsedMeters = parseFiniteNonNegative(
+    summaryObj.filament_meters ??
+      summaryObj.filament_length_m ??
+      summaryObj.filament_m ??
+      res.filament_meters ??
+      res.filament_length_m,
+  );
   const filamentMeters =
-    typeof rawMeters === "number" && Number.isFinite(rawMeters) && rawMeters > 0
-      ? rawMeters
+    parsedMeters !== null && parsedMeters > 0
+      ? parsedMeters
       : Number((filamentGrams / (FFF_MATERIALS[fallbackParams.material].densityGcm3 * 2.405)).toFixed(1));
 
-  const materialCostPerUnit = (filamentGrams / 1000) * fallbackParams.filamentCostPerKg;
-  const machineEnergyCostPerUnit = (printTimeMinutes / 60) * fallbackParams.machineRatePerHr;
-  const rawUnitCost =
-    summaryObj.unit_print_cost ??
-    summaryObj.cost_per_unit ??
-    summaryObj.estimated_unit_cost ??
-    res.unit_print_cost ??
-    res.cost_per_unit;
-  const unitPrintCost =
-    typeof rawUnitCost === "number" && Number.isFinite(rawUnitCost) && rawUnitCost > 0
-      ? rawUnitCost
-      : typeof rawUnitCost === "string" && Number(rawUnitCost) > 0
-        ? Number(rawUnitCost)
-        : materialCostPerUnit + machineEnergyCostPerUnit;
+  // Read material_cost and machine_cost directly from the server when provided; fall back to exact rate formulas.
+  // Round sub-components to exact cents and sum them so Mat + Machine ALWAYS equals Per-Unit Print Cost to the penny.
+  const serverMatCost = parseFiniteNonNegative(summaryObj.material_cost ?? res.material_cost);
+  const serverMachineCost = parseFiniteNonNegative(summaryObj.machine_cost ?? res.machine_cost);
+  const materialCostPerUnit = roundCents(
+    serverMatCost ?? (filamentGrams / 1000) * fallbackParams.filamentCostPerKg,
+  );
+  const machineEnergyCostPerUnit = roundCents(
+    serverMachineCost ?? (printTimeMinutes / 60) * fallbackParams.machineRatePerHr,
+  );
+  const unitPrintCost = Number((materialCostPerUnit + machineEnergyCostPerUnit).toFixed(2));
+
+  const serverBedMinutes = parseFiniteNonNegative(
+    summaryObj.bed_total_minutes ?? res.bed_total_minutes,
+  );
+  const bedTotalMinutes =
+    serverBedMinutes !== null && serverBedMinutes > 0
+      ? serverBedMinutes
+      : printTimeMinutes * fallbackParams.partsPerBed * 0.94;
 
   return {
     sourceLabel: fallbackParams.label,
@@ -277,7 +305,9 @@ function parseLivePrintResponse(
     materialCostPerUnit,
     machineEnergyCostPerUnit,
     unitPrintCost,
-    bedTotalMinutes: printTimeMinutes * fallbackParams.partsPerBed * 0.94,
+    bedTotalMinutes,
+    ratedFilamentCostPerKg: fallbackParams.filamentCostPerKg,
+    ratedMachineRatePerHr: fallbackParams.machineRatePerHr,
     fromLiveServer: true,
     note: typeof res.note === "string" ? res.note : undefined,
   };
@@ -426,10 +456,16 @@ function parseLocalNcHonest(source: string): {
 }
 
 export function CncGcodeView() {
+  const queryClient = useQueryClient();
   const {
     activeTenant,
     tenants,
     isLiveServerConnected,
+    liveAuthenticated,
+    selectedPartId: ctxSelectedPartId,
+    setSelectedPartId: setCtxSelectedPartId,
+    selectedCadFileId: ctxSelectedCadFileId,
+    setSelectedCadFileId: setCtxSelectedCadFileId,
     unitDisplay,
     setUnitDisplay,
     inspect,
@@ -446,11 +482,11 @@ export function CncGcodeView() {
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
     queryFn: () => bomcadApi.listMaster(activeTenant, "items", { include_archived: false }),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast("Engineering items", itemsQuery.error, isLiveServerConnected);
+  useQueryErrorToast("Engineering items", itemsQuery.error, liveAuthenticated);
 
   const parts = useMemo<LivePartOption[]>(() => {
     if (!isLiveServerConnected) {
@@ -475,10 +511,13 @@ export function CncGcodeView() {
       });
   }, [isLiveServerConnected, itemsQuery.data]);
 
-  const [selectedPartId, setSelectedPartId] = useState(DEMO_ENGINEERING_PARTS[0].id);
+  const [selectedPartId, setSelectedPartId] = useState(
+    () => ctxSelectedPartId || DEMO_ENGINEERING_PARTS[0].id,
+  );
   const [ncSource, setNcSource] = useState(SAMPLE_HAAS_NC);
   const [ncFilename, setNcFilename] = useState("O04010.nc");
-  const [cadPath, setCadPath] = useState("");
+  const [cncFileId, setCncFileId] = useState<string>("");
+  const [uploadingCad, setUploadingCad] = useState(false);
   const [tools, setTools] = useState<NcToolRow[]>(() =>
     isLiveServerConnected ? [] : DEMO_NC_TOOLS,
   );
@@ -496,7 +535,7 @@ export function CncGcodeView() {
   );
   const [dfmResult, setDfmResult] = useState<DfmSolidSummary | null>(null);
 
-  // Phase 2: Additive / 3D Print (FFF) sub-tab state
+  // Additive / 3D Print (FFF) sub-tab state
   const [subtab, setSubtab] = useState<"cnc" | "additive">("cnc");
   const [printMaterial, setPrintMaterial] = useState<FffMaterialCode>("ASA");
   const [nozzleMm, setNozzleMm] = useState<number>(0.4);
@@ -512,21 +551,25 @@ export function CncGcodeView() {
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
     queryFn: () => bomcadApi.listTenantFiles(activeTenant),
-    enabled: isLiveServerConnected,
+    enabled: liveAuthenticated,
     retry: false,
   });
+
+  const cncCadFiles = useMemo<TenantFileMeta[]>(
+    () =>
+      (filesQuery.data?.files ?? []).filter(
+        (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
+      ),
+    [filesQuery.data],
+  );
 
   const printableFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter((f) => {
         const lower = f.filename.toLowerCase();
         return (
-          lower.endsWith(".stl") ||
-          lower.endsWith(".3mf") ||
-          lower.endsWith(".mesh") ||
-          lower.endsWith(".glb") ||
-          lower.endsWith(".step") ||
-          lower.endsWith(".stp") ||
+          isLocalDirectCadFormat(f.filename) ||
+          requiresServerCadConversion(f.filename) ||
           lower.endsWith(".gcode")
         );
       }),
@@ -536,6 +579,7 @@ export function CncGcodeView() {
   useEffect(() => {
     setPrintEstimate(null);
     setPrintFileId("");
+    setCncFileId("");
     if (isLiveServerConnected) {
       setTools([]);
       setServerCycleMin(null);
@@ -549,20 +593,38 @@ export function CncGcodeView() {
     }
   }, [isLiveServerConnected, activeTenant]);
 
+  // Auto-select uploaded CAD file in BOTH CNC and 3D Print tabs (preferring context selectedCadFileId)
   useEffect(() => {
-    if (parts.length > 0 && !parts.some((p) => p.id === selectedPartId)) {
+    if (!liveAuthenticated) return;
+    if (cncCadFiles.length > 0 && !cncCadFiles.some((f) => f.file_id === cncFileId)) {
+      const preferred =
+        (ctxSelectedCadFileId ? cncCadFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
+        cncCadFiles[0];
+      if (preferred) setCncFileId(preferred.file_id);
+    }
+    if (printableFiles.length > 0 && !printableFiles.some((f) => f.file_id === printFileId)) {
+      const preferred =
+        (ctxSelectedCadFileId ? printableFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
+        printableFiles[0];
+      if (preferred) setPrintFileId(preferred.file_id);
+    }
+  }, [cncCadFiles, cncFileId, ctxSelectedCadFileId, liveAuthenticated, printFileId, printableFiles]);
+
+  useEffect(() => {
+    if (parts.length === 0) return;
+    if (ctxSelectedPartId && parts.some((p) => p.id === ctxSelectedPartId)) {
+      if (selectedPartId !== ctxSelectedPartId) {
+        setSelectedPartId(ctxSelectedPartId);
+      }
+      return;
+    }
+    if (!parts.some((p) => p.id === selectedPartId)) {
       setSelectedPartId(parts[0].id);
     }
-  }, [parts, selectedPartId]);
+  }, [ctxSelectedPartId, parts, selectedPartId]);
 
   const part: LivePartOption | null =
     parts.find((p) => p.id === selectedPartId) ?? parts[0] ?? null;
-
-  useEffect(() => {
-    if (part?.cadFile) {
-      setCadPath(part.cadFile);
-    }
-  }, [part?.id, part?.cadFile]);
 
   const totalCycleMin = useMemo<number | null>(() => {
     if (serverCycleMin !== null) return serverCycleMin;
@@ -572,6 +634,14 @@ export function CncGcodeView() {
   }, [serverCycleMin, tools]);
 
   const handleAnalyzeNc = async () => {
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to run live NC toolpath and CAD revision verification.",
+      });
+      return;
+    }
     setAnalyzingNc(true);
     const expectedSha = part?.cadSha256?.trim() || undefined;
 
@@ -695,7 +765,7 @@ export function CncGcodeView() {
 
       pushToast({
         tone: "ok",
-        title: "Haas / Fanuc NC program analyzed via /cad/nc-analyze",
+        title: "Haas / Fanuc NC program analyzed",
         detail: `${mappedTools.length} tools extracted${
           typeof analysis.estimated_cycle_time_min === "number"
             ? ` · ${analysis.estimated_cycle_time_min.toFixed(2)} min estimated cycle`
@@ -709,9 +779,60 @@ export function CncGcodeView() {
     }
   };
 
+  const handleUploadCadToVault = async (file: File | null) => {
+    if (!file) return;
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Selected ${file.name} (offline preview)`,
+        detail: "Connect to your Bomcad workspace to upload and analyze CAD files.",
+      });
+      return;
+    }
+    if (!liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to upload CAD models to this workspace.",
+      });
+      return;
+    }
+    setUploadingCad(true);
+    try {
+      const buffer = await file.arrayBuffer();
+      const uploaded = await bomcadApi.uploadTenantFile(activeTenant, {
+        filename: file.name,
+        mime_type: file.type || "application/octet-stream",
+        content_base64: arrayBufferToBase64(buffer),
+        linked_entity_kind: "item",
+        linked_entity_id: part?.id || undefined,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
+      setCncFileId(uploaded.file_id);
+      setPrintFileId(uploaded.file_id);
+      setCtxSelectedCadFileId(uploaded.file_id);
+      pushToast({
+        tone: "ok",
+        title: `Uploaded ${uploaded.filename}`,
+        detail: "Ready for CNC machinability and 3D print costing.",
+      });
+    } catch (err) {
+      reportApiError(`Upload ${file.name}`, err);
+    } finally {
+      setUploadingCad(false);
+    }
+  };
+
   const handleAnalyzeStepDfm = async () => {
+    if (isLiveServerConnected && !liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to run CNC machinability analysis.",
+      });
+      return;
+    }
     setAnalyzingDfm(true);
-    const trimmedPath = cadPath.trim();
     const targetName = part?.id ?? "PRT-CNC-01";
     const dimsMm = part?.obbMm ?? [142.0, 96.5, 48.0];
 
@@ -746,8 +867,8 @@ export function CncGcodeView() {
         company: activeCompany,
         display_units: unitDisplay,
       };
-      if (trimmedPath.length > 0) {
-        payload.cad_path = trimmedPath;
+      if (cncFileId) {
+        payload.file_id = cncFileId;
       } else {
         payload.scene = buildBoxScenePayload(
           targetName,
@@ -762,7 +883,7 @@ export function CncGcodeView() {
         setDfmResult(parsed);
         pushToast({
           tone: "ok",
-          title: `STEP / Part DFM analyzed via /cad/cnc-analyze (${parsed.name})`,
+          title: `CAD machinability analyzed (${parsed.name})`,
           detail: `MRR ${parsed.mrrPct.toFixed(1)}% · ${parsed.billetDescription}`,
         });
       } else {
@@ -772,7 +893,7 @@ export function CncGcodeView() {
         });
       }
     } catch (err) {
-      reportApiError("STEP / Part DFM analysis", err);
+      reportApiError("CAD machinability analysis", err);
     } finally {
       setAnalyzingDfm(false);
     }
@@ -852,10 +973,39 @@ export function CncGcodeView() {
   const displayedHoles = dfmResult?.holeCount ?? part?.holeCount ?? null;
   const displayedSetups = dfmResult?.setupCount ?? part?.setupCount ?? null;
 
+  // Keep displayed Mat + Machine ALWAYS equal to Per-Unit Print Cost to the exact penny,
+  // updating immediately whenever Filament Cost ($/kg), Printer + Energy ($/hr), or Parts / Build Plate change.
+  const displayedPrintEstimate = useMemo<FffPrintEstimate | null>(() => {
+    if (!printEstimate) return null;
+    const ratesUnchanged =
+      printEstimate.ratedFilamentCostPerKg === filamentCostPerKg &&
+      printEstimate.ratedMachineRatePerHr === machineRatePerHr;
+    const materialCostPerUnit = ratesUnchanged
+      ? printEstimate.materialCostPerUnit
+      : roundCents((printEstimate.filamentGrams / 1000) * filamentCostPerKg);
+    const machineEnergyCostPerUnit = ratesUnchanged
+      ? printEstimate.machineEnergyCostPerUnit
+      : roundCents((printEstimate.printTimeMinutes / 60) * machineRatePerHr);
+    const unitPrintCost = Number((materialCostPerUnit + machineEnergyCostPerUnit).toFixed(2));
+    const bedTotalMinutes =
+      partsPerBed === printEstimate.partsPerBed
+        ? printEstimate.bedTotalMinutes
+        : printEstimate.printTimeMinutes * partsPerBed * 0.94;
+    return {
+      ...printEstimate,
+      partsPerBed,
+      materialCostPerUnit,
+      machineEnergyCostPerUnit,
+      unitPrintCost,
+      bedTotalMinutes,
+    };
+  }, [filamentCostPerKg, machineRatePerHr, partsPerBed, printEstimate]);
+
   const handleEstimatePrint = async () => {
+    const selectedFile = printableFiles.find((f) => f.file_id === printFileId);
     const label =
-      printableFiles.find((f) => f.file_id === printFileId)?.filename ??
-      (part ? `${part.id} · ${part.name}` : "ASA Probe Enclosure");
+      selectedFile?.filename ??
+      (part ? `${part.id} · ${part.name}` : "Selected Part");
     const obbMm = displayedObb ?? [120, 80, 40];
     const params = {
       label,
@@ -870,12 +1020,33 @@ export function CncGcodeView() {
     };
 
     if (!isLiveServerConnected) {
-      const est = estimateLocalFffPrint(params);
+      const est = estimateLocalFffPrint({ ...params, isBoundingBoxEstimate: true });
       setPrintEstimate(est);
       pushToast({
         tone: "info",
-        title: `3D Print preview estimated (${printMaterial})`,
+        title: `3D print preview estimated (${printMaterial})`,
         detail: `${est.filamentGrams.toFixed(1)} g · ${formatDurationMinutes(est.printTimeMinutes)} · ${formatMoney(est.unitPrintCost)}/unit.`,
+      });
+      return;
+    }
+
+    if (!liveAuthenticated) {
+      pushToast({
+        tone: "info",
+        title: "Sign in required",
+        detail: "Sign in to run live 3D print costing on uploaded CAD models.",
+      });
+      return;
+    }
+
+    // No uploaded 3D file yet: compute an honest bounding-box estimate locally instead of failing with 422.
+    if (!printFileId) {
+      const est = estimateLocalFffPrint({ ...params, isBoundingBoxEstimate: true });
+      setPrintEstimate(est);
+      pushToast({
+        tone: "info",
+        title: `Estimate from bounding box (${printMaterial})`,
+        detail: `${est.filamentGrams.toFixed(1)} g · ${formatMoney(est.unitPrintCost)} / unit. Upload a .stl, .mesh, or .step file for exact mesh volume.`,
       });
       return;
     }
@@ -883,18 +1054,20 @@ export function CncGcodeView() {
     setEstimatingPrint(true);
     try {
       const res = await bomcadApi.postCadPrint(activeTenant, {
-        ...(printFileId ? { file_id: printFileId } : {}),
+        file_id: printFileId,
         material: printMaterial,
         nozzle_mm: nozzleMm,
         layer_height_mm: layerHeightMm,
         infill_pct: infillPct,
         parts_per_bed: partsPerBed,
+        filament_cost_per_kg: filamentCostPerKg,
+        machine_rate_per_hr: machineRatePerHr,
       });
       const parsed = parseLivePrintResponse(res, params);
       setPrintEstimate(parsed);
       pushToast({
         tone: "ok",
-        title: `FFF 3D print estimated via /cad/print (${parsed.material})`,
+        title: `3D print estimate updated (${parsed.material})`,
         detail: `${parsed.filamentGrams.toFixed(1)} g filament · ${formatDurationMinutes(parsed.printTimeMinutes)} · ${formatMoney(parsed.unitPrintCost)} / unit.`,
       });
       inspect({
@@ -913,6 +1086,8 @@ export function CncGcodeView() {
               { label: "Infill / Layers", value: `${parsed.infillPct}% · ${parsed.layerCount} layers`, mono: true },
               { label: "Filament Mass", value: `${parsed.filamentGrams.toFixed(1)} g (${parsed.filamentMeters.toFixed(1)} m)`, mono: true },
               { label: "Print Time / Unit", value: formatDurationMinutes(parsed.printTimeMinutes), mono: true },
+              { label: "Material Cost", value: formatMoney(parsed.materialCostPerUnit), mono: true },
+              { label: "Machine + Energy", value: formatMoney(parsed.machineEnergyCostPerUnit), mono: true },
               { label: "Per-Unit Print Cost", value: formatMoney(parsed.unitPrintCost), mono: true },
             ],
           },
@@ -931,23 +1106,24 @@ export function CncGcodeView() {
         <div>
           <h1 className="view-title">CNC & G-Code Analysis</h1>
           <p className="view-subtitle">
-            Live OBB/MRR/hole machinability metrics, bar billet sizing, Haas/Fanuc NC toolpaths, and Additive FFF 3D-print costing.
+            Machinability metrics, bar stock sizing, Haas/Fanuc NC toolpaths, and 3D print costing from your uploaded CAD files.
           </p>
         </div>
         <div className="view-actions" style={{ flexWrap: "wrap" }}>
           <select
             className="select"
-            style={{ width: 220 }}
+            style={{ width: 210 }}
             value={selectedPartId}
             onChange={(e) => {
               setSelectedPartId(e.target.value);
+              setCtxSelectedPartId(e.target.value || null);
               setDfmResult(null);
             }}
             aria-label="Select machined part"
             disabled={parts.length === 0}
           >
             {parts.length === 0 ? (
-              <option value="">No items in Master Data</option>
+              <option value="">No parts in workspace</option>
             ) : (
               parts.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -958,14 +1134,44 @@ export function CncGcodeView() {
           </select>
           {subtab === "cnc" && (
             <>
-              <input
-                className="input mono"
-                style={{ width: 170 }}
-                placeholder="CAD / STEP path (opt)"
-                value={cadPath}
-                onChange={(e) => setCadPath(e.target.value)}
-                aria-label="CAD or STEP file path"
-              />
+              {isLiveServerConnected && (
+                <>
+                  <select
+                    className="select mono"
+                    style={{ width: 195 }}
+                    value={cncFileId}
+                    onChange={(e) => {
+                      setCncFileId(e.target.value);
+                      setCtxSelectedCadFileId(e.target.value || null);
+                    }}
+                    aria-label="Uploaded CAD file for CNC analysis"
+                  >
+                    {cncCadFiles.length === 0 ? (
+                      <option value="">No 3D CAD file uploaded</option>
+                    ) : (
+                      cncCadFiles.map((f) => (
+                        <option key={f.file_id} value={f.file_id}>
+                          {f.filename}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+                    <Upload size={13} />
+                    <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
+                    <input
+                      type="file"
+                      accept=".step,.stp,.stl,.mesh,.glb,.3mf"
+                      hidden
+                      disabled={uploadingCad}
+                      onChange={(e) => {
+                        void handleUploadCadToVault(e.target.files?.[0] ?? null);
+                        e.currentTarget.value = "";
+                      }}
+                    />
+                  </label>
+                </>
+              )}
               <div className="segmented">
                 {(["dual", "in", "mm"] as const).map((u) => (
                   <button
@@ -1010,16 +1216,34 @@ export function CncGcodeView() {
             </>
           )}
           {subtab === "additive" && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="run-cad-print-btn"
-              onClick={() => void handleEstimatePrint()}
-              disabled={estimatingPrint}
-            >
-              <Play size={13} />
-              <span>{estimatingPrint ? "Estimating…" : "Estimate 3D Print (FFF)"}</span>
-            </button>
+            <>
+              {isLiveServerConnected && (
+                <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+                  <Upload size={13} />
+                  <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
+                  <input
+                    type="file"
+                    accept=".stl,.3mf,.mesh,.glb,.step,.stp,.gcode"
+                    hidden
+                    disabled={uploadingCad}
+                    onChange={(e) => {
+                      void handleUploadCadToVault(e.target.files?.[0] ?? null);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                </label>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="run-cad-print-btn"
+                onClick={() => void handleEstimatePrint()}
+                disabled={estimatingPrint}
+              >
+                <Play size={13} />
+                <span>{estimatingPrint ? "Estimating…" : "Estimate 3D Print (FFF)"}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -1260,14 +1484,14 @@ export function CncGcodeView() {
         </>
       )}
 
-      {/* Phase 2: Additive / 3D Print (FFF) Workbench */}
+      {/* Additive / 3D Print (FFF) Workbench */}
       {subtab === "additive" && (
         <div data-testid="additive-fff-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
                 <Printer size={14} />
-                <span>FFF 3D Print Parameters & Bed Batching (POST /cad/print)</span>
+                <span>3D Print Parameters & Build-Plate Batching</span>
               </h2>
               <span className="badge badge-teal mono">{FFF_MATERIALS[printMaterial].uvWeatherproof}</span>
             </div>
@@ -1393,73 +1617,87 @@ export function CncGcodeView() {
                   <select
                     className="select mono"
                     value={printFileId}
-                    onChange={(e) => setPrintFileId(e.target.value)}
+                    onChange={(e) => {
+                      setPrintFileId(e.target.value);
+                      setCtxSelectedCadFileId(e.target.value || null);
+                    }}
                     aria-label="Uploaded 3D print file"
                   >
-                    <option value="">Selected Part Geometry</option>
-                    {printableFiles.map((f) => (
-                      <option key={f.file_id} value={f.file_id}>
-                        {f.filename}
-                      </option>
-                    ))}
+                    {printableFiles.length === 0 ? (
+                      <option value="">No 3D file uploaded (Bounding Box)</option>
+                    ) : (
+                      printableFiles.map((f) => (
+                        <option key={f.file_id} value={f.file_id}>
+                          {f.filename}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </label>
               )}
             </div>
           </div>
 
-          {printEstimate ? (
+          {isLiveServerConnected && printableFiles.length === 0 && (
+            <div className="banner banner-info">
+              <span>
+                No 3D CAD file uploaded yet. Click <strong>Upload 3D File</strong> above to add a <span className="mono">.stl</span>, <span className="mono">.mesh</span>, or <span className="mono">.step</span> model for exact volume slicing, or run an instant estimate from the part bounding box.
+              </span>
+            </div>
+          )}
+
+          {displayedPrintEstimate ? (
             <div data-testid="additive-fff-result" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}>
               <div className="kpi-grid">
                 <div className="kpi-card">
                   <span className="kpi-label">Filament Mass</span>
-                  <span className="kpi-value mono num">{printEstimate.filamentGrams.toFixed(1)} g</span>
+                  <span className="kpi-value mono num">{displayedPrintEstimate.filamentGrams.toFixed(1)} g</span>
                   <span className="kpi-sub mono">
-                    {printEstimate.filamentMeters.toFixed(1)} m · {(printEstimate.filamentGrams / 10).toFixed(2)} kg / 100 pcs
+                    {displayedPrintEstimate.filamentMeters.toFixed(1)} m · {(displayedPrintEstimate.filamentGrams / 10).toFixed(2)} kg / 100 pcs
                   </span>
                 </div>
                 <div className="kpi-card">
                   <span className="kpi-label">Print Time / Unit</span>
                   <span className="kpi-value mono num">
-                    {formatDurationMinutes(printEstimate.printTimeMinutes)}
+                    {formatDurationMinutes(displayedPrintEstimate.printTimeMinutes)}
                   </span>
                   <span className="kpi-sub mono">
-                    Full bed ({printEstimate.partsPerBed} pcs): {formatDurationMinutes(printEstimate.bedTotalMinutes)}
+                    Full bed ({displayedPrintEstimate.partsPerBed} pcs): {formatDurationMinutes(displayedPrintEstimate.bedTotalMinutes)}
                   </span>
                 </div>
                 <div className="kpi-card">
                   <span className="kpi-label">Per-Unit Print Cost</span>
                   <span className="kpi-value" style={{ color: "var(--accent)" }}>
-                    {formatMoney(printEstimate.unitPrintCost)}
+                    {formatMoney(displayedPrintEstimate.unitPrintCost)}
                   </span>
                   <span className="kpi-sub mono">
-                    Mat {formatMoney(printEstimate.materialCostPerUnit)} · Machine {formatMoney(printEstimate.machineEnergyCostPerUnit)}
+                    Mat {formatMoney(displayedPrintEstimate.materialCostPerUnit)} · Machine {formatMoney(displayedPrintEstimate.machineEnergyCostPerUnit)}
                   </span>
                 </div>
                 <div className="kpi-card">
                   <span className="kpi-label">Slicing Profile</span>
-                  <span className="kpi-value mono num">{printEstimate.layerCount} layers</span>
+                  <span className="kpi-value mono num">{displayedPrintEstimate.layerCount} layers</span>
                   <span className="kpi-sub mono">
-                    {printEstimate.material} · {printEstimate.nozzleMm.toFixed(2)}mm / {printEstimate.layerHeightMm.toFixed(2)}mm · {printEstimate.infillPct}%
+                    {displayedPrintEstimate.material} · {displayedPrintEstimate.nozzleMm.toFixed(2)}mm / {displayedPrintEstimate.layerHeightMm.toFixed(2)}mm · {displayedPrintEstimate.infillPct}%
                   </span>
                 </div>
               </div>
 
               <div className="banner banner-ok">
                 <span>
-                  <strong className="mono">{printEstimate.sourceLabel}:</strong>{" "}
-                  {printEstimate.fromLiveServer
-                    ? "Computed live via POST /cad/print."
-                    : "Preview volumetric FFF estimate."}{" "}
-                  {printEstimate.note ??
-                    `Nozzle ${FFF_MATERIALS[printEstimate.material].nozzleTempC}°C / Bed ${FFF_MATERIALS[printEstimate.material].bedTempC}°C (${FFF_MATERIALS[printEstimate.material].uvWeatherproof}).`}
+                  <strong className="mono">{displayedPrintEstimate.sourceLabel}:</strong>{" "}
+                  {displayedPrintEstimate.fromLiveServer
+                    ? "Calculated from uploaded 3D geometry."
+                    : "Estimate from bounding box."}{" "}
+                  {displayedPrintEstimate.note ??
+                    `Nozzle ${FFF_MATERIALS[displayedPrintEstimate.material].nozzleTempC}°C / Bed ${FFF_MATERIALS[displayedPrintEstimate.material].bedTempC}°C (${FFF_MATERIALS[displayedPrintEstimate.material].uvWeatherproof}).`}
                 </span>
               </div>
             </div>
           ) : (
             <div className="banner banner-info">
               <span>
-                Select polymer material (ASA, PETG, PLA, PA12-CF), nozzle diameter, layer height, and infill %, then click <strong>Estimate 3D Print (FFF)</strong> to calculate filament grams, cycle time, and unit enclosure cost.
+                Select polymer material (ASA, PETG, PLA, PA12-CF), nozzle diameter, layer height, and infill %, then click <strong>Estimate 3D Print (FFF)</strong> to calculate filament mass, print time, and per-unit cost.
               </span>
             </div>
           )}

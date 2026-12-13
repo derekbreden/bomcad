@@ -93,7 +93,7 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
       mimeType: "image/jpeg",
       buffer: Buffer.from(jpegBytes),
     });
-    await expect(page.getByText("Photo: gate-latch-photo.jpg")).toBeVisible();
+    await expect(page.getByText("Photo: gate-latch-photo.jpg").first()).toBeVisible();
 
     // Submit offline field visit into real IndexedDB (bomcad_offline_v1)
     await page.getByRole("button", { name: /Queue Visit Offline/i }).click();

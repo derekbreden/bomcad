@@ -62,6 +62,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
 
   it("exterminates P&L em-dash bug and renders full expanded Balance Sheet (2050, 2200, 2230, 2250, 2310, 2400, 2500, 3300)", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
     const opexRow = screen.getByTestId("pnl-total-opex");
@@ -91,7 +92,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    fireEvent.click(screen.getByRole("button", { name: /Money In/i }));
+    const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
+    fireEvent.click(within(booksNav).getByRole("button", { name: /Money In/i }));
     const batchBtn = screen.getByTestId("friday-batch-invoice-btn");
     expect(batchBtn.textContent).toContain("42");
     fireEvent.click(batchBtn);
@@ -103,6 +105,10 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Operations/i }));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent(
+      "Inspection Required",
+    );
+    expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveAttribute(
+      "data-status",
       "COC_EVIDENCE_MISSING",
     );
 
@@ -120,7 +126,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
     renderApp();
 
-    fireEvent.click(screen.getByRole("button", { name: /Money In/i }));
+    const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
+    fireEvent.click(within(booksNav).getByRole("button", { name: /Money In/i }));
     fireEvent.click(screen.getByRole("button", { name: /Offline Field Visits/i }));
     fireEvent.change(screen.getByLabelText(/Property Notes/i), {
       target: { value: "Mowed North 40 perimeter offline" },
@@ -345,15 +352,16 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
+    window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
-    // Confirm live backend detected and SQLite WAL Live indicator shown
+    // Confirm live backend detected and Saved locally indicator shown
     await waitFor(() => {
-      expect(screen.getByText("SQLite WAL Live")).toBeInTheDocument();
+      expect(screen.getByText("Saved locally")).toBeInTheDocument();
     });
 
     // Live Dimension P&L (kills hardcoded demo rows)
-    fireEvent.click(screen.getByRole("button", { name: /Enterprise \/ Dimension P&L/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^By Enterprise$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("dimension-pnl-statement")).toHaveTextContent(
         "Live 5-Axis Spindle Cell",
@@ -468,12 +476,13 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
         payload: "bomcad://tenants/voss-family-farm/operations/review/PROP-TAURI-77",
       });
     });
-    expect(screen.getByRole("heading", { name: /^Pending Review$/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /^Approvals$/i })).toBeInTheDocument();
     expect(screen.getByTestId("inspector-record-id")).toHaveTextContent("PROP-TAURI-77");
   });
 
-  it("switches to BKQ HANA Sandbox, renders SAP Source Lineage & ZZ_* in Inspector, and surfaces honest 422 MARC.MMSTA=04 toast", async () => {
+  it("switches to BKQ HANA Sandbox, renders SAP Source Lineage & ZZ_* in Inspector, and surfaces honest MARC.MMSTA=04 toast", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
     // Switch Scope selector to Brenner-Kessler Industrial (BKQ HANA Sandbox)
@@ -501,7 +510,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.click(screen.getByTestId("validate-plant-2010-order-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("MARC.MMSTA = 04");
-      expect(screen.getByTestId("toast-error")).toHaveTextContent("422 MARC.MMSTA=04");
+      expect(screen.getByTestId("toast-error")).toHaveTextContent("MARC.MMSTA=04");
     });
 
     // Zero AI crutches anywhere in DOM
@@ -582,10 +591,11 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
+    window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByText("SQLite WAL Live")).toBeInTheDocument();
+      expect(screen.getByText("Saved locally")).toBeInTheDocument();
       expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$25,000.00");
     });
 
@@ -599,7 +609,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByRole("tab", { name: /Books/i })).toBeInTheDocument();
 
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
-    expect(within(booksNav).getByText("Equipment, Livestock, Loans & Tax")).toBeInTheDocument();
+    expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();
   });
 
   it("activates dynamic live HANA metadata (NHP · MANDT 300) from real /hana/coverage without hardcoding BKQ", async () => {
@@ -658,6 +668,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
+    window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
     await waitFor(() => {
@@ -666,5 +677,39 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("PII MASKED");
     expect(screen.getByTestId("sidebar-hana-mandt").textContent).not.toContain("BKQ");
     expect(screen.getByTestId("hana-finance-tab")).toBeInTheDocument();
+  });
+
+  it("guides a fresh 0-user / 0-tenant server into WelcomeSetupView with ZERO fake apex-precision 403 errors, and opens AgentConnectModal", async () => {
+    const requestedPaths: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/api/v2/health") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0", needs_setup: true } });
+      }
+      if (url.pathname === "/api/v2/auth/me") {
+        return jsonResp({ ok: false, error: { code: "UNAUTHORIZED", message: "auth required" } }, 401);
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Create Local Owner Account/i).length).toBeGreaterThan(0);
+    });
+    // Zero requests ever sent to fake demo tenant apex-precision!
+    expect(requestedPaths.some((p) => p.includes("apex-precision"))).toBe(false);
+    expect(document.body.textContent).not.toMatch(/Ask your agent/i);
+  });
+
+  it("opens AgentConnectModal from Topbar Agents button with Screenshot + MCP options and zero in-app chat box", () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    renderApp();
+
+    fireEvent.click(screen.getByTestId("topbar-agents-btn"));
+    expect(screen.getByText(/Screenshot \+ Inspector/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Claude Code/i).length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toMatch(/Ask your agent/i);
   });
 });

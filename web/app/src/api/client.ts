@@ -70,6 +70,8 @@ import type {
   SapAuditAnalyzerRequest,
   SaveMrpExceptionTriageRequest,
   ScrapAndRemakeInput,
+  SeedSampleTenantRequest,
+  SeedSampleTenantResponse,
   ShipSalesOrderRequest,
   ShortageAnalyzerRequest,
   SplitPlannedOrderRequest,
@@ -668,9 +670,16 @@ export interface HanaValidatePlantOrderRequest {
   qty?: string;
 }
 
+export interface HealthResponse {
+  status: string;
+  version?: string;
+  needs_setup?: boolean;
+  [key: string]: unknown;
+}
+
 export const bomcadApi = {
   // Health & Auth
-  health: async (): Promise<{ status: string; version?: string }> => {
+  health: async (): Promise<HealthResponse> => {
     const res = await apiRequest<unknown>("/health");
     if (
       !res ||
@@ -679,7 +688,7 @@ export const bomcadApi = {
     ) {
       throw new BomcadApiError(503, "NON_API_RESPONSE", "Health endpoint did not return JSON status");
     }
-    return res as { status: string; version?: string };
+    return res as HealthResponse;
   },
   authMe: () => apiRequest<AuthMeResponse>("/auth/me"),
   login: (email: string, password: string) =>
@@ -709,6 +718,66 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
+  seedSampleTenant: (body: SeedSampleTenantRequest) =>
+    apiRequest<SeedSampleTenantResponse>("/tenants/seed-sample", {
+      method: "POST",
+      body,
+    }),
+  fetchBinary: async (pathOrUrl: string): Promise<ArrayBuffer> => {
+    const base = getApiBaseUrl();
+    const originFallback =
+      typeof window !== "undefined" &&
+      window.location.origin &&
+      window.location.origin !== "null"
+        ? window.location.origin
+        : "http://localhost";
+
+    let targetUrl: string;
+    if (/^https?:\/\//i.test(pathOrUrl)) {
+      targetUrl = pathOrUrl;
+    } else if (pathOrUrl.startsWith("/api/v2/")) {
+      const rest = pathOrUrl.slice("/api/v2".length);
+      targetUrl = new URL(`${base}${rest}`, originFallback).toString();
+    } else if (pathOrUrl.startsWith("/api/")) {
+      targetUrl = new URL(pathOrUrl, originFallback).toString();
+    } else if (pathOrUrl.startsWith("/")) {
+      targetUrl = new URL(`${base}${pathOrUrl}`, originFallback).toString();
+    } else {
+      targetUrl = new URL(`${base}/${pathOrUrl}`, originFallback).toString();
+    }
+
+    const headers = new Headers();
+    headers.set("Accept", "*/*");
+    const token = getStoredBearerToken();
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+
+    const response = await fetch(targetUrl, {
+      method: "GET",
+      headers,
+      credentials: "include",
+    });
+
+    if (!response.ok) {
+      let code = `HTTP_${response.status}`;
+      let message = response.statusText || "Download failed";
+      let details: unknown = null;
+      try {
+        const json = (await response.json()) as { error?: Partial<ApiErrorShape> };
+        if (json.error) {
+          code = json.error.code ?? code;
+          message = json.error.message ?? message;
+          details = json.error.details ?? null;
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      throw new BomcadApiError(response.status, code, message, details);
+    }
+
+    return await response.arrayBuffer();
+  },
   getTenant: (tenant: string) => apiRequest<TenantSummary>(`/tenants/${encodeURIComponent(tenant)}`),
   getOverview: (
     tenant: string,

@@ -84,20 +84,21 @@ test.describe("Owen CNC — G-Code, Subtractive ECO, 6-dp Remnants, MES Setup/Ru
     // 5. Operations -> Quality & Certs -> honest fail-closed COC_EVIDENCE_MISSING guard
     await opsNav.getByRole("button", { name: /Quality & Certs/i }).click();
     await expect(
-      page.getByRole("heading", { name: /Quality, Fail-Closed CoC & Cert Packets/i }),
+      page.getByRole("heading", { name: /Quality, CoC & Cert Packets/i }),
     ).toBeVisible();
 
     const cocBadge = page.getByTestId("coc-evidence-missing-badge");
-    await expect(cocBadge).toHaveText("COC_EVIDENCE_MISSING");
+    await expect(cocBadge).toHaveText("Inspection Required");
+    await expect(cocBadge).toHaveAttribute("data-status", "COC_EVIDENCE_MISSING");
 
     const blockedRow = page.locator("tr", { hasText: "WO-8824" });
-    await expect(blockedRow).toContainText("COC_EVIDENCE_MISSING");
+    await expect(blockedRow).toContainText("Inspection Required");
     await expect(blockedRow).not.toContainText("PASS · Verified");
 
-    // Attempting Cert Packet on 0-inspection WO-8824 MUST fail closed with 422 COC_EVIDENCE_MISSING
-    await blockedRow.getByRole("button", { name: /Cert Packet/i }).click();
-    await expect(page.getByRole("alert")).toContainText("422 COC_EVIDENCE_MISSING");
-    await expect(blockedRow).toContainText("COC_EVIDENCE_MISSING");
+    // Attempting Cert Packet on 0-inspection WO-8824 MUST fail closed
+    await blockedRow.getByRole("button", { name: /Packet/i }).click();
+    await expect(page.getByRole("alert")).toContainText(/Inspection|measurements|CoC/i);
+    await expect(blockedRow).toContainText("Inspection Required");
     await expect(blockedRow).not.toContainText("PASS · Verified");
   });
 });

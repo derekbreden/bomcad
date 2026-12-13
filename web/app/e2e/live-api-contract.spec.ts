@@ -231,10 +231,10 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
 
     // Boot directly onto #books/reports with live server
     await page.goto("/#books/reports");
-    await expect(page.getByText("SQLite WAL Live")).toBeVisible();
+    await expect(page.getByText("Saved locally")).toBeVisible();
 
     // Verify live Dimension P&L & Cash Flow (zero hardcoded demo numbers)
-    await page.getByRole("button", { name: /Enterprise \/ Dimension P&L/i }).click();
+    await page.getByRole("button", { name: /^By Enterprise$/i }).click();
     await expect(page.getByTestId("dimension-pnl-statement")).toContainText("Live Aerospace Cell");
     await expect(page.getByTestId("dimension-pnl-statement")).toContainText("$40,000.00");
 
@@ -251,7 +251,7 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
         new CustomEvent("bomcad:display", { detail: { theme: "dark", density: "dense" } }),
       );
     });
-    await expect(page.getByRole("heading", { name: /^Pending Review$/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /^Approvals$/i })).toBeVisible();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(page.locator("html")).toHaveAttribute("data-density", "dense");
 

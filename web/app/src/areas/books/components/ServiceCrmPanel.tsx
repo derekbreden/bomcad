@@ -94,10 +94,10 @@ function shiftIsoDays(iso: string, deltaDays: number): string {
 }
 
 export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelProps) {
-  const { activeTenant, isLiveServerConnected, authUser, pushToast, reportApiError } =
+  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
+  const liveAuthed = liveAuthenticated;
 
   // Drawers
   const [customerDrawerOpen, setCustomerDrawerOpen] = useState(false);

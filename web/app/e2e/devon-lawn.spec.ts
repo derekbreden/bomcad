@@ -78,8 +78,8 @@ test.describe("Devon Lawn — 1-Click Friday Batch (42), Banking 1120/Split/Unma
     // Select Local Service profile and verify provisioning works smoothly
     await tenantDialog.getByRole("button", { name: /Local Service/i }).click();
     await tenantDialog.getByLabel("Company Legal Name").fill("Devon Lawn & Turf LLC");
-    await expect(tenantDialog.getByLabel(/Vault Slug/i)).toHaveValue("devon-lawn-turf-llc");
-    await tenantDialog.getByRole("button", { name: /Create Vault & Seed COA/i }).click();
+    await expect(tenantDialog.getByLabel(/Workspace ID/i)).toHaveValue("devon-lawn-turf-llc");
+    await tenantDialog.getByRole("button", { name: /Create Company/i }).click();
 
     await expect(tenantDialog).toHaveCount(0);
     await expect(page.locator(".sidebar-level2")).toContainText("devon-lawn-turf-llc");

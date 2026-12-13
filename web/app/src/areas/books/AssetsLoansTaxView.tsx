@@ -194,6 +194,7 @@ export function AssetsLoansTaxView() {
     tenants,
     hanaMeta,
     isLiveServerConnected,
+    liveAuthenticated,
     authUser,
     setAuthModalOpen,
     inspect,
@@ -250,19 +251,17 @@ export function AssetsLoansTaxView() {
     );
   }, [isAgFarm, activeTenant]);
 
-  const liveAuthed = isLiveServerConnected && Boolean(authUser);
-
   const assetsQuery = useQuery({
     queryKey: ["books-assets", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.assets.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
   const loansQuery = useQuery({
     queryKey: ["books-loans", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.list", {}),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -272,14 +271,14 @@ export function AssetsLoansTaxView() {
       bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.fuel.summary", {
         year: currentTaxYear,
       }),
-    enabled: liveAuthed && profileCfg.showFuelTaxCredit,
+    enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
     retry: false,
   });
 
   const fuelListQuery = useQuery({
     queryKey: ["books-fuel-list", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.fuel.list", {}),
-    enabled: liveAuthed && profileCfg.showFuelTaxCredit,
+    enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
     retry: false,
   });
 
@@ -290,7 +289,7 @@ export function AssetsLoansTaxView() {
         year: currentTaxYear,
         company: activeTenantObj?.companies?.[0],
       }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -301,12 +300,12 @@ export function AssetsLoansTaxView() {
         year: currentTaxYear,
         company: activeTenantObj?.companies?.[0],
       }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
-  useQueryErrorToast("Fixed assets query", assetsQuery.error, liveAuthed);
-  useQueryErrorToast("Loans & LOC query", loansQuery.error, liveAuthed);
+  useQueryErrorToast("Fixed assets query", assetsQuery.error, liveAuthenticated);
+  useQueryErrorToast("Loans & LOC query", loansQuery.error, liveAuthenticated);
 
   const fuelPurchases = useMemo(() => {
     const raw = fuelListQuery.data;
@@ -447,7 +446,7 @@ export function AssetsLoansTaxView() {
     }
   };
 
-  const liveError = liveAuthed ? (assetsQuery.error ?? loansQuery.error) : null;
+  const liveError = liveAuthenticated ? (assetsQuery.error ?? loansQuery.error) : null;
 
   return (
     <>
@@ -553,7 +552,7 @@ export function AssetsLoansTaxView() {
               {assets.length === 0 ? (
                 <tr>
                   <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
-                    {liveAuthed && assetsQuery.isLoading
+                    {liveAuthenticated && assetsQuery.isLoading
                       ? "Loading fixed assets register…"
                       : "No fixed assets registered yet."}
                   </td>
@@ -649,7 +648,7 @@ export function AssetsLoansTaxView() {
               {loans.length === 0 ? (
                 <tr>
                   <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
-                    {liveAuthed && loansQuery.isLoading
+                    {liveAuthenticated && loansQuery.isLoading
                       ? "Loading loans and lines of credit…"
                       : "No loans or lines of credit registered yet."}
                   </td>
@@ -1041,7 +1040,7 @@ export function AssetsLoansTaxView() {
       </div>
 
       {/* Live Form 941 / 943 Payroll Annual Filing Summary */}
-      {liveAuthed && payrollSummaryQuery.data && (
+      {liveAuthenticated && payrollSummaryQuery.data && (
         <div className="card" data-testid="payroll-filing-summary-card">
           <div className="card-header">
             <h2 className="card-title">

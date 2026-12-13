@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { attemptLoopbackExchange, bomcadApi } from "./api/client";
 import { useTenantEventStream } from "./api/sse";
 import { useQueryErrorToast } from "./api/useQueryErrorToast";
+import { AgentConnectModal } from "./components/AgentConnectModal";
 import { AuthModal } from "./components/AuthModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { CreateTenantModal } from "./components/CreateTenantModal";
@@ -10,6 +11,7 @@ import { PropertiesInspector } from "./components/PropertiesInspector";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/ToastStack";
 import { Topbar } from "./components/Topbar";
+import { WelcomeSetupView } from "./components/WelcomeSetupView";
 import { PartsStageView } from "./areas/engineering/PartsStageView";
 import { CncGcodeView } from "./areas/engineering/CncGcodeView";
 import { MaterialsBomView } from "./areas/engineering/MaterialsBomView";
@@ -31,10 +33,12 @@ import { BankingReconView } from "./areas/books/BankingReconView";
 import { ReportsCpaView } from "./areas/books/ReportsCpaView";
 import { AssetsLoansTaxView } from "./areas/books/AssetsLoansTaxView";
 import { DEMO_PROPOSALS, DEMO_QUALITY_CERTS } from "./data/demoWorkspace";
+import { getProfileConfig } from "./lib/profiles";
 import { useOfflineSync } from "./offline/useOfflineSync";
 import {
   AppStateProvider,
   buildHanaMetaFromCoverage,
+  hasExplicitInitialRoute,
   useAppState,
 } from "./state/AppStateContext";
 import type { TenantSummary } from "./types/domain";
@@ -44,8 +48,12 @@ const HANA_PROBE_IGNORE_STATUSES = [404, 401];
 function WorkspaceShell() {
   const {
     destination,
+    navigate,
     sidebarOpen,
+    setSidebarOpen,
     inspectorOpen,
+    setInspectorOpen,
+    tenants,
     activeTenant,
     activeTenantObj,
     setTenants,
@@ -53,16 +61,27 @@ function WorkspaceShell() {
     setLiveHanaMetaForTenant,
     isLiveServerConnected,
     setIsLiveServerConnected,
+    liveAuthenticated,
+    setNeedsSetup,
     authUser,
     setAuthUser,
     handleDeepLink,
+    pushToast,
   } = useAppState();
 
   const [pendingReviewCount, setPendingReviewCount] = useState(
     () => DEMO_PROPOSALS.filter((p) => p.status === "verified").length,
   );
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window === "undefined" ? 1280 : window.innerWidth,
+  );
 
-  const liveAuthenticated = isLiveServerConnected && Boolean(authUser) && Boolean(activeTenant);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const liveOverviewQuery = useQuery({
     queryKey: ["shell-overview", activeTenant],
@@ -156,12 +175,26 @@ function WorkspaceShell() {
     : DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
 
   const offlineSync = useOfflineSync(activeTenant);
-  const stream = useTenantEventStream(activeTenant, liveAuthenticated);
+  const stream = useTenantEventStream(activeTenant, liveAuthenticated, {
+    onEvent: ({ kind, payload }) => {
+      if (kind.trim().toLowerCase() === "proposal.created") {
+        const title =
+          typeof payload?.title === "string" && payload.title.trim().length > 0
+            ? payload.title.trim()
+            : undefined;
+        pushToast({
+          tone: "info",
+          title: "New draft ready for review",
+          detail: title ?? "Open Pending Review to inspect and approve.",
+        });
+      }
+    },
+  });
 
   // One-shot startup bootstrap:
   // 1. Discover Tauri v2 local server info / loopback token & pending deep link.
-  // 2. Probe `/api/v2/health` to set authoritative `isLiveServerConnected`.
-  // 3. Hydrate `/api/v2/auth/me` and `/api/v2/tenants` when live & authenticated.
+  // 2. Probe `/api/v2/health` to set authoritative `isLiveServerConnected` and `needsSetup`.
+  // 3. Hydrate `/api/v2/auth/me` and `/api/v2/tenants` when live; NEVER leave DEMO_TENANTS active on a live server.
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {
@@ -172,23 +205,31 @@ function WorkspaceShell() {
       }
 
       let serverLive = exchange.exchanged;
+      let serverNeedsSetup = false;
       try {
-        await bomcadApi.health();
+        const health = await bomcadApi.health();
         serverLive = true;
+        serverNeedsSetup = Boolean(health.needs_setup);
       } catch {
         // Offline or static Local Studio Preview without backend.
       }
       if (cancelled) return;
-      setIsLiveServerConnected(serverLive);
+      setNeedsSetup(serverNeedsSetup);
 
-      if (exchange.user) {
-        setAuthUser({
-          email: exchange.user.email,
-          display_name: exchange.user.display_name,
-        });
+      if (!serverLive) {
+        setIsLiveServerConnected(false);
+        return;
       }
 
-      if (!serverLive) return;
+      // Skip unauthenticated /auth/me probe on brand-new 0-user servers when loopback didn't sign in,
+      // avoiding a spurious 401 console error during Minute-0 cold start.
+      if (serverNeedsSetup && !exchange.exchanged) {
+        setTenants([]);
+        setActiveTenant("");
+        setAuthUser(null);
+        setIsLiveServerConnected(true);
+        return;
+      }
 
       try {
         const me = await bomcadApi.authMe();
@@ -198,21 +239,42 @@ function WorkspaceShell() {
         let resolvedTenants: TenantSummary[] = [];
         try {
           const tenantList = await bomcadApi.listTenants();
-          resolvedTenants = tenantList.tenants ?? [];
+          resolvedTenants = Array.isArray(tenantList.tenants) ? tenantList.tenants : [];
         } catch {
-          // Keep current tenant list if `/tenants` fails transiently.
+          resolvedTenants = [];
         }
         if (cancelled) return;
+
         if (resolvedTenants.length > 0) {
           setTenants(resolvedTenants);
-          if (!resolvedTenants.some((t) => t.slug === activeTenant)) {
-            setActiveTenant(resolvedTenants[0].slug);
+          const matched = resolvedTenants.find((t) => t.slug === activeTenant);
+          const target = matched ?? resolvedTenants[0];
+          if (!matched) {
+            setActiveTenant(target.slug);
           }
+          if (!hasExplicitInitialRoute() && !exchange.pendingDeepLink) {
+            const cfg = getProfileConfig(target.business_profile, {
+              isLive: true,
+              hasHanaSandbox: Boolean(target.has_hana_sandbox),
+            });
+            navigate(cfg.defaultRoute);
+          }
+        } else {
+          // CRITICAL: 0 tenants on live server -> clear DEMO_TENANTS and open onboarding.
+          setTenants([]);
+          setActiveTenant("");
         }
+
         setAuthUser({ email, display_name: displayName });
+        setNeedsSetup(false);
         setIsLiveServerConnected(true);
       } catch {
-        // Server is live (`isLiveServerConnected = true`), but user is not signed in yet.
+        // Server is live, but user is not signed in yet -> clear DEMO_TENANTS and open clean auth gate.
+        if (cancelled) return;
+        setTenants([]);
+        setActiveTenant("");
+        setAuthUser(null);
+        setIsLiveServerConnected(true);
       }
     };
     void bootstrap();
@@ -269,31 +331,61 @@ function WorkspaceShell() {
     }
   };
 
+  const showAuthGate = isLiveServerConnected && !authUser;
+  const showOnboardingGate = isLiveServerConnected && Boolean(authUser) && tenants.length === 0;
+  const isColdStartGate = showAuthGate || showOnboardingGate;
+
+  const isMobileOverlayActive = !isColdStartGate && viewportWidth <= 780 && sidebarOpen;
+  const isInspectorOverlayActive = !isColdStartGate && viewportWidth < 1024 && inspectorOpen;
+  const showDrawerScrim = isMobileOverlayActive || isInspectorOverlayActive;
+
   const shellClass = [
     "app-shell",
-    !sidebarOpen ? "sidebar-closed" : "",
-    !inspectorOpen ? "inspector-closed" : "",
+    isColdStartGate || !sidebarOpen ? "sidebar-closed" : "",
+    isColdStartGate || !inspectorOpen ? "inspector-closed" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   return (
     <div className={shellClass}>
-      <Topbar offlineSync={offlineSync} streamStatus={stream.status} />
-      {sidebarOpen && (
+      <Topbar
+        offlineSync={offlineSync}
+        streamStatus={stream.status}
+        isColdStartGate={isColdStartGate}
+      />
+      {!isColdStartGate && sidebarOpen && (
         <Sidebar
           pendingReviewCount={effectivePendingReviewCount}
           cocBlockedCount={cocBlockedCount}
           offlineQueuedCount={offlineSync.queued.length}
         />
       )}
+      {showDrawerScrim && (
+        <div
+          className="drawer-scrim"
+          aria-hidden="true"
+          data-testid="drawer-scrim"
+          onClick={() => {
+            if (isMobileOverlayActive) setSidebarOpen(false);
+            if (isInspectorOverlayActive) setInspectorOpen(false);
+          }}
+        />
+      )}
       <main className="main-pane" tabIndex={-1}>
-        {renderDestination()}
+        {showAuthGate ? (
+          <WelcomeSetupView mode="auth" />
+        ) : showOnboardingGate ? (
+          <WelcomeSetupView mode="onboarding" />
+        ) : (
+          renderDestination()
+        )}
       </main>
-      <PropertiesInspector />
+      {!isColdStartGate && <PropertiesInspector />}
       <CommandPalette />
       <CreateTenantModal />
       <AuthModal />
+      <AgentConnectModal />
       <ToastStack />
     </div>
   );

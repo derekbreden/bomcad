@@ -1,9 +1,11 @@
 /**
  * React wrapper for `<bomcad-viewer>` (`/viewer/bomcad-viewer.js`).
  *
- * Per C15:
  * - Local `.mesh`, `.glb`, `.stl` files load immediately in-browser via `el.loadBytes(bytes, { name })`.
- * - `.step`, `.stp`, `.3mf` and persisted remote files load via `src="/api/v2/tenants/{tenant}/cad/models/{fileId}"`.
+ * - Authenticated `/api/v2/...` model URLs fetch converted `.mesh` bytes via `bomcadApi.fetchBinary(...)`
+ *   (sending HttpOnly cookies + Bearer Authorization) and feed `el.loadBytes(...)` directly so Tauri
+ *   WebViews and Bearer-token sessions never hit 401 inside `<bomcad-viewer>`.
+ * - Public non-`/api/v2/` URLs still pass through the `src` attribute directly.
  * - Safely detects WebGL2 & browser runtime so Vitest / jsdom / headless software environments render
  *   a clean non-crashing fallback.
  */
@@ -12,11 +14,43 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { bomcadApi } from "../api/client";
 import type { ThemeMode } from "../types/domain";
 
+export interface BomcadViewerBounds {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export interface BomcadViewerFeatureRef {
+  id?: string;
+  label?: string;
+  key?: string;
+}
+
+export interface BomcadViewerPickGeometry {
+  kind?: "plane" | "cylinder" | "curved" | "straight" | "arc" | "circle" | "curve" | "click" | string;
+  n?: [number, number, number];
+  thru?: [number, number, number];
+  r?: number;
+  d?: number;
+  radius?: number;
+  diameter?: number;
+  axis?: [number, number, number];
+  dir?: [number, number, number];
+  center?: [number, number, number];
+  near?: [number, number, number];
+  a?: [number, number, number];
+  b?: [number, number, number];
+  length?: number;
+  circumference?: number;
+  area?: number;
+  point?: [number, number, number];
+  [key: string]: unknown;
+}
+
 export interface BomcadViewerLoadDetail {
   digest?: string;
   solids?: string[];
   triangles?: number;
-  bounds?: { min: [number, number, number]; max: [number, number, number] };
+  bounds?: BomcadViewerBounds;
   format?: string;
 }
 
@@ -24,17 +58,17 @@ export interface BomcadViewerSelectDetail {
   solid: string | null;
   index?: number;
   triangles?: number;
-  bounds?: { min: [number, number, number]; max: [number, number, number] };
+  bounds?: BomcadViewerBounds;
 }
 
 export interface BomcadViewerPickDetail {
   text: string;
-  pick?: Record<string, unknown>;
+  pick?: BomcadViewerPickGeometry;
   request?: Record<string, unknown>;
   solid?: string | null;
   face?: number | [number, number] | null;
   sources?: Array<Record<string, unknown>> | null;
-  features?: string[];
+  features?: Array<string | BomcadViewerFeatureRef>;
   point?: [number, number, number];
   digest?: string;
 }
@@ -76,6 +110,10 @@ export interface BomcadViewer3DProps {
   selectedSolid?: string | null;
   /** When true, switches non-selected solids (or all solids) to x-ray inspection mode. */
   xray?: boolean;
+  /** When true, hides `<bomcad-viewer>`'s built-in floating toolbar so host React chrome avoids duplicate controls. */
+  hideBuiltinToolbar?: boolean;
+  /** Incrementing signal that frames the full 3D scene in the camera. */
+  frameSignal?: number;
   /** Optional viewport height (default `"420px"`). */
   height?: number | string;
   className?: string;
@@ -85,7 +123,7 @@ export interface BomcadViewer3DProps {
   onSelectSolid?: (detail: BomcadViewerSelectDetail) => void;
   /** Emitted with canonical pick text when the user clicks a face, edge, or part in pick mode. */
   onPick?: (pickText: string, detail: BomcadViewerPickDetail) => void;
-  /** Full-detail pick alias for Wave 2 Engineering views. */
+  /** Full-detail pick alias for Engineering views. */
   onPickFaceEdge?: (detail: BomcadViewerPickDetail) => void;
   onError?: (message: string, detail?: { message?: string; src?: string }) => void;
 }
@@ -94,7 +132,7 @@ const VIEWER_SCRIPT_URL = "/viewer/bomcad-viewer.js";
 let viewerModuleLoadPromise: Promise<void> | null = null;
 
 /**
- * Per C15: `.mesh`, `.glb`, and `.stl` decode directly in `<bomcad-viewer>.loadBytes()`.
+ * `.mesh`, `.glb`, and `.stl` decode directly in `<bomcad-viewer>.loadBytes()`.
  */
 export function isLocalDirectCadFormat(filename?: string | null): boolean {
   if (!filename) return false;
@@ -103,13 +141,74 @@ export function isLocalDirectCadFormat(filename?: string | null): boolean {
 }
 
 /**
- * Per C15: `.step`, `.stp`, and `.3mf` require server-side conversion via
- * `GET /api/v2/tenants/{tenant}/cad/models/{fileId}`.
+ * `.step`, `.stp`, and `.3mf` require server-side conversion to `.mesh`.
  */
 export function requiresServerCadConversion(filename?: string | null): boolean {
   if (!filename) return false;
   const lower = filename.trim().toLowerCase();
   return lower.endsWith(".step") || lower.endsWith(".stp") || lower.endsWith(".3mf");
+}
+
+function isAuthenticatedApiUrl(url?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/api/v2/")) return true;
+  try {
+    const origin =
+      typeof window !== "undefined" && window.location.origin && window.location.origin !== "null"
+        ? window.location.origin
+        : "http://localhost";
+    const parsed = new URL(trimmed, origin);
+    return parsed.pathname.startsWith("/api/v2/");
+  } catch {
+    return trimmed.includes("/api/v2/");
+  }
+}
+
+function isFlatMeshBytes(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 6) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headLen = view.getUint32(0, true);
+  return headLen >= 2 && 4 + headLen <= bytes.byteLength && bytes[4] === 0x7b;
+}
+
+function resolveLoadBytesName(rawName: string | undefined, bytes: Uint8Array): string {
+  const cleaned = rawName?.trim();
+  if (!cleaned) return "model.mesh";
+  // Server `/cad/models/{id}` always serves converted flat `.mesh` payloads; prevent
+  // `scene-file.js` from forcing STL parsing when the original upload ended in `.stl`.
+  if (isFlatMeshBytes(bytes) && /\.stl$/i.test(cleaned)) {
+    return cleaned.replace(/\.stl$/i, ".mesh");
+  }
+  return cleaned;
+}
+
+function normalizeVec3(raw: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length < 3) return undefined;
+  const x = Number(raw[0]);
+  const y = Number(raw[1]);
+  const z = Number(raw[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+  return [x, y, z];
+}
+
+function normalizeBounds(raw: unknown): BomcadViewerBounds | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as { min?: unknown; max?: unknown };
+  const min = normalizeVec3(rec.min);
+  const max = normalizeVec3(rec.max);
+  if (!min || !max) return undefined;
+  return { min, max };
+}
+
+function ensureToolbarStyleRule(): void {
+  if (typeof document === "undefined") return;
+  if (document.querySelector('style[data-bomcad-viewer-host-style="true"]')) return;
+  const style = document.createElement("style");
+  style.dataset.bomcadViewerHostStyle = "true";
+  style.textContent = `bomcad-viewer[data-hide-toolbar="true"]::part(toolbar) { display: none !important; }`;
+  document.head.appendChild(style);
 }
 
 /**
@@ -158,7 +257,7 @@ function ensureViewerScriptLoaded(): Promise<void> {
       existing.addEventListener("load", () => resolve(), { once: true });
       existing.addEventListener(
         "error",
-        () => reject(new Error(`Failed loading ${VIEWER_SCRIPT_URL}`)),
+        () => reject(new Error("Unable to load the 3D viewer module.")),
         { once: true },
       );
       return;
@@ -180,7 +279,7 @@ function ensureViewerScriptLoaded(): Promise<void> {
     };
     script.onerror = () => {
       viewerModuleLoadPromise = null;
-      reject(new Error(`Failed loading ${VIEWER_SCRIPT_URL}`));
+      reject(new Error("Unable to load the 3D viewer module."));
     };
     document.head.appendChild(script);
   });
@@ -198,6 +297,8 @@ export function BomcadViewer3D({
   theme = "auto",
   selectedSolid,
   xray = false,
+  hideBuiltinToolbar = false,
+  frameSignal,
   height = 420,
   className,
   fallback,
@@ -209,10 +310,12 @@ export function BomcadViewer3D({
 }: BomcadViewer3DProps) {
   const webglReady = useMemo(() => supportsWebGL2(), []);
   const viewerRef = useRef<BomcadViewerElement | null>(null);
+  const hadSelectionOrXrayRef = useRef(false);
   const [scriptReady, setScriptReady] = useState<boolean>(
     () => typeof customElements !== "undefined" && Boolean(customElements.get("bomcad-viewer")),
   );
   const [scriptError, setScriptError] = useState<string | null>(null);
+  const [loadingRemote, setLoadingRemote] = useState<boolean>(false);
   const [loadedSolids, setLoadedSolids] = useState<string[]>([]);
 
   const resolvedSrc = useMemo(() => {
@@ -224,6 +327,9 @@ export function BomcadViewer3D({
   const useLocalBytes = Boolean(
     bytes && (!fileName || isLocalDirectCadFormat(fileName)) && !requiresServerCadConversion(fileName),
   );
+  const useAuthenticatedFetch = Boolean(
+    !useLocalBytes && resolvedSrc && isAuthenticatedApiUrl(resolvedSrc),
+  );
 
   // Store latest callbacks in refs so DOM event listeners never churn on re-renders.
   const callbacksRef = useRef({ onLoad, onSelectSolid, onPick, onPickFaceEdge, onError });
@@ -231,6 +337,7 @@ export function BomcadViewer3D({
 
   useEffect(() => {
     if (!webglReady) return;
+    ensureToolbarStyleRule();
     let cancelled = false;
     ensureViewerScriptLoaded()
       .then(() => {
@@ -241,7 +348,7 @@ export function BomcadViewer3D({
       })
       .catch((err) => {
         if (!cancelled) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = err instanceof Error ? err.message : "Unable to load the 3D viewer module.";
           setScriptError(message);
           callbacksRef.current.onError?.(message, { message, src: VIEWER_SCRIPT_URL });
         }
@@ -257,27 +364,65 @@ export function BomcadViewer3D({
     if (!el || !webglReady) return;
 
     const handleLoad = (ev: Event) => {
-      const detail = ((ev as CustomEvent<BomcadViewerLoadDetail>).detail ??
-        {}) as BomcadViewerLoadDetail;
-      if (Array.isArray(detail.solids)) {
-        setLoadedSolids(detail.solids);
+      const raw = ((ev as CustomEvent<Record<string, unknown>>).detail ?? {}) as Record<string, unknown>;
+      const solids = Array.isArray(raw.solids)
+        ? raw.solids.map((s) => String(s)).filter((s) => s.length > 0)
+        : undefined;
+      if (solids) {
+        setLoadedSolids(solids);
       }
+      const detail: BomcadViewerLoadDetail = {
+        digest: typeof raw.digest === "string" ? raw.digest : undefined,
+        solids,
+        triangles: typeof raw.triangles === "number" && Number.isFinite(raw.triangles) ? raw.triangles : undefined,
+        bounds: normalizeBounds(raw.bounds),
+        format: typeof raw.format === "string" ? raw.format : undefined,
+      };
       callbacksRef.current.onLoad?.(detail);
     };
 
     const handleSelect = (ev: Event) => {
-      const detail = ((ev as CustomEvent<BomcadViewerSelectDetail>).detail ?? {
-        solid: null,
-      }) as BomcadViewerSelectDetail;
+      const raw = ((ev as CustomEvent<Record<string, unknown>>).detail ?? {}) as Record<string, unknown>;
+      const detail: BomcadViewerSelectDetail = {
+        solid: typeof raw.solid === "string" && raw.solid.trim().length > 0 ? raw.solid : null,
+        index: typeof raw.index === "number" ? raw.index : undefined,
+        triangles: typeof raw.triangles === "number" && Number.isFinite(raw.triangles) ? raw.triangles : undefined,
+        bounds: normalizeBounds(raw.bounds),
+      };
       callbacksRef.current.onSelectSolid?.(detail);
     };
 
     const handlePick = (ev: Event) => {
-      const detail = ((ev as CustomEvent<BomcadViewerPickDetail>).detail ?? {
-        text: "",
-      }) as BomcadViewerPickDetail;
-      const pickText = typeof detail.text === "string" ? detail.text : "";
-      callbacksRef.current.onPick?.(pickText, detail);
+      const raw = ((ev as CustomEvent<Record<string, unknown>>).detail ?? {}) as Record<string, unknown>;
+      const pickObj =
+        raw.pick && typeof raw.pick === "object" ? (raw.pick as BomcadViewerPickGeometry) : undefined;
+      const point = normalizeVec3(raw.point) ?? normalizeVec3(pickObj?.point);
+      const rawFace = raw.face;
+      let normalizedFace: number | [number, number] | null = null;
+      if (Array.isArray(rawFace) && rawFace.length >= 2) {
+        normalizedFace = [Number(rawFace[0]), Number(rawFace[1])];
+      } else if (typeof rawFace === "number" && Number.isFinite(rawFace)) {
+        normalizedFace = rawFace >= 0 ? rawFace : null;
+      }
+      const rawFeatures = Array.isArray(raw.features)
+        ? (raw.features as Array<string | BomcadViewerFeatureRef>)
+        : undefined;
+
+      const detail: BomcadViewerPickDetail = {
+        text: typeof raw.text === "string" ? raw.text : "",
+        pick: pickObj,
+        request:
+          raw.request && typeof raw.request === "object"
+            ? (raw.request as Record<string, unknown>)
+            : undefined,
+        solid: typeof raw.solid === "string" ? raw.solid : null,
+        face: normalizedFace,
+        sources: Array.isArray(raw.sources) ? (raw.sources as Array<Record<string, unknown>>) : null,
+        features: rawFeatures,
+        point,
+        digest: typeof raw.digest === "string" ? raw.digest : undefined,
+      };
+      callbacksRef.current.onPick?.(detail.text, detail);
       callbacksRef.current.onPickFaceEdge?.(detail);
     };
 
@@ -286,7 +431,7 @@ export function BomcadViewer3D({
         message?: string;
         src?: string;
       };
-      const message = detail.message ?? "Unable to load 3D CAD model";
+      const message = detail.message ?? "Unable to load 3D CAD model.";
       callbacksRef.current.onError?.(message, detail);
     };
 
@@ -317,38 +462,97 @@ export function BomcadViewer3D({
     }
   }, [mode, webglReady, scriptReady]);
 
+  // Trigger camera frame when requested by host toolbar.
+  useEffect(() => {
+    if (!frameSignal) return;
+    const el = viewerRef.current;
+    if (!el || !webglReady || !scriptReady) return;
+    if (typeof el.frame === "function") {
+      el.frame();
+    }
+  }, [frameSignal, webglReady, scriptReady]);
+
   // Load local binary bytes (`.mesh` / `.glb` / `.stl`) via `el.loadBytes`.
   useEffect(() => {
     const el = viewerRef.current;
     if (!el || !webglReady || !scriptReady || !useLocalBytes || !bytes) return;
-    if (typeof el.loadBytes !== "function") return;
-    try {
-      const result = el.loadBytes(bytes, {
-        name: fileName,
-        file: fileName,
-      });
-      if (result && typeof (result as Promise<void>).catch === "function") {
-        void (result as Promise<void>).catch((err: unknown) => {
-          const message = err instanceof Error ? err.message : String(err);
-          callbacksRef.current.onError?.(message, { message });
-        });
+    let cancelled = false;
+
+    const load = async () => {
+      if (typeof el.loadBytes !== "function" && typeof customElements !== "undefined") {
+        await customElements.whenDefined("bomcad-viewer");
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      if (cancelled || typeof el.loadBytes !== "function") return;
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const safeName = resolveLoadBytesName(fileName, u8);
+      await el.loadBytes(u8, { name: safeName, file: safeName });
+    };
+
+    void load().catch((err: unknown) => {
+      if (cancelled) return;
+      const message = err instanceof Error ? err.message : "Unable to read 3D CAD file.";
       callbacksRef.current.onError?.(message, { message });
-    }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [bytes, fileName, scriptReady, useLocalBytes, webglReady]);
 
-  // Sync programmatic solid selection and x-ray inspection state.
+  // Authenticated binary fetch for `/api/v2/...` CAD model endpoints so Bearer & Tauri sessions work cleanly.
+  useEffect(() => {
+    const el = viewerRef.current;
+    if (!el || !webglReady || !scriptReady || !useAuthenticatedFetch || !resolvedSrc) {
+      setLoadingRemote(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRemote(true);
+
+    const loadAuthenticated = async () => {
+      const buffer = await bomcadApi.fetchBinary(resolvedSrc);
+      if (cancelled) return;
+      if (typeof el.loadBytes !== "function" && typeof customElements !== "undefined") {
+        await customElements.whenDefined("bomcad-viewer");
+      }
+      if (cancelled || typeof el.loadBytes !== "function") return;
+      const u8 = new Uint8Array(buffer);
+      const safeName = resolveLoadBytesName(fileName, u8);
+      await el.loadBytes(u8, { name: safeName, file: safeName });
+      if (!cancelled) {
+        setLoadingRemote(false);
+      }
+    };
+
+    void loadAuthenticated().catch((err: unknown) => {
+      if (cancelled) return;
+      setLoadingRemote(false);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const cleanMsg =
+        /401|403|unauth/i.test(rawMsg)
+          ? "Sign in to load this 3D model."
+          : rawMsg || "Unable to load 3D CAD model.";
+      callbacksRef.current.onError?.(cleanMsg, { message: cleanMsg, src: resolvedSrc });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedSrc, fileName, scriptReady, useAuthenticatedFetch, webglReady]);
+
+  // Sync programmatic solid selection and x-ray inspection state without clearing picks on initial load.
   useEffect(() => {
     const el = viewerRef.current;
     if (!el || !webglReady || !scriptReady) return;
     if (selectedSolid && typeof el.select === "function") {
+      hadSelectionOrXrayRef.current = true;
       el.select(selectedSolid);
-    } else if (!selectedSolid && typeof el.clear === "function") {
+    } else if (!selectedSolid && !xray && hadSelectionOrXrayRef.current && typeof el.clear === "function") {
+      hadSelectionOrXrayRef.current = false;
       el.clear();
     }
     if (xray) {
+      hadSelectionOrXrayRef.current = true;
       if (selectedSolid && typeof el.only === "function") {
         el.only([selectedSolid]);
       } else if (loadedSolids.length > 0 && typeof el.xray === "function") {
@@ -383,31 +587,62 @@ export function BomcadViewer3D({
         }}
       >
         <strong style={{ color: "var(--text-primary)", fontSize: "13px" }}>
-          {scriptError ? "3D Viewer Module Unavailable" : "WebGL2 3D Viewport Unavailable"}
+          {scriptError ? "3D Viewer Unavailable" : "Interactive 3D Viewport Unavailable"}
         </strong>
         <span style={{ fontSize: "12px", maxWidth: "420px" }}>
           {scriptError
             ? scriptError
-            : "This browser or test environment does not expose WebGL2. Switch to schematic inspection or open in a WebGL2 browser."}
+            : "This browser environment does not support WebGL2. Switch to Schematic View or open in a WebGL2-capable browser."}
         </span>
       </div>
     );
   }
 
-  return React.createElement("bomcad-viewer", {
-    ref: (node: BomcadViewerElement | null) => {
-      viewerRef.current = node;
-    },
-    className,
-    src: !useLocalBytes ? resolvedSrc : undefined,
-    file: fileName,
-    mode,
-    theme,
-    "data-testid": "bomcad-viewer-3d",
-    style: {
-      display: "block",
-      width: "100%",
-      height: styleHeight,
-    },
-  });
+  return (
+    <div
+      style={{
+        position: "relative",
+        width: "100%",
+        height: styleHeight,
+        overflow: "hidden",
+      }}
+    >
+      {React.createElement("bomcad-viewer", {
+        ref: (node: BomcadViewerElement | null) => {
+          viewerRef.current = node;
+        },
+        className,
+        src: !useLocalBytes && !useAuthenticatedFetch ? resolvedSrc : undefined,
+        file: fileName,
+        mode,
+        theme,
+        "data-hide-toolbar": hideBuiltinToolbar ? "true" : undefined,
+        "data-testid": "bomcad-viewer-3d",
+        style: {
+          display: "block",
+          width: "100%",
+          height: "100%",
+        },
+      })}
+      {loadingRemote && (
+        <div
+          data-testid="bomcad-viewer-loading"
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "color-mix(in srgb, var(--bg-panel) 72%, transparent)",
+            color: "var(--text-secondary)",
+            fontSize: "13px",
+            fontWeight: 500,
+            pointerEvents: "none",
+          }}
+        >
+          Loading 3D geometry…
+        </div>
+      )}
+    </div>
+  );
 }
