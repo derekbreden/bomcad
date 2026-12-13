@@ -508,47 +508,67 @@ private struct OverviewSectionView: View {
         }
     }
 
+    private func overviewGrid<Content: View>(
+        items: Int, minWidth: CGFloat, @ViewBuilder content: () -> Content
+    ) -> some View {
+        let gap = Spacing.m
+        let cells = content()
+        func grid(_ columns: Int) -> some View {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: gap, alignment: .topLeading), count: columns),
+                spacing: gap
+            ) { cells }
+            .frame(minWidth: CGFloat(columns) * minWidth + CGFloat(columns - 1) * gap)
+        }
+        return ViewThatFits(in: .horizontal) {
+            grid(items)
+            if items == 6 { grid(3) }
+            grid(2)
+            grid(1)
+        }
+    }
+
     private func kpiStrip(_ ov: ErpOverview) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: Spacing.m)], spacing: Spacing.m) {
+        overviewGrid(items: 6, minWidth: 185) {
             KpiCard(
-                title: "Legal Entities",
+                title: "Legal entities",
                 value: "\(ov.companies.count)",
                 subtitle: "\(ov.plants.count) plants · FY\(ov.fiscalYear)",
                 tint: Palette.marine
             )
             KpiCard(
-                title: "Event Store",
+                title: "Events",
                 value: ov.eventCount.formatted(),
                 subtitle: ov.allLedgersReconciled ? "All GL variances 0.00" : "Variance detected",
                 tint: ov.allLedgersReconciled ? Palette.pass : Palette.fail
             )
             KpiCard(
-                title: "Group Consolidation",
+                title: "Consolidation",
                 value: ov.consolidation.map { $0.isBalanced ? "Balanced" : "Unbalanced" } ?? "Single / Unposted",
                 subtitle: ov.consolidation.map {
-                    "Diff \($0.balanceDifference) \($0.reportingCurrency) · \($0.eliminationsCount) IC elims"
+                    "\($0.balanceDifference) \($0.reportingCurrency) gap · \($0.eliminationsCount) eliminations"
                 } ?? "Post multi-entity journals",
                 tint: ov.consolidation?.isBalanced == true ? Palette.pass : .secondary
             )
             KpiCard(
-                title: "MRP Exceptions",
+                title: "MRP exceptions",
                 value: ov.mrp.map { "\($0.exceptionsCount)" } ?? "—",
                 subtitle: ov.mrp.map {
-                    "\($0.plannedOrdersCount) planned · \($0.overloadedWorkCenters) overloaded WCs"
+                    "\($0.plannedOrdersCount) planned · \($0.overloadedWorkCenters) overloads"
                 } ?? "No MRP snapshot",
                 tint: (ov.mrp?.exceptionsCount ?? 0) > 0 ? Palette.warning : Palette.pass
             )
             KpiCard(
-                title: "SAP Shadow Anomalies",
+                title: "SAP discrepancies",
                 value: ov.sap.map { "\($0.totalAnomalies)" } ?? "0",
                 subtitle: ov.sap.map {
-                    "\($0.criticalCount) critical · \($0.rescuePlanCount) rescue plans"
+                    "\($0.criticalCount) critical · \($0.rescuePlanCount) \($0.rescuePlanCount == 1 ? "rescue plan" : "rescue plans")"
                 } ?? "No SAP extracts",
                 tint: (ov.sap?.criticalCount ?? 0) > 0 ? Palette.fail : ((ov.sap?.totalAnomalies ?? 0) > 0 ? Palette.warning : Palette.pass)
             )
             KpiCard(
-                title: "7-Country Compliance",
-                value: ov.compliance.total > 0 ? "\(ov.compliance.passed)/\(ov.compliance.total) Valid" : "0 Artifacts",
+                title: "Statutory checks",
+                value: ov.compliance.total > 0 ? "\(ov.compliance.passed)/\(ov.compliance.total) valid" : "0 Artifacts",
                 subtitle: complianceSubtitle(ov.compliance),
                 tint: ov.compliance.failed == 0 ? Palette.pass : Palette.fail
             )
@@ -566,47 +586,59 @@ private struct OverviewSectionView: View {
         return "\(codes.joined(separator: "·")) verified"
     }
 
+    private struct OperationHeading<Content: View>: View {
+        @ViewBuilder let content: Content
+
+        var body: some View {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { content }
+                    .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 4) { content }
+            }
+        }
+    }
+
     private func phase2OperationsCard(_ p2: ErpOverview.Phase2OperationsSummary) -> some View {
-        ErpCard(title: "Shop-Floor Execution & Agentic Operations (WMS · 3D MES · Plant PM · Copilots)", systemImage: "gearshape.2.fill") {
+        ErpCard(title: "Plant operations", systemImage: "gearshape.2.fill") {
             VStack(alignment: .leading, spacing: Spacing.m) {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: Spacing.m)], alignment: .leading, spacing: Spacing.m) {
+                overviewGrid(items: 4, minWidth: 220) {
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Label("WMS Warehouse", systemImage: "shippingbox.fill")
+                        OperationHeading {
+                            Label("Warehouse", systemImage: "shippingbox.fill")
                                 .font(.callout.weight(.semibold))
                             BadgePill(
-                                p2.wms.conservationVerified ? "Conservation OK" : "Idle",
+                                p2.wms.conservationVerified ? "Balanced" : "Idle",
                                 tint: p2.wms.conservationVerified ? Palette.pass : .secondary
                             )
                         }
-                        Text("\(p2.wms.binsCount) bins (\(p2.wms.occupiedBins) occupied) · \(p2.wms.wavesCount) waves · \(p2.wms.handlingUnitsCount) SSCC-18 HUs")
+                        Text("\(p2.wms.occupiedBins) of \(p2.wms.binsCount) bins occupied · \(p2.wms.wavesCount) waves · \(p2.wms.handlingUnitsCount) handling units")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("\(p2.wms.eventCount) wms.* events")
+                        Text("\(p2.wms.eventCount) warehouse events")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Label("3D MES Kiosk", systemImage: "cube.transparent.fill")
+                        OperationHeading {
+                            Label("Shop floor", systemImage: "cube.transparent.fill")
                                 .font(.callout.weight(.semibold))
                             BadgePill(
-                                p2.mes.stationsCount > 0 ? "\(p2.mes.stationsCount) Stations" : "Standby",
+                                p2.mes.stationsCount > 0 ? "\(p2.mes.stationsCount) stations" : "Standby",
                                 tint: p2.mes.stationsCount > 0 ? Palette.marine : .secondary
                             )
                         }
-                        Text("\(p2.mes.dispatchItemsCount) queued · \(p2.mes.executionsCount) runs · \(p2.mes.genealogyLinksCount) genealogy · \(p2.mes.frozenAsBuiltCount) as-built")
+                        Text("\(p2.mes.dispatchItemsCount) queued · \(p2.mes.executionsCount) \(p2.mes.executionsCount == 1 ? "run" : "runs") · \(p2.mes.genealogyLinksCount) trace links · \(p2.mes.frozenAsBuiltCount) as-built")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("\(p2.mes.eventCount) mes.* events")
+                        Text("\(p2.mes.eventCount) production events")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Label("Plant Maintenance", systemImage: "wrench.and.screwdriver.fill")
+                        OperationHeading {
+                            Label("Maintenance", systemImage: "wrench.and.screwdriver.fill")
                                 .font(.callout.weight(.semibold))
                             BadgePill(
                                 p2.maintenance.activeBreakdownsCount > 0
@@ -617,20 +649,20 @@ private struct OverviewSectionView: View {
                                     : (p2.maintenance.duePmOrdersCount > 0 ? Palette.warning : Palette.pass)
                             )
                         }
-                        Text("\(p2.maintenance.equipmentCount) equipment · \(p2.maintenance.pmPlansCount) PM plans · \(p2.maintenance.ordersCount) orders")
+                        Text("\(p2.maintenance.equipmentCount) assets · \(p2.maintenance.pmPlansCount) PM plans · \(p2.maintenance.ordersCount) orders")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("\(p2.maintenance.eventCount) pm.* events")
+                        Text("\(p2.maintenance.eventCount) maintenance events")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Label("Copilots & PDFs", systemImage: "sparkles")
+                        OperationHeading {
+                            Label("Copilots", systemImage: "sparkles")
                                 .font(.callout.weight(.semibold))
                             BadgePill(
-                                "\(p2.docs.templatesAvailable) PDF / PDF/A-3b",
+                                "\(p2.docs.templatesAvailable) PDF templates",
                                 tint: Palette.marine
                             )
                         }
@@ -640,7 +672,7 @@ private struct OverviewSectionView: View {
                         Button {
                             model.section = .copilotsDocs
                         } label: {
-                            Label("Open Copilots & Export PDFs", systemImage: "arrow.right.circle")
+                            Label("Review requests and PDFs", systemImage: "arrow.right.circle")
                         }
                         .buttonStyle(.link)
                         .font(.caption.weight(.medium))
@@ -1649,7 +1681,7 @@ private struct AuditComplianceSectionView: View {
         let countries = Set(comp.artifacts.map { String($0.jurisdiction.prefix(2)).uppercased() }).sorted().joined(separator: " · ")
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Spacing.m), count: 4), spacing: Spacing.m) {
             KpiCard(
-                title: "SAP Shadow Anomalies",
+                title: "SAP discrepancies",
                 value: "\(sap.summary.totalAnomalies)",
                 subtitle: "\(sap.summary.criticalCount) critical · \(sap.summary.errorCount) error · \(sap.summary.warningCount) warning",
                 tint: sap.summary.criticalCount > 0 ? Palette.fail : Palette.warning
