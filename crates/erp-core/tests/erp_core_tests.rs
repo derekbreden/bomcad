@@ -1003,3 +1003,33 @@ fn journal_line_try_with_functional_rejects_overflow() {
         .expect_err("functional conversion overflow must return Err(Validation)");
     assert!(matches!(err, ErpError::Validation(_)));
 }
+
+#[test]
+fn competing_orders_cannot_claim_the_same_bill() {
+    let tmp = TempDir::new().unwrap();
+    let memory = InMemoryEventStore::new();
+    let local = JsonlSqliteStore::open(tmp.path()).unwrap();
+    let server = SqliteWalServerStore::open(tmp.path().join("server.sqlite")).unwrap();
+    let stores: [&dyn EventStore; 3] = [&memory, &local, &server];
+    for store in stores {
+        let post = |order: &str, bill: &str| {
+            let event = |kind: &str, id: &str, name: &str| {
+                EventEnvelope::new("DE01", None, "approver", "test", kind, id, name, json!({}))
+            };
+            store.append_expected_all(
+                &[("po", order, 0), ("ap", bill, 0)],
+                &[
+                    event("po", order, "po.invoice_matched"),
+                    event("ap", bill, "ap.invoice_posted"),
+                ],
+            )
+        };
+        post("order-1", "bill-1").unwrap();
+        for result in [post("order-2", "bill-1"), post("order-1", "bill-2")] {
+            assert!(matches!(result, Err(ErpError::ConcurrencyConflict { .. })));
+        }
+        assert_eq!(store.export_snapshot().unwrap().len(), 2);
+        post("order-2", "bill-2").unwrap();
+        assert_eq!(store.export_snapshot().unwrap().len(), 4);
+    }
+}

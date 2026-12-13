@@ -101,6 +101,22 @@ pub trait EventStore: Send + Sync {
         self.append(events)
     }
 
+    /// Commit only if every (aggregate type, id, version) still matches at write time.
+    /// Custom stores must implement an atomic check before supporting multi-stream writes.
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        match expected {
+            [] => self.append(events),
+            &[(kind, id, version)] => self.append_expected(kind, id, version, events),
+            _ => Err(ErpError::Storage(
+                "store does not support atomic multi-stream version checks".into(),
+            )),
+        }
+    }
+
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>>;
     fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>>;
     fn latest_seq(&self) -> ErpResult<u64>;
@@ -143,25 +159,32 @@ impl InMemoryEventStore {
     }
 }
 
+fn check_version(kind: &str, id: &str, expected: u64, actual: u64) -> ErpResult<()> {
+    if actual != expected {
+        return Err(ErpError::ConcurrencyConflict {
+            aggregate: format!("{kind}:{id}"),
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn check_sqlite_versions(conn: &Connection, expected: &[(&str, &str, u64)]) -> ErpResult<()> {
+    for &(kind, id, version) in expected {
+        let actual = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+            params![kind, id],
+            |r| r.get(0),
+        )?;
+        check_version(kind, id, version, actual)?;
+    }
+    Ok(())
+}
+
 impl EventStore for InMemoryEventStore {
     fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
-        let mut g = self
-            .inner
-            .write()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let mut appended = Vec::with_capacity(events.len());
-        for ev in events {
-            if g.seen.contains(&ev.id) {
-                continue;
-            }
-            let mut e = ev.clone();
-            let seq = (g.events.len() as u64) + 1;
-            e.seq = Some(seq);
-            g.seen.insert(e.id);
-            g.events.push(e.clone());
-            appended.push(e);
-        }
-        Ok(appended)
+        self.append_expected_all(&[], events)
     }
 
     fn append_expected(
@@ -171,21 +194,23 @@ impl EventStore for InMemoryEventStore {
         expected_version: u64,
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
+        self.append_expected_all(&[(aggregate_type, aggregate_id, expected_version)], events)
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
         let mut g = self
             .inner
             .write()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let actual = g
-            .events
-            .iter()
-            .filter(|e| e.aggregate_type == aggregate_type && e.aggregate_id == aggregate_id)
-            .count() as u64;
-        if actual != expected_version {
-            return Err(ErpError::ConcurrencyConflict {
-                aggregate: format!("{aggregate_type}:{aggregate_id}"),
-                expected: expected_version,
-                actual,
-            });
+        for &(kind, id, version) in expected {
+            let actual = g.events.iter()
+                .filter(|e| e.aggregate_type == kind && e.aggregate_id == id)
+                .count() as u64;
+            check_version(kind, id, version, actual)?;
         }
         let mut appended = Vec::with_capacity(events.len());
         for ev in events {
@@ -883,7 +908,7 @@ impl JsonlSqliteStore {
 
     fn append_locked(
         &self,
-        expected: Option<(&str, &str, u64)>,
+        expected: &[(&str, &str, u64)],
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
         let mut conn = self
@@ -894,25 +919,11 @@ impl JsonlSqliteStore {
 
         // Sync unsynced on-disk JSONL segments BEFORE checking OCC expected_version and BEFORE
         // deduplicating/inserting incoming events into SQLite or buffering lines for disk write.
-        if expected.is_some() {
-            self.sync_events_in_tx(&tx)?;
-        } else {
+        if expected.is_empty() {
             self.sync_target_segments_in_tx(&tx, events)?;
-        }
-
-        if let Some((aggregate_type, aggregate_id, expected_version)) = expected {
-            let actual: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-                params![aggregate_type, aggregate_id],
-                |r| r.get(0),
-            )?;
-            if actual as u64 != expected_version {
-                return Err(ErpError::ConcurrencyConflict {
-                    aggregate: format!("{aggregate_type}:{aggregate_id}"),
-                    expected: expected_version,
-                    actual: actual as u64,
-                });
-            }
+        } else {
+            self.sync_events_in_tx(&tx)?;
+            check_sqlite_versions(&tx, expected)?;
         }
 
         if events.is_empty() {
@@ -1331,7 +1342,7 @@ impl EventStore for JsonlSqliteStore {
         if events.is_empty() {
             return Ok(vec![]);
         }
-        self.append_locked(None, events)
+        self.append_locked(&[], events)
     }
 
     fn append_expected(
@@ -1341,7 +1352,15 @@ impl EventStore for JsonlSqliteStore {
         expected_version: u64,
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
-        self.append_locked(Some((aggregate_type, aggregate_id, expected_version)), events)
+        self.append_expected_all(&[(aggregate_type, aggregate_id, expected_version)], events)
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        self.append_locked(expected, events)
     }
 
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
@@ -1574,21 +1593,7 @@ impl EventStore for SqliteWalServerStore {
         if events.is_empty() {
             return Ok(vec![]);
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut appended = Vec::with_capacity(events.len());
-        for ev in events {
-            if let Some(seq) = insert_event_row(&tx, ev)? {
-                let mut ret = ev.clone();
-                ret.seq = Some(seq);
-                appended.push(ret);
-            }
-        }
-        tx.commit()?;
-        Ok(appended)
+        self.append_expected_all(&[], events)
     }
 
     fn append_expected(
@@ -1598,23 +1603,20 @@ impl EventStore for SqliteWalServerStore {
         expected_version: u64,
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
+        self.append_expected_all(&[(aggregate_type, aggregate_id, expected_version)], events)
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let actual: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-            params![aggregate_type, aggregate_id],
-            |r| r.get(0),
-        )?;
-        if actual as u64 != expected_version {
-            return Err(ErpError::ConcurrencyConflict {
-                aggregate: format!("{aggregate_type}:{aggregate_id}"),
-                expected: expected_version,
-                actual: actual as u64,
-            });
-        }
+        check_sqlite_versions(&tx, expected)?;
         let mut appended = Vec::with_capacity(events.len());
         for ev in events {
             if let Some(seq) = insert_event_row(&tx, ev)? {
