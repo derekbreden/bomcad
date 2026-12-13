@@ -269,27 +269,46 @@ struct ReceiptValuation {
     layer_delta: LayerDelta,
 }
 
+/// Validated, balanced movement events prepared for single-batch atomic commit
+/// (either directly via [`LedgerService::post_movement`] or composed with other
+/// aggregate events such as `po.received` via [`EventStore::append_expected_all`]).
+#[derive(Debug, Clone)]
+pub struct PreparedMovement {
+    pub stock_event_id: EventId,
+    pub journal_event_id: Option<EventId>,
+    pub events: Vec<EventEnvelope>,
+    pub journal_entry: Option<JournalEntry>,
+    pub base_qty: Qty,
+    pub total_value: Money,
+    pub variance: Option<(AccountCode, Money)>,
+    /// `aggregate_id` for the `stock` stream (used for `append_expected_all` version checks).
+    pub stock_aggregate_id: String,
+    /// Exact event count across `aggregate_type = "stock", aggregate_id = stock_aggregate_id`
+    /// observed when preparing this movement.
+    pub stock_expected_version: u64,
+}
+
 impl LedgerService {
     /// Enforces RBAC, validates stock availability & UoM conversion, computes exact valuation and
-    /// cost-layer deltas, builds a balanced Universal Journal entry (`ACDOCA`), and atomically
-    /// appends both the `stock.*` event(s) and `journal.posted` event(s) to `store`.
-    pub fn post_movement(
+    /// cost-layer deltas, builds a balanced Universal Journal entry (`ACDOCA`), and prepares
+    /// the ready-to-commit `stock.*` and `journal.posted` envelopes WITHOUT appending to `store`.
+    ///
+    /// Callers composing multi-aggregate atomic commits (such as PO Goods Receipt across `po`,
+    /// `stock`, and `journal`) can append `prepared.events` together with domain events in a
+    /// single [`EventStore::append_expected_all`] transaction.
+    pub fn prepare_movement_with_ids(
         store: &dyn EventStore,
         actor: &Actor,
         policy: &LedgerPolicy,
         movement: MovementRequest,
-    ) -> ErpResult<PostMovementResult> {
+        stock_event_id_override: Option<EventId>,
+        journal_event_id_override: Option<EventId>,
+    ) -> ErpResult<PreparedMovement> {
         if movement.movement_type == MovementType::Reversal {
-            let orig_id = movement.reverses_event_id.ok_or_else(|| {
-                ErpError::Validation(
-                    "MovementType::Reversal requires reverses_event_id; or call LedgerService::reverse_movement"
-                        .into(),
-                )
-            })?;
-            let reason = movement
-                .reason
-                .unwrap_or_else(|| format!("reversal of {orig_id}"));
-            return Self::reverse_movement(store, actor, orig_id, reason, movement.posting_date);
+            return Err(ErpError::Validation(
+                "prepare_movement_with_ids does not handle MovementType::Reversal; use LedgerService::reverse_movement"
+                    .into(),
+            ));
         }
         if movement.movement_type == MovementType::StandardCostRevaluation {
             return Err(ErpError::Validation(
@@ -317,12 +336,19 @@ impl LedgerService {
                 .as_ref()
                 .is_some_and(|p| p != &movement.company);
 
+        if is_intercompany_sto_receive {
+            return Err(ErpError::Validation(
+                "prepare_movement_with_ids does not handle intercompany StoReceive; use LedgerService::post_movement"
+                    .into(),
+            ));
+        }
+
         if let Some(dp) = &movement.dest_plant
             && !is_intercompany_sto_ship
         {
             Authorizer::check(actor, Permission::PostStock, &movement.company, Some(dp))?;
         }
-        if movement.movement_type == MovementType::StoReceive && !is_intercompany_sto_receive
+        if movement.movement_type == MovementType::StoReceive
             && let Some(src_plant) = &movement.source_plant
         {
             Authorizer::check(
@@ -332,18 +358,9 @@ impl LedgerService {
                 Some(src_plant),
             )?;
         }
-        if is_intercompany_sto_receive {
-            let sender_co = movement.partner_company.as_ref().unwrap();
-            let src_plant = movement.source_plant.as_ref().unwrap_or(&movement.plant);
-            Authorizer::check(actor, Permission::PostStock, sender_co, Some(src_plant))?;
-        }
 
         // 1b. Fiscal period lock enforcement (Closed / SoftClosed)
         ensure_period_writable_for_stock(store, actor, &movement.company, movement.posting_date)?;
-        if is_intercompany_sto_receive {
-            let sender_co = movement.partner_company.as_ref().unwrap();
-            ensure_period_writable_for_stock(store, actor, sender_co, movement.posting_date)?;
-        }
 
         // 2. Part policy, currency & UoM conversion via Qty::convert_to
         let part_cfg = policy.part_config(&movement.company, &movement.part_id);
@@ -389,14 +406,21 @@ impl LedgerService {
             )));
         }
 
-        // 3. Project current state and determine monotonic timestamp
+        // 3. Project current state, observe exact aggregate version, and determine monotonic timestamp
+        let stock_aggregate_id = movement.part_id.as_str().to_string();
+        let stock_expected_version = store
+            .query(&EventFilter {
+                aggregate_type: Some("stock".to_string()),
+                aggregate_id: Some(stock_aggregate_id.clone()),
+                ..Default::default()
+            })?
+            .len() as u64;
         let ledger = StockLedger::project(store, &movement.company)?;
         let enforce_std_match = matches!(
             movement.movement_type,
             MovementType::GoodsReceiptPo | MovementType::GoodsReceiptFromOrder
-        ) || is_intercompany_sto_receive
-            || (movement.movement_type == MovementType::CycleCountAdjustment
-                && base_qty.value > Decimal::ZERO);
+        ) || (movement.movement_type == MovementType::CycleCountAdjustment
+            && base_qty.value > Decimal::ZERO);
         ensure_valuation_method_compatible(
             &ledger,
             &movement.part_id,
@@ -405,24 +429,10 @@ impl LedgerService {
         )?;
         let occurred_at = resolve_occurred_at(&ledger, movement.posting_date, movement.occurred_at);
 
-        // 4. Dispatch by movement type
-        if is_intercompany_sto_receive {
-            return Self::post_intercompany_sto_receive(
-                store,
-                actor,
-                policy,
-                &ledger,
-                &part_cfg,
-                movement,
-                base_qty,
-                occurred_at,
-            );
-        }
-
         let fx_rate = resolve_fx_rate(policy, tx_ccy, func_ccy, movement.posting_date, movement.fx_rate)?;
-        let stock_event_id = EventId::now();
+        let stock_event_id = stock_event_id_override.unwrap_or_else(EventId::now);
         let journal_event_id = if movement.movement_type.is_financial() {
-            Some(EventId::now())
+            Some(journal_event_id_override.unwrap_or_else(EventId::now))
         } else {
             None
         };
@@ -626,7 +636,114 @@ impl LedgerService {
             batch.push(je_env);
         }
 
-        let appended = store.append(&batch)?;
+        Ok(PreparedMovement {
+            stock_event_id,
+            journal_event_id,
+            events: batch,
+            journal_entry,
+            base_qty: Qty::new(payload.base_qty, payload.base_unit),
+            total_value,
+            variance,
+            stock_aggregate_id,
+            stock_expected_version,
+        })
+    }
+
+    /// Enforces RBAC, validates stock availability & UoM conversion, computes exact valuation and
+    /// cost-layer deltas, builds a balanced Universal Journal entry (`ACDOCA`), and atomically
+    /// appends both the `stock.*` event(s) and `journal.posted` event(s) to `store`.
+    pub fn post_movement(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        movement: MovementRequest,
+    ) -> ErpResult<PostMovementResult> {
+        if movement.movement_type == MovementType::Reversal {
+            let orig_id = movement.reverses_event_id.ok_or_else(|| {
+                ErpError::Validation(
+                    "MovementType::Reversal requires reverses_event_id; or call LedgerService::reverse_movement"
+                        .into(),
+                )
+            })?;
+            let reason = movement
+                .reason
+                .unwrap_or_else(|| format!("reversal of {orig_id}"));
+            return Self::reverse_movement(store, actor, orig_id, reason, movement.posting_date);
+        }
+        if movement.movement_type == MovementType::StandardCostRevaluation {
+            return Err(ErpError::Validation(
+                "use LedgerService::revalue_standard_cost for standard-cost inventory revaluation"
+                    .into(),
+            ));
+        }
+
+        let is_intercompany_sto_receive = movement.movement_type == MovementType::StoReceive
+            && movement
+                .partner_company
+                .as_ref()
+                .is_some_and(|p| p != &movement.company);
+        if is_intercompany_sto_receive {
+            Authorizer::check(
+                actor,
+                Permission::PostStock,
+                &movement.company,
+                Some(&movement.plant),
+            )?;
+            let sender_co = movement.partner_company.as_ref().unwrap();
+            let src_plant = movement.source_plant.as_ref().unwrap_or(&movement.plant);
+            Authorizer::check(actor, Permission::PostStock, sender_co, Some(src_plant))?;
+            ensure_period_writable_for_stock(store, actor, &movement.company, movement.posting_date)?;
+            ensure_period_writable_for_stock(store, actor, sender_co, movement.posting_date)?;
+
+            let part_cfg = policy.part_config(&movement.company, &movement.part_id);
+            if let ValuationMethod::StandardCost { standard_unit_cost } = part_cfg.valuation_method
+                && standard_unit_cost < Decimal::ZERO
+            {
+                return Err(ErpError::Validation(format!(
+                    "standard_unit_cost for part '{}' cannot be negative",
+                    movement.part_id
+                )));
+            }
+            if let Some(uc) = movement.unit_cost
+                && uc < Decimal::ZERO
+            {
+                return Err(ErpError::Validation("unit_cost cannot be negative".into()));
+            }
+            let base_qty = part_cfg.to_base_qty(movement.qty)?;
+            if base_qty.value <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "movement {:?} requires positive quantity, got {}",
+                    movement.movement_type, base_qty
+                )));
+            }
+            if movement.serial_no.is_some() && base_qty.value.abs() != Decimal::ONE {
+                return Err(ErpError::Validation(format!(
+                    "serialized movement must have base quantity of 1, got {}",
+                    base_qty
+                )));
+            }
+            let ledger = StockLedger::project(store, &movement.company)?;
+            ensure_valuation_method_compatible(
+                &ledger,
+                &movement.part_id,
+                part_cfg.valuation_method,
+                true,
+            )?;
+            let occurred_at = resolve_occurred_at(&ledger, movement.posting_date, movement.occurred_at);
+            return Self::post_intercompany_sto_receive(
+                store,
+                actor,
+                policy,
+                &ledger,
+                &part_cfg,
+                movement,
+                base_qty,
+                occurred_at,
+            );
+        }
+
+        let prepared = Self::prepare_movement_with_ids(store, actor, policy, movement, None, None)?;
+        let appended = store.append(&prepared.events)?;
         let stock_events = appended
             .iter()
             .filter(|e| e.aggregate_type == "stock")
@@ -639,13 +756,13 @@ impl LedgerService {
             .collect();
 
         Ok(PostMovementResult {
-            stock_event_id,
+            stock_event_id: prepared.stock_event_id,
             stock_events,
             journal_events,
-            journal_entry,
-            base_qty: Qty::new(payload.base_qty, payload.base_unit),
-            total_value,
-            variance,
+            journal_entry: prepared.journal_entry,
+            base_qty: prepared.base_qty,
+            total_value: prepared.total_value,
+            variance: prepared.variance,
         })
     }
 

@@ -5,14 +5,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bomcad_erp_core::{
-    AccountCode, Actor, BusinessCalendar, CompanyCode, CompanyProfile, Currency, CustomerId,
-    ErpOrigin, FiscalPeriod, FxRate, FxTable, InvoiceKind, JournalEntry, JournalLine,
-    PartId, PartyTaxInfo, PlantId, PlantProfile, Qty, SqliteWalServerStore, StorageLocation,
-    TaxInvoice, TaxInvoiceLine, Unit, VendorId, accounts,
+    AccountCode, Actor, BusinessCalendar, Checkpoint, CompanyCode, CompanyProfile, Currency,
+    CustomerId, ErpError, ErpOrigin, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
+    FiscalPeriod, FxRate, FxTable, InvoiceKind, JournalEntry, JournalLine, PartId, PartyTaxInfo,
+    PlantId, PlantProfile, Qty, SqliteWalServerStore, StorageLocation, TaxInvoice, TaxInvoiceLine,
+    Unit, VendorId, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_ledger::{
@@ -2309,4 +2311,585 @@ async fn rt_p1_rbac_403_before_422_unknown_unit_and_zero_existence_oracles() {
     .await;
     assert_eq!(st_real_de_je, 404, "foreign DE01 JE must return 404 to US01 accountant");
     assert_eq!(st_fake_je, 404);
+}
+
+/// Persistent EventStore wrapper that injects an order-write failure on `"po.received"` AND also
+/// fails any reversal attempt, proving atomic receiving never relies on a best-effort reversal.
+struct FaultInjectingOrderStore {
+    inner: Arc<SqliteWalServerStore>,
+    fail_po_received: Arc<AtomicBool>,
+    fail_reversals: Arc<AtomicBool>,
+}
+
+impl EventStore for FaultInjectingOrderStore {
+    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        if self.fail_reversals.load(Ordering::SeqCst)
+            && events.iter().any(|e| e.reverses.is_some() || e.event_type.ends_with(".reversed"))
+        {
+            return Err(ErpError::Storage(
+                "injected reversal failure: persistent store unavailable".into(),
+            ));
+        }
+        if self.fail_po_received.load(Ordering::SeqCst)
+            && events.iter().any(|e| e.event_type == "po.received")
+        {
+            return Err(ErpError::Storage(
+                "injected order write failure on po.received".into(),
+            ));
+        }
+        self.inner.append(events)
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        if self.fail_reversals.load(Ordering::SeqCst)
+            && events.iter().any(|e| e.reverses.is_some() || e.event_type.ends_with(".reversed"))
+        {
+            return Err(ErpError::Storage(
+                "injected reversal failure: persistent store unavailable".into(),
+            ));
+        }
+        if self.fail_po_received.load(Ordering::SeqCst)
+            && events.iter().any(|e| e.event_type == "po.received")
+        {
+            return Err(ErpError::Storage(
+                "injected order write failure on po.received".into(),
+            ));
+        }
+        self.inner.append_expected_all(expected, events)
+    }
+
+    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+        self.inner.query(filter)
+    }
+
+    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        self.inner.get(id)
+    }
+
+    fn latest_seq(&self) -> ErpResult<u64> {
+        self.inner.latest_seq()
+    }
+
+    fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
+        self.inner.save_checkpoint(cp)
+    }
+
+    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(company)
+    }
+}
+
+fn deterministic_test_gr_event_id(company: &str, po_id: &str, gr_id: &str, stream: &str) -> EventId {
+    bomcad_server::phase3_routes::deterministic_receipt_event_id(
+        &CompanyCode::from(company),
+        po_id,
+        gr_id,
+        stream,
+    )
+}
+
+#[tokio::test]
+async fn atomic_migo101_crash_retry_interrupted_recovery_and_order_write_failure_on_persistent_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), false, false);
+    let db_path = tmp.path().join("server.sqlite");
+
+    let buyer_hdrs = [("X-Bomcad-Actor", "buyer"), ("X-Bomcad-Role", "buyer")];
+    let wh_hdrs = [("X-Bomcad-Actor", "wh"), ("X-Bomcad-Role", "warehouse")];
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: Post-commit crash + reopen persistent SQLite store + idempotent retry
+    // -------------------------------------------------------------------------
+    {
+        let state1 = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+        let addr1 = spawn_server(state1).await;
+
+        let (st_po, _) = http_json(
+            addr1,
+            "POST",
+            "/api/procure/orders",
+            &buyer_hdrs,
+            Some(&json!({
+                "po_id": "PO-CRASH-FULL-01",
+                "company": "US01",
+                "plant": "US-01",
+                "vendor_id": "VEND-1",
+                "auto_approve": true,
+                "part_id": "VT-MOTOR-IEC100",
+                "qty": "5",
+                "unit_price": "1000.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_po, 200);
+
+        let (st_gr1, body_gr1) = http_json(
+            addr1,
+            "POST",
+            "/api/procure/receive",
+            &wh_hdrs,
+            Some(&json!({
+                "po_id": "PO-CRASH-FULL-01",
+                "part_id": "VT-MOTOR-IEC100",
+                "qty": "5",
+                "sloc": "RAW1",
+                "posting_date": "2027-01-05",
+                "gr_id": "GR-CRASH-FULL-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_gr1, 200, "initial full receipt must succeed: {body_gr1}");
+        assert_eq!(body_gr1["data"]["idempotent_replay"], false);
+        assert_eq!(body_gr1["data"]["po_status"], "received");
+        assert_eq!(body_gr1["data"]["is_reconciled"], true);
+    }
+
+    // Reopen a brand-new AppState from the persistent `server.sqlite` on disk (simulating crash
+    // before client saw HTTP 200) and retry the EXACT same request.
+    {
+        let state2 = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+        let addr2 = spawn_server(state2).await;
+
+        let (st_retry, body_retry) = http_json(
+            addr2,
+            "POST",
+            "/api/procure/receive",
+            &wh_hdrs,
+            Some(&json!({
+                "po_id": "PO-CRASH-FULL-01",
+                "part_id": "VT-MOTOR-IEC100",
+                "qty": "5",
+                "sloc": "RAW1",
+                "posting_date": "2027-01-05",
+                "gr_id": "GR-CRASH-FULL-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_retry, 200, "crash-retry of full receipt must succeed idempotently: {body_retry}");
+        assert_eq!(body_retry["data"]["idempotent_replay"], true);
+        assert_eq!(body_retry["data"]["events_emitted"], 0);
+        assert_eq!(body_retry["data"]["po_status"], "received");
+        assert_eq!(body_retry["data"]["is_reconciled"], true);
+
+        // Conflicting reuse of the same gr_id with altered qty must return 409 Conflict!
+        let (st_conflict, _) = http_json(
+            addr2,
+            "POST",
+            "/api/procure/receive",
+            &wh_hdrs,
+            Some(&json!({
+                "po_id": "PO-CRASH-FULL-01",
+                "part_id": "VT-MOTOR-IEC100",
+                "qty": "3",
+                "sloc": "RAW1",
+                "posting_date": "2027-01-05",
+                "gr_id": "GR-CRASH-FULL-01"
+            })),
+        )
+        .await;
+        assert_eq!(st_conflict, 409, "reusing gr_id with different qty must fail 409 Conflict");
+    }
+
+    // Verify exact 1x persistence on disk across stock, journal, and PO
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let stock_evs: Vec<_> = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("stock".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["reference"] == "PO-CRASH-FULL-01")
+            .collect();
+        let po_rec_evs = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("po".into()),
+                aggregate_id: Some("PO-CRASH-FULL-01".into()),
+                event_type: Some("po.received".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stock_evs.len(), 1, "exactly 1 stock.received on disk after crash-retry");
+        assert_eq!(po_rec_evs.len(), 1, "exactly 1 po.received on disk after crash-retry");
+        let ledger = StockLedger::project(&disk, &CompanyCode::from("US01")).unwrap();
+        assert!(ledger.reconcile().is_reconciled);
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: Pre-existing interrupted split state on persistent disk
+    // (stock.received + journal.posted persisted before crash, po.received missing)
+    // -------------------------------------------------------------------------
+    {
+        let state_split_setup = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+        let addr_setup = spawn_server(state_split_setup).await;
+        let (st_po, _) = http_json(
+            addr_setup,
+            "POST",
+            "/api/procure/orders",
+            &buyer_hdrs,
+            Some(&json!({
+                "po_id": "PO-SPLIT-CRASH-02",
+                "company": "US01",
+                "plant": "US-01",
+                "vendor_id": "VEND-1",
+                "auto_approve": true,
+                "part_id": "VT-MOTOR-IEC100",
+                "qty": "4",
+                "unit_price": "1000.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_po, 200);
+    }
+    // Simulate a legacy mid-flight crash: persist ONLY stock.received + journal.posted without po.received
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let actor = Actor::system_admin("wh");
+        let mut policy = LedgerPolicy::new(Currency::USD)
+            .with_writer("rt-split")
+            .with_company_currency("US01", Currency::USD);
+        policy.register_company_part(
+            "US01",
+            PartValuationConfig::new(
+                "VT-MOTOR-IEC100",
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::Raw,
+                Currency::USD,
+            ),
+        );
+        let mov = MovementRequest::goods_receipt_po(
+            CompanyCode::from("US01"),
+            PlantId::from("US-01"),
+            StorageLocation::from("RAW1"),
+            PartId::from("VT-MOTOR-IEC100"),
+            Qty::new(dec("4"), Unit::Ea),
+            dec("1000.00"),
+            d(2027, 1, 5),
+            "PO-SPLIT-CRASH-02",
+        );
+        let prepared = LedgerService::prepare_movement_with_ids(
+            &disk,
+            &actor,
+            &policy,
+            mov,
+            Some(deterministic_test_gr_event_id("US01", "PO-SPLIT-CRASH-02", "GR-SPLIT-02", "stock")),
+            Some(deterministic_test_gr_event_id("US01", "PO-SPLIT-CRASH-02", "GR-SPLIT-02", "journal")),
+        )
+        .unwrap();
+        disk.append(&prepared.events).unwrap();
+    }
+    // Reopen server from persistent SQLite and retry with the same gr_id -> must converge cleanly!
+    {
+        let state_rec = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+        let addr_rec = spawn_server(state_rec).await;
+        let (st_rec, body_rec) = http_json(
+            addr_rec,
+            "POST",
+            "/api/procure/receive",
+            &wh_hdrs,
+            Some(&json!({
+                "po_id": "PO-SPLIT-CRASH-02",
+                "part_id": "VT-MOTOR-IEC100",
+                "qty": "4",
+                "sloc": "RAW1",
+                "posting_date": "2027-01-05",
+                "gr_id": "GR-SPLIT-02"
+            })),
+        )
+        .await;
+        assert_eq!(st_rec, 200, "interrupted split-receipt recovery must succeed: {body_rec}");
+        assert_eq!(body_rec["data"]["recovered_interrupted_receipt"], true);
+        assert_eq!(body_rec["data"]["po_status"], "received");
+        assert_eq!(body_rec["data"]["is_reconciled"], true);
+        assert_eq!(body_rec["data"]["subledger_gl_variance"], "0.00");
+    }
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let stock_evs: Vec<_> = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("stock".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["reference"] == "PO-SPLIT-CRASH-02")
+            .collect();
+        let po_rec_evs = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("po".into()),
+                aggregate_id: Some("PO-SPLIT-CRASH-02".into()),
+                event_type: Some("po.received".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stock_evs.len(), 1, "recovery must NEVER duplicate stock.received");
+        assert_eq!(po_rec_evs.len(), 1, "recovery must persist exactly 1 po.received");
+        let ledger = StockLedger::project(&disk, &CompanyCode::from("US01")).unwrap();
+        assert!(ledger.reconcile().is_reconciled);
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Order write failure on persistent store (with reversals ALSO failing!)
+    // Proves stock, journal, and PO are committed atomically in one batch — zero orphan stock/GL
+    // even when a compensation reversal could not succeed, then clean commit once fault clears.
+    // -------------------------------------------------------------------------
+    let fail_po = Arc::new(AtomicBool::new(false));
+    let fail_rev = Arc::new(AtomicBool::new(true));
+    let state_fault = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    {
+        let mut guard = state_fault.inner.active_store.write().unwrap();
+        let real_sqlite = guard.sqlite_store.clone().expect("persistent sqlite store");
+        guard.store = Arc::new(FaultInjectingOrderStore {
+            inner: real_sqlite,
+            fail_po_received: fail_po.clone(),
+            fail_reversals: fail_rev.clone(),
+        });
+    }
+    let addr_fault = spawn_server(state_fault).await;
+
+    let (st_po3, _) = http_json(
+        addr_fault,
+        "POST",
+        "/api/procure/orders",
+        &buyer_hdrs,
+        Some(&json!({
+            "po_id": "PO-ORDER-FAIL-03",
+            "company": "US01",
+            "plant": "US-01",
+            "vendor_id": "VEND-1",
+            "auto_approve": true,
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "3",
+            "unit_price": "1000.00"
+        })),
+    )
+    .await;
+    assert_eq!(st_po3, 200);
+
+    // Enable BOTH order write failure AND reversal failure
+    fail_po.store(true, Ordering::SeqCst);
+    let (st_fail, body_fail) = http_json(
+        addr_fault,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-ORDER-FAIL-03",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "3",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-FAULT-03"
+        })),
+    )
+    .await;
+    assert!(st_fail >= 400, "injected order write failure must fail HTTP request: {st_fail} {body_fail}");
+
+    // Inspect persistent SQLite on disk directly: MUST have ZERO stock, ZERO journal, ZERO po.received!
+    {
+        let disk = SqliteWalServerStore::open(&db_path).unwrap();
+        let stock_evs: Vec<_> = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("stock".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["reference"] == "PO-ORDER-FAIL-03")
+            .collect();
+        let je_evs: Vec<_> = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("journal".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["reference"].as_str().is_some_and(|r| r.contains("PO-ORDER-FAIL-03")))
+            .collect();
+        let po_rec_evs = disk
+            .query(&EventFilter {
+                company: Some(CompanyCode::from("US01")),
+                aggregate_type: Some("po".into()),
+                aggregate_id: Some("PO-ORDER-FAIL-03".into()),
+                event_type: Some("po.received".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stock_evs.len(), 0, "order write failure must leave ZERO orphan stock.received");
+        assert_eq!(je_evs.len(), 0, "order write failure must leave ZERO orphan journal.posted");
+        assert_eq!(po_rec_evs.len(), 0, "order write failure must leave ZERO po.received");
+        let po_live = PurchaseOrder::replay_from_store_for_company(
+            &disk,
+            &CompanyCode::from("US01"),
+            "PO-ORDER-FAIL-03",
+        )
+        .unwrap();
+        assert_eq!(po_live.status, PoStatus::Approved);
+        assert_eq!(po_live.lines[0].received_qty, Decimal::ZERO);
+        let ledger = StockLedger::project(&disk, &CompanyCode::from("US01")).unwrap();
+        assert!(ledger.reconcile().is_reconciled);
+    }
+
+    // Clear order-write fault and retry same gr_id -> succeeds cleanly 1x!
+    fail_po.store(false, Ordering::SeqCst);
+    let (st_ok, body_ok) = http_json(
+        addr_fault,
+        "POST",
+        "/api/procure/receive",
+        &wh_hdrs,
+        Some(&json!({
+            "po_id": "PO-ORDER-FAIL-03",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "3",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-FAULT-03"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "retry after clearing order write fault must succeed: {body_ok}");
+    assert_eq!(body_ok["data"]["po_status"], "received");
+    assert_eq!(body_ok["data"]["is_reconciled"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_business_workspace_preserves_owner_only_permissions_across_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("private-co");
+    fs::create_dir_all(&ws).unwrap();
+    build_rt_workspace(&ws, false, false);
+
+    // Restrict workspace and database to owner-only (`0700` dir, `0600` file)
+    fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(ws.join("server.sqlite"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let state = AppState::open(ServerConfig::new(&ws)).unwrap();
+    let addr = spawn_server(state).await;
+
+    let (st_po, _) = http_json(
+        addr,
+        "POST",
+        "/api/procure/orders",
+        &[("X-Bomcad-Actor", "buyer"), ("X-Bomcad-Role", "buyer")],
+        Some(&json!({
+            "po_id": "PO-PRIV-01",
+            "company": "US01",
+            "plant": "US-01",
+            "vendor_id": "VEND-1",
+            "auto_approve": true,
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "2",
+            "unit_price": "1000.00"
+        })),
+    )
+    .await;
+    assert_eq!(st_po, 200);
+
+    let (st_gr, _) = http_json(
+        addr,
+        "POST",
+        "/api/procure/receive",
+        &[("X-Bomcad-Actor", "wh"), ("X-Bomcad-Role", "warehouse")],
+        Some(&json!({
+            "po_id": "PO-PRIV-01",
+            "part_id": "VT-MOTOR-IEC100",
+            "qty": "2",
+            "sloc": "RAW1",
+            "posting_date": "2027-01-05",
+            "gr_id": "GR-PRIV-01"
+        })),
+    )
+    .await;
+    assert_eq!(st_gr, 200);
+
+    for dir in [&ws, &ws.join(".bomcad"), &ws.join(".bomcad/cpq-cache")] {
+        let mode = fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "private directory '{}' must preserve owner-only permissions, got {:o}",
+            dir.display(),
+            mode
+        );
+    }
+    for file_name in ["server.sqlite", "server.sqlite-wal", "server.sqlite-shm"] {
+        let p = ws.join(file_name);
+        if p.exists() {
+            let mode = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "private database file '{}' must preserve owner-only 0600 permissions, got {:o}",
+                p.display(),
+                mode
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn journal_all_entity_pagination_separates_currencies_and_page_vs_filtered_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_rt_workspace(tmp.path(), false, false);
+    let state = AppState::open(ServerConfig::new(tmp.path())).unwrap();
+    let addr = spawn_server(state).await;
+
+    let acct = [("X-Bomcad-Actor", "cfo"), ("X-Bomcad-Role", "accountant")];
+    for (co, date, amt) in [
+        ("US01", "2027-01-10", "111.00"),
+        ("DE01", "2027-01-11", "222.00"),
+        ("MX01", "2027-01-12", "3333.00"),
+    ] {
+        let (st, body) = http_json(
+            addr,
+            "POST",
+            "/api/finance/journal",
+            &acct,
+            Some(&json!({
+                "company": co,
+                "posting_date": date,
+                "description": format!("Multi-ccy test {co}"),
+                "lines": [
+                    { "account": "5300", "debit": amt },
+                    { "account": "1100", "credit": amt }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "posting {co} journal failed: {body}");
+    }
+
+    // All-entity paginated query (`limit=2`) returns newest 2 entries (MX01 2027-01-12 & DE01 2027-01-11)
+    let (st, body) = http_json(addr, "GET", "/api/finance/journal?limit=2", &acct, None).await;
+    assert_eq!(st, 200, "{body}");
+    let sum = &body["data"]["summary"];
+    assert_eq!(sum["truncated"], true);
+    assert_eq!(sum["returned_count"], 2);
+    assert!(sum["total_debit"].is_null(), "mixed-currency scalar total_debit must be null: {sum}");
+    assert!(sum["total_credit"].is_null(), "mixed-currency scalar total_credit must be null: {sum}");
+
+    // Filtered scope includes all 3 currencies separately
+    let filtered = sum["totals_by_currency"].as_object().unwrap();
+    assert!(filtered.contains_key("USD") && filtered.contains_key("EUR") && filtered.contains_key("MXN"));
+
+    // Page scope includes ONLY the currencies on the 2 visible page entries (MXN + EUR, NOT USD)
+    let page = sum["page_totals_by_currency"].as_object().unwrap();
+    assert_eq!(page["MXN"]["total_debit"], "3333.00");
+    assert_eq!(page["EUR"]["total_debit"], "222.00");
+    assert!(!page.contains_key("USD"), "page_totals_by_currency must reflect only visible page entries: {page:?}");
 }

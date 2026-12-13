@@ -2403,8 +2403,10 @@ async fn api_finance_journal_list(
     let mut matched: Vec<Value> = Vec::new();
     let mut total_matched_count = 0usize;
     let mut totals_by_currency: BTreeMap<Currency, (Decimal, Decimal)> = BTreeMap::new();
+    let mut page_totals_by_currency: BTreeMap<Currency, (Decimal, Decimal)> = BTreeMap::new();
     let mut all_entries_balanced = true;
     let mut line_count = 0usize;
+    let mut page_line_count = 0usize;
     let mut distinct_accounts: BTreeSet<String> = BTreeSet::new();
 
     for row in rows {
@@ -2487,6 +2489,12 @@ async fn api_finance_journal_list(
             ccy_slot.1 += l.functional_credit;
             distinct_accounts.insert(l.account.as_str().to_string());
             if include_row {
+                let page_slot = page_totals_by_currency
+                    .entry(l.functional_currency)
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                page_slot.0 += l.functional_debit;
+                page_slot.1 += l.functional_credit;
+                page_line_count += 1;
                 enriched_lines.push(json!({
                     "account": l.account,
                     "account_name": engine.coa().name_or_code(&l.account),
@@ -2561,6 +2569,19 @@ async fn api_finance_journal_list(
             )
         })
         .collect();
+    let page_totals_by_currency_json: BTreeMap<String, Value> = page_totals_by_currency
+        .iter()
+        .map(|(ccy, (dr, cr))| {
+            (
+                ccy.to_string(),
+                json!({
+                    "total_debit": fmt_money_dp(*dr, *ccy),
+                    "total_credit": fmt_money_dp(*cr, *ccy),
+                    "balanced": dr == cr,
+                }),
+            )
+        })
+        .collect();
     let (scalar_debit, scalar_credit) = match totals_by_currency.len() {
         0 => (json!("0.00"), json!("0.00")),
         1 => {
@@ -2582,9 +2603,11 @@ async fn api_finance_journal_list(
             "returned_count": matched.len(),
             "truncated": total_matched_count > matched.len(),
             "line_count": line_count,
+            "page_line_count": page_line_count,
             "total_debit": scalar_debit,
             "total_credit": scalar_credit,
             "totals_by_currency": totals_by_currency_json,
+            "page_totals_by_currency": page_totals_by_currency_json,
             "currencies": totals_by_currency.keys().map(ToString::to_string).collect::<Vec<_>>(),
             "distinct_accounts": distinct_accounts.len(),
             "balanced": summary_balanced,
@@ -3041,6 +3064,7 @@ async fn api_finance_journal_post(
     let posted = engine
         .post_journal(&*store, &actor, entry)
         .map_err(|e| map_phase3_erp_err(e, &hint))?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     let (_, fy_end) = state.inner.snapshot.fiscal_year_range();
@@ -3257,6 +3281,7 @@ async fn api_finance_journal_reverse(
             req.reason.as_deref(),
         )
         .map_err(|e| map_phase3_erp_err(e, &hint))?;
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     let (_, fy_end) = state.inner.snapshot.fiscal_year_range();
@@ -4084,6 +4109,7 @@ async fn api_procure_create_order(
             .map_err(|e| map_phase3_erp_err(e, &hint))?;
     }
 
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
     let total_ordered = po
         .total_ordered()
@@ -4125,6 +4151,140 @@ struct ReceiveGoodsRequest {
     po_line_no: Option<u32>,
     #[serde(default)]
     delivery_note: Option<String>,
+    #[serde(default, alias = "receipt_id", alias = "idempotency_key")]
+    gr_id: Option<String>,
+}
+
+/// Minimal FIPS-180-4 SHA-256 for deterministic MIGO 101 idempotency UUID derivation.
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64) * 8;
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Derives a stable, collision-resistant RFC-4122-shaped `EventId` for an explicit MIGO 101
+/// receipt key `(company, po_id, gr_id, stream)` so crash-retries and interrupted-receipt recovery
+/// resolve the exact same stock, journal, and PO event identities across process restarts.
+pub fn deterministic_receipt_event_id(
+    company: &CompanyCode,
+    po_id: &str,
+    gr_id: &str,
+    stream: &str,
+) -> EventId {
+    let mut msg = Vec::with_capacity(64 + po_id.len() + gr_id.len() + stream.len());
+    msg.extend_from_slice(b"bomcad:migo101:v1:");
+    msg.extend_from_slice(company.as_str().as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(po_id.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(gr_id.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(stream.as_bytes());
+    let digest = sha256_bytes(&msg);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5 marker
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    EventId(Uuid::from_bytes(bytes))
+}
+
+fn stock_event_matches_receipt(
+    stock_ev: &bomcad_erp_core::EventEnvelope,
+    company: &CompanyCode,
+    plant: &PlantId,
+    sloc: &StorageLocation,
+    part_id: &PartId,
+    po_id: &str,
+    expected_base_qty: Decimal,
+    posting_date: NaiveDate,
+    lot_id: Option<&LotId>,
+) -> Option<StockEventPayload> {
+    if &stock_ev.company != company || stock_ev.plant.as_ref() != Some(plant) {
+        return None;
+    }
+    let payload: StockEventPayload = serde_json::from_value(stock_ev.payload.clone()).ok()?;
+    if payload.movement_type != MovementType::GoodsReceiptPo
+        || payload.reference != po_id
+        || &payload.part_id != part_id
+        || payload.posting_date != posting_date
+        || payload.base_qty != expected_base_qty
+    {
+        return None;
+    }
+    let delta_matches = payload.layer_deltas.iter().any(|d| {
+        &d.stock_key.company == company
+            && &d.stock_key.plant == plant
+            && &d.stock_key.storage_location == sloc
+            && &d.stock_key.part_id == part_id
+            && d.stock_key.lot_id.as_ref() == lot_id
+    });
+    if !delta_matches {
+        return None;
+    }
+    Some(payload)
+}
+
+fn is_stock_event_reversed(
+    store: &dyn EventStore,
+    company: &CompanyCode,
+    stock_event_id: EventId,
+) -> bool {
+    store
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("stock".to_string()),
+            ..Default::default()
+        })
+        .map(|evs| evs.iter().any(|e| e.reverses == Some(stock_event_id)))
+        .unwrap_or(false)
 }
 
 async fn api_procure_receive(
@@ -4233,6 +4393,24 @@ async fn api_procure_receive(
     }
     let matched_po = matched_pos.pop();
 
+    let explicit_gr_id = req
+        .gr_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let lot_id = req
+        .lot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(LotId::new);
+    let part_id = PartId::new(part_id_str);
+    let sloc = StorageLocation::new(sloc_str);
+
+    // Resolve target PO (or scheduled receipt), enforce RBAC + field compatibility FIRST
+    // (deferring `PoStatus::Received` / `open_qty` rejection until after checking idempotent
+    // replay so a post-commit crash-retry of a full PO receipt succeeds idempotently).
     let (
         company,
         plant,
@@ -4242,9 +4420,10 @@ async fn api_procure_receive(
         fx_rate_opt,
         unit,
         wbs_opt,
-        matched_po_gr,
+        mut matched_po_gr,
+        sr_remaining,
     ) = if let Some(po) = matched_po {
-        // Authorize actor against authoritative PO company/plant
+        // Authorize actor against authoritative PO company/plant BEFORE any status/idempotency check
         authorize(&actor, Permission::PostStock, &po.company, Some(&po.plant))
             .map_err(map_rbac_err)?;
         if let Some(ref sc) = req_company
@@ -4265,28 +4444,6 @@ async fn api_procure_receive(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("PO '{}' belongs to plant '{}', not '{}'", po.id, po.plant, sp),
             ));
-        }
-        // Reject ANY matched PO whose status is not Approved or PartiallyReceived.
-        match po.status {
-            PoStatus::Approved | PoStatus::PartiallyReceived => {}
-            PoStatus::Received | PoStatus::Invoiced | PoStatus::Closed => {
-                return Err(err_json(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "PO '{}' is already in status {:?} and cannot accept further MIGO 101 receipts",
-                        po.id, po.status
-                    ),
-                ));
-            }
-            PoStatus::Draft | PoStatus::Cancelled => {
-                return Err(err_json(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!(
-                        "PO '{}' is in status {:?} and must be Approved before MIGO 101 receipt",
-                        po.id, po.status
-                    ),
-                ));
-            }
         }
 
         let po_line = po
@@ -4328,20 +4485,6 @@ async fn api_procure_receive(
                 })?
                 .value
         };
-
-        // Enforce `po_qty <= po_line.open_qty()` on ALL matched POs (both EventStore and snapshot-backed!).
-        let open_qty = po_line
-            .checked_open_qty()
-            .map_err(|e| map_phase3_erp_err(e, &hint))?;
-        if po_qty > open_qty {
-            return Err(err_json(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "receipt qty ({po_qty}) exceeds open quantity ({open_qty}) on PO '{}' line {}",
-                    po.id, po_line.line_no
-                ),
-            ));
-        }
 
         // Disallow conflicting `req.unit_cost` overrides on matched POs.
         if let Some(uc) = req.unit_cost {
@@ -4397,6 +4540,7 @@ async fn api_procure_receive(
             line_unit,
             line_wbs,
             Some((po, line_no)),
+            None,
         )
     } else {
         // No matched PO: REQUIRE a matching authorized `scheduled_receipt`, else return 404
@@ -4450,8 +4594,6 @@ async fn api_procure_receive(
         }
         let unit = parse_unit_flex(req.unit.as_deref(), Unit::Ea)?;
 
-        // Enforce scheduled receipt open quantity (subtracting prior unreversed stock.received
-        // events referencing this scheduled receipt).
         let prior_received_qty = {
             let mut sum = Decimal::ZERO;
             if let Ok(evs) = store.query(&EventFilter {
@@ -4474,100 +4616,403 @@ async fn api_procure_receive(
             sum
         };
         let remaining_sr = (sr.qty - prior_received_qty).max(Decimal::ZERO);
-        if req.qty > remaining_sr {
-            return Err(err_json(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "receipt qty ({}) exceeds remaining scheduled receipt quantity ({remaining_sr}) on '{}'",
-                    req.qty, po_id
-                ),
-            ));
-        }
-
         let ccy = company_functional_currency(&state, &*store, &sr_co);
-        (sr_co, sr.plant.clone(), req.qty, uc, ccy, None, unit, None, None)
+        (
+            sr_co,
+            sr.plant.clone(),
+            req.qty,
+            uc,
+            ccy,
+            None,
+            unit,
+            None,
+            None,
+            Some(remaining_sr),
+        )
     };
 
-    // Enforce OB52 open period protection before posting
-    ensure_period_open_ob52(&state, &*store, &actor, &company, posting_date)?;
-
-    let part_id = PartId::new(part_id_str);
-    let sloc = StorageLocation::new(sloc_str);
     let policy = build_live_ledger_policy(
         &state,
         &*store,
         std::slice::from_ref(&company),
         Some((&part_id, unit, InventoryClass::Raw)),
     );
-
-    let lot_id = req
-        .lot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(LotId::new);
-
-    let mut mov = MovementRequest::goods_receipt_po(
-        company.clone(),
-        plant.clone(),
-        sloc.clone(),
-        part_id.clone(),
-        Qty::new(receipt_qty, unit),
-        unit_cost,
-        posting_date,
-        po_id.to_string(),
-    );
-    mov.currency = Some(tx_ccy);
-    mov.fx_rate = fx_rate_opt;
-    mov.lot_id = lot_id.clone();
-    if let Some(ref wbs) = wbs_opt {
-        mov.wbs_id = Some(wbs.clone());
-        mov.bucket = StockBucket::ProjectQStock(wbs.clone());
-    }
-
-    let before_seq = store.latest_seq().unwrap_or(0);
-    let res = LedgerService::post_movement(&*store, &actor, &policy, mov)
+    let expected_base_qty = policy
+        .part_config(&company, &part_id)
+        .to_base_qty(Qty::new(receipt_qty, unit))
         .map_err(|e| map_phase3_erp_err(e, &hint))?;
 
-    // Record `po.received` for ALL matched POs (EventStore and snapshot-backed) and propagate
-    // any error, compensating the posted stock+journal movement via `LedgerService::reverse_movement`
-    // so stock, GL, and PO state remain strictly atomic.
+    let gr_id = explicit_gr_id.clone().unwrap_or_else(|| {
+        format!(
+            "GR-{}",
+            &Uuid::now_v7().simple().to_string()[20..].to_ascii_uppercase()
+        )
+    });
+    let (stock_event_id, journal_event_id, po_event_id) = if explicit_gr_id.is_some() {
+        (
+            deterministic_receipt_event_id(&company, po_id, &gr_id, "stock"),
+            deterministic_receipt_event_id(&company, po_id, &gr_id, "journal"),
+            deterministic_receipt_event_id(&company, po_id, &gr_id, "po"),
+        )
+    } else {
+        (EventId::now(), EventId::now(), EventId::now())
+    };
+    let corr_id = format!("migo101:{company}:{po_id}:{gr_id}");
+    let before_seq = store.latest_seq().unwrap_or(0);
+
+    // Idempotency & crash-recovery inspection when an explicit `gr_id` / `idempotency_key` is supplied.
+    let mut idempotent_replay = false;
+    let mut recovered_interrupted_receipt = false;
+    let mut final_stock_event_id = stock_event_id;
+    let mut final_journal_entry: Option<JournalEntry> = None;
+    let mut final_base_qty = expected_base_qty;
+    let mut final_total_value = bomcad_erp_core::Money::new(
+        Decimal::ZERO,
+        policy.functional_currency(&company),
+    );
     let mut updated_po_status: Option<PoStatus> = None;
-    if let Some((mut live_po, line_no)) = matched_po_gr {
-        let gr_id = format!("GR-{}", &Uuid::now_v7().simple().to_string()[20..].to_ascii_uppercase());
-        match live_po.receive_goods(
-            GoodsReceiptRequest {
-                gr_id,
-                receipt_date: posting_date,
-                delivery_note: req.delivery_note.clone(),
-                fx_rate_to_functional: fx_rate_opt,
-                lines: vec![GoodsReceiptLineInput {
-                    po_line_no: line_no,
-                    quantity_received: receipt_qty,
-                    lot_id: lot_id.clone(),
-                    storage_location: Some(sloc.to_string()),
-                }],
-            },
-            &actor,
-            &*store,
-            WRITER_ID,
-        ) {
-            Ok(_) => {
-                updated_po_status = Some(live_po.status);
+
+    let mut handled_existing = false;
+    if explicit_gr_id.is_some() {
+        let existing_stock = store
+            .get(stock_event_id)
+            .map_err(|e| map_phase3_erp_err(e, &hint))?;
+        let existing_journal = store
+            .get(journal_event_id)
+            .map_err(|e| map_phase3_erp_err(e, &hint))?;
+        let existing_po_ev = store
+            .get(po_event_id)
+            .map_err(|e| map_phase3_erp_err(e, &hint))?;
+        let po_has_gr_id = matched_po_gr
+            .as_ref()
+            .is_some_and(|(po, _)| po.receipts.iter().any(|r| r.gr_id == gr_id));
+
+        if let Some(stock_ev) = existing_stock {
+            if is_stock_event_reversed(&*store, &company, stock_event_id) {
+                return Err(err_json(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "goods receipt '{gr_id}' on PO '{po_id}' was previously reversed; supply a new gr_id"
+                    ),
+                ));
             }
-            Err(gr_err) => {
-                let _ = LedgerService::reverse_movement(
-                    &*store,
-                    &actor,
-                    res.stock_event_id,
-                    format!("MIGO 101 compensation: po.received failed: {gr_err}"),
-                    posting_date,
-                );
-                return Err(map_phase3_erp_err(gr_err, &hint));
+            let Some(stock_payload) = stock_event_matches_receipt(
+                &stock_ev,
+                &company,
+                &plant,
+                &sloc,
+                &part_id,
+                po_id,
+                expected_base_qty.value,
+                posting_date,
+                lot_id.as_ref(),
+            ) else {
+                return Err(err_json(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "idempotency conflict: gr_id '{gr_id}' on PO '{po_id}' already exists with different receipt parameters"
+                    ),
+                ));
+            };
+
+            let existing_je: Option<JournalEntry> = existing_journal
+                .as_ref()
+                .and_then(|je_ev| serde_json::from_value(je_ev.payload.clone()).ok());
+            final_stock_event_id = stock_ev.id;
+            final_base_qty = Qty::new(stock_payload.base_qty, stock_payload.base_unit);
+            final_total_value = bomcad_erp_core::Money::new(
+                stock_payload.total_value,
+                policy.functional_currency(&company),
+            );
+
+            match matched_po_gr {
+                Some((ref mut live_po, line_no)) if existing_po_ev.is_none() && !po_has_gr_id => {
+                    // Interrupted split-receipt recovery: stock landed before crash without `po.received`
+                    // (and possibly without `journal.posted`). Complete ONLY the missing event(s)
+                    // atomically with `append_expected_all` so stock is never duplicated.
+                    match live_po.status {
+                        PoStatus::Approved | PoStatus::PartiallyReceived => {}
+                        PoStatus::Received | PoStatus::Invoiced | PoStatus::Closed => {
+                            return Err(err_json(
+                                StatusCode::CONFLICT,
+                                format!(
+                                    "PO '{}' is already in status {:?} and cannot recover interrupted receipt '{gr_id}'",
+                                    live_po.id, live_po.status
+                                ),
+                            ));
+                        }
+                        PoStatus::Draft | PoStatus::Cancelled => {
+                            return Err(err_json(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                format!(
+                                    "PO '{}' is in status {:?} and must be Approved before MIGO 101 receipt",
+                                    live_po.id, live_po.status
+                                ),
+                            ));
+                        }
+                    }
+                    ensure_period_open_ob52(&state, &*store, &actor, &company, posting_date)?;
+                    let po_version = store
+                        .query(&EventFilter {
+                            aggregate_type: Some("po".to_string()),
+                            aggregate_id: Some(po_id.to_string()),
+                            ..Default::default()
+                        })
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?
+                        .len() as u64;
+                    let linked_je_id = existing_je.as_ref().map(|j| j.id.clone());
+                    let po_prepared = live_po
+                        .prepare_receive_goods(
+                            GoodsReceiptRequest {
+                                gr_id: gr_id.clone(),
+                                receipt_date: posting_date,
+                                delivery_note: req.delivery_note.clone(),
+                                fx_rate_to_functional: fx_rate_opt,
+                                lines: vec![GoodsReceiptLineInput {
+                                    po_line_no: line_no,
+                                    quantity_received: receipt_qty,
+                                    lot_id: lot_id.clone(),
+                                    storage_location: Some(sloc.to_string()),
+                                }],
+                            },
+                            &actor,
+                            &*store,
+                            WRITER_ID,
+                            linked_je_id.clone(),
+                            Some(po_event_id),
+                            Some(stock_ev.id),
+                            Some(corr_id.clone()),
+                        )
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+
+                    let mut recovery_events = Vec::new();
+                    let resolved_je = if let Some(je) = existing_je {
+                        Some(je)
+                    } else {
+                        let mut je = po_prepared.journal.clone();
+                        if let Some(id) = linked_je_id {
+                            je.id = id;
+                        }
+                        je.source_event_id = Some(stock_ev.id);
+                        je.validate_balanced()
+                            .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                        let mut je_env = bomcad_erp_core::EventEnvelope::new(
+                            company.clone(),
+                            Some(plant.clone()),
+                            actor.id.clone(),
+                            WRITER_ID,
+                            "journal",
+                            je.id.clone(),
+                            "journal.posted",
+                            serde_json::to_value(&je).map_err(|e| {
+                                map_phase3_erp_err(ErpError::Serialization(e), &hint)
+                            })?,
+                        )
+                        .with_occurred_at(
+                            stock_ev.occurred_at + chrono::Duration::microseconds(1),
+                        );
+                        je_env.id = journal_event_id;
+                        je_env.causation_id = Some(stock_ev.id);
+                        je_env.correlation_id = Some(corr_id.clone());
+                        recovery_events.push(je_env);
+                        Some(je)
+                    };
+                    recovery_events.push(po_prepared.event.clone());
+
+                    store
+                        .append_expected_all(&[("po", po_id, po_version)], &recovery_events)
+                        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+                    live_po.apply_prepared_receipt(&po_prepared);
+                    updated_po_status = Some(live_po.status);
+                    final_journal_entry = resolved_je;
+                    recovered_interrupted_receipt = true;
+                    handled_existing = true;
+                }
+                Some((ref live_po, _)) => {
+                    updated_po_status = Some(live_po.status);
+                    final_journal_entry = existing_je;
+                    idempotent_replay = true;
+                    handled_existing = true;
+                }
+                None => {
+                    final_journal_entry = existing_je;
+                    idempotent_replay = true;
+                    handled_existing = true;
+                }
             }
+        } else if existing_po_ev.is_some() || po_has_gr_id {
+            return Err(err_json(
+                StatusCode::CONFLICT,
+                format!(
+                    "idempotency conflict: gr_id '{gr_id}' is already recorded on PO '{po_id}' without matching stock event"
+                ),
+            ));
         }
     }
 
+    if !handled_existing {
+        // Fresh receipt: enforce PO status, open quantity, and OB52 period lock BEFORE preparing events.
+        if let Some((ref po, line_no)) = matched_po_gr {
+            match po.status {
+                PoStatus::Approved | PoStatus::PartiallyReceived => {}
+                PoStatus::Received | PoStatus::Invoiced | PoStatus::Closed => {
+                    return Err(err_json(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "PO '{}' is already in status {:?} and cannot accept further MIGO 101 receipts",
+                            po.id, po.status
+                        ),
+                    ));
+                }
+                PoStatus::Draft | PoStatus::Cancelled => {
+                    return Err(err_json(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "PO '{}' is in status {:?} and must be Approved before MIGO 101 receipt",
+                            po.id, po.status
+                        ),
+                    ));
+                }
+            }
+            let po_line = po
+                .lines
+                .iter()
+                .find(|l| l.line_no == line_no)
+                .ok_or_else(|| {
+                    err_json(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("PO '{}' line {line_no} not found", po.id),
+                    )
+                })?;
+            let open_qty = po_line
+                .checked_open_qty()
+                .map_err(|e| map_phase3_erp_err(e, &hint))?;
+            if receipt_qty > open_qty {
+                return Err(err_json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "receipt qty ({receipt_qty}) exceeds open quantity ({open_qty}) on PO '{}' line {}",
+                        po.id, po_line.line_no
+                    ),
+                ));
+            }
+        } else if let Some(remaining_sr) = sr_remaining
+            && receipt_qty > remaining_sr
+        {
+            return Err(err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "receipt qty ({receipt_qty}) exceeds remaining scheduled receipt quantity ({remaining_sr}) on '{po_id}'"
+                ),
+            ));
+        }
+
+        ensure_period_open_ob52(&state, &*store, &actor, &company, posting_date)?;
+
+        let mut mov = MovementRequest::goods_receipt_po(
+            company.clone(),
+            plant.clone(),
+            sloc.clone(),
+            part_id.clone(),
+            Qty::new(receipt_qty, unit),
+            unit_cost,
+            posting_date,
+            po_id.to_string(),
+        );
+        mov.currency = Some(tx_ccy);
+        mov.fx_rate = fx_rate_opt;
+        mov.lot_id = lot_id.clone();
+        mov.correlation_id = Some(corr_id.clone());
+        if let Some(ref wbs) = wbs_opt {
+            mov.wbs_id = Some(wbs.clone());
+            mov.bucket = StockBucket::ProjectQStock(wbs.clone());
+        }
+
+        let prepared_mov = LedgerService::prepare_movement_with_ids(
+            &*store,
+            &actor,
+            &policy,
+            mov,
+            Some(stock_event_id),
+            Some(journal_event_id),
+        )
+        .map_err(|e| map_phase3_erp_err(e, &hint))?;
+
+        if let Some((mut live_po, line_no)) = matched_po_gr {
+            let po_version = store
+                .query(&EventFilter {
+                    aggregate_type: Some("po".to_string()),
+                    aggregate_id: Some(po_id.to_string()),
+                    ..Default::default()
+                })
+                .map_err(|e| map_phase3_erp_err(e, &hint))?
+                .len() as u64;
+            let po_prepared = live_po
+                .prepare_receive_goods(
+                    GoodsReceiptRequest {
+                        gr_id: gr_id.clone(),
+                        receipt_date: posting_date,
+                        delivery_note: req.delivery_note.clone(),
+                        fx_rate_to_functional: fx_rate_opt,
+                        lines: vec![GoodsReceiptLineInput {
+                            po_line_no: line_no,
+                            quantity_received: receipt_qty,
+                            lot_id: lot_id.clone(),
+                            storage_location: Some(sloc.to_string()),
+                        }],
+                    },
+                    &actor,
+                    &*store,
+                    WRITER_ID,
+                    prepared_mov.journal_entry.as_ref().map(|j| j.id.clone()),
+                    Some(po_event_id),
+                    Some(prepared_mov.stock_event_id),
+                    Some(corr_id.clone()),
+                )
+                .map_err(|e| map_phase3_erp_err(e, &hint))?;
+
+            let mut all_events = prepared_mov.events.clone();
+            all_events.push(po_prepared.event.clone());
+
+            // Single atomic multi-stream commit across stock + journal + purchase order:
+            // an order write failure or crash aborts the entire transaction with zero orphan stock
+            // or journal entries (no reliance on a best-effort reversal that could also fail).
+            store
+                .append_expected_all(
+                    &[
+                        (
+                            "stock",
+                            prepared_mov.stock_aggregate_id.as_str(),
+                            prepared_mov.stock_expected_version,
+                        ),
+                        ("po", po_id, po_version),
+                    ],
+                    &all_events,
+                )
+                .map_err(|e| map_phase3_erp_err(e, &hint))?;
+
+            live_po.apply_prepared_receipt(&po_prepared);
+            updated_po_status = Some(live_po.status);
+        } else {
+            store
+                .append_expected_all(
+                    &[(
+                        "stock",
+                        prepared_mov.stock_aggregate_id.as_str(),
+                        prepared_mov.stock_expected_version,
+                    )],
+                    &prepared_mov.events,
+                )
+                .map_err(|e| map_phase3_erp_err(e, &hint))?;
+        }
+
+        final_stock_event_id = prepared_mov.stock_event_id;
+        final_journal_entry = prepared_mov.journal_entry;
+        final_base_qty = prepared_mov.base_qty;
+        final_total_value = prepared_mov.total_value;
+    }
+
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     // Re-project live StockLedger to prove Subledger == GL 0.00 variance (across ALL 6 accounts!)
@@ -4588,12 +5033,15 @@ async fn api_procure_receive(
         None,
     );
     let updated_position: Option<&StockPosition> = ledger_after.position(&dest_key);
-    let journal_id = res.journal_entry.as_ref().map(|j| j.id.clone());
-    let variance_str = fmt_money_dp(recon.difference, res.total_value.currency);
+    let journal_id = final_journal_entry.as_ref().map(|j| j.id.clone());
+    let variance_str = fmt_money_dp(recon.difference, final_total_value.currency);
 
     ok_json(json!({
+        "gr_id": gr_id,
+        "idempotent_replay": idempotent_replay,
+        "recovered_interrupted_receipt": recovered_interrupted_receipt,
         "movement": {
-            "event_id": res.stock_event_id,
+            "event_id": final_stock_event_id,
             "sap_code": "101",
             "movement_type": "goods_receipt_po",
             "po_id": po_id,
@@ -4601,15 +5049,15 @@ async fn api_procure_receive(
             "plant": plant,
             "storage_location": sloc,
             "part_id": part_id,
-            "qty": res.base_qty.value.normalize().to_string(),
-            "unit": format_unit_short(res.base_qty.unit),
+            "qty": final_base_qty.value.normalize().to_string(),
+            "unit": format_unit_short(final_base_qty.unit),
             "unit_cost": unit_cost.to_string(),
-            "total_value": fmt_money_dp(res.total_value.amount, res.total_value.currency),
-            "currency": res.total_value.currency,
+            "total_value": fmt_money_dp(final_total_value.amount, final_total_value.currency),
+            "currency": final_total_value.currency,
             "posting_date": posting_date,
         },
         "journal_id": journal_id,
-        "journal_entry": res.journal_entry,
+        "journal_entry": final_journal_entry,
         "updated_position": updated_position,
         "po_status": updated_po_status,
         "subledger_gl_variance": variance_str,
@@ -5193,6 +5641,7 @@ async fn api_sales_sto_rescue(
         }
     }
 
+    state.preserve_private_permissions();
     let emitted = state.broadcast_events_since(before_seq);
 
     // Re-project BOTH entities to prove 0.00 Subledger == GL variance across ALL 6 inventory accounts!

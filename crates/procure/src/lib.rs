@@ -22,8 +22,8 @@ pub use match3::{
 };
 pub use po::{
     convert_rfq_to_po, GoodsReceipt, GoodsReceiptLine, GoodsReceiptLineInput, GoodsReceiptRequest,
-    PoLine, PoStatus, PurchaseOrder, QuotedLineEval, RankedQuote, Rfq, RfqComparison, RfqLine,
-    RfqStatus, VendorQuote, VendorQuoteLine,
+    PoLine, PoStatus, PreparedGoodsReceipt, PurchaseOrder, QuotedLineEval, RankedQuote, Rfq,
+    RfqComparison, RfqLine, RfqStatus, VendorQuote, VendorQuoteLine,
 };
 pub use sourcing::{
     best_source_for, rank_sources_for, PriceBreak, PurchasingInfoRecord, SourceOption,

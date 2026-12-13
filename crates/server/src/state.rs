@@ -186,7 +186,7 @@ impl AppState {
         let compliance_records = snapshot.compliance_records.clone();
         let (sse_tx, _) = broadcast::channel(512);
 
-        Ok(Self {
+        let app = Self {
             inner: Arc::new(ServerState {
                 workspace,
                 web_erp_dir,
@@ -206,7 +206,16 @@ impl AppState {
                 sse_tx,
                 write_lock: tokio::sync::Mutex::new(()),
             }),
-        })
+        };
+        app.preserve_private_permissions();
+        Ok(app)
+    }
+
+    /// Preserves owner-only Unix permissions (`0700` dirs / `0600` data files) whenever the
+    /// workspace directory or `server.sqlite` is restricted to owner-only access (`mode & 0o077 == 0`).
+    /// Never follows symlinks and never alters public/shared workspace modes.
+    pub fn preserve_private_permissions(&self) {
+        preserve_private_permissions_at(&self.inner.workspace, None);
     }
 
     pub fn store(&self) -> Arc<dyn EventStore> {
@@ -457,6 +466,7 @@ impl AppState {
                 let server = SqliteWalServerStore::open(custom_target)?;
                 let n = server.graduate_from_jsonl(&jsonl)?;
                 let total = server.latest_seq()?;
+                preserve_private_permissions_at(&self.inner.workspace, Some(custom_target));
                 (
                     custom_target.display().to_string(),
                     n,
@@ -517,6 +527,8 @@ impl AppState {
                 }
             };
 
+        self.preserve_private_permissions();
+
         // Broadcast graduated events (up to last 32 to avoid overflowing the broadcast ring on huge logs)
         // or the tail so live SSE observers see graduation immediately.
         let tail_start = snapshot_events.len().saturating_sub(32);
@@ -543,6 +555,98 @@ pub struct GraduationOutcome {
     pub source_dir: String,
     pub target_sqlite: String,
     pub mode: String,
+}
+
+#[cfg(unix)]
+fn is_owner_only_path(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && (m.permissions().mode() & 0o077) == 0)
+}
+
+#[cfg(unix)]
+fn tighten_mode_if_regular(path: &Path, dir_mode: u32, file_mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let target = if meta.is_dir() {
+        dir_mode
+    } else if meta.is_file() {
+        file_mode
+    } else {
+        return;
+    };
+    let cur = meta.permissions().mode() & 0o777;
+    if cur != target {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(target));
+    }
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_and_sidecars(db_path: &Path) {
+    tighten_mode_if_regular(db_path, 0o700, 0o600);
+    if let Some(name) = db_path.file_name().and_then(|n| n.to_str())
+        && let Some(parent) = db_path.parent()
+    {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            tighten_mode_if_regular(&parent.join(format!("{name}{suffix}")), 0o700, 0o600);
+        }
+    }
+}
+
+fn preserve_private_permissions_at(workspace: &Path, extra_sqlite: Option<&Path>) {
+    #[cfg(unix)]
+    {
+        let db_path = workspace.join("server.sqlite");
+        let extra_private = extra_sqlite.is_some_and(|p| {
+            is_owner_only_path(p) || p.parent().is_some_and(is_owner_only_path)
+        });
+        let is_private_ws =
+            is_owner_only_path(workspace) || is_owner_only_path(&db_path) || extra_private;
+        if !is_private_ws {
+            return;
+        }
+        tighten_sqlite_and_sidecars(&db_path);
+        if let Some(extra) = extra_sqlite {
+            tighten_sqlite_and_sidecars(extra);
+        }
+        let dot_bomcad = workspace.join(".bomcad");
+        tighten_mode_if_regular(&dot_bomcad, 0o700, 0o600);
+        tighten_mode_if_regular(&dot_bomcad.join("cpq-cache"), 0o700, 0o600);
+        tighten_sqlite_and_sidecars(&dot_bomcad.join("ledger.sqlite"));
+
+        let ledger_dir = workspace.join("ledger");
+        tighten_mode_if_regular(&ledger_dir, 0o700, 0o600);
+        for sub in ["events", "checkpoints"] {
+            let sub_dir = ledger_dir.join(sub);
+            tighten_mode_if_regular(&sub_dir, 0o700, 0o600);
+            if let Ok(entries) = fs::read_dir(&sub_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    tighten_mode_if_regular(&p, 0o700, 0o600);
+                    let is_real_dir = fs::symlink_metadata(&p)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false);
+                    if is_real_dir
+                        && let Ok(inner) = fs::read_dir(&p)
+                    {
+                        for child in inner.flatten() {
+                            tighten_mode_if_regular(&child.path(), 0o700, 0o600);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace, extra_sqlite);
+    }
 }
 
 fn confine_workspace_path(

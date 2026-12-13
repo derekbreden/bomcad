@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     accounts, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope,
-    EventFilter, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine, LotId, Money,
-    PartId, PeriodStatus, Permission, PlantId, Unit, VendorId, WbsId,
+    EventFilter, EventId, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine, LotId,
+    Money, PartId, PeriodStatus, Permission, PlantId, Unit, VendorId, WbsId,
 };
 
 fn check_single_period_writable(
@@ -1026,16 +1026,36 @@ impl PurchaseOrder {
             .next()
             .ok_or_else(|| ErpError::Storage("po.cancelled event was not appended".into()))?)
     }
+}
 
-    /// Posts a partial or full Goods Receipt against an approved/partially-received PO and emits
-    /// a balanced `DR Inventory Raw (1300) [or Q-Stock (1330) if WBS] / CR GR-IR Clearing (2110)` journal entry.
-    pub fn receive_goods(
-        &mut self,
+/// Validated `po.received` event and resulting PO state prepared for single-batch atomic
+/// commits across purchase order, stock ledger, and general ledger (`EventStore::append_expected_all`).
+#[derive(Debug, Clone)]
+pub struct PreparedGoodsReceipt {
+    pub event: EventEnvelope,
+    pub receipt: GoodsReceipt,
+    pub journal: JournalEntry,
+    pub next_lines: Vec<PoLine>,
+    pub new_status: PoStatus,
+    pub fx_rate: Decimal,
+    pub line_functional_amounts: Vec<(u32, Decimal)>,
+}
+
+impl PurchaseOrder {
+    /// Validates a partial or full Goods Receipt against this PO and constructs the
+    /// ready-to-commit `po.received` envelope WITHOUT appending to `store` or mutating `self`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_receive_goods(
+        &self,
         req: GoodsReceiptRequest,
         actor: &Actor,
         store: &dyn EventStore,
         writer_id: &str,
-    ) -> ErpResult<(GoodsReceipt, JournalEntry)> {
+        journal_entry_id_override: Option<String>,
+        event_id_override: Option<EventId>,
+        causation_id: Option<EventId>,
+        correlation_id: Option<String>,
+    ) -> ErpResult<PreparedGoodsReceipt> {
         Authorizer::check(actor, Permission::PostStock, &self.company, Some(&self.plant))?;
         ensure_period_writable_for_procure(store, actor, &self.company, req.receipt_date)?;
         if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
@@ -1110,7 +1130,8 @@ impl PurchaseOrder {
             }
         }
 
-        let journal_id = format!("JE-GR-{}", req.gr_id);
+        let journal_id =
+            journal_entry_id_override.unwrap_or_else(|| format!("JE-GR-{}", req.gr_id));
         let mut gr_lines = Vec::with_capacity(req.lines.len());
         let mut j_lines = Vec::with_capacity(req.lines.len() * 2);
         let mut line_functional_amounts: Vec<(u32, Decimal)> = Vec::with_capacity(req.lines.len());
@@ -1248,7 +1269,7 @@ impl PurchaseOrder {
             fx_rate_to_functional: Some(fx_rate),
             line_functional_amounts: line_functional_amounts.clone(),
         };
-        let env = EventEnvelope::new(
+        let mut env = EventEnvelope::new(
             self.company.clone(),
             Some(self.plant.clone()),
             &actor.id,
@@ -1258,6 +1279,11 @@ impl PurchaseOrder {
             "po.received",
             serde_json::to_value(&payload)?,
         );
+        if let Some(id) = event_id_override {
+            env.id = id;
+        }
+        env.causation_id = causation_id;
+        env.correlation_id = correlation_id;
         let source_event_id = Some(env.id);
 
         let journal = JournalEntry {
@@ -1275,15 +1301,48 @@ impl PurchaseOrder {
         journal.validate_balanced()?;
         receipt.total_value()?;
 
-        store.append(&[env])?;
-
-        self.lines = next_lines;
-        self.status = new_status;
-        self.receipts.push(receipt.clone());
-        record_po_gr_meta(self, &receipt.gr_id, fx_rate, line_functional_amounts);
-
-        Ok((receipt, journal))
+        Ok(PreparedGoodsReceipt {
+            event: env,
+            receipt,
+            journal,
+            next_lines,
+            new_status,
+            fx_rate,
+            line_functional_amounts,
+        })
     }
+
+    /// Applies an already-persisted [`PreparedGoodsReceipt`] to the in-memory `PurchaseOrder`.
+    pub fn apply_prepared_receipt(&mut self, prepared: &PreparedGoodsReceipt) {
+        self.lines = prepared.next_lines.clone();
+        self.status = prepared.new_status;
+        self.receipts.push(prepared.receipt.clone());
+        record_po_gr_meta(
+            self,
+            &prepared.receipt.gr_id,
+            prepared.fx_rate,
+            prepared.line_functional_amounts.clone(),
+        );
+    }
+
+    /// Posts a partial or full Goods Receipt against an approved/partially-received PO and emits
+    /// a balanced `DR Inventory Raw (1300) [or Q-Stock (1330) if WBS] / CR GR-IR Clearing (2110)` journal entry.
+    pub fn receive_goods(
+        &mut self,
+        req: GoodsReceiptRequest,
+        actor: &Actor,
+        store: &dyn EventStore,
+        writer_id: &str,
+    ) -> ErpResult<(GoodsReceipt, JournalEntry)> {
+        let prepared =
+            self.prepare_receive_goods(req, actor, store, writer_id, None, None, None, None)?;
+        store.append(std::slice::from_ref(&prepared.event))?;
+        self.apply_prepared_receipt(&prepared);
+        Ok((prepared.receipt, prepared.journal))
+    }
+}
+
+impl PurchaseOrder {
 
     /// Applies an invoice match update and persists `po.invoice_matched`.
     #[allow(clippy::too_many_arguments)]
