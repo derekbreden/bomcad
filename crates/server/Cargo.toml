@@ -30,8 +30,11 @@ uuid.workspace = true
 quick-xml.workspace = true
 tokio.workspace = true
 axum.workspace = true
+axum-extra.workspace = true
 tower-http.workspace = true
-futures-util = "0.3"
+futures-util.workspace = true
+http-body-util.workspace = true
+zip.workspace = true
 tempfile.workspace = true
 bomcad-scene.workspace = true
 bomcad-io.workspace = true
@@ -62,6 +65,11 @@ bomcad-maintenance.workspace = true
 bomcad-wire.workspace = true
 bomcad-copilots.workspace = true
 bomcad-books.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-auth.workspace = true
+bomcad-master.workspace = true
+bomcad-cad-bridge.workspace = true
+bomcad-integrations.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

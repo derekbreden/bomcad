@@ -1,0 +1,23 @@
+[package]
+name = "bomcad-master"
+description = "Unified transactional CRUD master data for all 21 core business entities across Books, Maker/Job Shop, and Enterprise ERP over database-per-tenant SQLite WAL."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bomcad-erp-core.workspace = true
+bomcad-platform-db.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

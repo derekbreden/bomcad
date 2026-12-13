@@ -10,6 +10,7 @@ members = [
     "crates/compliance-global", "crates/docs-pdf",
     "crates/wms", "crates/mes", "crates/maintenance", "crates/wire",
     "crates/copilots", "crates/books",
+    "crates/platform-db", "crates/auth", "crates/master", "crates/cad-bridge", "crates/integrations",
 ]
 resolver = "2"
 
@@ -45,6 +46,19 @@ qrcode = "0.14"
 jsonschema = "0.28"
 proptest = "1"
 tempfile = "3"
+argon2 = "0.5"
+rand = "0.8"
+hmac = "0.12"
+hex = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+deadpool-postgres = "0.14"
+wiremock = "0.6"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+axum-extra = { version = "0.10", features = ["cookie"] }
+futures-util = "0.3"
 bomcad-scene = { path = "crates/scene" }
 bomcad-io = { path = "crates/io" }
 bomcad-manifold = { path = "crates/manifold" }
@@ -86,6 +100,11 @@ bomcad-maintenance = { path = "crates/maintenance" }
 bomcad-wire = { path = "crates/wire" }
 bomcad-copilots = { path = "crates/copilots" }
 bomcad-books = { path = "crates/books" }
+bomcad-platform-db = { path = "crates/platform-db" }
+bomcad-auth = { path = "crates/auth" }
+bomcad-master = { path = "crates/master" }
+bomcad-cad-bridge = { path = "crates/cad-bridge" }
+bomcad-integrations = { path = "crates/integrations" }
 
 [profile.release]
 debug = 0

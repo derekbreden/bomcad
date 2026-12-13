@@ -1,0 +1,39 @@
+[package]
+name = "bomcad-integrations"
+description = "External adapters and migration importers: QuickBooks IIF/CSV/QBO, SAP LTMC cutover, encrypted credential vault, Plaid/Teller, Stripe/Square/ACH NACHA, 50-state tax, Gusto/ADP, Shopify/EasyPost, email/SMS, and live statutory e-invoice transports."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+bomcad-books.workspace = true
+bomcad-compliance.workspace = true
+bomcad-compliance-global.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-finance.workspace = true
+bomcad-ledger.workspace = true
+bomcad-master.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-sap-bridge.workspace = true
+chrono.workspace = true
+csv.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

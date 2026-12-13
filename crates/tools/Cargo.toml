@@ -24,6 +24,11 @@ bomcad-stage-compare.workspace = true
 bomcad-server.workspace = true
 bomcad-field.workspace = true
 bomcad-erp-core.workspace = true
+bomcad-books.workspace = true
+bomcad-platform-db.workspace = true
+bomcad-master.workspace = true
+bomcad-copilots.workspace = true
+bomcad-cad-bridge.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
 
