@@ -9,7 +9,7 @@ members = [
     "crates/volttrack-sim", "crates/server",
     "crates/compliance-global", "crates/docs-pdf",
     "crates/wms", "crates/mes", "crates/maintenance", "crates/wire",
-    "crates/copilots",
+    "crates/copilots", "crates/books",
 ]
 resolver = "2"
 
@@ -85,6 +85,7 @@ bomcad-mes = { path = "crates/mes" }
 bomcad-maintenance = { path = "crates/maintenance" }
 bomcad-wire = { path = "crates/wire" }
 bomcad-copilots = { path = "crates/copilots" }
+bomcad-books = { path = "crates/books" }
 
 [profile.release]
 debug = 0

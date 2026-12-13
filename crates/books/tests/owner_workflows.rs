@@ -1,0 +1,198 @@
+use bomcad_books::dispatch_json;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::{path::Path, str::FromStr};
+
+fn request(dir: &Path, op: &str, mut params: Value) -> Result<Value, String> {
+    params["vault_path"] = json!(dir.join("shop"));
+    params["confirmed"] = json!(true);
+    dispatch_json(&format!("books.{op}"), params).map_err(|e| e.to_string())
+}
+
+fn open_shop(dir: &Path) {
+    request(
+        dir,
+        "vault.create",
+        json!({
+            "company_code":"SHOP", "legal_name":"Test workshop", "currency":"USD",
+            "fiscal_year_start_month":1, "country_iso2":"US"
+        }),
+    )
+    .unwrap();
+    request(
+        dir,
+        "opening.record",
+        json!({
+            "entry_id":"CAPITAL", "date":"2026-06-01", "memo":"Contribution",
+            "lines":[{"account":"1100","amount":"1000"},{"account":"3000","amount":"1000"}]
+        }),
+    )
+    .unwrap();
+}
+
+fn amount(value: &Value) -> Decimal {
+    Decimal::from_str(value.as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_verified_close_needs_evidence_for_a_funded_bank_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    let status = request(
+        dir,
+        "reconcile.status",
+        json!({
+           "account_code":"1100", "cutoff_date":"2026-06-30"
+        }),
+    )
+    .unwrap();
+    assert_eq!(status["status"], "missing_statement");
+    assert_eq!(status["is_reconciled"], false);
+    let err = request(
+        dir,
+        "period.close",
+        json!({
+            "year":2026, "month":6, "require_bank_reconciliation":true
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("statement") && err.contains("1100"), "{err}");
+    assert!(
+        request(
+            dir,
+            "reconcile.complete",
+            json!({
+                "account_code":"1100", "reconciliation_id":"FICTITIOUS", "cutoff_date":"2026-06-30",
+                "statement_opening":"0", "statement_closing":"0"
+            })
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_second_statement_uses_its_own_opening_and_keeps_the_first_close_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    for (month, end, opening, closing) in [
+        ("2026-06", "2026-06-30", 1000, 995),
+        ("2026-07", "2026-07-31", 995, 990),
+    ] {
+        let import = json!({
+           "account_code":"1100", "format":"csv", "source_label":"bank.csv", "statement_id":month,
+           "period_start":format!("{month}-01"), "period_end":end,
+           "opening_balance":opening.to_string(), "closing_balance":closing.to_string(),
+           "raw_content":format!("date,id,description,amount\n{month}-15,FEE-{month},Service fee,-5.00\n")
+        });
+        request(dir, "statements.import", import.clone()).unwrap();
+        let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+        let before = count();
+        request(dir, "statements.import", import.clone()).unwrap();
+        assert_eq!(count(), before);
+        let mut changed = import;
+        changed["closing_balance"] = json!("22");
+        assert!(request(dir, "statements.import", changed).is_err());
+        let lines = request(dir, "statements.list", json!({"account_code":"1100"})).unwrap();
+        let line = lines
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["external_id"] == format!("FEE-{month}"))
+            .unwrap();
+        request(
+            dir,
+            "statements.create_and_match",
+            json!({
+               "line_id":line["line_id"],"category_account":"6210","memo":"Service fee"
+            }),
+        )
+        .unwrap();
+        let complete = json!({
+           "account_code":"1100", "reconciliation_id":format!("LOCK-{month}"),"cutoff_date":end,
+           "statement_opening":opening.to_string(), "statement_closing":closing.to_string()
+        });
+        let locked = request(dir, "reconcile.complete", complete.clone()).unwrap();
+        assert_eq!(amount(&locked["cleared_balance"]), Decimal::from(closing));
+        assert_eq!(amount(&locked["reconciliation_difference"]), Decimal::ZERO);
+        assert_eq!(locked["status"], "reconciled_locked");
+        let before_retry = count();
+        request(dir, "reconcile.complete", complete).unwrap();
+        assert_eq!(count(), before_retry);
+    }
+    let june = request(
+        dir,
+        "reconcile.status",
+        json!({"account_code":"1100","cutoff_date":"2026-06-30"}),
+    )
+    .unwrap();
+    assert_eq!(amount(&june["statement_opening"]), Decimal::from(1000));
+    assert_eq!(amount(&june["statement_closing"]), Decimal::from(995));
+    assert_eq!(amount(&june["books_balance"]), Decimal::from(995));
+    assert_eq!(june["status"], "reconciled_locked");
+}
+
+#[test]
+fn failed_second_serial_leaves_stock_and_journals_unchanged_and_can_be_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    request(
+        dir,
+        "po.create",
+        json!({
+            "po_id":"PO1", "date":"2026-06-01", "vendor_id":"V1", "vendor_name":"Test supplier",
+            "part_id":"PUMP", "description":"Test part", "quantity":"8", "unit_price":"25"
+        }),
+    )
+    .unwrap();
+    request(
+        dir,
+        "po.receive",
+        json!({
+            "receipt_id":"REC1", "po_id":"PO1", "date":"2026-06-02", "lot_id":"LOT1", "quantity":"8"
+        }),
+    )
+    .unwrap();
+
+    // Each request reopens the database. A balanced ledger alone misses a partial build.
+    let snapshot = || {
+        (
+            request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone(),
+            request(dir, "stock.list", json!({"as_of":"2026-06-30"})).unwrap(),
+            request(
+                dir,
+                "reports.statements",
+                json!({"from":"2026-06-01", "to":"2026-06-30"}),
+            )
+            .unwrap(),
+        )
+    };
+    let mut build = json!({
+        "work_order_id":"W1", "date":"2026-06-03", "component_part":"PUMP", "component_lot":"LOT1",
+        "finished_part":"UNIT", "revision":"R1", "units":"2", "component_qty_per_unit":"1", "serials":["S1","S1"]
+    });
+    let before = snapshot();
+    assert!(request(dir, "builds.record", build.clone()).is_err());
+    assert_eq!(snapshot(), before);
+    build["serials"] = json!(["S1", "S2"]);
+    request(dir, "builds.record", build).unwrap();
+    let built = snapshot();
+    assert_eq!(amount(&built.1["total_stock_value"]), Decimal::from(200));
+
+    let mut shipment = json!({
+        "shipment_id":"SHIP", "work_order_id":"W1", "date":"2026-06-04",
+        "units":"2", "serials":["S1","MISSING"]
+    });
+    assert!(request(dir, "shipments.record", shipment.clone()).is_err());
+    assert_eq!(snapshot(), built);
+    shipment["serials"] = json!(["S1", "S2"]);
+    request(dir, "shipments.record", shipment).unwrap();
+    let shipped = snapshot();
+    assert_eq!(amount(&shipped.1["total_stock_value"]), Decimal::from(150));
+    assert_eq!(
+        amount(&shipped.2["income_statement"]["total_cogs"]),
+        Decimal::from(50)
+    );
+}

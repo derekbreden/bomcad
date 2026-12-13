@@ -1,0 +1,29 @@
+[package]
+name = "bomcad-books"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Small-business Books engine, portable per-customer private SQLite company vaults, banking/reconciliation, receipt capture, and owner-facing financial operations over bomcad-finance and bomcad-ledger."
+
+[dependencies]
+base64.workspace = true
+bomcad-compliance.workspace = true
+bomcad-docs-pdf.workspace = true
+bomcad-erp-core.workspace = true
+bomcad-finance.workspace = true
+bomcad-ledger.workspace = true
+chrono.workspace = true
+csv.workspace = true
+flate2.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
