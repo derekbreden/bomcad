@@ -130,40 +130,78 @@ export const workflows = [
 
 export const screens = [
   {
-    id: "planning", file: "v2-ops-dense-dark-cm25.webp", name: "Planning", code: "MD04 · CM25",
-    caption: "Dense Dark finite-capacity CM25 dispatch board with non-overlapping Job and PM Breakdown swimlanes, MD04 pegging, and What-If forks.",
-    alt: "Planning in Bomcad Operations (Dense Dark mode) showing Midwest Hydraulic Controls CM25 finite-capacity work centers, scheduled jobs, and a persistent PM breakdown swimlane.",
-    focus: [0.5, 0.5], icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
+    id: "books",
+    file: "fl-books-checkbook.webp",
+    name: "Books",
+    code: "Checkbook & Tax",
+    aliases: ["checkbook", "coa", "pnl", "journal", "acdoca", "faglb03", "f.01", "fb03", "fs00", "ob52"],
+    caption: "Calm Books-focused checkbook register ($56,569.10 running balance), quick checks, deposits, transfers, and OFX/QBO/CSV bank imports.",
+    alt: "Books Checkbook & Bank for Cedar Ridge Orchard & Cider Mill LLC showing 1100 Farm Checking with $56,569.10 running balance, + Write Check, + Record Deposit, + Transfer, and Upload OFX / QBO / CSV.",
+    links: [
+      { label: "Chart of Accounts (69)", file: "fl-books-coa.webp" },
+      { label: "Cash-Basis P&L", file: "fl-books-pnl.webp" }
+    ],
+    focus: [0.5, 0.52],
+    icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
   },
   {
-    id: "availability", file: "ops-sap-atp.webp", name: "Sales & ATP", code: "CO09",
-    caption: "Dual-SAP S/4HANA + Business One federation catching 26 discrepancies with cross-plant STO rescue.",
-    alt: "Sales & availability in Bomcad Operations showing DE01 and US01 S/4HANA federated with MX01 SAP Business One, 26 audited anomalies, and live global ATP testing.",
-    focus: [0.52, 0.56], icon: "M21 7l-9-5-9 5v10l9 5 9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"
+    id: "sales",
+    file: "fl-sales-orders-top.webp",
+    name: "Sales Orders",
+    code: "Orders & Quotes",
+    aliases: ["availability", "va01", "vl01n", "vf01", "va21", "co09", "f-28", "configurator", "cu50"],
+    caption: "Multi-line customer sales orders ($26,730.00 backlog), 1-click Ship & Edit, and plain-English department blocker banners.",
+    alt: "Sales Orders & Quotes showing 2 open orders ($26,730.00 backlog), requested ship dates, 1-click Ship and Edit controls, and plain-English Sales and Operations readiness alerts.",
+    links: [
+      { label: "Order Detail & Notes", file: "fl-sales-orders.webp" },
+      { label: "3D Configurator", file: "fl-sales-configurator.webp" }
+    ],
+    focus: [0.5, 0.52],
+    icon: "M6 6h15l-1.5 9h-12zM6 6l-1-3H2m7 16a1 1 0 1 0 0 2 1 1 0 0 0 0-2m9 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2"
   },
   {
-    id: "inventory", file: "ops-ledger.webp", name: "Inventory", code: "MATDOC",
-    caption: "29 live stock positions across DE01, MX01, and US01 verified to 0.00 variance against the general ledger.",
-    alt: "Inventory in Bomcad Operations showing Unrestricted and Project Q-Stock pools plus exact 0.00 subledger-to-GL reconciliation across DE01, MX01, and US01.",
-    focus: [0.58, 0.45], icon: "M3 21V8l9-5 9 5v13M7 21V11h10v10M7 15h10M7 19h10"
+    id: "stock",
+    file: "fl-bom-stock-shelf.webp",
+    name: "Parts & Stock",
+    code: "Stock on Shelf",
+    aliases: ["inventory", "matdoc", "mmbe", "mb51", "mbew", "bom"],
+    caption: "Plain-English Parts & Stock on Shelf with On Hand, On Order, Reorder points, live shelf value, and 1-click Receive, Adjust, or Order.",
+    alt: "Parts & Stock on Shelf showing 4 active parts tracked in a clean 6-column table with On Hand, On Order, Reorder, Status, and Receive/Adjust/Order actions plus Stock Summary in the right-side Properties Inspector.",
+    focus: [0.52, 0.48],
+    icon: "M21 7l-9-5-9 5v10l9 5 9-5zM3 7l9 5 9-5M12 12v10"
   },
   {
-    id: "journal", file: "ops-finance.webp", name: "Journal", code: "ACDOCA",
-    caption: "Multi-currency IAS 21 consolidation balanced to 0.00 across USD, EUR, and MXN with 9 IC eliminations.",
-    alt: "Journal in Bomcad Operations showing $647,855.50 USD group revenue, $5,132,108.43 consolidated assets balanced to 0.00, IAS 21 FX translation, and 9 intercompany eliminations.",
-    focus: [0.55, 0.50], icon: "M6 3h14v18H6a3 3 0 0 1 0-6h14M3 18V6a3 3 0 0 1 3-3m3 6 2 2 4-4"
+    id: "purchasing",
+    file: "fl-ops-purchasing.webp",
+    name: "Purchasing",
+    code: "POs & Receiving",
+    aliases: ["me21n", "migo", "miro", "fbl1n", "po", "requisitions"],
+    caption: "Order stock parts, shop supplies, or outside services from suppliers with promise dates, requisitions, and 1-click Receive, Reschedule, or Cancel.",
+    alt: "Purchasing & Purchase Orders showing open PO-MH-5001 ($1,920.00 from Great Lakes Forgings GmbH for 40 Ductile Iron Valve Body Castings) with Receive, Reschedule, Cancel actions and Purchase Requisitions below.",
+    focus: [0.52, 0.48],
+    icon: "M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2H9zM9 12h6m-6 4h4"
   },
   {
-    id: "compliance", file: "ops-compliance.webp", name: "Compliance", code: "DRC",
-    caption: "100.0% offline statutory validation across 7 countries plus 6 pure-Rust PDF & hybrid Factur-X templates.",
-    alt: "Compliance in Bomcad Operations showing 17 of 17 statutory artifacts validated across 7 countries alongside 6 pure-Rust printable PDF and hybrid PDF/A-3b templates.",
-    focus: [0.56, 0.54], icon: "M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4zm-2.5 9.5 2 2 4-4"
+    id: "workorders",
+    file: "fl-ops-workorders.webp",
+    name: "Work Orders",
+    code: "Shop & Costing",
+    aliases: ["co01", "co11n", "co27", "mes", "shop"],
+    caption: "Run shop work orders with due dates, Setup/Run or unattended spindle clocking, Kit, Edit Components, Complete, and live quoted-vs-actual job costing.",
+    alt: "Work Orders & Shop showing WO-MH-3001 due 2026-12-19 with Setup/Run clocking, Unattended Spindle, Kit, Edit Components, Confirm, Complete, Reschedule, and live Quoted-vs-Actual Job Costing Sheet.",
+    focus: [0.5, 0.48],
+    icon: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94z"
   },
   {
-    id: "books", file: "v2-books-orchard.webp", name: "Books", code: "Cash & Accrual",
-    caption: "Cash-basis and accrual P&L, Schedule F crop enterprises ($12,800 sales, $9,350 net income), equipment & loans, and 1-click CPA .zip export.",
-    alt: "Books Reports & CPA for Cedar Ridge Orchard & Cider Mill LLC showing Cash-Basis Profit & Loss ($12,800 grain and crop sales, $3,450 seeds and plants, $9,350 net income), Schedule F tax pack, and Download CPA .zip.",
-    focus: [0.5, 0.52], icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
+    id: "enterprise",
+    file: "fl-enterprise-cm25.webp",
+    name: "Enterprise & SAP",
+    code: "MD04 · CM25 · SAP",
+    aliases: ["planning", "compliance", "md04", "md05", "md07", "md01n", "cm25", "cxcd", "drc", "sap"],
+    caption: "Outgrowing QuickBooks or running alongside SAP? Dense Dark finite-capacity CM25 dispatch, multi-plant MRP II, What-If forks, and optional SAP HANA comparison.",
+    alt: "Planning (MD04 / MD07 / CM25 APS) in Dense Dark mode showing finite-capacity work centers WC-ASM-01 and WC-CNC-5X with Rush Expedite, Scheduled Job, and Persistent PM Breakdown lanes.",
+    focus: [0.5, 0.5],
+    icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
   }
 ];
 
@@ -171,20 +209,31 @@ const root = document.getElementById("erp-workflows");
 const params = new URLSearchParams(location.search);
 const search = document.getElementById("sample-search");
 const transaction = params.get("sap")?.trim().toUpperCase();
-const initialScreen = screens.find(s => s.id === params.get("screen") || (transaction && s.code.toUpperCase().split(" · ").includes(transaction)));
+const requestedScreen = params.get("screen")?.trim().toLowerCase();
+const initialScreen = screens.find(s => {
+  if (requestedScreen && (s.id === requestedScreen || s.aliases?.includes(requestedScreen))) return true;
+  if (!transaction) return false;
+  const codeTokens = s.code.toUpperCase().split(" · ");
+  const aliasTokens = (s.aliases || []).map(a => a.toUpperCase());
+  return codeTokens.includes(transaction) || aliasTokens.includes(transaction);
+});
 const screenUrl = screen => new URL("./images/erp/" + screen.file, import.meta.url).href;
+const fileUrl = file => new URL("./images/erp/" + file, import.meta.url).href;
 const icon = path => `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
 const shot = root.querySelector("img");
 const frame = document.createElement("div");
 frame.className = "wf-tour";
 frame.innerHTML = `
-  <div class="wf-screens" role="group" aria-label="Operations and Books screens">
+  <div class="wf-screens" role="group" aria-label="Daily workflows and enterprise views">
     ${screens.map(s => `<button type="button">${icon(s.icon)}${s.name}</button>`).join("")}
   </div>
   <figure>
     <button class="wf-image" type="button" aria-haspopup="dialog" aria-describedby="wf-caption"></button>
     <figcaption id="wf-caption">
-      <span aria-live="polite" aria-atomic="true"><b></b><span></span></span>
+      <div class="wf-caption-main">
+        <span aria-live="polite" aria-atomic="true"><b></b><span></span></span>
+        <div class="wf-sublinks" hidden></div>
+      </div>
       <button class="wf-zoom" type="button" aria-haspopup="dialog" aria-label="Enlarge screenshot">
         ${icon("M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5")}<span>Enlarge</span>
       </button>
@@ -202,6 +251,7 @@ root.replaceChildren(frame);
 const imageButton = frame.querySelector(".wf-image");
 imageButton.append(shot);
 const controls = [...frame.querySelectorAll(".wf-screens button")];
+const sublinksBox = frame.querySelector(".wf-sublinks");
 const viewer = frame.querySelector("dialog");
 const scale = viewer.querySelector(".wf-scale");
 const pan = viewer.querySelector(".wf-pan");
@@ -215,6 +265,15 @@ function chooseScreen(screen) {
   imageButton.setAttribute("aria-label", "Enlarge " + screen.name + " screenshot");
   frame.querySelector("figcaption b").textContent = screen.code;
   frame.querySelector("figcaption span span").textContent = screen.caption;
+  if (screen.links?.length) {
+    sublinksBox.hidden = false;
+    sublinksBox.innerHTML = screen.links
+      .map(l => `<a class="wf-sublink" href="${fileUrl(l.file)}">${l.label} ↗</a>`)
+      .join("");
+  } else {
+    sublinksBox.hidden = true;
+    sublinksBox.innerHTML = "";
+  }
 }
 
 function linkSelection(key, value, hash) {

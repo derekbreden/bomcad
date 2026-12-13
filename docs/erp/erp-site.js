@@ -1,10 +1,11 @@
-import { screens, workflows } from "../erp-workflows.js?v=5";
+import { screens, workflows } from "../erp-workflows.js?v=6";
 
 const examples = [
-  ...screens.map(({ id, name, code }) => ({
+  ...screens.map(({ id, name, code, aliases }) => ({
     title: name,
     sap: code,
     type: "Screen",
+    keywords: aliases || [],
     link: "?screen=" + id + "#erp-workflows",
   })),
   ...workflows.flatMap((flow) =>
@@ -64,9 +65,128 @@ if (browse && finder) {
 const THEME_STORAGE_KEY = "bomcad-erp-site-theme";
 
 /* --------------------------------------------------------------------------
- * Complete 46-Capture Verified Bomcad Studio Catalog (../images/erp/*.webp)
+ * Complete Verified Bomcad Studio Catalog (../images/erp/*.webp)
  * -------------------------------------------------------------------------- */
 const GALLERY = [
+  // Front-Line Live Captures (Toast-Free, 1440×900 Desktop & 390×844 Phone)
+  {
+    id: "fl-books-checkbook",
+    src: "../images/erp/fl-books-checkbook.webp",
+    w: 1440,
+    h: 900,
+    title: "Books · Checkbook & Bank Register ($56,569.10 Running Balance)",
+    caption: "Calm Books-focused workspace for Cedar Ridge Orchard & Cider Mill LLC showing 1100 Farm Checking ($56,569.10 running balance), + Write Check, + Record Deposit, + Transfer, and Upload OFX / QBO / CSV.",
+    tcodes: ["Checkbook", "OFX / QBO / CSV", "Open SQLite"],
+  },
+  {
+    id: "fl-books-coa",
+    src: "../images/erp/fl-books-coa.webp",
+    w: 1440,
+    h: 900,
+    title: "Books · Chart of Accounts (69) with Schedule F Tax Lines & View Register",
+    caption: "All 69 accounts with live balances ($56,569.10 Farm Checking, $9,820.00 AR, $145,000.00 Machinery), Schedule F tax line mappings, instant category filters, + Add Account, and 1-click View Register into the General Ledger.",
+    tcodes: ["Chart of Accounts", "Schedule F", "View Register"],
+  },
+  {
+    id: "fl-books-pnl",
+    src: "../images/erp/fl-books-pnl.webp",
+    w: 1440,
+    h: 900,
+    title: "Books · Cash-Basis Profit & Loss ($13,769.10 Net Income) & CPA .zip",
+    caption: "Decluttered Cash vs. Accrual Profit & Loss ($17,374.38 total revenue, $3,605.28 operating expenses, $13,769.10 net cash income) with local Backup (.tar.gz) and 1-click Download CPA .zip.",
+    tcodes: ["Cash & Accrual", "Backup .tar.gz", "CPA .zip"],
+  },
+  {
+    id: "fl-phone-390px",
+    src: "../images/erp/fl-phone-390px.webp",
+    w: 390,
+    h: 844,
+    title: "390px Phone · Checkbook & Bank Register (0px Overflow)",
+    caption: "Mobile Checkbook & Bank for 1100 Business Checking ($26,400.00 balance) with Upload OFX / QBO / CSV, + Write Check, + Record Deposit, + Transfer, search, and zero horizontal overflow.",
+    tcodes: ["390×844", "Checkbook", "0px Overflow"],
+  },
+  {
+    id: "fl-sales-orders-top",
+    src: "../images/erp/fl-sales-orders-top.webp",
+    w: 1440,
+    h: 900,
+    title: "Sales · Sales Orders & Quotes ($26,730.00 Open Order Backlog)",
+    caption: "Manage customer orders, requested ship dates, 1-click Ship and Edit controls, Order Detail with plain-English Sales and Operations blocker banners, and live Order Summary in the Properties Inspector.",
+    tcodes: ["Sales Orders", "1-Click Ship", "Blockers"],
+  },
+  {
+    id: "fl-sales-orders",
+    src: "../images/erp/fl-sales-orders.webp",
+    w: 1440,
+    h: 900,
+    title: "Sales · Order Detail, Stock Blockers & Internal Escalation Notes",
+    caption: "Two-line customer order SO-2026-1002 ($9,030.00) with plain-English department blocker banners, cross-plant stock hints, Partners & Addresses credit limits ($250,000.00), and internal Operations escalation notes.",
+    tcodes: ["Multi-Line Order", "Stock Checks", "Escalations"],
+  },
+  {
+    id: "fl-sales-configurator",
+    src: "../images/erp/fl-sales-configurator.webp",
+    w: 1440,
+    h: 900,
+    title: "Sales · 3D Variant Configurator ($4,490.00 · 34.6% Margin · Fit Passed)",
+    caption: "Interactive 3D product configurator verifying all 6 geometry fit checks live (VT-MCR-NONE-COMPACT-400-IEC80-4-20-230V), displaying $4,490.00 unit price and 34.6% gross margin, with 1-click Create Order from Configuration.",
+    tcodes: ["3D Configurator", "6/6 Fit Passed", "34.6% Margin"],
+  },
+  {
+    id: "fl-bom-stock-shelf",
+    src: "../images/erp/fl-bom-stock-shelf.webp",
+    w: 1440,
+    h: 900,
+    title: "BOM & Stock · Plain-English Parts & Stock on Shelf",
+    caption: "Clean 6-column Parts & Stock table (Part & SKU, On Hand, On Order, Reorder, Status, Receive/Adjust/Order) with live Stock Summary ($2,007.50 shelf value) in the right-side Properties Inspector.",
+    tcodes: ["Stock on Shelf", "Reorder Points", "Receive / Order"],
+  },
+  {
+    id: "fl-ops-purchasing",
+    src: "../images/erp/fl-ops-purchasing.webp",
+    w: 1440,
+    h: 900,
+    title: "Operations · Purchasing & Purchase Orders",
+    caption: "Order stock parts, shop supplies, or outside services from suppliers with promise dates, open PO spend ($1,920.00), 1-click Receive, Reschedule, Cancel actions, and Purchase Requisitions.",
+    tcodes: ["Purchase Orders", "Receiving", "Requisitions"],
+  },
+  {
+    id: "fl-ops-workorders",
+    src: "../images/erp/fl-ops-workorders.webp",
+    w: 1440,
+    h: 900,
+    title: "Operations · Work Orders, Shop Clocking & Quoted-vs-Actual Costing",
+    caption: "Run WO-MH-3001 due 2026-12-19 with Setup/Run clocking, Unattended Spindle, Clock In, Complete Op, Scrap + Remake, Kit, Edit Components, Complete, and live Quoted-vs-Actual Job Costing.",
+    tcodes: ["Work Orders", "Setup / Run", "Job Costing"],
+  },
+  {
+    id: "fl-cad-3d-stage",
+    src: "../images/erp/fl-cad-3d-stage.webp",
+    w: 1440,
+    h: 900,
+    title: "CAD · Parts & 3D Studio Stage (WebGL2 + Dual in/mm Inspector)",
+    caption: "Inspect pump-mount.mesh (6 solids, 10,400 tris) with Select, Pick Face/Edge, X-Ray, Frame, dual in + mm bounds, and SHA-256 always legible in the right-side Properties Inspector.",
+    tcodes: ["WebGL2 3D", "Dual in + mm", "6 Solids"],
+  },
+  {
+    id: "fl-cad-print-cost",
+    src: "../images/erp/fl-cad-print-cost.webp",
+    w: 1440,
+    h: 900,
+    title: "CAD · CNC G-Code Analysis, STEP DFM & 3D Print Costing",
+    caption: "Analyze Haas/Fanuc .nc NC toolpaths against your CAD SHA-256, run STEP Part DFM, or switch to the Additive / 3D Print (FFF) tab right alongside measured in + mm bounds.",
+    tcodes: ["CNC & G-Code", "STEP DFM", "3D Print FFF"],
+  },
+  {
+    id: "fl-enterprise-cm25",
+    src: "../images/erp/fl-enterprise-cm25.webp",
+    w: 1440,
+    h: 900,
+    title: "Enterprise · Dense + Dark Finite-Capacity CM25 Dispatch Board",
+    caption: "Midwest Hydraulic Controls Planning (MD04 / MD07 / CM25 APS) in Dense Dark mode showing Rush Expedite, Scheduled Job, and Persistent PM Breakdown lanes across WC-ASM-01 and WC-CNC-5X.",
+    tcodes: ["CM25", "MD04 / MD07", "Dense · Dark", "PM Outage"],
+  },
+
   // Rebuilt Bomcad Studio Live Captures (v2)
   {
     id: "v2-start-workspace",
@@ -592,59 +712,23 @@ function initSubnavSpy() {
  * 3. Interactive 2x2 Ergonomic Studio Switcher (Operations | Books | Engineering | Mac)
  * -------------------------------------------------------------------------- */
 const STUDIO_MATRIX = {
-  "overview|comfortable|light": {
-    galleryId: "overview-light-comfortable",
-    badge: "Comfortable · Light · Operations",
-    headline: "Unified Operations Overview with all 12 grouped destinations",
-    note: "Breathable spacing, 3-plant KPI summary, Needs Attention banners, and matched US/DE/MX inventory-to-GL status under one clean Company → Area → Destinations rail.",
-    rowHeight: "Comfortable rows",
-    sidebar: "Company → Area",
-    kioskRule: "MES ≥48px locked",
-  },
-  "overview|dense|light": {
-    galleryId: "overview-light-dense",
-    badge: "Dense · Light · Operations",
-    headline: "High-density analyst layout — Plants & Event History together",
-    note: "Compact KPI cards and tight table rows bring the full Plants table and the append-only Event History feed above the fold in one 1440×900 viewport.",
-    rowHeight: "Compact dense rows",
-    sidebar: "Company → Area",
-    kioskRule: "MES ≥48px locked",
-  },
-  "overview|comfortable|dark": {
-    galleryId: "overview-dark-comfortable",
-    badge: "Comfortable · Dark · Operations",
-    headline: "Low-glare dark surface for engineering bays and control rooms",
-    note: "Calibrated dark slate elevation keeps tabular financial figures and plant health badges legible without harsh glare.",
-    rowHeight: "Comfortable rows",
-    sidebar: "Company → Area",
-    kioskRule: "MES ≥48px locked",
-  },
-  "overview|dense|dark": {
-    galleryId: "v2-ops-dense-dark-cm25",
-    badge: "Dense · Dark · CM25 Dispatch",
-    headline: "Power-user Dense + Dark finite-capacity CM25 dispatch board",
-    note: "Non-overlapping Job and persistent PM Breakdown swimlanes, MD04 pegging, and MD07 exception queues in calibrated dark mode with the always-on Properties Inspector.",
-    rowHeight: "Compact dense rows",
-    sidebar: "Company → Area",
-    kioskRule: "MES ≥48px locked",
-  },
   "books|comfortable|light": {
-    galleryId: "v2-books-orchard",
-    badge: "Books · Light · Cash & Schedule F",
-    headline: "Cash-Basis Farm Books & 1-click CPA .zip export",
-    note: "Flip live between Cash and Accrual P&L ($12,800 sales, $3,450 seeds, $9,350 net income), Schedule F crop enterprises, equipment & loans — zero QuickBooks lock-in.",
-    rowHeight: "Owner-friendly view",
-    sidebar: "Open SQLite Books",
-    kioskRule: "Schedule F ready",
+    galleryId: "fl-books-checkbook",
+    badge: "Books · Light · Checkbook Register",
+    headline: "Calm Books-focused Checkbook & Bank ($56,569.10 running balance)",
+    note: "Write checks, record deposits, transfer funds, and upload OFX / QBO / CSV bank files in one local SQLite file with zero manufacturing clutter.",
+    rowHeight: "Checkbook register",
+    sidebar: "Books-only shell",
+    kioskRule: "OFX / QBO / CSV",
   },
   "books|dense|light": {
-    galleryId: "v2-books-service-batch",
-    badge: "Books · Light · Batch Billing",
-    headline: "Local service routes & 1-click Friday batch invoicing",
-    note: "Turn 4 completed weekly service visits into customer invoices in one click ($720.00) with a clean 6-column Invoices table and deposit tracking.",
-    rowHeight: "6-column AR ledger",
+    galleryId: "fl-books-coa",
+    badge: "Books · Light · Chart of Accounts",
+    headline: "Chart of Accounts (69) with Schedule F tax lines & 1-click Register",
+    note: "Browse live account balances, filter by Asset/Liability/Equity/Revenue/Expense, add accounts, and jump straight into any account's General Ledger register.",
+    rowHeight: "69 live accounts",
     sidebar: "Open SQLite Books",
-    kioskRule: "GL 1200 · 2400",
+    kioskRule: "Schedule F ready",
   },
   "books|comfortable|dark": {
     galleryId: "books-review-dark",
@@ -656,35 +740,71 @@ const STUDIO_MATRIX = {
     kioskRule: "Ledger balanced",
   },
   "books|dense|dark": {
-    galleryId: "books-builds-close",
-    badge: "Books · Builds & Close",
-    headline: "Tie hardware builds and supplier quotes straight into COGS",
-    note: "Record completed builds, track inventory on hand, and compare supplier pricing before closing each month.",
-    rowHeight: "Build cost ledger",
+    galleryId: "fl-books-pnl",
+    badge: "Books · Cash P&L & CPA .zip",
+    headline: "Decluttered Cash-Basis Profit & Loss ($13,769.10 net income)",
+    note: "Flip live between Cash and Accrual statements, save a local Backup (.tar.gz), and hand your accountant a 1-click Download CPA .zip package.",
+    rowHeight: "Cash & Accrual P&L",
     sidebar: "Open SQLite Books",
-    kioskRule: "Exact-cent COGS",
+    kioskRule: "1-click CPA .zip",
+  },
+  "overview|comfortable|light": {
+    galleryId: "fl-bom-stock-shelf",
+    badge: "Operations · Light · Stock on Shelf",
+    headline: "Plain-English Parts & Stock on Shelf with 1-click Receive & Order",
+    note: "Track On Hand, On Order, Reorder points, and shelf value in a clean 6-column table — with Stock Movements and GL Proof neatly tucked in secondary tabs.",
+    rowHeight: "Comfortable rows",
+    sidebar: "Company → Area",
+    kioskRule: "Receive / Order",
+  },
+  "overview|dense|light": {
+    galleryId: "fl-sales-orders-top",
+    badge: "Operations · Light · Sales Orders",
+    headline: "Sales Orders & Quotes ($26,730.00 backlog) with readiness banners",
+    note: "Manage multi-line customer orders, requested ship dates, 1-click Ship & Edit, and plain-English department blocker alerts.",
+    rowHeight: "Order workbench",
+    sidebar: "Company → Area",
+    kioskRule: "Live blockers",
+  },
+  "overview|comfortable|dark": {
+    galleryId: "overview-dark-comfortable",
+    badge: "Operations · Dark · Multi-Plant",
+    headline: "Low-glare dark surface for engineering bays and control rooms",
+    note: "Calibrated dark slate elevation keeps tabular financial figures and multi-plant health badges legible without harsh glare.",
+    rowHeight: "Comfortable rows",
+    sidebar: "Company → Area",
+    kioskRule: "MES ≥48px locked",
+  },
+  "overview|dense|dark": {
+    galleryId: "fl-enterprise-cm25",
+    badge: "Dense · Dark · CM25 Dispatch",
+    headline: "Power-user Dense + Dark finite-capacity CM25 dispatch board",
+    note: "Non-overlapping Rush Expedite, Scheduled Job, and Persistent PM Breakdown lanes, MD04 pegging, and MD07 exception queues in calibrated dark mode.",
+    rowHeight: "Compact dense rows",
+    sidebar: "Company → Area",
+    kioskRule: "MES ≥48px locked",
   },
   "engineering|comfortable|light": {
-    galleryId: "v2-eng-3d-stage",
-    badge: "Engineering · Light · WebGL2 3D",
+    galleryId: "fl-cad-3d-stage",
+    badge: "CAD · Light · WebGL2 3D Stage",
     headline: "Interactive 3D Studio Stage + always-on dual in/mm Properties Inspector",
-    note: "Inspect 6-solid pump-mount.mesh assemblies with Select, Pick Face/Edge, X-Ray, Frame, and SHA-256 bounds always legible on the right for instant agent screenshots.",
+    note: "Inspect 6-solid pump-mount.mesh assemblies with Select, Pick Face/Edge, X-Ray, Frame, and SHA-256 bounds always legible on the right.",
     rowHeight: "WebGL2 3D Stage",
     sidebar: "Company → Area",
     kioskRule: "Dual in + mm",
   },
   "engineering|dense|light": {
-    galleryId: "v2-eng-print-costing",
-    badge: "Engineering · Light · Exact Costing",
-    headline: "Exact ASA 3D print costing ($1.66 + $5.01 = $6.67) & CNC quotes",
-    note: "Estimate weatherproof ASA, PETG, PLA, and PA12-CF print runs (52.0 g, 2h 0m, 253 layers) or CNC toolpaths directly from uploaded 3D geometry.",
-    rowHeight: "Parametric costing",
+    galleryId: "fl-cad-print-cost",
+    badge: "CAD · Light · CNC & 3D Print",
+    headline: "Haas/Fanuc G-Code analysis, STEP DFM & 3D print costing",
+    note: "Verify CNC milling/turning .nc toolpaths against your CAD SHA-256, analyze STEP parts, or switch to Additive / 3D Print costing on the same file.",
+    rowHeight: "CNC & FFF costing",
     sidebar: "Company → Area",
-    kioskRule: "Exact-cent quote",
+    kioskRule: "CAD SHA-256 check",
   },
   "engineering|comfortable|dark": {
     galleryId: "mac-engineering-dark",
-    badge: "Engineering · Dark · Metal 3D",
+    badge: "CAD · Dark · Native Metal 3D",
     headline: "Dark-mode 3D assembly viewport on Apple silicon",
     note: "Inspect multi-solid assemblies, containment trees, clearances, and linked documents in calibrated dark mode.",
     rowHeight: "Native Metal 3D",
@@ -701,21 +821,21 @@ const STUDIO_MATRIX = {
     kioskRule: "CoC gated",
   },
   "mac|comfortable|light": {
+    galleryId: "mac-books-light",
+    badge: "Native Mac · Light · Books",
+    headline: "Native Mac Books area for calm local accounting",
+    note: "Review cash, inventory, sales tax, opening balances, and accounts directly inside Bomcad for Mac over the shared Rust double-entry engine.",
+    rowHeight: "Native SwiftUI",
+    sidebar: "Open SQLite Books",
+    kioskRule: "1600×1000 Retina",
+  },
+  "mac|dense|light": {
     galleryId: "mac-engineering-light",
     badge: "Native Mac · Light · Engineering",
     headline: "Unified SwiftUI + Metal window across Engineering, Operations & Books",
     note: "Inspect 3D assemblies, sliced prints, and clearances natively on Apple silicon — then switch the same window into Operations or Books.",
     rowHeight: "Native SwiftUI",
     sidebar: "3 Unified Areas",
-    kioskRule: "1600×1000 Retina",
-  },
-  "mac|dense|light": {
-    galleryId: "mac-books-light",
-    badge: "Native Mac · Light · Books",
-    headline: "Native Mac Books area for workshop accounting",
-    note: "Review cash, inventory, sales tax, opening balances, and accounts directly inside Bomcad for Mac over the shared Rust engine.",
-    rowHeight: "Native SwiftUI",
-    sidebar: "Open SQLite Books",
     kioskRule: "1600×1000 Retina",
   },
   "mac|comfortable|dark": {
@@ -730,16 +850,16 @@ const STUDIO_MATRIX = {
   "mac|dense|dark": {
     galleryId: "mac-operations-dark",
     badge: "Native Mac · Dark · Operations",
-    headline: "Native Mac Operations with all 12 destinations in one sidebar",
-    note: "Browse Overview, Approvals, Configurator, Engineering changes, Planning, Inventory, Shop floor, Warehouse, Sales & availability, Field service, Journal, and Compliance natively.",
+    headline: "Native Mac Operations with all destinations in one sidebar",
+    note: "Browse Overview, Approvals, Configurator, Engineering changes, Planning, Inventory, Shop floor, Warehouse, Sales, Field service, Journal, and Compliance natively.",
     rowHeight: "Native SwiftUI",
-    sidebar: "12 Operations views",
+    sidebar: "Operations views",
     kioskRule: "1600×1000 Retina",
   },
 };
 
 function initErgonomicStudio() {
-  const state = { density: "comfortable", theme: "light", surface: "overview" };
+  const state = { density: "comfortable", theme: "light", surface: "books" };
   const img = document.getElementById("studio-img");
   const trigger = document.getElementById("studio-trigger");
   const badge = document.getElementById("studio-badge");
@@ -915,7 +1035,7 @@ function initCardToggles() {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.cpqMode;
       const isCpq = mode === "cpq";
-      const asset = GALLERY_BY_ID.get(isCpq ? "ops-configurator" : "eng-parts-fit");
+      const asset = GALLERY_BY_ID.get(isCpq ? "fl-sales-configurator" : "eng-parts-fit");
       if (!asset || !cpqImg || !cpqTrigger) return;
       cpqImg.src = asset.src;
       cpqImg.width = asset.w;
@@ -925,12 +1045,12 @@ function initCardToggles() {
       if (cpqStatus) {
         cpqStatus.className = "tcode ok";
         cpqStatus.textContent = isCpq
-          ? "Verified · +2.42 mm · 0 Clashes"
+          ? "6/6 Fit Passed · $4,490 · 34.6% Margin"
           : "Fits · 0.20 mm · Pump vs Bracket";
       }
       if (cpqNote) {
         cpqNote.textContent = isCpq
-          ? "Declarative variant solver builds live parametric .mesh geometry and runs all 6 bomcad-fit clearance checks — clearing +2.42 mm quotes and blocking interfering IEC132 + Compact 400 mm builds automatically."
+          ? "Configure drum diameter, motor frame, bracket, travel, voltage, and ATEX rating — Bomcad runs all 6 geometry fit checks live, prices margin at 34.6%, and creates a Sales Order in one click."
           : "The exact same bomcad-fit engine powers Engineering Parts Fit mode: switch 3D, Print, and Fit on the selected part with Frame camera controls and Declared fit checks.";
       }
       document.querySelectorAll("[data-cpq-mode]").forEach((b) => {
@@ -1106,72 +1226,81 @@ function initCountryTabs() {
  * 8. All-Clients Showcase (Web Studio, 390px Phone, Native Mac & Paired Remote)
  * -------------------------------------------------------------------------- */
 const CLIENT_SHOWCASE = {
-  "v2-start-workspace": {
-    title: "Start Your Workspace — 5 Live Interactive Samples in 1 Click",
-    desc: "Each company lives in its own open workspace.sqlite file on your computer. Create a clean-slate business or launch Hardware, Farm, CNC, Service, or Multi-Plant samples immediately.",
-    pills: ["Open SQLite", "5 Live Samples", "Zero Lock-In"],
+  "fl-books-checkbook": {
+    title: "Books · Checkbook & Bank Register ($56,569.10 Running Balance)",
+    desc: "Calm Books-focused workspace for Cedar Ridge Orchard showing 1100 Farm Checking, + Write Check, + Record Deposit, + Transfer, and OFX / QBO / CSV bank import.",
+    pills: ["Checkbook", "OFX / QBO / CSV", "Open SQLite"],
   },
-  "v2-welcome-auth": {
-    title: "Minute-0 Local Owner Account Setup",
-    desc: "Clean local owner onboarding right after running bomcad serve — your data stays on your computer in open SQLite files, exportable anytime.",
-    pills: ["Local-First", "Open SQLite", "Theme & Density"],
+  "fl-books-coa": {
+    title: "Books · Chart of Accounts (69) & Schedule F Tax Lines",
+    desc: "Live account balances, Schedule F tax line mappings, instant category filters, and 1-click View Register straight into the General Ledger.",
+    pills: ["69 Accounts", "Schedule F", "View Register"],
   },
-  "v2-eng-3d-stage": {
-    title: "Web Studio · Parts & 3D Stage + Always-On Properties Inspector",
-    desc: "Interactive WebGL2 3D stage (pump-mount.mesh, 6 solids, 10,400 tris) under the Company → Area → Destinations rail, with dual inch/mm bounds and SHA-256 legible on the right.",
+  "fl-books-pnl": {
+    title: "Books · Cash-Basis Profit & Loss & 1-Click CPA .zip",
+    desc: "Clean Cash vs. Accrual Profit & Loss ($17,374.38 revenue, $13,769.10 net cash income) with local Backup (.tar.gz) and Download CPA .zip.",
+    pills: ["Cash & Accrual", "Backup .tar.gz", "CPA .zip"],
+  },
+  "fl-sales-orders-top": {
+    title: "Sales · Sales Orders & Quotes ($26,730.00 Backlog)",
+    desc: "Track open customer orders, requested ship dates, 1-click Ship and Edit controls, and plain-English department blocker banners.",
+    pills: ["Sales Orders", "1-Click Ship", "Blockers"],
+  },
+  "fl-sales-configurator": {
+    title: "Sales · 3D Variant Configurator ($4,490.00 · 34.6% Margin)",
+    desc: "Configure options live, verify all 6 geometry fit checks automatically, inspect unit margin, and click Create Order from Configuration.",
+    pills: ["3D Configurator", "6/6 Fit Passed", "34.6% Margin"],
+  },
+  "fl-bom-stock-shelf": {
+    title: "BOM & Stock · Plain-English Parts & Stock on Shelf",
+    desc: "Clean 6-column shelf view (Part & SKU, On Hand, On Order, Reorder, Status, Receive/Adjust/Order) with live shelf value in the Properties Inspector.",
+    pills: ["Stock on Shelf", "Reorder Points", "Receive / Order"],
+  },
+  "fl-ops-purchasing": {
+    title: "Operations · Purchasing & Purchase Orders",
+    desc: "Manage open supplier POs ($1,920.00 promise 2026-12-20), stock & non-stock lines, requisitions, and 1-click Receive, Reschedule, or Cancel.",
+    pills: ["Purchase Orders", "Receiving", "Requisitions"],
+  },
+  "fl-ops-workorders": {
+    title: "Operations · Work Orders, Shop Clocking & Job Costing",
+    desc: "Clock Setup/Run or unattended spindle time, kit components, complete work orders, and track quoted vs. actual job cost live.",
+    pills: ["Work Orders", "Setup / Run", "Job Costing"],
+  },
+  "fl-cad-3d-stage": {
+    title: "CAD · Parts & 3D Studio Stage + Always-On Properties Inspector",
+    desc: "Interactive WebGL2 3D stage (pump-mount.mesh, 6 solids, 10,400 tris) with Select, Pick Face/Edge, X-Ray, and dual in + mm bounds on the right.",
     pills: ["WebGL2 3D", "Dual in + mm", "Properties Inspector"],
   },
-  "v2-eng-print-costing": {
-    title: "Web Studio · Exact ASA 3D Print Costing & CNC Quoting",
-    desc: "Calculate real ASA, PETG, PLA, and PA12-CF print runs ($1.66 material + $5.01 machine = $6.67/unit) or CNC toolpaths directly from uploaded 3D files.",
-    pills: ["ASA $6.67 / unit", "253 Layers", "CNC + 3D Print"],
+  "fl-cad-print-cost": {
+    title: "CAD · CNC G-Code Analysis, STEP DFM & 3D Print Costing",
+    desc: "Verify Haas/Fanuc NC toolpaths against your CAD SHA-256, run STEP part DFM, or switch to Additive / 3D Print costing on the same part.",
+    pills: ["CNC & G-Code", "STEP DFM", "3D Print FFF"],
   },
-  "v2-books-orchard": {
-    title: "Web Studio · Cash-Basis Farm Books & Schedule F",
-    desc: "Cedar Ridge Orchard Books Reports & CPA showing Cash-Basis Profit & Loss ($12,800 sales, $3,450 seeds, $9,350 net income), Accrual toggle, Schedule F pack, and 1-click CPA .zip export.",
-    pills: ["Cash & Accrual", "Schedule F", "CPA .zip"],
-  },
-  "v2-books-service-batch": {
-    title: "Web Studio · Local Service Friday Batch Billing",
-    desc: "Sparkline Exterior Services Money In batching 4 completed field visits into customer invoices in 1 click ($720.00) with a clean 6-column invoices table.",
-    pills: ["1-Click Batch Bill", "GL 1200 AR", "2400 Deposits"],
-  },
-  "v2-ops-cnc-quality": {
-    title: "Web Studio · CNC Quality, ISO 17025 Gauges & Honest CoCs",
-    desc: "Redstone Precision Quality & Certs keeping Certificates of Conformance and AS9102 FAI packets locked until calibrated ISO 17025 gauge measurements and Final FAT plans are recorded.",
-    pills: ["ISO 17025", "AS9102 FAI", "Locked CoC"],
-  },
-  "v2-ops-dense-dark-cm25": {
-    title: "Web Studio · Dense + Dark Finite-Capacity CM25 Dispatch Board",
-    desc: "Midwest Hydraulic Controls Planning in Dense Dark mode showing WC-ASM-01 (100% bottleneck) with clean non-overlapping Job and persistent PM Breakdown swimlanes.",
+  "fl-enterprise-cm25": {
+    title: "Enterprise · Dense + Dark Finite-Capacity CM25 Dispatch Board",
+    desc: "Midwest Hydraulic Controls Planning in Dense Dark mode showing Rush Expedite, Scheduled Job, and Persistent PM Breakdown lanes.",
     pills: ["Dense · Dark", "CM25 Dispatch", "MD04 / MD07"],
   },
-  "v2-phone-390px": {
-    title: "390px Phone · Field Service Billing & Zero Horizontal Overflow",
-    desc: "Batch-invoice completed field routes ($720.00 in 1 tap), record deposits, and search customer balances cleanly on a 390px mobile screen.",
-    pills: ["390×844 Phone", "Zero Overflow", "Field Ready"],
+  "fl-phone-390px": {
+    title: "390px Phone · Checkbook & Bank Register (0px Overflow)",
+    desc: "Write checks, record deposits, transfer funds, and upload bank files cleanly on a 390px phone screen with zero horizontal overflow.",
+    pills: ["390×844 Phone", "0px Overflow", "Checkbook"],
     portrait: true,
   },
-  "v2-phone-drawer-390px": {
-    title: "390px Phone · Mobile Drawer (Company, Area, Search, Agents, Theme & Density)",
-    desc: "Slide-out mobile drawer giving field operators one-tap access to Company switching, Engineering/Operations/Books, ⌘K Search, Agents, Light/Dark, and Comfy/Dense.",
-    pills: ["390×844 Drawer", "Company → Area", "Agents"],
-    portrait: true,
+  "v2-ops-cnc-quality": {
+    title: "Operations · CNC Quality, ISO 17025 Gauges & Honest CoCs",
+    desc: "Redstone Precision Quality & Certs keeping Certificates of Conformance and AS9102 FAI packets locked until calibrated gauge measurements are recorded.",
+    pills: ["ISO 17025", "AS9102 FAI", "Locked CoC"],
+  },
+  "mac-books-light": {
+    title: "Native Mac (Bomcad.app) · Books (Light)",
+    desc: "Owner-facing native Books view with live cash, inventory, revenue, banking, and builds over the shared Rust double-entry engine.",
+    pills: ["Double-Entry Engine", "Native SwiftUI", "Light Theme"],
   },
   "mac-engineering-light": {
     title: "Native Mac (Bomcad.app) · Engineering (Light · 1600×1000 Retina)",
     desc: "Native SwiftUI + Metal viewport with the unified Area switcher (Engineering | Operations | Books), parts catalog, and [3D | Print | Fit] inspection.",
     pills: ["SwiftUI + Metal", "3 Unified Areas", "Retina"],
-  },
-  "mac-operations-dark": {
-    title: "Native Mac (Bomcad.app) · Operations (Dark · 12 Destinations)",
-    desc: "Switch the same Mac window into Operations to browse Overview, Approvals, Configurator, Engineering changes, Planning, Inventory, Shop floor, Warehouse, Sales, Field service, Journal, and Compliance.",
-    pills: ["12 Operations Views", "Open in Browser", "Shared Rust Engine"],
-  },
-  "mac-books-light": {
-    title: "Native Mac (Bomcad.app) · Books (Light)",
-    desc: "Owner-facing native Books view for hardware workshops with live cash, inventory, revenue, banking, and builds over the shared Rust double-entry engine.",
-    pills: ["Double-Entry Engine", "Native SwiftUI", "Light Theme"],
   },
   "remote-desktop-3d": {
     title: "Paired Remote PWA · Engineering 3D (Connected · Studio Mac)",
@@ -1207,7 +1336,7 @@ function initMacShowcase() {
   }
 
   buttons.forEach((b) => b.addEventListener("click", () => select(b.dataset.macShot)));
-  select("v2-start-workspace");
+  select("fl-books-checkbook");
 }
 
 /* --------------------------------------------------------------------------

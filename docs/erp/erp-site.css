@@ -958,7 +958,7 @@ body.erp-page {
 
 .shot-trigger.portrait-fit img {
   object-fit: contain;
-  background: #101c21;
+  background: var(--sunk);
 }
 
 .shot-trigger:hover img {
