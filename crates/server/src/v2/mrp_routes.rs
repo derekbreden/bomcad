@@ -86,6 +86,12 @@ pub(crate) struct HydratedTenantMrp {
     pub master_routings: Vec<RoutingRecord>,
     pub active_boms: BTreeMap<(PartId, PlantId), Vec<BomRecord>>,
     pub plants: Vec<PlantRecord>,
+    pub wo_priority_by_id: BTreeMap<String, (String, bool)>,
+}
+
+fn is_non_stock_po_category(category: &str) -> bool {
+    let c = category.trim().to_ascii_lowercase();
+    c == "non_stock" || c == "service"
 }
 
 fn list_all_master_stored<T: MasterEntity>(
@@ -1223,6 +1229,9 @@ pub(crate) fn hydrate_live_tenant_mrp(
                         .iter()
                         .find(|ml| ml.line_no == line.line_no || ml.item_id == line.part_id)
                 });
+                if m_line.is_some_and(|ml| is_non_stock_po_category(&ml.item_category)) {
+                    continue;
+                }
                 let ordered = if master_is_newer {
                     m_line.map(|ml| ml.qty_ordered).unwrap_or(line.ordered_qty)
                 } else {
@@ -1274,6 +1283,9 @@ pub(crate) fn hydrate_live_tenant_mrp(
             continue;
         }
         for line in &po.lines {
+            if is_non_stock_po_category(&line.item_category) {
+                continue;
+            }
             let open_qty = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
             if open_qty <= Decimal::ZERO {
                 continue;
@@ -1283,7 +1295,10 @@ pub(crate) fn hydrate_live_tenant_mrp(
                 part_id: line.item_id.clone(),
                 plant: po.plant_id.clone(),
                 source: SupplySource::PurchaseOrder,
-                due_date: po.expected_date.unwrap_or(planning_date),
+                due_date: line
+                    .vendor_promise_date
+                    .or(po.expected_date)
+                    .unwrap_or(planning_date),
                 qty: open_qty,
             });
         }
@@ -1430,6 +1445,20 @@ pub(crate) fn hydrate_live_tenant_mrp(
         .iter()
         .map(|s| (s.data.id.clone(), s))
         .collect();
+    let wo_priority_by_id: BTreeMap<String, (String, bool)> = master_wos_stored
+        .iter()
+        .map(|s| {
+            let is_rush = s.data.is_rush || s.data.priority.eq_ignore_ascii_case("rush");
+            let priority = if is_rush {
+                "rush".to_string()
+            } else if s.data.priority.trim().is_empty() {
+                "normal".to_string()
+            } else {
+                s.data.priority.clone()
+            };
+            (s.data.id.clone(), (priority, is_rush))
+        })
+        .collect();
     let mut seen_wo_ids: BTreeSet<String> = BTreeSet::new();
     let mut open_work_orders: Vec<WorkOrder> = Vec::new();
 
@@ -1522,18 +1551,40 @@ pub(crate) fn hydrate_live_tenant_mrp(
         });
 
         // Open WO component reservations (`RESB`) feed directly into MRP netting & upward pegging!
-        for res in &wo.reservations {
-            let open_res = res.remaining_qty();
-            if open_res > Decimal::ZERO {
-                mrp_v2.wo_reservations.push(DependentReservation {
-                    reservation_id: format!("RES-{}-{}", wo.id.0, res.part_id.0),
-                    work_order_id: wo.id.0.clone(),
-                    part_id: res.part_id.clone(),
-                    plant: wo.plant.clone(),
-                    segment: wo_segment.clone(),
-                    required_date: planned_start,
-                    open_qty: open_res,
-                });
+        // When an open WO carries explicit CO02-edited components in MasterStore, prefer them over
+        // creation-time reservations so dependent demand reflects live component overrides.
+        let master_components = master_stored
+            .map(|m| m.data.components.as_slice())
+            .filter(|c| !c.is_empty());
+        if let Some(components) = master_components {
+            for comp in components {
+                let open_res = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+                if open_res > Decimal::ZERO {
+                    mrp_v2.wo_reservations.push(DependentReservation {
+                        reservation_id: format!("RES-{}-{}", wo.id.0, comp.part_id.0),
+                        work_order_id: wo.id.0.clone(),
+                        part_id: comp.part_id.clone(),
+                        plant: wo.plant.clone(),
+                        segment: wo_segment.clone(),
+                        required_date: planned_start,
+                        open_qty: open_res,
+                    });
+                }
+            }
+        } else {
+            for res in &wo.reservations {
+                let open_res = res.remaining_qty();
+                if open_res > Decimal::ZERO {
+                    mrp_v2.wo_reservations.push(DependentReservation {
+                        reservation_id: format!("RES-{}-{}", wo.id.0, res.part_id.0),
+                        work_order_id: wo.id.0.clone(),
+                        part_id: res.part_id.clone(),
+                        plant: wo.plant.clone(),
+                        segment: wo_segment.clone(),
+                        required_date: planned_start,
+                        open_qty: open_res,
+                    });
+                }
             }
         }
 
@@ -1579,7 +1630,7 @@ pub(crate) fn hydrate_live_tenant_mrp(
         if !wo_segment.is_unrestricted() {
             mrp_v2
                 .receipt_segments
-                .insert(wo.id.clone(), wo_segment);
+                .insert(wo.id.clone(), wo_segment.clone());
         }
         mrp_v2.scheduled_receipts.push(ScheduledReceipt {
             id: wo.id.clone(),
@@ -1589,6 +1640,20 @@ pub(crate) fn hydrate_live_tenant_mrp(
             due_date: wo.due_date,
             qty: open_qty,
         });
+        for comp in &wo.components {
+            let open_res = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+            if open_res > Decimal::ZERO {
+                mrp_v2.wo_reservations.push(DependentReservation {
+                    reservation_id: format!("RES-{}-{}", wo.id, comp.part_id.0),
+                    work_order_id: wo.id.clone(),
+                    part_id: comp.part_id.clone(),
+                    plant: wo.plant_id.clone(),
+                    segment: wo_segment.clone(),
+                    required_date: wo.start_date,
+                    open_qty: open_res,
+                });
+            }
+        }
         let unit = items_by_id
             .get(&wo.item_id)
             .map(|i| i.base_unit)
@@ -1986,6 +2051,7 @@ pub(crate) fn hydrate_live_tenant_mrp(
         master_routings,
         active_boms,
         plants,
+        wo_priority_by_id,
     })
 }
 
@@ -3305,10 +3371,21 @@ fn build_cm25_response(
     bottlenecks.sort_by(|a, b| b.0.cmp(&a.0));
     let bottleneck_work_centers: Vec<Value> = bottlenecks.into_iter().map(|(_, v)| v).collect();
 
+    let priority_rank = |priority: &str, is_rush: bool| -> u8 {
+        if is_rush || priority.eq_ignore_ascii_case("rush") {
+            0
+        } else if priority.eq_ignore_ascii_case("high") {
+            1
+        } else if priority.eq_ignore_ascii_case("low") {
+            3
+        } else {
+            2
+        }
+    };
     let scheduled_operations: Vec<Value> = aps_opt
         .as_ref()
         .map(|sched| {
-            sched
+            let mut ops_filtered: Vec<_> = sched
                 .operations
                 .iter()
                 .filter(|op| match plant_filter {
@@ -3318,6 +3395,29 @@ fn build_cm25_response(
                     None => true,
                 })
                 .map(|op| {
+                    let (priority, is_rush) = hydrated
+                        .wo_priority_by_id
+                        .get(&op.order_id)
+                        .cloned()
+                        .unwrap_or_else(|| ("normal".to_string(), false));
+                    (op, priority, is_rush)
+                })
+                .collect();
+            ops_filtered.sort_by(|(a_op, a_prio, a_rush), (b_op, b_prio, b_rush)| {
+                a_op.work_center_id
+                    .as_str()
+                    .cmp(b_op.work_center_id.as_str())
+                    .then_with(|| b_rush.cmp(a_rush))
+                    .then_with(|| {
+                        priority_rank(a_prio, *a_rush).cmp(&priority_rank(b_prio, *b_rush))
+                    })
+                    .then_with(|| a_op.start_date.cmp(&b_op.start_date))
+                    .then_with(|| a_op.seq.cmp(&b_op.seq))
+                    .then_with(|| a_op.order_id.cmp(&b_op.order_id))
+            });
+            ops_filtered
+                .into_iter()
+                .map(|(op, priority, is_rush)| {
                     let ctp = sched.order_ctps.get(&op.order_id);
                     let plant = wc_plant_map.get(op.work_center_id.as_str()).copied();
                     json!({
@@ -3332,6 +3432,8 @@ fn build_cm25_response(
                         "end_date": op.end_date,
                         "active_minutes": op.active_minutes.to_string(),
                         "daily_allocations": op.daily_allocations,
+                        "priority": priority,
+                        "is_rush": is_rush,
                         "on_time": ctp.map(|c| c.on_time),
                         "delay_days": ctp.map(|c| c.delay_days),
                         "ctp_date": ctp.map(|c| c.ctp_date),
@@ -4196,6 +4298,10 @@ fn convert_single_planned_order(
                         qty_ordered: qty,
                         qty_received: Decimal::ZERO,
                         require_mtr_cert: false,
+                        item_category: "stock".to_string(),
+                        expense_account: None,
+                        cost_center: None,
+                        vendor_promise_date: None,
                     }],
                     landed_cost_charges: Vec::new(),
                 };
@@ -4401,6 +4507,9 @@ fn convert_single_planned_order(
                     actual_overhead_cost: Decimal::ZERO,
                     actual_outside_cost: Decimal::ZERO,
                     actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".to_string(),
+                    is_rush: false,
+                    components: Vec::new(),
                 };
                 db.with_writer_tx(|tx| {
                     MasterStore::create(tx, &wo_rec)?;
@@ -5508,6 +5617,11 @@ mod tests {
                         requested_date: Some(d_due),
                         wbs_id: None,
                     }],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
                 },
             )?;
             Ok(())

@@ -2853,6 +2853,11 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
                     requested_date: Some(NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()),
                     wbs_id: None,
                 }],
+                delivery_block: None,
+                billing_block: None,
+                credit_status: None,
+                partners: None,
+                notes: Vec::new(),
             },
         )?;
         Ok(())
@@ -3173,6 +3178,11 @@ M30\n\
                     requested_date: Some(NaiveDate::from_ymd_opt(2026, 6, 25).unwrap()),
                     wbs_id: None,
                 }],
+                delivery_block: None,
+                billing_block: None,
+                credit_status: None,
+                partners: None,
+                notes: Vec::new(),
             },
         )?;
         MasterStore::create(
@@ -3201,6 +3211,9 @@ M30\n\
                 actual_overhead_cost: Decimal::from(150),
                 actual_outside_cost: Decimal::ZERO,
                 actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: Vec::new(),
             },
         )?;
         Ok(())

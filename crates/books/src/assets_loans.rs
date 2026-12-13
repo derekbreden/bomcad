@@ -1,7 +1,7 @@
 //! Fixed assets, depreciation (MACRS/Sec 179/Straight-Line), Form 4797 dispositions,
 //! loan & operating LOC amortization, and IRS 1099-NEC / 1099-MISC (Box 1 Rent) tracking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
@@ -136,10 +136,10 @@ pub enum DepreciationMethod {
     Macrs15,
     Macrs20,
     /// 27.5-year residential rental real property (IRS Pub. 946 Table A-6 Mid-Month Convention).
-    #[serde(alias = "macrs_27_5")]
+    #[serde(alias = "macrs_27_5", alias = "macrs27_5")]
     Macrs27_5MidMonth,
     /// 39-year nonresidential real property (IRS Pub. 946 Table A-7a Mid-Month Convention).
-    #[serde(alias = "macrs_39")]
+    #[serde(alias = "macrs_39", alias = "macrs39")]
     Macrs39MidMonth,
     Section179,
 }
@@ -531,7 +531,7 @@ pub struct DisposeFixedAssetV2Request {
     #[serde(default = "default_true_flag")]
     pub is_cattle_or_horse: bool,
     /// Optional number of head culled from a multi-head livestock lot (computes pro-rata basis).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "head_count_disposed", skip_serializing_if = "Option::is_none")]
     pub culled_head_count: Option<u32>,
     /// When `true` and depreciation has not yet been posted for `disposal_date.year()`,
     /// automatically posts disposal-year MACRS/SL depreciation before computing Form 4797 basis.
@@ -3286,12 +3286,94 @@ pub fn record_loan_payment(
     Ok(rec)
 }
 
+fn load_reversed_journal_ids(ws: &BooksWorkspace) -> ErpResult<HashSet<String>> {
+    let mut reversed_je_ids: HashSet<String> = HashSet::new();
+    let journal_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("journal".to_string()),
+        event_type: Some("journal.reversed".to_string()),
+        ..Default::default()
+    })?;
+    for ev in journal_events {
+        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) {
+            if let Some(orig) = je.reverses_entry_id {
+                reversed_je_ids.insert(orig);
+            }
+        }
+    }
+    Ok(reversed_je_ids)
+}
+
+/// Re-synchronizes any loan in `MasterStore` impacted by a reversed journal entry
+/// (such as a reversed loan payment or operating LOC draw). Returns `true` if one or
+/// more loans were matched and re-synced.
+pub fn resync_loan_by_journal_entry(
+    ws: &BooksWorkspace,
+    reversed_je_id: &str,
+) -> ErpResult<bool> {
+    let target_je = reversed_je_id.trim();
+    if target_je.is_empty() {
+        return Ok(false);
+    }
+    let events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_loan".to_string()),
+        ..Default::default()
+    })?;
+    let mut impacted_loan_ids: BTreeSet<String> = BTreeSet::new();
+    for ev in events {
+        match ev.event_type.as_str() {
+            "books.loan_drawn" => {
+                if let Ok(d) = serde_json::from_value::<LoanDrawRecord>(ev.payload)
+                    && d.journal_entry_id == target_je
+                {
+                    impacted_loan_ids.insert(d.loan_id);
+                }
+            }
+            "books.loan_payment_recorded" => {
+                if let Ok(p) = serde_json::from_value::<LoanPaymentRecord>(ev.payload)
+                    && p.journal_entry_id == target_je
+                {
+                    impacted_loan_ids.insert(p.loan_id);
+                }
+            }
+            "books.loan_registered" => {
+                if let Ok(r) = serde_json::from_value::<LoanRegisteredPayload>(ev.payload)
+                    && r.origination_journal_id.as_deref() == Some(target_je)
+                {
+                    impacted_loan_ids.insert(r.loan_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if impacted_loan_ids.is_empty() {
+        return Ok(false);
+    }
+    let loans = list_loans(ws)?;
+    for loan in loans {
+        if impacted_loan_ids.contains(&loan.loan_id) {
+            sync_loan_to_master(ws, &loan);
+        }
+    }
+    Ok(true)
+}
+
+/// Re-synchronizes every loan in `ws` to `MasterStore` using live event-sourced balances.
+pub fn resync_all_loans_to_master(ws: &BooksWorkspace) -> ErpResult<()> {
+    for loan in list_loans(ws)? {
+        sync_loan_to_master(ws, &loan);
+    }
+    Ok(())
+}
+
 /// Lists all recorded loan draw events (optionally filtered to a single `loan_id` or `tax_year`).
 pub fn list_loan_draws(
     ws: &BooksWorkspace,
     loan_id: Option<&str>,
     tax_year: Option<i32>,
 ) -> ErpResult<Vec<LoanDrawRecord>> {
+    let reversed_je_ids = load_reversed_journal_ids(ws)?;
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_loan".to_string()),
@@ -3302,6 +3384,9 @@ pub fn list_loan_draws(
     let mut out = Vec::new();
     for ev in events {
         let rec: LoanDrawRecord = serde_json::from_value(ev.payload)?;
+        if reversed_je_ids.contains(&rec.journal_entry_id) {
+            continue;
+        }
         if loan_id.is_some_and(|id| rec.loan_id != id) {
             continue;
         }
@@ -3319,6 +3404,7 @@ pub fn list_loan_payments(
     loan_id: Option<&str>,
     tax_year: Option<i32>,
 ) -> ErpResult<Vec<LoanPaymentRecord>> {
+    let reversed_je_ids = load_reversed_journal_ids(ws)?;
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_loan".to_string()),
@@ -3329,6 +3415,9 @@ pub fn list_loan_payments(
     let mut out = Vec::new();
     for ev in events {
         let rec: LoanPaymentRecord = serde_json::from_value(ev.payload)?;
+        if reversed_je_ids.contains(&rec.journal_entry_id) {
+            continue;
+        }
         if loan_id.is_some_and(|id| rec.loan_id != id) {
             continue;
         }
@@ -3420,6 +3509,7 @@ pub fn amortization_schedule(loan: &LoanRecord) -> ErpResult<Vec<AmortizationRow
 
 /// Lists all registered loans and Operating LOCs with live drawn/paid balances.
 pub fn list_loans(ws: &BooksWorkspace) -> ErpResult<Vec<LoanRecord>> {
+    let reversed_je_ids = load_reversed_journal_ids(ws)?;
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_loan".to_string()),
@@ -3461,16 +3551,24 @@ pub fn list_loans(ws: &BooksWorkspace) -> ErpResult<Vec<LoanRecord>> {
             }
             "books.loan_drawn" => {
                 let d: LoanDrawRecord = serde_json::from_value(ev.payload)?;
+                if reversed_je_ids.contains(&d.journal_entry_id) {
+                    continue;
+                }
                 if let Some(loan) = map.get_mut(&d.loan_id) {
                     loan.total_drawn = round_ccy(loan.total_drawn + d.amount, ccy);
                     loan.current_principal_balance =
                         round_ccy(loan.current_principal_balance + d.amount, ccy);
-                    loan.last_activity_date = Some(d.date);
-                    loan.status = "active".to_string();
+                    loan.last_activity_date = Some(
+                        loan.last_activity_date
+                            .map_or(d.date, |prev| prev.max(d.date)),
+                    );
                 }
             }
             "books.loan_payment_recorded" => {
                 let p: LoanPaymentRecord = serde_json::from_value(ev.payload)?;
+                if reversed_je_ids.contains(&p.journal_entry_id) {
+                    continue;
+                }
                 if let Some(loan) = map.get_mut(&p.loan_id) {
                     loan.total_principal_paid =
                         round_ccy(loan.total_principal_paid + p.principal_amount, ccy);
@@ -3479,16 +3577,24 @@ pub fn list_loans(ws: &BooksWorkspace) -> ErpResult<Vec<LoanRecord>> {
                     loan.current_principal_balance =
                         round_ccy(loan.current_principal_balance - p.principal_amount, ccy)
                             .max(Decimal::ZERO);
-                    loan.last_activity_date = Some(p.date);
-                    if loan.loan_kind == LoanKind::TermLoan
-                        && loan.current_principal_balance.is_zero()
-                    {
-                        loan.status = "paid_off".to_string();
-                    }
+                    loan.last_activity_date = Some(
+                        loan.last_activity_date
+                            .map_or(p.date, |prev| prev.max(p.date)),
+                    );
                 }
             }
             _ => {}
         }
+    }
+
+    for loan in map.values_mut() {
+        loan.status = if loan.loan_kind == LoanKind::TermLoan
+            && loan.current_principal_balance.is_zero()
+        {
+            "paid_off".to_string()
+        } else {
+            "active".to_string()
+        };
     }
 
     Ok(map.into_values().collect())
@@ -5349,5 +5455,208 @@ mod tests {
             -tb.account_debit_minus_credit("4920"),
             cull.section_1245_recapture
         );
+    }
+
+    #[test]
+    fn head_count_disposed_alias_performs_partial_breeding_herd_cull_and_macrs_aliases_parse() {
+        // Verify MACRS real-property aliases deserialize cleanly.
+        assert_eq!(
+            serde_json::from_str::<DepreciationMethod>("\"macrs27_5\"").unwrap(),
+            DepreciationMethod::Macrs27_5MidMonth
+        );
+        assert_eq!(
+            serde_json::from_str::<DepreciationMethod>("\"macrs_27_5\"").unwrap(),
+            DepreciationMethod::Macrs27_5MidMonth
+        );
+        assert_eq!(
+            serde_json::from_str::<DepreciationMethod>("\"macrs39\"").unwrap(),
+            DepreciationMethod::Macrs39MidMonth
+        );
+        assert_eq!(
+            serde_json::from_str::<DepreciationMethod>("\"macrs_39\"").unwrap(),
+            DepreciationMethod::Macrs39MidMonth
+        );
+
+        let (_tmp, ws) = new_vault();
+        register_fixed_asset_v2(
+            &ws,
+            RegisterFixedAssetV2Request {
+                asset_id: "HERD-BREED-20".into(),
+                name: "Purchased Breeding Cows (20 Head)".into(),
+                category: "livestock".into(),
+                in_service_date: d(2024, 1, 10),
+                cost_basis: dec("40000.00"),
+                salvage_value: Decimal::ZERO,
+                method: DepreciationMethod::Macrs5,
+                useful_life_months: None,
+                section_179_election: None,
+                bonus_depreciation_elected: false,
+                bonus_depreciation_rate_override: None,
+                is_real_property: false,
+                head_count: Some(20),
+                livestock_class: LivestockClass::PurchasedBreeding,
+                asset_account: "1500".into(),
+                funding_account: Some("1100".into()),
+                enterprise_tag: Some("CATTLE".into()),
+                serial_or_vin: None,
+                notes: "20-head breeding herd".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Deserialize payload using legacy/UI alias `head_count_disposed` instead of `culled_head_count`.
+        let req: DisposeFixedAssetV2Request = serde_json::from_value(serde_json::json!({
+            "disposal_id": "CULL-ALIAS-4HD",
+            "asset_id": "HERD-BREED-20",
+            "disposal_date": "2026-06-15",
+            "sale_proceeds": "9200.00",
+            "proceeds_account": "1100",
+            "head_count_disposed": 4,
+            "sign_off": { "confirmed": true, "actor_id": "derek", "role": "admin" }
+        }))
+        .unwrap();
+        assert_eq!(req.culled_head_count, Some(4));
+
+        let disp = dispose_fixed_asset_v2(&ws, req).unwrap();
+        assert!(disp.is_partial_disposal);
+        assert_eq!(disp.culled_head_count, Some(4));
+        assert_eq!(disp.cost_basis, dec("8000.00"));
+
+        // Must NOT dispose the entire herd: 16 head and $32,000 cost basis remain active!
+        let herd = list_fixed_assets(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.asset_id == "HERD-BREED-20")
+            .unwrap();
+        assert_eq!(herd.status, "active");
+        assert!(herd.disposal.is_none());
+        assert_eq!(herd.remaining_head_count, Some(16));
+        assert_eq!(herd.cost_basis, dec("32000.00"));
+        assert_eq!(herd.partial_disposals.len(), 1);
+    }
+
+    #[test]
+    fn reversing_loan_payment_restores_balance_status_and_master_store() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+        use crate::reports::{ReverseJournalRequest, reverse_journal};
+
+        let dir = TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            CompanyCode::new("FARM01"),
+            dir.path().join("attachments"),
+            None,
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-LOAN-TEST".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("100000.00"),
+                        side: None,
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("100000.00"),
+                        side: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        register_loan(
+            &ws,
+            RegisterLoanRequest {
+                loan_id: "LOAN-TRACTOR-1".into(),
+                loan_kind: LoanKind::TermLoan,
+                lender_name: "Farm Credit Services".into(),
+                liability_account: Some("2500".into()),
+                original_principal: dec("20000.00"),
+                credit_limit: None,
+                apr_percent: dec("6.00"),
+                origination_date: d(2026, 1, 15),
+                maturity_date: d(2028, 1, 15),
+                payment_frequency: PaymentFrequency::Monthly,
+                term_periods: Some(24),
+                proceeds_account: Some("1100".into()),
+                enterprise_tag: Some("GRAIN".into()),
+                notes: "Equipment note".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Pay off the entire $20,000 loan + $500 interest -> status becomes "paid_off".
+        let payoff = record_loan_payment(
+            &ws,
+            RecordLoanPaymentRequest {
+                payment_id: "PAY-FULL-01".into(),
+                loan_id: "LOAN-TRACTOR-1".into(),
+                date: d(2026, 6, 1),
+                total_payment: Some(dec("20500.00")),
+                principal_amount: Some(dec("20000.00")),
+                interest_amount: Some(dec("500.00")),
+                use_actual_365_interest: false,
+                pay_from_account: "1100".into(),
+                memo: "Full payoff".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let paid_off_loan = list_loans(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.loan_id == "LOAN-TRACTOR-1")
+            .unwrap();
+        assert_eq!(paid_off_loan.current_principal_balance, dec("0.00"));
+        assert_eq!(paid_off_loan.status, "paid_off");
+        assert_eq!(paid_off_loan.last_activity_date, Some(d(2026, 6, 1)));
+        assert_eq!(list_loan_payments(&ws, Some("LOAN-TRACTOR-1"), None).unwrap().len(), 1);
+
+        // Reverse the payoff journal entry!
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: payoff.journal_entry_id.clone(),
+                date: d(2026, 6, 2),
+                reason: "Reversed erroneous payoff".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Subledger balance, status, last_activity_date, and payment list MUST all restore!
+        let restored = list_loans(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.loan_id == "LOAN-TRACTOR-1")
+            .unwrap();
+        assert_eq!(restored.current_principal_balance, dec("20000.00"));
+        assert_eq!(restored.total_principal_paid, dec("0.00"));
+        assert_eq!(restored.total_interest_paid, dec("0.00"));
+        assert_eq!(restored.status, "active");
+        assert_eq!(restored.last_activity_date, Some(d(2026, 1, 15)));
+        assert!(list_loan_payments(&ws, Some("LOAN-TRACTOR-1"), None).unwrap().is_empty());
+
+        // MasterStore projection MUST also reflect restored balance and Active status immediately!
+        let master_loan = tenant_db
+            .with_reader(|conn| MasterStore::get::<MasterLoanRecord>(conn, "LOAN-TRACTOR-1"))
+            .unwrap()
+            .expect("master loan exists");
+        assert_eq!(master_loan.data.current_balance, dec("20000.00"));
+        assert_eq!(master_loan.data.status, MasterLoanStatus::Active);
     }
 }

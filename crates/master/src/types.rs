@@ -531,6 +531,12 @@ pub struct CustomerRecord {
     pub saved_payment_ref: Option<String>,
     #[serde(default)]
     pub properties: Vec<CustomerProperty>,
+    #[serde(default)]
+    pub credit_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_block: Option<String>,
 }
 
 impl MasterEntity for CustomerRecord {
@@ -1273,6 +1279,36 @@ pub struct SalesOrderLineRecord {
     pub wbs_id: Option<WbsId>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesOrderPartners {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sold_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_to_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bill_to_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_name: Option<String>,
+}
+
+fn default_so_note_kind() -> String {
+    "note".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesOrderNoteRecord {
+    pub id: String,
+    pub created_at: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    #[serde(default = "default_so_note_kind")]
+    pub kind: String, // "note" | "escalation" | "workaround"
+    pub body: String,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SalesOrderRecord {
     pub id: String,
@@ -1295,6 +1331,16 @@ pub struct SalesOrderRecord {
     pub status: SalesOrderStatus,
     #[serde(default)]
     pub lines: Vec<SalesOrderLineRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partners: Option<SalesOrderPartners>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<SalesOrderNoteRecord>,
 }
 
 impl MasterEntity for SalesOrderRecord {
@@ -1508,6 +1554,21 @@ impl WorkOrderStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOrderComponentRecord {
+    pub part_id: PartId,
+    pub description: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty_required: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub qty_issued: Decimal,
+    pub unit: Unit,
+}
+
+fn default_wo_priority() -> String {
+    "normal".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkOrderRecord {
     pub id: String,
     pub company: CompanyCode,
@@ -1552,6 +1613,12 @@ pub struct WorkOrderRecord {
     pub actual_outside_cost: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub actual_scrap_cost: Decimal,
+    #[serde(default = "default_wo_priority")]
+    pub priority: String,
+    #[serde(default)]
+    pub is_rush: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<WorkOrderComponentRecord>,
 }
 
 impl MasterEntity for WorkOrderRecord {
@@ -1625,6 +1692,10 @@ impl PurchaseOrderStatus {
     }
 }
 
+fn default_po_item_category() -> String {
+    "stock".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoLineRecord {
     pub line_no: u32,
@@ -1640,6 +1711,14 @@ pub struct PoLineRecord {
     pub qty_received: Decimal,
     #[serde(default)]
     pub require_mtr_cert: bool,
+    #[serde(default = "default_po_item_category")]
+    pub item_category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expense_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_center: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_promise_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2534,6 +2613,24 @@ pub struct QuotaArrangementRecord {
     pub items: Vec<QuotaAllocationItem>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoBomChangeRecord {
+    pub action: String, // "add" | "remove" | "change_qty" | "replace_part"
+    pub part_id: PartId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_part_id: Option<PartId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub qty_per: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Unit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Persisted Engineering Change Order (`ECM`), stored in `proj_ecos`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcoRecord {
@@ -2559,6 +2656,8 @@ pub struct EcoRecord {
     pub held_work_orders: Vec<String>,
     #[serde(default)]
     pub stale_nc_programs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bom_changes: Vec<EcoBomChangeRecord>,
 }
 
 fn default_eco_status() -> String {

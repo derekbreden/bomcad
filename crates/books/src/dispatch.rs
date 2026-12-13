@@ -63,8 +63,8 @@ use crate::purchasing::{
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
     close_month, dimension_profit_and_loss, evaluate_future_quote, export_accountant_package,
-    financial_statements, list_future_quotes, owner_dashboard, post_manual_journal, reopen_month,
-    reverse_journal,
+    financial_statements, list_future_quotes, list_journal_entries, owner_dashboard,
+    post_manual_journal, reopen_month, reverse_journal,
 };
 use crate::tax_payroll::{
     BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax_v2,
@@ -86,6 +86,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.vault.export"
             | "books.dashboard"
             | "books.accounts.list"
+            | "books.journal.list"
             | "books.po.list"
             | "books.receipts_po.list"
             | "books.bills.list"
@@ -214,6 +215,7 @@ pub fn dispatch_json_with_workspace(
         "books.accounts.deactivate" => post_ws(ws, &params, set_account_active),
         "books.opening.record" => post_ws(ws, &params, record_opening_balances),
         "books.transfer.record" => post_ws(ws, &params, record_transfer),
+        "books.journal.list" => to_val(list_journal_entries(ws, parse_req(&params)?)?),
         "books.journal.post" => post_ws(ws, &params, post_manual_journal),
         "books.journal.reverse" => post_ws(ws, &params, reverse_journal),
         "books.po.create" => post_ws(ws, &params, |ws, r: CreatePoV2Request| {

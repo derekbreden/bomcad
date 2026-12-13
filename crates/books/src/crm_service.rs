@@ -846,6 +846,9 @@ fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) 
         exemption_cert_no: cust.exemption_cert_no.clone(),
         saved_payment_ref: None,
         properties: props,
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let _ = tenant_db.with_writer_tx(|tx| {
         match MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)? {

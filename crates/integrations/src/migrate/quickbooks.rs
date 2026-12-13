@@ -1301,6 +1301,9 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                         exemption_cert_no: non_empty_ref(m.get("RESALENUM")).map(ToOwned::to_owned),
                         saved_payment_ref: None,
                         properties: Vec::new(),
+                        credit_hold: false,
+                        delivery_block: None,
+                        billing_block: None,
                     },
                 );
             }
@@ -2916,6 +2919,9 @@ fn parse_customers_csv(
                 exemption_cert_no: None,
                 saved_payment_ref: None,
                 properties: Vec::new(),
+                credit_hold: false,
+                delivery_block: None,
+                billing_block: None,
             },
         );
     }
@@ -3147,6 +3153,9 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 exemption_cert_no: None,
                 saved_payment_ref: None,
                 properties: Vec::new(),
+                credit_hold: false,
+                delivery_block: None,
+                billing_block: None,
             },
         );
     }

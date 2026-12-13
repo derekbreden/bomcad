@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_compliance::us_tax::TaxableCategory;
 use bomcad_erp_core::{
-    AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
-    EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId,
+    AccountCode, AccountType, CustomerId, DimensionTags, ErpError, ErpResult, EventEnvelope,
+    EventFilter, EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId,
     PartyTaxInfo, PlantId, Qty, SerialNo, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit,
     UnitCost, accounts,
 };
@@ -18,6 +18,9 @@ use bomcad_finance::{
 use bomcad_ledger::{
     InventoryClass, LayerDelta, LedgerPolicy, LedgerService, MovementRequest, MovementType,
     PartValuationConfig, StockBucket, StockEventPayload, StockKey, StockLedger, ValuationMethod,
+};
+use bomcad_master::{
+    MasterStore, QuoteEstimateRecord, QuoteLineRecord, QuoteMode, QuoteQtyBreakOption, QuoteStatus,
 };
 
 use crate::accounts::{
@@ -1818,6 +1821,7 @@ pub fn create_estimate(
         .into_iter()
         .find(|e| e.estimate_id == est_id)
     {
+        sync_estimate_to_master(ws, &existing);
         return Ok(existing);
     }
     let ccy = ws.currency();
@@ -1888,7 +1892,232 @@ pub fn create_estimate(
     )
     .with_occurred_at(date_to_utc(req.date));
     ws.store().append(&[ev])?;
+    sync_estimate_to_master(ws, &est);
     Ok(est)
+}
+
+/// Mirrors a Books customer estimate into unified [`MasterStore`] (`QuoteEstimateRecord`)
+/// when running on a database-per-tenant [`TenantDb`]. Fails gracefully on standalone vaults
+/// so Books estimates and Sales quotes stay unified without breaking standalone tests.
+fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
+    let Some(tenant_db) = ws.tenant_db() else {
+        return;
+    };
+    let est_id = est.estimate_id.trim();
+    if est_id.is_empty() {
+        return;
+    }
+
+    let ccy = ws.currency();
+    let customer_id_str = if !est.customer_id.trim().is_empty() {
+        est.customer_id.trim().to_string()
+    } else if !est.customer_name.trim().is_empty() {
+        est.customer_name.trim().to_string()
+    } else {
+        "WALK-IN".to_string()
+    };
+
+    let title = if !est.customer_name.trim().is_empty() {
+        format!("Estimate {est_id} — {}", est.customer_name.trim())
+    } else if let Some(first) = est.lines.first().filter(|l| !l.description.trim().is_empty()) {
+        format!("Estimate {est_id} — {}", first.description.trim())
+    } else {
+        format!("Estimate {est_id}")
+    };
+
+    let mode = match est.mode {
+        EstimateMode::Standard => QuoteMode::StandardLines,
+        EstimateMode::QtyBreaks => QuoteMode::MutuallyExclusiveQtyBreaks,
+    };
+
+    let lines: Vec<QuoteLineRecord> = if !est.line_details.is_empty() {
+        est.line_details
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| QuoteLineRecord {
+                line_no: (idx + 1) as u32,
+                item_id: {
+                    let p = l.part_id.trim();
+                    if p.is_empty() {
+                        None
+                    } else {
+                        Some(PartId::new(p))
+                    }
+                },
+                description: l.description.clone(),
+                qty: l.quantity,
+                unit: Unit::Ea,
+                unit_price: l.unit_price,
+                line_total: round_ccy(l.quantity * l.unit_price, ccy),
+                taxable: !est.estimated_tax.is_zero(),
+            })
+            .collect()
+    } else {
+        est.lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| QuoteLineRecord {
+                line_no: (idx + 1) as u32,
+                item_id: {
+                    let p = l.part_id.trim();
+                    if p.is_empty() {
+                        None
+                    } else {
+                        Some(PartId::new(p))
+                    }
+                },
+                description: l.description.clone(),
+                qty: l.quantity,
+                unit: Unit::Ea,
+                unit_price: l.unit_price,
+                line_total: round_ccy(l.quantity * l.unit_price, ccy),
+                taxable: !est.estimated_tax.is_zero(),
+            })
+            .collect()
+    };
+
+    let qty_options: Vec<QuoteQtyBreakOption> = est
+        .option_totals
+        .iter()
+        .map(|opt| QuoteQtyBreakOption {
+            option_id: format!("OPT-{}", opt.option_index + 1),
+            label: opt.option_label.clone(),
+            qty: opt.quantity,
+            setup_fee: Decimal::ZERO,
+            unit_price: opt.unit_price,
+            total_price: opt.extended_total,
+            lead_time_days: None,
+            selected: false,
+        })
+        .collect();
+
+    let mut converted_invoice_ids = est.converted_invoice_ids.clone();
+    if let Some(ref inv_id) = est.converted_invoice_id
+        && !inv_id.trim().is_empty()
+        && !converted_invoice_ids.iter().any(|id| id == inv_id)
+    {
+        converted_invoice_ids.push(inv_id.clone());
+    }
+
+    let status = if est.status.eq_ignore_ascii_case("converted") || !converted_invoice_ids.is_empty()
+    {
+        QuoteStatus::Converted
+    } else if est.status.eq_ignore_ascii_case("approved") {
+        QuoteStatus::Approved
+    } else if est.status.eq_ignore_ascii_case("declined") {
+        QuoteStatus::Declined
+    } else {
+        QuoteStatus::Sent
+    };
+
+    let default_notes = if !est.customer_name.trim().is_empty() {
+        Some(format!("Customer: {}", est.customer_name.trim()))
+    } else {
+        None
+    };
+
+    let _ = tenant_db.with_writer_tx(|tx| {
+        let _ = MasterStore::init_schema(tx);
+        match MasterStore::get::<QuoteEstimateRecord>(tx, est_id)? {
+            Some(existing) => {
+                let mut merged_invoices = existing.data.converted_invoice_ids;
+                for inv_id in converted_invoice_ids {
+                    if !merged_invoices.iter().any(|id| id == &inv_id) {
+                        merged_invoices.push(inv_id);
+                    }
+                }
+                let merged_status = if status == QuoteStatus::Converted
+                    || existing.data.status == QuoteStatus::Converted
+                    || !merged_invoices.is_empty()
+                    || existing.data.converted_so_id.is_some()
+                {
+                    QuoteStatus::Converted
+                } else {
+                    status
+                };
+                let rec = QuoteEstimateRecord {
+                    id: est_id.to_string(),
+                    company: ws.company().clone(),
+                    customer_id: CustomerId::new(customer_id_str),
+                    quote_date: est.date,
+                    valid_until: Some(est.valid_until),
+                    title,
+                    mode,
+                    lines,
+                    qty_options: if qty_options.is_empty() {
+                        existing.data.qty_options
+                    } else {
+                        qty_options
+                    },
+                    tax_amount: est.estimated_tax,
+                    status: merged_status,
+                    converted_invoice_ids: merged_invoices,
+                    converted_so_id: existing.data.converted_so_id,
+                    approval_token: existing.data.approval_token,
+                    approved_at: existing.data.approved_at,
+                    notes: existing.data.notes.or(default_notes),
+                };
+                let _ = MasterStore::update(tx, &rec, existing.version)?;
+            }
+            None => {
+                let rec = QuoteEstimateRecord {
+                    id: est_id.to_string(),
+                    company: ws.company().clone(),
+                    customer_id: CustomerId::new(customer_id_str),
+                    quote_date: est.date,
+                    valid_until: Some(est.valid_until),
+                    title,
+                    mode,
+                    lines,
+                    qty_options,
+                    tax_amount: est.estimated_tax,
+                    status,
+                    converted_invoice_ids,
+                    converted_so_id: None,
+                    approval_token: None,
+                    approved_at: None,
+                    notes: default_notes,
+                };
+                let _ = MasterStore::create(tx, &rec)?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Updates the mirrored [`QuoteEstimateRecord`] in [`MasterStore`] when a Books estimate (or
+/// Sales quote) is converted into a customer invoice.
+fn sync_estimate_conversion_to_master(ws: &BooksWorkspace, estimate_id: &str, invoice_id: &str) {
+    let est_id = estimate_id.trim();
+    let inv_id = invoice_id.trim();
+    if est_id.is_empty() || inv_id.is_empty() {
+        return;
+    }
+    let Some(tenant_db) = ws.tenant_db() else {
+        return;
+    };
+    if let Ok(estimates) = list_estimates(ws)
+        && let Some(est) = estimates.into_iter().find(|e| e.estimate_id == est_id)
+    {
+        sync_estimate_to_master(ws, &est);
+        return;
+    }
+    let _ = tenant_db.with_writer_tx(|tx| {
+        let _ = MasterStore::init_schema(tx);
+        if let Some(mut existing) = MasterStore::get::<QuoteEstimateRecord>(tx, est_id)? {
+            existing.data.status = QuoteStatus::Converted;
+            if !existing
+                .data
+                .converted_invoice_ids
+                .iter()
+                .any(|id| id == inv_id)
+            {
+                existing.data.converted_invoice_ids.push(inv_id.to_string());
+            }
+            let _ = MasterStore::update(tx, &existing.data, existing.version)?;
+        }
+        Ok(())
+    });
 }
 
 pub fn list_estimates(ws: &BooksWorkspace) -> ErpResult<Vec<BooksEstimate>> {
@@ -2327,6 +2556,9 @@ pub fn create_customer_invoice_v3(
             && existing.tax_note == tax_note
             && existing.customer_po == req.customer_po
         {
+            if let Some(ref est_id) = existing.estimate_id {
+                sync_estimate_conversion_to_master(ws, est_id, &existing.invoice_id);
+            }
             return Ok(existing.clone());
         }
         return Err(ErpError::Validation(format!(
@@ -2506,6 +2738,9 @@ pub fn create_customer_invoice_v3(
         ],
         &batch,
     )?;
+    if let Some(ref est_id) = req.estimate_id {
+        sync_estimate_conversion_to_master(ws, est_id, &inv_id);
+    }
 
     Ok(BooksInvoice {
         invoice_id: inv_id,

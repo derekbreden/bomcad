@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{
     AccountCode, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
     FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId, PartyTaxInfo, PlantId,
-    Qty, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost, accounts,
+    Qty, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost, VendorId, accounts,
 };
 use bomcad_finance::{
     AgingBucket, ApPaymentRequest, SubledgerDistributionLine, SubledgerKind,
@@ -16,6 +16,9 @@ use bomcad_finance::{
 use bomcad_ledger::{
     InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
     ValuationMethod,
+};
+use bomcad_master::{
+    ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
 };
 
 use crate::accounts::{build_finance_engine, load_accounts_catalog, require_active_account};
@@ -613,6 +616,7 @@ pub fn create_purchase_order(
 
     let existing = list_purchase_orders(ws)?;
     if let Some(found) = existing.into_iter().find(|p| p.po_id == po_id) {
+        sync_po_to_master(ws, &found);
         return Ok(found);
     }
 
@@ -651,7 +655,127 @@ pub fn create_purchase_order(
     )
     .with_occurred_at(date_to_utc(req.date));
     ws.store().append(&[ev])?;
+    sync_po_to_master(ws, &po);
     Ok(po)
+}
+
+/// Mirrors a Books purchase order (and live received quantities / status) into `MasterStore`
+/// whenever the workspace is mounted on a canonical v2 `TenantDb`, so MD04 / MD07 and purchasing
+/// views immediately see every Books PO as live supply.
+fn sync_po_to_master(ws: &BooksWorkspace, po: &BooksPurchaseOrder) {
+    let Some(tenant_db) = ws.tenant_db() else {
+        return;
+    };
+    let status = match po.status.as_str() {
+        "received" => PurchaseOrderStatus::Received,
+        "partially_received" => PurchaseOrderStatus::PartiallyReceived,
+        "closed" => PurchaseOrderStatus::Closed,
+        "cancelled" => PurchaseOrderStatus::Cancelled,
+        _ => PurchaseOrderStatus::Issued,
+    };
+    let _ = tenant_db.with_writer_tx(|tx| {
+        if let Some(existing) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.po_id)? {
+            let mut updated = existing.data;
+            if po.lines.is_empty() {
+                if let Some(ml) = updated.lines.iter_mut().find(|l| l.item_id == po.part_id) {
+                    ml.qty_received = ml.qty_received.max(po.received_qty);
+                }
+            } else {
+                for bl in &po.lines {
+                    if let Some(ml) = updated
+                        .lines
+                        .iter_mut()
+                        .find(|l| l.line_no == bl.line_no || l.item_id == bl.part_id)
+                    {
+                        ml.qty_received = ml.qty_received.max(bl.received_qty);
+                    }
+                }
+            }
+            let all_received = !updated.lines.is_empty()
+                && updated.lines.iter().all(|l| l.qty_received >= l.qty_ordered);
+            let any_received = updated.lines.iter().any(|l| l.qty_received > Decimal::ZERO);
+            updated.status = if all_received || status == PurchaseOrderStatus::Received {
+                PurchaseOrderStatus::Received
+            } else if any_received || status == PurchaseOrderStatus::PartiallyReceived {
+                PurchaseOrderStatus::PartiallyReceived
+            } else {
+                status
+            };
+            let _ = MasterStore::update(tx, &updated, existing.version)?;
+        } else {
+            let plant_id = MasterStore::list::<PlantRecord>(
+                tx,
+                &ListQuery {
+                    company: Some(ws.company().as_str().to_string()),
+                    include_archived: false,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )?
+            .items
+            .into_iter()
+            .next()
+            .map(|p| p.data.plant_id)
+            .unwrap_or_else(|| PlantId::new(DEFAULT_PLANT));
+
+            let lines: Vec<PoLineRecord> = if po.lines.is_empty() {
+                vec![PoLineRecord {
+                    line_no: 1,
+                    item_id: po.part_id.clone(),
+                    description: po.description.clone(),
+                    unit_cost: po.unit_price,
+                    unit: Unit::Ea,
+                    qty_ordered: po.quantity,
+                    qty_received: po.received_qty,
+                    require_mtr_cert: false,
+                    item_category: "stock".to_string(),
+                    expense_account: None,
+                    cost_center: None,
+                    vendor_promise_date: Some(po.date),
+                }]
+            } else {
+                po.lines
+                    .iter()
+                    .map(|l| PoLineRecord {
+                        line_no: l.line_no,
+                        item_id: l.part_id.clone(),
+                        description: l.description.clone(),
+                        unit_cost: l.unit_cost,
+                        unit: l.unit,
+                        qty_ordered: l.quantity,
+                        qty_received: l.received_qty,
+                        require_mtr_cert: false,
+                        item_category: "stock".to_string(),
+                        expense_account: None,
+                        cost_center: None,
+                        vendor_promise_date: Some(po.date),
+                    })
+                    .collect()
+            };
+
+            let vendor_str = if po.vendor_id.trim().is_empty() {
+                "V-SUPPLIER"
+            } else {
+                po.vendor_id.trim()
+            };
+            let rec = PurchaseOrderRecord {
+                id: po.po_id.clone(),
+                company: ws.company().clone(),
+                plant_id,
+                vendor_id: VendorId::new(vendor_str),
+                order_date: po.date,
+                expected_date: Some(po.date),
+                currency: ws.currency(),
+                is_subcontract: false,
+                parent_wo_id: None,
+                status,
+                lines,
+                landed_cost_charges: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &rec)?;
+        }
+        Ok(())
+    });
 }
 
 /// Lists all purchase orders with live received quantities derived from `books.po_received` events.
@@ -1036,6 +1160,12 @@ pub fn receive_purchase_order(
         );
     }
     ws.store().append(&meta_events)?;
+    if ws.tenant_db().is_some()
+        && let Ok(updated_pos) = list_purchase_orders(ws)
+        && let Some(updated_po) = updated_pos.into_iter().find(|p| p.po_id == po.po_id)
+    {
+        sync_po_to_master(ws, &updated_po);
+    }
     Ok(rec)
 }
 

@@ -20,22 +20,23 @@ use bomcad_ecm::{
 };
 use bomcad_erp_core::{
     CompanyCode, Currency, EventEnvelope, EventFilter, EventStore, PartId, Permission, PlantId,
-    Revision,
+    Revision, Unit,
 };
 use bomcad_fit::{Kind as FitKind, Meant as FitMeant, Options as FitOptions, State as FitState};
 use bomcad_io::LoadOptions;
 use bomcad_ledger::{RemnantLedger, RemnantStatus, StockBucket, StockLedger};
 use bomcad_master::{
-    BomRecord, CompanyRecord, EcoRecord, ItemRecord, ListQuery, MasterEntity, MasterStore,
-    PlantRecord, RoutingRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    BomLineRecord, BomRecord, CompanyRecord, EcoBomChangeRecord, EcoRecord, ItemRecord, ListQuery,
+    MasterEntity, MasterStore, PlantRecord, RoutingRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{OpsEngine, WorkOrder, WorkOrderId};
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{EcoRow, TenantDb};
 use bomcad_print::{NcAnalysisOptions, PrintFile, parse_nc_str};
 use bomcad_procure::PurchaseOrder;
 use bomcad_query::{DisplayUnits, Prepared, StockAllowances, analyze_scene};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rusqlite::params;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -2044,6 +2045,8 @@ struct CreateEcoBody {
     after_file_id: Option<String>,
     #[serde(default)]
     affected_op_seq: Option<u32>,
+    #[serde(default)]
+    pub bom_changes: Vec<EcoBomChangeRecord>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2062,6 +2065,284 @@ struct ImplementEcoBody {
     place_mes_hold: Option<bool>,
     #[serde(default)]
     bump_item_rev: Option<bool>,
+    #[serde(default)]
+    pub bom_changes: Vec<EcoBomChangeRecord>,
+}
+
+fn parse_tolerant_bom_changes(val: &Value) -> Vec<EcoBomChangeRecord> {
+    if let Ok(direct) = serde_json::from_value::<Vec<EcoBomChangeRecord>>(val.clone()) {
+        return direct;
+    }
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let part_str = obj
+            .get("part_id")
+            .or_else(|| obj.get("component_part_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_action.is_empty() || part_str.is_empty() {
+            continue;
+        }
+        let action = match raw_action.to_ascii_lowercase().as_str() {
+            "replace" => "replace_part".to_string(),
+            "update_qty" => "change_qty".to_string(),
+            other => other.to_string(),
+        };
+        let replacement_part_id = obj
+            .get("replacement_part_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PartId::new);
+        let qty_per = obj
+            .get("qty_per")
+            .or_else(|| obj.get("new_qty"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.trim().parse::<Decimal>().ok())
+                    .or_else(|| v.as_i64().map(Decimal::from))
+                    .or_else(|| v.as_f64().and_then(|f| Decimal::try_from(f).ok()))
+            });
+        let unit = obj
+            .get("unit")
+            .and_then(Value::as_str)
+            .and_then(|s| Unit::parse(s).ok());
+        let note = obj
+            .get("note")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        out.push(EcoBomChangeRecord {
+            action,
+            part_id: PartId::new(part_str),
+            replacement_part_id,
+            qty_per,
+            unit,
+            note,
+        });
+    }
+    out
+}
+
+fn eco_row_to_record(row: EcoRow) -> EcoRecord {
+    if let Ok(mut rec) = serde_json::from_str::<EcoRecord>(&row.payload_json) {
+        rec.eco_id = row.eco_id;
+        if !row.status.trim().is_empty() {
+            rec.status = row.status;
+        }
+        return rec;
+    }
+    let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+    let reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let affected_op_seq = payload
+        .get("affected_op_seq")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let held_work_orders = payload
+        .get("held_work_orders")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let stale_nc_programs = payload
+        .get("stale_nc_programs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let bom_changes = payload
+        .get("bom_changes")
+        .map(parse_tolerant_bom_changes)
+        .unwrap_or_default();
+    EcoRecord {
+        eco_id: row.eco_id,
+        company: row.company,
+        part_id: PartId::new(row.part_id),
+        from_rev: Revision::new(row.from_rev),
+        to_rev: Revision::new(row.to_rev),
+        title: row.title,
+        reason,
+        status: row.status,
+        process_kind: row.process_kind,
+        before_file_id: row.before_file_id,
+        after_file_id: row.after_file_id,
+        affected_op_seq,
+        held_work_orders,
+        stale_nc_programs,
+        bom_changes,
+    }
+}
+
+fn load_company_ecos(db: &TenantDb, company: &CompanyCode) -> Result<Vec<EcoRecord>, ApiV2Err> {
+    let rows = db
+        .list_ecos(company, None, None)
+        .map_err(map_erp_err_v2)?;
+    Ok(rows.into_iter().map(eco_row_to_record).collect())
+}
+
+fn validate_eco_bom_changes(changes: &[EcoBomChangeRecord]) -> Result<(), ApiV2Err> {
+    for (idx, ch) in changes.iter().enumerate() {
+        let part = ch.part_id.as_str().trim();
+        if part.is_empty() {
+            return Err(ApiV2Err::validation(format!(
+                "BOM change {} must specify a part_id",
+                idx + 1
+            )));
+        }
+        let action = ch.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "add" => {
+                if let Some(q) = ch.qty_per
+                    && q <= Decimal::ZERO
+                {
+                    return Err(ApiV2Err::validation(format!(
+                        "BOM change {} ('add' for '{part}') qty_per must be positive",
+                        idx + 1
+                    )));
+                }
+            }
+            "remove" => {}
+            "change_qty" | "update_qty" => {
+                if !ch.qty_per.is_some_and(|q| q > Decimal::ZERO) {
+                    return Err(ApiV2Err::validation(format!(
+                        "BOM change {} ('change_qty' for '{part}') requires a positive qty_per",
+                        idx + 1
+                    )));
+                }
+            }
+            "replace_part" | "replace" => {
+                if !ch
+                    .replacement_part_id
+                    .as_ref()
+                    .is_some_and(|r| !r.as_str().trim().is_empty())
+                {
+                    return Err(ApiV2Err::validation(format!(
+                        "BOM change {} ('replace_part' for '{part}') requires replacement_part_id",
+                        idx + 1
+                    )));
+                }
+                if let Some(q) = ch.qty_per
+                    && q <= Decimal::ZERO
+                {
+                    return Err(ApiV2Err::validation(format!(
+                        "BOM change {} ('replace_part' for '{part}') qty_per must be positive",
+                        idx + 1
+                    )));
+                }
+            }
+            other => {
+                return Err(ApiV2Err::validation(format!(
+                    "unsupported BOM change action '{other}'; expected add, remove, change_qty, or replace_part"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_eco_bom_changes_to_lines(
+    lines: &mut Vec<BomLineRecord>,
+    changes: &[EcoBomChangeRecord],
+    effective_date: NaiveDate,
+) {
+    for ch in changes {
+        let target_part = ch.part_id.as_str().trim();
+        if target_part.is_empty() {
+            continue;
+        }
+        match ch.action.trim().to_ascii_lowercase().as_str() {
+            "add" => {
+                let qty = ch.qty_per.unwrap_or(Decimal::ONE);
+                if let Some(existing) = lines
+                    .iter_mut()
+                    .find(|l| l.component_item_id.as_str() == target_part)
+                {
+                    existing.qty_per = qty;
+                    if let Some(u) = ch.unit {
+                        existing.unit = u;
+                    }
+                    existing.effective_from = Some(effective_date);
+                } else {
+                    lines.push(BomLineRecord {
+                        component_item_id: PartId::new(target_part),
+                        qty_per: qty,
+                        unit: ch.unit.unwrap_or(Unit::Ea),
+                        component_scrap_pct: Decimal::ZERO,
+                        is_phantom: false,
+                        operation_seq: None,
+                        is_optional: false,
+                        effective_from: Some(effective_date),
+                        effective_to: None,
+                        alt_group: None,
+                        usage_probability_pct: None,
+                        is_co_product: false,
+                        is_by_product: false,
+                    });
+                }
+            }
+            "remove" => {
+                lines.retain(|l| l.component_item_id.as_str() != target_part);
+            }
+            "change_qty" | "update_qty" => {
+                if let Some(q) = ch.qty_per {
+                    for l in lines.iter_mut() {
+                        if l.component_item_id.as_str() == target_part {
+                            l.qty_per = q;
+                            if let Some(u) = ch.unit {
+                                l.unit = u;
+                            }
+                        }
+                    }
+                }
+            }
+            "replace_part" | "replace" => {
+                if let Some(repl) = ch
+                    .replacement_part_id
+                    .as_ref()
+                    .map(|p| p.as_str().trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    for l in lines.iter_mut() {
+                        if l.component_item_id.as_str() == target_part {
+                            l.component_item_id = PartId::new(repl);
+                            if let Some(q) = ch.qty_per {
+                                l.qty_per = q;
+                            }
+                            if let Some(u) = ch.unit {
+                                l.unit = u;
+                            }
+                            l.effective_from = Some(effective_date);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn get_ecm_ecos(
@@ -2083,9 +2364,7 @@ async fn get_ecm_ecos(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let ecos: Vec<EcoRecord> = db
-        .with_reader(|conn| MasterStore::list_ecos(conn, company.as_str()))
-        .map_err(map_erp_err_v2)?
+    let ecos: Vec<EcoRecord> = load_company_ecos(&db, &company)?
         .into_iter()
         .filter(|e| status_filter.is_none_or(|st| e.status.eq_ignore_ascii_case(st)))
         .collect();
@@ -2119,6 +2398,7 @@ async fn post_ecm_eco(
     }
     // Validate `process_kind` alias if provided (`additive_fff` / `additive_print` / `subtractive_cnc` / `assembly`).
     let _ = parse_process_kind(req.process_kind.as_deref())?;
+    validate_eco_bom_changes(&req.bom_changes)?;
 
     let eco_id = match req
         .eco_id
@@ -2156,6 +2436,7 @@ async fn post_ecm_eco(
         affected_op_seq: req.affected_op_seq,
         held_work_orders: Vec::new(),
         stale_nc_programs: Vec::new(),
+        bom_changes: req.bom_changes,
     };
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
@@ -2206,9 +2487,7 @@ async fn post_ecm_eco_approve(
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
     enforce_tenant_write(&principal, &company, None, Permission::ApprovePo)?;
 
-    let ecos = db
-        .with_reader(|conn| MasterStore::list_ecos(conn, company.as_str()))
-        .map_err(map_erp_err_v2)?;
+    let ecos = load_company_ecos(&db, &company)?;
     let mut eco = ecos
         .into_iter()
         .find(|e| e.eco_id == eco_id)
@@ -2277,9 +2556,7 @@ async fn post_ecm_eco_implement(
         Permission::ReleaseProduction,
     )?;
 
-    let ecos = db
-        .with_reader(|conn| MasterStore::list_ecos(conn, company.as_str()))
-        .map_err(map_erp_err_v2)?;
+    let ecos = load_company_ecos(&db, &company)?;
     let mut eco = ecos
         .into_iter()
         .find(|e| e.eco_id == eco_id)
@@ -2290,6 +2567,19 @@ async fn post_ecm_eco_implement(
             "ECO '{eco_id}' is already implemented"
         )));
     }
+    if !eco.status.eq_ignore_ascii_case("approved") {
+        return Err(ApiV2Err::validation(format!(
+            "ECO must be approved before implementation (ECO '{}' is currently '{}'). Please obtain Engineering approval first.",
+            eco.eco_id, eco.status
+        )));
+    }
+    validate_eco_bom_changes(&req.bom_changes)?;
+    let effective_bom_changes: Vec<EcoBomChangeRecord> = if !req.bom_changes.is_empty() {
+        req.bom_changes.clone()
+    } else {
+        eco.bom_changes.clone()
+    };
+    validate_eco_bom_changes(&effective_bom_changes)?;
 
     let place_mes_hold = req.place_mes_hold.unwrap_or(true);
     let bump_item_rev = req.bump_item_rev.unwrap_or(true);
@@ -2535,42 +2825,91 @@ async fn post_ecm_eco_implement(
         .map(|p| p.program_id.clone())
         .collect();
 
-    // Bump BOM, Routing, and Item CAD digest revision metadata in MasterStore.
+    // Apply real BOM redline changes and bump BOM, Routing, and Item CAD digest revision metadata in MasterStore.
     let mut updated_item_rev: Option<String> = None;
-    if bump_item_rev {
-        let after_sha = eco
-            .after_file_id
+    let mut bom_lines_before: usize = 0;
+    let mut bom_lines_after: usize = 0;
+    let mut boms_updated: usize = 0;
+
+    let after_sha = if bump_item_rev {
+        eco.after_file_id
             .as_deref()
             .and_then(|fid| load_tenant_file_row(&db, &company, fid).ok())
-            .map(|r| r.sha256);
+            .map(|r| r.sha256)
+    } else {
+        None
+    };
 
-        let boms = list_all_master_cad::<BomRecord>(&db, &company)?;
-        let _ = db.with_writer_tx(|tx| {
-            if let Some(mut item_stored) =
+    let boms = list_all_master_cad::<BomRecord>(&db, &company)?;
+    db.with_writer_tx(|tx| {
+        if bump_item_rev
+            && let Some(mut item_stored) =
                 MasterStore::get::<ItemRecord>(tx, eco.part_id.as_str())?
+        {
+            if let Some(ref sha) = after_sha {
+                item_stored.data.cad_digest = Some(sha.clone());
+            }
+            let rev_tag = format!("[Rev {}]", eco.to_rev.as_str());
+            if !item_stored.data.description.contains(&rev_tag) {
+                item_stored.data.description = if item_stored.data.description.trim().is_empty() {
+                    rev_tag
+                } else {
+                    format!("{} {}", item_stored.data.description.trim(), rev_tag)
+                };
+            }
+            let _ = MasterStore::update(tx, &item_stored.data, item_stored.version);
+        }
+
+        let mut matched_any_bom = false;
+        for b in &boms {
+            if b.parent_item_id == eco.part_id
+                && let Some(mut stored) = MasterStore::get::<BomRecord>(tx, &b.id)?
             {
-                if let Some(ref sha) = after_sha {
-                    item_stored.data.cad_digest = Some(sha.clone());
-                }
-                let rev_tag = format!("[Rev {}]", eco.to_rev.as_str());
-                if !item_stored.data.description.contains(&rev_tag) {
-                    item_stored.data.description = if item_stored.data.description.trim().is_empty()
-                    {
-                        rev_tag
-                    } else {
-                        format!("{} {}", item_stored.data.description.trim(), rev_tag)
-                    };
-                }
-                let _ = MasterStore::update(tx, &item_stored.data, item_stored.version);
-            }
-            for b in &boms {
-                if b.parent_item_id == eco.part_id
-                    && let Some(mut stored) = MasterStore::get::<BomRecord>(tx, &b.id)?
-                {
+                matched_any_bom = true;
+                bom_lines_before += stored.data.lines.len();
+                let mut modified = false;
+                if bump_item_rev {
                     stored.data.revision = eco.to_rev.clone();
+                    modified = true;
+                }
+                if !effective_bom_changes.is_empty() {
+                    apply_eco_bom_changes_to_lines(
+                        &mut stored.data.lines,
+                        &effective_bom_changes,
+                        today,
+                    );
+                    modified = true;
+                }
+                bom_lines_after += stored.data.lines.len();
+                if modified {
                     let _ = MasterStore::update(tx, &stored.data, stored.version);
+                    boms_updated += 1;
                 }
             }
+        }
+        if !matched_any_bom && !effective_bom_changes.is_empty() {
+            let mut lines = Vec::new();
+            apply_eco_bom_changes_to_lines(&mut lines, &effective_bom_changes, today);
+            if !lines.is_empty() {
+                bom_lines_after = lines.len();
+                let new_bom = BomRecord {
+                    id: format!("BOM-{}-{}", eco.part_id.as_str(), eco.to_rev.as_str()),
+                    company: company.clone(),
+                    plant_id: plant.clone(),
+                    parent_item_id: eco.part_id.clone(),
+                    revision: eco.to_rev.clone(),
+                    alt_bom: "01".to_string(),
+                    valid_from: Some(today),
+                    valid_to: None,
+                    base_qty: Decimal::ONE,
+                    lines,
+                };
+                let _ = MasterStore::create(tx, &new_bom);
+                boms_updated += 1;
+            }
+        }
+
+        if bump_item_rev {
             for rt in &routings {
                 if rt.item_id == eco.part_id
                     && let Some(mut stored) = MasterStore::get::<RoutingRecord>(tx, &rt.id)?
@@ -2579,14 +2918,19 @@ async fn post_ecm_eco_implement(
                     let _ = MasterStore::update(tx, &stored.data, stored.version);
                 }
             }
-            Ok(())
-        });
+        }
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    if bump_item_rev {
         updated_item_rev = Some(eco.to_rev.as_str().to_string());
     }
 
     eco.status = "implemented".to_string();
     eco.held_work_orders = held_work_orders.clone();
     eco.stale_nc_programs = stale_nc_programs.clone();
+    eco.bom_changes = effective_bom_changes;
 
     db.with_writer_tx(|tx| MasterStore::upsert_eco(tx, &eco))
         .map_err(map_erp_err_v2)?;
@@ -2607,6 +2951,9 @@ async fn post_ecm_eco_implement(
             "held_work_orders": held_work_orders,
             "stale_nc_programs": stale_nc_programs,
             "updated_item_rev": updated_item_rev,
+            "bom_lines_before": bom_lines_before,
+            "bom_lines_after": bom_lines_after,
+            "boms_updated": boms_updated,
         }),
     );
     db.append(&[ev]).map_err(map_erp_err_v2)?;
@@ -2619,6 +2966,8 @@ async fn post_ecm_eco_implement(
             "eco_id": eco.eco_id,
             "held_work_orders": held_work_orders,
             "stale_nc_programs": stale_nc_programs,
+            "bom_lines_before": bom_lines_before,
+            "bom_lines_after": bom_lines_after,
             "actor": principal.actor.id,
         }),
     );
@@ -2628,6 +2977,9 @@ async fn post_ecm_eco_implement(
         "held_work_orders": held_work_orders,
         "stale_nc_programs": stale_nc_programs,
         "updated_item_rev": updated_item_rev,
+        "bom_lines_before": bom_lines_before,
+        "bom_lines_after": bom_lines_after,
+        "boms_updated": boms_updated,
         "blast_radius": blast_report,
     }))
 }

@@ -324,6 +324,121 @@ pub struct ReopenMonthRequest {
     pub sign_off: ActionSignOff,
 }
 
+fn de_opt_date_flex<'de, D>(deserializer: D) -> Result<Option<NaiveDate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
+/// Filter & pagination request for the General Ledger and Checkbook Register (`books.journal.list`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JournalListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_date_flex"
+    )]
+    pub from: Option<NaiveDate>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_date_flex"
+    )]
+    pub to: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_reversed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+}
+
+/// Single line inside a [`JournalEntryView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntryLineView {
+    pub account: String,
+    pub account_name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub debit: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub credit: Decimal,
+    pub memo: String,
+}
+
+/// General Ledger / Checkbook Register journal entry view with reversal status and optional
+/// per-account delta and running balance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntryView {
+    pub id: String,
+    pub date: NaiveDate,
+    pub description: String,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_event_id: Option<String>,
+    pub is_reversed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversed_by_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverses_entry_id: Option<String>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_debit: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_credit: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub account_delta: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub running_balance: Option<Decimal>,
+    pub lines: Vec<JournalEntryLineView>,
+}
+
+/// Paginated General Ledger & Checkbook Register response (`books.journal.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalListResponse {
+    pub entries: Vec<JournalEntryView>,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub opening_balance: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub closing_balance: Option<Decimal>,
+}
+
 /// Audit report returned when reopening a closed or soft-closed fiscal period.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeriodReopenReport {
@@ -1345,14 +1460,224 @@ pub fn reverse_journal(
         Some(req.reason.trim())
     };
     let engine = build_finance_engine(ws)?;
-    engine.reverse_journal_for_company_with_reason(
+    let reversed = engine.reverse_journal_for_company_with_reason(
         ws.store(),
         &actor,
         ws.company(),
         entry_id,
         req.date,
         reason,
-    )
+    )?;
+    let _ = crate::assets_loans::resync_loan_by_journal_entry(ws, entry_id);
+    Ok(reversed)
+}
+
+fn derive_journal_description(entry: &JournalEntry) -> String {
+    if let Some(memo) = entry
+        .lines
+        .iter()
+        .map(|l| l.memo.trim())
+        .find(|m| !m.is_empty())
+    {
+        memo.to_string()
+    } else if !entry.reference.trim().is_empty() {
+        entry.reference.trim().to_string()
+    } else {
+        entry.id.clone()
+    }
+}
+
+fn account_code_matches_filter(code: &AccountCode, filter_lower: &str) -> bool {
+    let code_lower = code.as_str().trim().to_ascii_lowercase();
+    code_lower == filter_lower || code_lower.starts_with(filter_lower)
+}
+
+/// Lists General Ledger journal entries (`books.journal.list`) with optional account register
+/// running balances, date range filtering, full-text search, reversal tracking, ordering, and pagination.
+pub fn list_journal_entries(
+    ws: &BooksWorkspace,
+    req: JournalListRequest,
+) -> ErpResult<JournalListResponse> {
+    if let (Some(from), Some(to)) = (req.from, req.to)
+        && to < from
+    {
+        return Err(ErpError::Validation(format!(
+            "journal list end date {to} precedes start date {from}"
+        )));
+    }
+
+    let engine = build_finance_engine(ws)?;
+    let ccy = ws.currency();
+    let zero_ccy = Decimal::new(0, ccy.minor_units());
+    let mut all_entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    all_entries.sort_by(|a, b| a.posting_date.cmp(&b.posting_date).then(a.id.cmp(&b.id)));
+
+    let mut reversed_by: BTreeMap<String, String> = BTreeMap::new();
+    for entry in &all_entries {
+        if let Some(ref orig_id) = entry.reverses_entry_id {
+            reversed_by
+                .entry(orig_id.clone())
+                .or_insert_with(|| entry.id.clone());
+        }
+    }
+
+    let account_filter = req
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let account_filter_lower = account_filter.as_deref().map(str::to_ascii_lowercase);
+    let debit_normal = account_filter.as_deref().map(|acct| {
+        matches!(
+            engine.coa().classify(&AccountCode::from(acct)),
+            AccountType::Asset | AccountType::Expense
+        )
+    });
+
+    let q_lower = req
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let include_reversed = req.include_reversed.unwrap_or(true);
+
+    let mut opening_balance = zero_ccy;
+    let mut running_balance = zero_ccy;
+    let mut matched_views: Vec<JournalEntryView> = Vec::new();
+
+    for entry in &all_entries {
+        let reversed_by_id = reversed_by.get(&entry.id).cloned();
+        let is_reversed = reversed_by_id.is_some();
+        if !include_reversed && (is_reversed || entry.reverses_entry_id.is_some()) {
+            continue;
+        }
+
+        let entry_account_delta: Option<Decimal> = if let Some(ref acct_low) = account_filter_lower
+        {
+            let mut touches = false;
+            let mut delta = zero_ccy;
+            let is_dr_norm = debit_normal.unwrap_or(true);
+            for l in &entry.lines {
+                if account_code_matches_filter(&l.account, acct_low) {
+                    touches = true;
+                    let line_delta = if is_dr_norm {
+                        l.functional_debit - l.functional_credit
+                    } else {
+                        l.functional_credit - l.functional_debit
+                    };
+                    delta += line_delta;
+                }
+            }
+            if !touches {
+                continue;
+            }
+            Some(round_ccy(delta, ccy))
+        } else {
+            None
+        };
+
+        if let Some(from) = req.from
+            && entry.posting_date < from
+        {
+            if let Some(delta) = entry_account_delta {
+                opening_balance = round_ccy(opening_balance + delta, ccy);
+                running_balance = opening_balance;
+            }
+            continue;
+        }
+        if let Some(to) = req.to
+            && entry.posting_date > to
+        {
+            continue;
+        }
+
+        let row_running = entry_account_delta.map(|delta| {
+            running_balance = round_ccy(running_balance + delta, ccy);
+            running_balance
+        });
+
+        let description = derive_journal_description(entry);
+        let mut total_debit = zero_ccy;
+        let mut total_credit = zero_ccy;
+        let mut line_views = Vec::with_capacity(entry.lines.len());
+        for l in &entry.lines {
+            let dr = round_ccy(l.functional_debit, ccy);
+            let cr = round_ccy(l.functional_credit, ccy);
+            total_debit = round_ccy(total_debit + dr, ccy);
+            total_credit = round_ccy(total_credit + cr, ccy);
+            line_views.push(JournalEntryLineView {
+                account: l.account.as_str().to_string(),
+                account_name: engine.coa().name_or_code(&l.account),
+                debit: dr,
+                credit: cr,
+                memo: l.memo.clone(),
+            });
+        }
+
+        if let Some(ref needle) = q_lower {
+            let matches_header = entry.id.to_ascii_lowercase().contains(needle)
+                || entry.reference.to_ascii_lowercase().contains(needle)
+                || description.to_ascii_lowercase().contains(needle);
+            let matches_line = line_views.iter().any(|l| {
+                l.account.to_ascii_lowercase().contains(needle)
+                    || l.account_name.to_ascii_lowercase().contains(needle)
+                    || l.memo.to_ascii_lowercase().contains(needle)
+            });
+            if !matches_header && !matches_line {
+                continue;
+            }
+        }
+
+        matched_views.push(JournalEntryView {
+            id: entry.id.clone(),
+            date: entry.posting_date,
+            description,
+            reference: entry.reference.clone(),
+            source_event_id: entry.source_event_id.map(|id| id.to_string()),
+            is_reversed,
+            reversed_by_id,
+            reverses_entry_id: entry.reverses_entry_id.clone(),
+            total_debit,
+            total_credit,
+            account_delta: entry_account_delta,
+            running_balance: row_running,
+            lines: line_views,
+        });
+    }
+
+    let ascending = req
+        .order
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|o| o.eq_ignore_ascii_case("asc"));
+    if !ascending {
+        matched_views.reverse();
+    }
+
+    let total = matched_views.len();
+    let offset = req.offset.unwrap_or(0);
+    let limit = req.limit.unwrap_or(200).min(2000);
+    let entries: Vec<JournalEntryView> = matched_views
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+
+    let (opening_out, closing_out) = if account_filter.is_some() {
+        (Some(opening_balance), Some(running_balance))
+    } else {
+        (None, None)
+    };
+
+    Ok(JournalListResponse {
+        entries,
+        total,
+        account: account_filter,
+        opening_balance: opening_out,
+        closing_balance: closing_out,
+    })
 }
 
 /// Reopens a previously closed or soft-closed accounting month (`books.period.reopen`) with an
@@ -2919,5 +3244,270 @@ mod tests {
         .unwrap();
         assert_eq!(reopened["status"], "open");
         assert_eq!(reopened["previous_status"], "closed");
+    }
+
+    #[test]
+    fn list_journal_entries_register_running_balance_search_and_reversals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = new_vault(tmp.path(), "REG1", "Register Test Farm LLC");
+
+        // Prior-period opening balance on 2026-01-15: $10,000 in 1100 Checking.
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "JE-OPEN".into(),
+                date: d(2026, 1, 15),
+                memo: "Opening checking balance".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("10000.00"),
+                        side: None,
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("10000.00"),
+                        side: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // In-period deposit on 2026-02-05: +$3,500.00 to 1100 (running = $13,500.00).
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-DEP-1".into(),
+                date: d(2026, 2, 5),
+                reference: "CARGILL-CHK-44".into(),
+                memo: "Grain delivery check".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: Some(dec("3500.00")),
+                        credit: None,
+                        memo: "Cargill corn deposit".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "4000".into(),
+                        debit: None,
+                        credit: Some(dec("3500.00")),
+                        memo: "Corn revenue".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // In-period expense on 2026-02-10: -$1,200.00 from 1100 (running = $12,300.00), later reversed!
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-FUEL-1".into(),
+                date: d(2026, 2, 10),
+                reference: "COOP-FUEL-09".into(),
+                memo: "Off-road diesel purchase".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6400".into(),
+                        debit: Some(dec("1200.00")),
+                        credit: None,
+                        memo: "Red diesel delivery".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("1200.00")),
+                        memo: "Check 201 to Co-op".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Reverse JE-FUEL-1 on 2026-02-12: +$1,200.00 back to 1100 (running = $13,500.00).
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: "JE-FUEL-1".into(),
+                date: d(2026, 2, 12),
+                reason: "Duplicate fuel ticket".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Unrelated non-cash entry on 2026-02-15 (must not appear in 1100 checkbook register).
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-DEPR-1".into(),
+                date: d(2026, 2, 15),
+                reference: "DEPR-FEB".into(),
+                memo: "Monthly depreciation".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6520".into(),
+                        debit: Some(dec("500.00")),
+                        credit: None,
+                        memo: "Depreciation".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1590".into(),
+                        debit: None,
+                        credit: Some(dec("500.00")),
+                        memo: "Accum depr".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Post-range entry on 2026-03-05 (must be excluded when `to = 2026-02-28`).
+        post_manual_journal(
+            &ws,
+            PostManualJournalRequest {
+                entry_id: "JE-MAR-1".into(),
+                date: d(2026, 3, 5),
+                reference: "RENT-MAR".into(),
+                memo: "March cash rent".into(),
+                period_13_adjustment: false,
+                lines: vec![
+                    ManualJournalLineInput {
+                        account: "6300".into(),
+                        debit: Some(dec("2000.00")),
+                        credit: None,
+                        memo: "Land rent".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                    ManualJournalLineInput {
+                        account: "1100".into(),
+                        debit: None,
+                        credit: Some(dec("2000.00")),
+                        memo: "Check 202".into(),
+                        dimensions: None,
+                        cost_center: None,
+                        wbs: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 1. Checkbook Register on account "1100" for Feb 2026 in chronological order ("asc").
+        let reg = list_journal_entries(
+            &ws,
+            JournalListRequest {
+                account: Some("1100".into()),
+                from: Some(d(2026, 2, 1)),
+                to: Some(d(2026, 2, 28)),
+                order: Some("asc".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(reg.account.as_deref(), Some("1100"));
+        assert_eq!(reg.opening_balance, Some(dec("10000.00")));
+        assert_eq!(reg.closing_balance, Some(dec("13500.00")));
+        assert_eq!(reg.total, 3);
+        assert_eq!(reg.entries[0].id, "JE-DEP-1");
+        assert_eq!(reg.entries[0].account_delta, Some(dec("3500.00")));
+        assert_eq!(reg.entries[0].running_balance, Some(dec("13500.00")));
+        assert!(!reg.entries[0].is_reversed);
+
+        assert_eq!(reg.entries[1].id, "JE-FUEL-1");
+        assert_eq!(reg.entries[1].account_delta, Some(dec("-1200.00")));
+        assert_eq!(reg.entries[1].running_balance, Some(dec("12300.00")));
+        assert!(reg.entries[1].is_reversed);
+        assert_eq!(
+            reg.entries[1].reversed_by_id.as_deref(),
+            Some("REV-JE-FUEL-1")
+        );
+
+        assert_eq!(reg.entries[2].id, "REV-JE-FUEL-1");
+        assert_eq!(reg.entries[2].account_delta, Some(dec("1200.00")));
+        assert_eq!(reg.entries[2].running_balance, Some(dec("13500.00")));
+        assert!(!reg.entries[2].is_reversed);
+        assert_eq!(
+            reg.entries[2].reverses_entry_id.as_deref(),
+            Some("JE-FUEL-1")
+        );
+
+        // 2. Default newest-first ("desc") preserves exact chronological running balance on each row!
+        let desc_reg = list_journal_entries(
+            &ws,
+            JournalListRequest {
+                account: Some("1100".into()),
+                from: Some(d(2026, 2, 1)),
+                to: Some(d(2026, 2, 28)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(desc_reg.entries[0].id, "REV-JE-FUEL-1");
+        assert_eq!(desc_reg.entries[0].running_balance, Some(dec("13500.00")));
+        assert_eq!(desc_reg.entries[1].id, "JE-FUEL-1");
+        assert_eq!(desc_reg.entries[1].running_balance, Some(dec("12300.00")));
+
+        // 3. Search `q` matches case-insensitively across reference/memo while keeping true running balance!
+        let search = list_journal_entries(
+            &ws,
+            JournalListRequest {
+                account: Some("1100".into()),
+                from: Some(d(2026, 2, 1)),
+                to: Some(d(2026, 2, 28)),
+                q: Some("cargill".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(search.total, 1);
+        assert_eq!(search.entries[0].id, "JE-DEP-1");
+        assert_eq!(search.entries[0].running_balance, Some(dec("13500.00")));
+
+        // 4. `include_reversed: Some(false)` omits both reversed original and its reversal entry!
+        let active_only = list_journal_entries(
+            &ws,
+            JournalListRequest {
+                account: Some("1100".into()),
+                from: Some(d(2026, 2, 1)),
+                to: Some(d(2026, 2, 28)),
+                include_reversed: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(active_only.total, 1);
+        assert_eq!(active_only.entries[0].id, "JE-DEP-1");
+        assert_eq!(active_only.closing_balance, Some(dec("13500.00")));
     }
 }

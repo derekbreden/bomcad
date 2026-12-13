@@ -397,6 +397,11 @@ impl LiveODataProvider for TenantDbODataProvider {
             ship_to: None,
             status: MasterSalesOrderStatus::Confirmed,
             lines: master_lines,
+            delivery_block: None,
+            billing_block: None,
+            credit_status: None,
+            partners: None,
+            notes: Vec::new(),
         };
 
         // Persist into MasterStore first (enforcing unique primary key) and emit canonical `so.created`

@@ -294,6 +294,9 @@ impl SapCutoverImporter {
                     exemption_cert_no: non_empty(&row.stcd1),
                     saved_payment_ref: None,
                     properties: Vec::new(),
+                    credit_hold: false,
+                    delivery_block: None,
+                    billing_block: None,
                 });
             }
         }

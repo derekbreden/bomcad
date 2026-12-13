@@ -21,12 +21,12 @@ use axum::routing::get;
 use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::tax_payroll::payroll_tax_filing_summary;
 use bomcad_books::{
-    AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest, PostManualJournalRequest,
-    ReopenMonthRequest, ReverseJournalRequest, build_accountant_zip_bytes_extended,
-    build_finance_engine, close_month, compute_1099_summary, default_books_accounts,
-    dimension_profit_and_loss, dispatch_json_with_workspace, financial_statements,
-    import_cpa_adjusting_entries_csv_with_options, is_read_only_books_op, post_manual_journal,
-    reopen_month, reverse_journal,
+    AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest, JournalListRequest,
+    PostManualJournalRequest, ReopenMonthRequest, ReverseJournalRequest,
+    build_accountant_zip_bytes_extended, build_finance_engine, close_month, compute_1099_summary,
+    default_books_accounts, dimension_profit_and_loss, dispatch_json_with_workspace,
+    financial_statements, import_cpa_adjusting_entries_csv_with_options, is_read_only_books_op,
+    list_journal_entries, post_manual_journal, reopen_month, reverse_journal,
 };
 use bomcad_erp_core::{
     AccountCode, AccountType, CompanyCode, Currency, ErpError, EventEnvelope, EventId, EventStore,
@@ -288,6 +288,65 @@ pub struct DimensionPnlQuery {
     pub to: Option<String>,
 }
 
+fn de_opt_usize_query<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<usize>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
+fn de_opt_bool_query<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "true" | "1" | "yes" => Ok(Some(true)),
+            "false" | "0" | "no" => Ok(Some(false)),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean '{other}'"
+            ))),
+        },
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FinanceJournalQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool_query")]
+    pub include_reversed: Option<bool>,
+    #[serde(default)]
+    pub order: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_usize_query")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "de_opt_usize_query")]
+    pub offset: Option<usize>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct Summary1099Query {
     #[serde(default)]
@@ -440,6 +499,40 @@ pub async fn get_dimension_pnl(
     let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
     let report = dimension_profit_and_loss(&ws, from, to, basis, dim_key).map_err(map_erp_err_v2)?;
     ok_v2(report)
+}
+
+/// `GET /api/v2/tenants/{tenant}/finance/journal?account=&from=&to=&q=&include_reversed=&order=&limit=&offset=&company=`
+pub async fn get_finance_journal(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<FinanceJournalQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let from = parse_optional_date(query.from.as_deref(), "from")?;
+    let to = parse_optional_date(query.to.as_deref(), "to")?;
+    let ws = open_synced_books_workspace(&state, &tenant, &db, &company)?;
+    let resp = list_journal_entries(
+        &ws,
+        JournalListRequest {
+            account: query.account,
+            from,
+            to,
+            q: query.q,
+            include_reversed: query.include_reversed,
+            order: query.order,
+            limit: query.limit,
+            offset: query.offset,
+        },
+    )
+    .map_err(map_erp_err_v2)?;
+    ok_v2(resp)
 }
 
 /// `POST /api/v2/tenants/{tenant}/finance/journal`

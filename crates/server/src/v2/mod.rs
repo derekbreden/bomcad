@@ -16,6 +16,7 @@ pub mod odata_routes;
 pub mod ops_routes;
 pub mod proposals_routes;
 pub mod quality_routes;
+pub mod sales_workbench_routes;
 pub mod state;
 pub mod tenants_routes;
 
@@ -23,7 +24,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware as axum_middleware;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 
 pub use middleware::{
     ApiV2Err, ApiV2Result, AuthenticatedUser, authenticate_for_tenant, authenticate_user,
@@ -130,7 +131,7 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         )
         .route(
             "/tenants/{tenant}/finance/journal",
-            post(finance_routes::post_journal),
+            get(finance_routes::get_finance_journal).post(finance_routes::post_journal),
         )
         .route(
             "/tenants/{tenant}/finance/journal/{id}/reverse",
@@ -184,7 +185,11 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         )
         .route(
             "/tenants/{tenant}/ledger/movements",
-            post(ops_routes::post_ledger_movement),
+            get(ops_routes::get_ledger_movements).post(ops_routes::post_ledger_movement),
+        )
+        .route(
+            "/tenants/{tenant}/ledger/reconcile",
+            get(ops_routes::get_ledger_reconcile),
         )
         .route(
             "/tenants/{tenant}/ledger/remnants",
@@ -213,6 +218,10 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .route(
             "/tenants/{tenant}/ops/work-orders/{id}/costing",
             get(ops_routes::get_work_order_costing),
+        )
+        .route(
+            "/tenants/{tenant}/ops/work-orders/{id}/components",
+            put(ops_routes::put_work_order_components),
         )
         .route(
             "/tenants/{tenant}/sales/quote-matrix",
@@ -281,6 +290,7 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .merge(hana_routes::router())
         // Wave 0 pre-mounted extension hooks for conflict-free Wave 2 route development (R11)
         .merge(quality_routes::router())
+        .merge(sales_workbench_routes::sales_workbench_router())
         .merge(finance_routes::extra_router())
         .merge(mrp_routes::extra_router())
         .merge(ops_routes::extra_router())

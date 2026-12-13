@@ -3771,6 +3771,11 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                     MasterSalesOrderStatus::Confirmed
                 },
                 lines: master_lines.clone(),
+                delivery_block: None,
+                billing_block: None,
+                credit_status: None,
+                partners: None,
+                notes: Vec::new(),
             };
             let canonical_so_lines: Vec<SalesOrderLine> = master_lines
                 .iter()
@@ -4126,6 +4131,10 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                     qty_ordered: ordered_qty,
                     qty_received: received_net,
                     require_mtr_cert: false,
+                    item_category: "stock".to_string(),
+                    expense_account: None,
+                    cost_center: None,
+                    vendor_promise_date: None,
                 });
 
                 lines.push(HanaPoLineView {
@@ -5387,6 +5396,9 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                 actual_overhead_cost: Decimal::ZERO,
                 actual_outside_cost: Decimal::ZERO,
                 actual_scrap_cost: Decimal::ZERO,
+                priority: "normal".to_string(),
+                is_rush: false,
+                components: Vec::new(),
             });
             let wo_id = WorkOrderId::new(&aufnr);
             let mut wo_ev = EventEnvelope::new(
@@ -6506,6 +6518,9 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             exemption_cert_no: None,
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         });
     }
 

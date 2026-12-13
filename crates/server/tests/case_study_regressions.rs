@@ -1447,6 +1447,9 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
         exemption_cert_no: Some("IA-MFG-001".into()),
         saved_payment_ref: None,
         properties: vec![],
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let (s, _, r) = send_json(
         &app,
@@ -1860,6 +1863,10 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
             unit: Unit::Ea,
             unit_cost: d("48.000000"),
             require_mtr_cert: false,
+            item_category: "stock".to_string(),
+            expense_account: None,
+            cost_center: None,
+            vendor_promise_date: None,
         }],
         landed_cost_charges: vec![],
     };
@@ -1898,6 +1905,11 @@ async fn r2_02_elena_prairie_valve_mrp_live_http_replay() {
             requested_date: Some(date(2026, 6, 16)),
             wbs_id: None,
         }],
+        delivery_block: None,
+        billing_block: None,
+        credit_status: None,
+        partners: None,
+        notes: Vec::new(),
     };
     let (s, _, r) = send_json(
         &app,
@@ -2353,6 +2365,9 @@ async fn r2_03_toby_driftsense_gizmo_live_http_replay() {
         exemption_cert_no: None,
         saved_payment_ref: None,
         properties: vec![],
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let (s, _, r) = send_json(
         &app,
@@ -2600,6 +2615,10 @@ async fn r2_03_toby_driftsense_gizmo_live_http_replay() {
             unit: Unit::Ea,
             unit_cost: d("14.800000"),
             require_mtr_cert: false,
+            item_category: "stock".to_string(),
+            expense_account: None,
+            cost_center: None,
+            vendor_promise_date: None,
         }],
         landed_cost_charges: vec![],
     };
@@ -3541,6 +3560,9 @@ async fn r2_05_ridgeway_cnc_machinist_live_http_replay() {
         exemption_cert_no: Some("CO-RESALE-88".into()),
         saved_payment_ref: None,
         properties: vec![],
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let (s, _, r) = send_json(
         &app,

@@ -1388,6 +1388,7 @@ pub enum CccLoanTaxElection {
     #[default]
     LoanLiability,
     /// IRC § 77 election: treated as Schedule F Line 5a taxable income (`4150`) upon receipt.
+    #[serde(alias = "section_77_income")]
     Section77Income,
 }
 

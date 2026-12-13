@@ -1398,6 +1398,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: None,
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-US-HEARTLAND-EX"),
@@ -1422,6 +1425,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: Some("NE-MFG-2026-VT01".into()),
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-US-TACOMA-PORT"),
@@ -1446,6 +1452,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: None,
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-DE-STUTTGART"),
@@ -1470,6 +1479,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: None,
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-FR-LYON"),
@@ -1494,6 +1506,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: None,
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-MX-MONTERREY"),
@@ -1518,6 +1533,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: None,
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("CUST-MX-EXPORT-US"),
@@ -1542,6 +1560,9 @@ fn build_master_customers() -> Vec<CustomerRecord> {
             exemption_cert_no: Some("TX-EXP-2026".into()),
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
     ]
 }
@@ -3106,6 +3127,10 @@ fn seed_open_purchase_orders(
                 qty_ordered: l.ordered_qty,
                 qty_received: Decimal::ZERO,
                 require_mtr_cert: false,
+                item_category: "stock".to_string(),
+                expense_account: None,
+                cost_center: None,
+                vendor_promise_date: None,
             })
             .collect();
 
@@ -3341,6 +3366,11 @@ fn seed_open_sales_orders(
             ship_to: None,
             status: MasterSalesOrderStatus::Confirmed,
             lines: master_lines,
+            delivery_block: None,
+            billing_block: None,
+            credit_status: None,
+            partners: None,
+            notes: Vec::new(),
         };
         db.with_writer_tx(|tx| MasterStore::create(tx, &master_rec).map(|_| ()))
             .with_context(|| format!("persist MasterStore SalesOrderRecord {}", spec.id))?;
@@ -3508,6 +3538,9 @@ fn seed_open_work_orders(
             actual_overhead_cost: Decimal::ZERO,
             actual_outside_cost: Decimal::ZERO,
             actual_scrap_cost: Decimal::ZERO,
+            priority: "normal".to_string(),
+            is_rush: false,
+            components: Vec::new(),
         };
 
         ops.create_work_order(store, actor, input)

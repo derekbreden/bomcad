@@ -574,6 +574,9 @@ async fn gate1_multi_user_tenant_isolation_backup_and_agent_token_rbac() {
         exemption_cert_no: Some("IA-AG-991".into()),
         saved_payment_ref: None,
         properties: vec![],
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let (st_cust, _, created_cust) = send_json(
         &app,
@@ -1050,6 +1053,9 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         exemption_cert_no: None,
         saved_payment_ref: None,
         properties: vec![],
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let mut cust2 = cust1.clone();
     cust2.payment_terms_days = 15;
@@ -1215,6 +1221,11 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         ship_to: None,
         status: SalesOrderStatus::Confirmed,
         lines: vec![],
+        delivery_block: None,
+        billing_block: None,
+        credit_status: None,
+        partners: None,
+        notes: Vec::new(),
     };
     let mut so2 = so1.clone();
     so2.status = SalesOrderStatus::InProduction;
@@ -1268,6 +1279,9 @@ async fn gate1_loopback_exchange_all_21_master_entities_coa_sequences_and_sse() 
         actual_overhead_cost: d("0"),
         actual_outside_cost: d("0"),
         actual_scrap_cost: d("0"),
+        priority: "normal".to_string(),
+        is_rush: false,
+        components: Vec::new(),
     };
     let mut wo2 = wo1.clone();
     wo2.status = WorkOrderStatus::InProgress;

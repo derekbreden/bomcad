@@ -1608,6 +1608,9 @@ mod tests {
                 tax_zone: Some("OH-FRANKLIN".into()),
                 notes: Some("Keep south gate latched".into()),
             }],
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         };
         let mut cust2 = cust1.clone();
         cust2.payment_terms_days = 15;
@@ -1854,6 +1857,11 @@ mod tests {
                 requested_date: Some(date(2026, 3, 24)),
                 wbs_id: None,
             }],
+            delivery_block: None,
+            billing_block: None,
+            credit_status: None,
+            partners: None,
+            notes: Vec::new(),
         };
         let mut so2 = so1.clone();
         so2.status = SalesOrderStatus::InProduction;
@@ -1929,6 +1937,9 @@ mod tests {
             actual_overhead_cost: d("420.00"),
             actual_outside_cost: d("281.25"),
             actual_scrap_cost: d("0.00"),
+            priority: "normal".to_string(),
+            is_rush: false,
+            components: Vec::new(),
         };
         let mut wo2 = wo1.clone();
         wo2.status = WorkOrderStatus::Completed;
@@ -1956,6 +1967,10 @@ mod tests {
                 qty_ordered: d("288"),
                 qty_received: d("0"),
                 require_mtr_cert: true,
+                item_category: "stock".to_string(),
+                expense_account: None,
+                cost_center: None,
+                vendor_promise_date: None,
             }],
             landed_cost_charges: vec![LandedCostLine {
                 charge_type: "freight".into(),
@@ -2187,6 +2202,9 @@ mod tests {
                 exemption_cert_no: None,
                 saved_payment_ref: None,
                 properties: vec![],
+                credit_hold: false,
+                delivery_block: None,
+                billing_block: None,
             };
             MasterStore::create(&conn, &c).expect("create customer");
         }

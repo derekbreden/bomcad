@@ -6922,6 +6922,10 @@ fn execute_bus_proposal_internal(
                         qty_ordered: l.quantity,
                         qty_received: Decimal::ZERO,
                         require_mtr_cert: l.require_mtr_cert,
+                        item_category: "stock".to_string(),
+                        expense_account: None,
+                        cost_center: None,
+                        vendor_promise_date: None,
                     })
                     .collect();
                 let master_po = PurchaseOrderRecord {

@@ -919,6 +919,9 @@ fn seed_hardware_d2c_workspace(
         exemption_cert_no: None,
         saved_payment_ref: None,
         properties: Vec::new(),
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
 
     let mut pcba_mrp = BTreeMap::new();
@@ -1266,6 +1269,9 @@ fn seed_ag_farm_workspace(
             exemption_cert_no: Some("MI-AG-RESALE-4410".to_string()),
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
         CustomerRecord {
             id: CustomerId::new("C-CIDERY"),
@@ -1283,6 +1289,9 @@ fn seed_ag_farm_workspace(
             exemption_cert_no: Some("MI-AG-RESALE-8821".to_string()),
             saved_payment_ref: None,
             properties: Vec::new(),
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
         },
     ];
     let vendors = vec![
@@ -1694,6 +1703,9 @@ fn seed_cnc_job_shop_workspace(
         exemption_cert_no: Some("WI-MFG-2026-991".to_string()),
         saved_payment_ref: None,
         properties: Vec::new(),
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let vendor = VendorRecord {
         id: VendorId::new("V-METALS"),
@@ -1908,6 +1920,9 @@ fn seed_cnc_job_shop_workspace(
         actual_overhead_cost: Decimal::ZERO,
         actual_outside_cost: Decimal::ZERO,
         actual_scrap_cost: Decimal::ZERO,
+        priority: "normal".to_string(),
+        is_rush: false,
+        components: Vec::new(),
     };
 
     db.with_writer_tx(|tx| {
@@ -2644,6 +2659,9 @@ fn seed_enterprise_mfg_workspace(
         exemption_cert_no: Some("WI-OEM-77201".to_string()),
         saved_payment_ref: None,
         properties: Vec::new(),
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
     };
     let vendor = VendorRecord {
         id: VendorId::new("V-FORGE"),
@@ -3010,6 +3028,10 @@ fn seed_enterprise_mfg_workspace(
             qty_ordered: dec("40"),
             qty_received: Decimal::ZERO,
             require_mtr_cert: true,
+            item_category: "stock".to_string(),
+            expense_account: None,
+            cost_center: None,
+            vendor_promise_date: None,
         }],
         landed_cost_charges: Vec::new(),
     };
@@ -3039,6 +3061,11 @@ fn seed_enterprise_mfg_workspace(
             requested_date: Some(so_due),
             wbs_id: None,
         }],
+        delivery_block: None,
+        billing_block: None,
+        credit_status: None,
+        partners: None,
+        notes: Vec::new(),
     };
 
     let wo_start = today;
@@ -3067,6 +3094,9 @@ fn seed_enterprise_mfg_workspace(
         actual_overhead_cost: Decimal::ZERO,
         actual_outside_cost: Decimal::ZERO,
         actual_scrap_cost: Decimal::ZERO,
+        priority: "normal".to_string(),
+        is_rush: false,
+        components: Vec::new(),
     };
 
     db.with_writer_tx(|tx| {
