@@ -411,6 +411,7 @@ pub fn record_build(ws: &BooksWorkspace, req: RecordBuildRequest) -> ErpResult<B
     }
     let units_usize: usize = req
         .units
+        .normalize()
         .to_string()
         .parse()
         .map_err(|_| ErpError::Validation("serialized build units must be a positive integer".into()))?;
@@ -420,13 +421,6 @@ pub fn record_build(ws: &BooksWorkspace, req: RecordBuildRequest) -> ErpResult<B
             req.serials.len()
         )));
     }
-    if let Some(existing) = list_builds(ws)?
-        .into_iter()
-        .find(|b| b.work_order_id == wo_id)
-    {
-        return Ok(existing);
-    }
-
     let comp_part = PartId::new(req.component_part.trim());
     let comp_lot = LotId::new(req.component_lot.trim());
     let fg_part = if req.finished_part.trim().is_empty() {
@@ -444,6 +438,25 @@ pub fn record_build(ws: &BooksWorkspace, req: RecordBuildRequest) -> ErpResult<B
     } else {
         req.serials.iter().map(|s| s.trim().to_string()).collect()
     };
+    if serials.iter().any(String::is_empty) {
+        return Err(ErpError::Validation("each unit needs a serial number".into()));
+    }
+    if let Some(existing) = list_builds(ws)?.into_iter().find(|b| b.work_order_id == wo_id) {
+        if existing.date == req.date
+            && existing.component_part == comp_part
+            && existing.component_lot == comp_lot
+            && existing.finished_part == fg_part
+            && existing.revision == rev
+            && existing.units_built == req.units
+            && existing.component_qty_per_unit == req.component_qty_per_unit
+            && existing.serials == serials
+        {
+            return Ok(existing);
+        }
+        return Err(ErpError::Validation(format!(
+            "work order '{wo_id}' already exists with different build details"
+        )));
+    }
 
     let policy = LedgerPolicy::new(ws.currency())
         .with_writer(BOOKS_WRITER_ID)
@@ -562,10 +575,9 @@ pub fn list_stock(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<BooksStock
         company: Some(ws.company().clone()),
         ..Default::default()
     })?;
-    let cutoff = date_to_utc(as_of) + chrono::Duration::hours(12);
     let filtered: Vec<_> = all_events
         .into_iter()
-        .filter(|ev| ev.occurred_at <= cutoff)
+        .filter(|ev| ev.occurred_at.date_naive() <= as_of)
         .collect();
     let ledger = StockLedger::project_events(ws.company(), &filtered)?;
     let recon = ledger.reconcile();
@@ -612,7 +624,17 @@ pub fn ship_goods(ws: &BooksWorkspace, req: ShipGoodsRequest) -> ErpResult<Books
         .into_iter()
         .find(|s| s.shipment_id == ship_id)
     {
-        return Ok(existing);
+        if existing.work_order_id == req.work_order_id.trim()
+            && existing.date == req.date
+            && existing.units_shipped == req.units
+            && (req.serials.is_empty()
+                || existing.serials.iter().map(String::as_str).eq(req.serials.iter().map(|s| s.trim())))
+        {
+            return Ok(existing);
+        }
+        return Err(ErpError::Validation(format!(
+            "shipment '{ship_id}' already exists with different delivery details"
+        )));
     }
 
     let build = list_builds(ws)?
@@ -622,8 +644,12 @@ pub fn ship_goods(ws: &BooksWorkspace, req: ShipGoodsRequest) -> ErpResult<Books
             ErpError::NotFound(format!("work order '{}' not found", req.work_order_id))
         })?;
 
+    if req.date < build.date {
+        return Err(ErpError::Validation("shipment predates its build".into()));
+    }
     let units_usize: usize = req
         .units
+        .normalize()
         .to_string()
         .parse()
         .map_err(|_| ErpError::Validation("shipped units must be a positive integer".into()))?;
@@ -637,6 +663,12 @@ pub fn ship_goods(ws: &BooksWorkspace, req: ShipGoodsRequest) -> ErpResult<Books
             return Err(ErpError::Validation(format!(
                 "serial count ({}) must match shipped units ({units_usize})",
                 req.serials.len()
+            )));
+        }
+        let members: std::collections::BTreeSet<_> = build.serials.iter().map(String::as_str).collect();
+        if let Some(sn) = req.serials.iter().map(|s| s.trim()).find(|s| !members.contains(s)) {
+            return Err(ErpError::Validation(format!(
+                "serial '{sn}' does not belong to work order '{}'", build.work_order_id
             )));
         }
         req.serials.iter().map(|s| s.trim().to_string()).collect()
@@ -841,7 +873,7 @@ struct InvoiceMetaPayload {
 /// and Sales Tax Payable (`2200`). Supports inventory and non-inventory service lines. Idempotent by `invoice_id`.
 pub fn create_customer_invoice(
     ws: &BooksWorkspace,
-    req: CreateInvoiceRequest,
+    mut req: CreateInvoiceRequest,
 ) -> ErpResult<BooksInvoice> {
     let actor = req
         .sign_off
@@ -852,14 +884,8 @@ pub fn create_customer_invoice(
             "invoice_id and at least one line are required".into(),
         ));
     }
-    if let Some(existing) = list_customer_invoices(ws, NaiveDate::MAX)?
-        .invoices
-        .into_iter()
-        .find(|i| i.invoice_id == inv_id)
-    {
-        return Ok(existing);
-    }
-
+    req.shipment_id = req.shipment_id.as_deref().map(str::trim)
+        .filter(|id| !id.is_empty()).map(str::to_owned);
     let ccy = ws.currency();
     let catalog = load_accounts_catalog(ws)?;
     let all_service = req.lines.iter().all(|l| l.is_service);
@@ -918,6 +944,52 @@ pub fn create_customer_invoice(
     } else {
         req.tax_note.trim().to_string()
     };
+
+    let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
+    if let Some(existing) = prior.iter().find(|i| i.invoice_id == inv_id) {
+        if existing.date == req.date
+            && existing.due_date == due_date
+            && existing.customer_id == req.customer_id.trim()
+            && existing.customer_name == req.customer_name.trim()
+            && existing.shipment_id == req.shipment_id
+            && existing.estimate_id == req.estimate_id
+            && existing.revenue_account == rev_acct
+            && existing.lines == req.lines
+            && existing.tax_amount == tax_amount
+            && existing.tax_note == tax_note
+        {
+            return Ok(existing.clone());
+        }
+        return Err(ErpError::Validation(format!(
+            "invoice '{inv_id}' already exists with different billing details"
+        )));
+    }
+    if let Some(id) = req.shipment_id.as_deref() {
+        let delivery = list_shipments(ws)?.into_iter().find(|s| s.shipment_id == id)
+            .ok_or_else(|| ErpError::NotFound(format!("shipment '{id}' not found")))?;
+        let mut quantity = Decimal::ZERO;
+        for line in req.lines.iter().filter(|line| !line.is_service) {
+            let part = delivery.finished_part.as_str();
+            if !line.part_id.trim().is_empty() && line.part_id.trim() != part {
+                return Err(ErpError::Validation(format!(
+                    "shipment '{id}' contains '{part}', not '{}'", line.part_id
+                )));
+            }
+            quantity += line.quantity;
+        }
+        let billed: Decimal = prior.iter()
+            .filter(|invoice| invoice.shipment_id.as_deref() == Some(id))
+            .flat_map(|invoice| &invoice.lines)
+            .filter(|line| !line.is_service)
+            .map(|line| line.quantity)
+            .sum();
+        if quantity.fract() != Decimal::ZERO || billed + quantity > delivery.units_shipped {
+            return Err(ErpError::Validation(format!(
+                "shipment '{id}' has {} units, {billed} already invoiced. Enter whole units within the remaining quantity.",
+                delivery.units_shipped
+            )));
+        }
+    }
 
     let tax_inv = TaxInvoice {
         invoice_id: inv_id.to_string(),

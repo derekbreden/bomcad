@@ -331,3 +331,88 @@ fn sandbox_collection_links_follow_only_the_unpaid_balance() {
     assert!(issue().unwrap_err().contains("no outstanding balance"));
     assert_eq!(before, count());
 }
+
+#[test]
+fn shipped_serials_and_split_invoices_stay_with_the_correct_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    request(
+        dir,
+        "po.create",
+        json!({
+            "po_id":"P", "date":"2026-06-02", "vendor_id":"V1", "vendor_name":"Test supplier",
+            "part_id":"VALVE", "description":"Valve", "quantity":"4", "unit_price":"17.50"
+        }),
+    )
+    .unwrap();
+    request(
+        dir,
+        "po.receive",
+        json!({
+            "receipt_id":"R", "po_id":"P", "date":"2026-06-03", "lot_id":"L1", "quantity":"4"
+        }),
+    )
+    .unwrap();
+    let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+    for (id, rev, serials) in [("A", "R1", ["A1", "A2"]), ("B", "R2", ["B1", "B2"])] {
+        let build = json!({
+            "work_order_id":id, "date":"2026-06-04", "component_part":"VALVE", "component_lot":"L1",
+            "finished_part":"KIT", "revision":rev, "units":"2", "serials":serials
+        });
+        request(dir, "builds.record", build.clone()).unwrap();
+        let before = count();
+        request(dir, "builds.record", build.clone()).unwrap();
+        let mut changed = build;
+        changed["revision"] = json!("other");
+        assert!(request(dir, "builds.record", changed).is_err());
+        assert_eq!(count(), before);
+    }
+    let shipment = json!({
+        "shipment_id":"D1", "work_order_id":"A", "date":"2026-06-05", "units":"2","serials":["A1","A2"]
+    });
+    let mut crossed = shipment.clone();
+    crossed["serials"] = json!(["A1", "B2"]);
+    let before = count();
+    assert!(request(dir, "shipments.record", crossed).is_err());
+    assert_eq!(count(), before);
+    request(dir, "shipments.record", shipment.clone()).unwrap();
+    let before = count();
+    request(dir, "shipments.record", shipment.clone()).unwrap();
+    let mut changed = shipment;
+    changed["work_order_id"] = json!("B");
+    assert!(request(dir, "shipments.record", changed).is_err());
+    assert_eq!(count(), before);
+    let invoice = |id: &str, delivery: &str, part: &str, qty: i32| {
+        request(
+            dir,
+            "invoices.create",
+            json!({
+                "invoice_id":id,"date":"2026-06-06","shipment_id":delivery,"customer_id":"C1","customer_name":"Client",
+                "lines":[{"part_id":part,"description":"Assembly","quantity":qty,"unit_price":"25.00","is_service":false}]
+            }),
+        )
+    };
+    assert!(invoice("I1", "missing", "KIT", 1).is_err());
+    assert!(invoice("I1", "D1", "WRONG", 1).is_err());
+    assert_eq!(count(), before);
+    invoice("I1", "D1", "KIT", 1).unwrap();
+    let partial = count();
+    invoice("I1", "D1", "KIT", 1).unwrap();
+    assert!(invoice("I1", "D1", "KIT", 2).is_err());
+    assert!(invoice("I2", "D1", "KIT", 2).is_err());
+    assert_eq!(count(), partial);
+    invoice("I2", "D1", "KIT", 1).unwrap();
+    assert!(invoice("I3", "D1", "KIT", 1).is_err());
+    let old = request(dir, "dashboard", json!({"as_of":"2026-06-03"})).unwrap();
+    assert!(old["margin_traces"].as_array().unwrap().is_empty());
+    let current = request(dir, "dashboard", json!({"as_of":"2026-06-30"})).unwrap();
+    let traces = current["margin_traces"].as_array().unwrap();
+    let margin = |wo: &str| {
+        amount(&traces.iter().find(|b| b["work_order_id"] == wo).unwrap()["gross_profit"])
+    };
+    assert_eq!(margin("A"), Decimal::from(15));
+    assert_eq!(margin("B"), Decimal::ZERO);
+    let all = request(dir, "stock.list", json!({})).unwrap();
+    assert_eq!(amount(&all["total_stock_value"]), Decimal::from(35));
+}

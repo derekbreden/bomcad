@@ -662,8 +662,10 @@ pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Owner
     let goods_receipts = list_goods_receipts(ws)?;
     let vendor_bills = list_vendor_bills(ws, as_of)?;
     let customer_invoices = list_customer_invoices(ws, as_of)?;
-    let builds = list_builds(ws)?;
-    let shipments = list_shipments(ws)?;
+    let mut builds = list_builds(ws)?;
+    builds.retain(|build| build.date <= as_of);
+    let mut shipments = list_shipments(ws)?;
+    shipments.retain(|shipment| shipment.date <= as_of);
     let stock = list_stock(ws, as_of)?;
     let future_quotes = list_future_quotes(ws)?;
     let receipts_inbox = list_receipts(ws)?;
@@ -673,7 +675,7 @@ pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Owner
     for b in &builds {
         let rel_ships: Vec<&BooksShipment> = shipments
             .iter()
-            .filter(|s| s.work_order_id == b.work_order_id && s.date <= as_of)
+            .filter(|s| s.work_order_id == b.work_order_id)
             .collect();
         let ship_ids: Vec<String> = rel_ships.iter().map(|s| s.shipment_id.clone()).collect();
         let units_shipped: Decimal = rel_ships.iter().map(|s| s.units_shipped).sum();
