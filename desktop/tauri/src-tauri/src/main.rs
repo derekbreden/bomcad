@@ -343,7 +343,26 @@ fn ensure_private_workspace_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves the `bomcad` binary location (env override -> bundled sidecar -> dev target -> PATH).
+/// Returns the Tauri `externalBin` target-triple sidecar filename for the compiled target.
+fn sidecar_triple_name() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("bomcad-aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("bomcad-x86_64-apple-darwin")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("bomcad-x86_64-pc-windows-msvc.exe")
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Some("bomcad-aarch64-pc-windows-msvc.exe")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("bomcad-x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("bomcad-aarch64-unknown-linux-gnu")
+    } else {
+        None
+    }
+}
+
+/// Resolves the `bomcad` binary location (env override -> bundled sidecar -> staged binaries -> dev target -> PATH).
 fn resolve_bomcad_binary() -> PathBuf {
     if let Ok(explicit) = env::var("BOMCAD_BIN") {
         let trimmed = explicit.trim();
@@ -357,15 +376,30 @@ fn resolve_bomcad_binary() -> PathBuf {
     } else {
         "bomcad"
     };
+    let triple_name = sidecar_triple_name();
 
     if let Ok(current_exe) = env::current_exe() {
         if let Some(parent) = current_exe.parent() {
+            // Packaged Tauri `externalBin` sidecar (`.app/Contents/MacOS/bomcad` or `bomcad.exe`).
             let bundled = parent.join(exe_name);
             if bundled.is_file() {
                 return bundled;
             }
-            // In development (`desktop/tauri/src-tauri/target/...`), check repo workspace builds.
+            // Target-triple-suffixed sidecar alongside the executable during dev/staging.
+            if let Some(sidecar) = triple_name {
+                let triple_bundled = parent.join(sidecar);
+                if triple_bundled.is_file() {
+                    return triple_bundled;
+                }
+            }
+            // In development (`desktop/tauri/src-tauri/target/...`), check staged `binaries/` and repo workspace builds.
             for ancestor in parent.ancestors().take(6) {
+                if let Some(sidecar) = triple_name {
+                    let staged = ancestor.join("binaries").join(sidecar);
+                    if staged.is_file() {
+                        return staged;
+                    }
+                }
                 for profile in ["release", "debug"] {
                     let candidate = ancestor.join("target").join(profile).join(exe_name);
                     if candidate.is_file() {

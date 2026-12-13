@@ -1,0 +1,155 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            exe_ext: ''
+            bundles: dmg,app
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe_ext: '.exe'
+            bundles: msi,nsis
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop/tauri/src-tauri -> target
+
+      - name: Build web application
+        working-directory: web/app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build bomcad release binary
+        run: cargo build --release -p bomcad --bin bomcad
+
+      - name: Stage bomcad sidecar for Tauri externalBin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/tauri/src-tauri/binaries
+          src="target/release/bomcad${{ matrix.exe_ext }}"
+          dst="desktop/tauri/src-tauri/binaries/bomcad-${{ matrix.target }}${{ matrix.exe_ext }}"
+          cp -f "$src" "$dst"
+          if [ -z "${{ matrix.exe_ext }}" ]; then
+            chmod +x "$dst"
+          fi
+          ls -lh "$dst"
+
+      - name: Install Tauri desktop dependencies
+        working-directory: desktop/tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build Tauri installers
+        working-directory: desktop/tauri
+        env:
+          CI: true
+          # Optional macOS code signing and notarization (add repository secrets to enable):
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          #
+          # Optional Windows code signing (add repository secrets to enable):
+          # WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          # WINDOWS_SIGNING_TIMESTAMP_URL: http://timestamp.digicert.com
+          # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="dist-release"
+          bundle_dir="desktop/tauri/src-tauri/target/release/bundle"
+          mkdir -p "$out_dir"
+
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cp "$bundle_dir"/dmg/*.dmg "$out_dir"/
+            for app in "$bundle_dir"/macos/*.app; do
+              app_name="$(basename "$app" .app)"
+              ditto -c -k --sequesterRsrc --keepParent "$app" "$out_dir/${app_name}-${{ matrix.target }}.app.zip"
+            done
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            cp "$bundle_dir"/msi/*.msi "$out_dir"/
+            cp "$bundle_dir"/nsis/*-setup.exe "$out_dir"/
+          fi
+
+          ls -lh "$out_dir"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bomcad-desktop-${{ matrix.platform }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bomcad-desktop-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release and attach installers
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

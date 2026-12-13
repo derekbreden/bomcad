@@ -1,0 +1,4 @@
+# Ignore staged platform sidecar binaries (`bomcad-<target-triple>[.exe]`),
+# while keeping this directory tracked in Git.
+*
+!.gitignore

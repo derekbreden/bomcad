@@ -7,7 +7,7 @@
     "beforeDevCommand": "npm --prefix ../../web/app run dev",
     "devUrl": "http://127.0.0.1:5173",
     "beforeBuildCommand": "npm --prefix ../../web/app run build",
-    "frontendDist": "../../web/app/dist"
+    "frontendDist": "../../../web/app/dist"
   },
   "app": {
     "withGlobalTauri": false,
@@ -40,6 +40,16 @@
       "deb",
       "dmg",
       "app"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/bomcad"
     ],
     "category": "Productivity",
     "shortDescription": "Bomcad unified Engineering, Operations, and Books desktop platform",
