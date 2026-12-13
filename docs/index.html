@@ -12,8 +12,8 @@
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="brand/favicon-180.png">
 <link rel="stylesheet" href="site.css">
-<link rel="stylesheet" href="erp-workflows.css">
-<script type="module" src="erp-workflows.js"></script>
+<link rel="stylesheet" href="erp-workflows.css?v=3">
+<script type="module" src="erp-workflows.js?v=3"></script>
 </head>
 <body class="home">
 <a class="skip" href="#content">Skip to content</a>
@@ -173,33 +173,33 @@
 
   <section id="erp" class="erp-band" aria-labelledby="erp-title">
     <div class="wrap erp">
-      <header class="erp-head">
-        <span class="tier-kicker">Manufacturing ERP</span>
-        <h2 id="erp-title">Find your SAP workflow in bomcad.</h2>
-        <p class="lead">Check an invoice, follow a sale, plan production or close the books. Try each task with sample records, no setup required.</p>
+      <header class="wf-heading">
+        <h2 id="erp-title">SAP workflows in bomcad ERP</h2>
+        <a class="more" href="erp/#crosswalk">Find an SAP transaction</a>
       </header>
-
-      <div id="erp-workflows" role="region" aria-label="Sample transactions and related SAP codes">
-        <p>VoltTrack ordered $17,000 in goods and received all 30 units. The supplier billed $19,100. Bomcad blocked that invoice, accepted a corrected invoice for $17,100 and recorded a $100 purchase price variance.</p>
+      <div id="erp-workflows" role="region" aria-label="ERP workbench preview with sample data">
+        <img src="images/erp/plan.jpg" width="1216" height="684" alt="Material planning in bomcad. Five units in stock and a planned order for nine cover a sale of twelve with two in reserve." loading="lazy">
       </div>
 
-      <div class="erp-try" id="erp-run">
-        <div>
-          <h3>Run the sample on your computer</h3>
-          <p>With Rust installed, open a terminal in the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. Run these commands to create VoltTrack’s records, then open <code>localhost:3480</code> in your browser.</p>
-          <p class="erp-links">
-            <a class="more" href="erp/#crosswalk">Find a sample by SAP code</a>
-            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SAP-TO-BOMCAD.md">Compare SAP and bomcad</a>
-            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/ERP-CONTRACTS.md">Accounting rules</a>
-            <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SERVER-API-CONTRACT.md">Server API</a>
-          </p>
-        </div>
-        <div class="commands">
-          <div><span>Terminal · VoltTrack FY2026</span><button type="button" hidden>Copy commands</button></div>
-          <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
+      <details id="erp-run">
+        <summary>Run the sample on your computer</summary>
+        <div class="erp-try">
+          <div>
+            <p>With Rust installed, open a terminal in the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. Run these commands to create VoltTrack’s records, then open <code>localhost:3480</code> in your browser.</p>
+            <p class="erp-links">
+              <a class="more" href="erp/">ERP tour</a>
+              <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SAP-TO-BOMCAD.md">Compare SAP and bomcad</a>
+              <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/ERP-CONTRACTS.md">Accounting rules</a>
+              <a class="more" href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SERVER-API-CONTRACT.md">Server API</a>
+            </p>
+          </div>
+          <div class="commands">
+            <div><span>Terminal · VoltTrack FY2026</span><button type="button" hidden>Copy commands</button></div>
+            <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
 cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
+          </div>
         </div>
-      </div>
+      </details>
     </div>
   </section>
 

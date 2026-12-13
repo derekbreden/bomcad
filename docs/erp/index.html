@@ -3,15 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad ERP · Purchasing, sales, planning and financial close</title>
-<meta name="description" content="See how bomcad handles familiar SAP workflows. Trace sample orders, goods receipts, invoices and payments, then look up SAP transactions and Business One documents.">
+<title>bomcad ERP · Planning, purchasing, inventory and financial close</title>
+<meta name="description" content="Explore six bomcad ERP screens with sample data. Check availability, plan production and follow a purchase order through receiving, accounting and inventory.">
 <meta property="og:title" content="Find your SAP workflow in bomcad">
-<meta property="og:description" content="Follow a purchase from order to payment. See how a three-way match catches a $2,100 overcharge and how the corrected invoice posts to the ledger.">
+<meta property="og:description" content="Follow a $3,100 goods receipt into project stock and the general ledger.">
+<meta property="og:image" content="https://bomcad.com/images/erp/plan.jpg">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
 <link rel="stylesheet" href="./erp-site.css">
-<link rel="stylesheet" href="../erp-workflows.css">
+<link rel="stylesheet" href="../erp-workflows.css?v=3">
 </head>
 <body class="erp-page">
 <a class="skip" href="#content">Skip to content</a>
@@ -36,16 +37,14 @@
 <main id="content">
   <section class="erp-hero" id="ergonomics" aria-labelledby="erp-hero-title">
     <div class="wrap">
-      <div class="erp-hero-copy">
-        <div class="erp-hero-eyebrow">Manufacturing ERP</div>
-        <h1 id="erp-hero-title">Find your SAP workflow <span>in bomcad.</span></h1>
-        <p class="erp-hero-lead">Check a supplier invoice, trace a sale, plan production or reconcile inventory using records from VoltTrack, a sample manufacturer.</p>
-      </div>
-      <div id="erp-workflows" role="region" aria-label="Sample transactions and related SAP codes">
-        <p>VoltTrack ordered $17,000 in goods and received all 30 units. The supplier billed $19,100. Bomcad blocked that invoice, accepted a corrected invoice for $17,100 and recorded a $100 purchase price variance.</p>
+      <header class="wf-heading">
+        <h1 id="erp-hero-title">SAP workflows in bomcad</h1>
+        <a class="more" href="#crosswalk">Find an SAP transaction</a>
+      </header>
+      <div id="erp-workflows" role="region" aria-label="ERP workbench preview with sample data">
+        <img src="../images/erp/plan.jpg" width="1216" height="684" alt="Material planning in bomcad. Five units in stock and a planned order for nine cover a sale of twelve with two in reserve.">
       </div>
       <div class="erp-hero-actions">
-        <a class="button" href="#crosswalk">Find a sample by SAP code</a>
         <a class="more" href="../#erp-run">Run the sample locally</a>
       </div>
     </div>
@@ -53,15 +52,15 @@
 
   <section id="crosswalk" class="wrap" aria-labelledby="sample-finder">
     <h2 id="sample-finder">Find a transaction</h2>
-    <p>Search by task, SAP code or Business One object. Choose a result to open the related sample record in bomcad.</p>
     <div class="sample-filter">
-      <input id="sample-search" type="search" aria-label="Find an example by task, SAP code or Business One object" placeholder="Try MIRO, MD04 or sales" autocomplete="off" spellcheck="false">
+      <input id="sample-search" type="search" aria-label="Find an example by task, SAP code or Business One object" placeholder="Try MIGO, MD04 or sales" autocomplete="off" spellcheck="false">
+      <button type="button" id="sample-all" aria-expanded="false" aria-controls="sample-results">Browse all</button>
       <span id="sample-count" role="status"></span>
     </div>
     <ul id="sample-results"></ul>
   </section>
 
 </main>
-<script type="module" src="./erp-site.js"></script>
+<script type="module" src="./erp-site.js?v=3"></script>
 </body>
 </html>

@@ -7,8 +7,7 @@ export const workflows = [
       {
         sap: "ME21N · MIGO", b1: "OPOR · OPDN", task: "Purchase order and goods receipts",
         outcome: "Check two partial deliveries against one order.",
-        label: "Order & receipts", status: "Received in full", title: "Did both deliveries arrive?",
-        text: "The buyer ordered 20 small steel drums at $490 each and 10 large ones at $720 each. Two deliveries filled the $17,000 order.",
+        label: "Order & receipts", status: "Received in full", title: "30 drums in two deliveries",
         caption: "Goods receipts · January 2026",
         columns: ["Steel drums", "Ordered", "Jan 18", "Jan 22"],
         rows: [["600 mm", "20", "12", "8"], ["800 mm", "10", "6", "4"]],
@@ -17,8 +16,7 @@ export const workflows = [
       {
         sap: "MIRO", b1: "OPCH", task: "Supplier invoice verification",
         outcome: "See why the three-way match blocked a $2,100 overcharge.",
-        label: "Original invoice", status: "Invoice blocked", blocked: true, title: "Why was this invoice blocked?",
-        text: "All 30 drums arrived, but the bill was $2,100 over the order. Bomcad matched the invoice against the order and receipts. Both unit prices exceeded the 2% limit.",
+        label: "Original invoice", status: "Invoice blocked", blocked: true, title: "$2,100 over the order",
         caption: "Three-way match · Jan 23, 2026",
         columns: ["Received", "Order", "Invoice", "Over"],
         rows: [["20 × 600 mm", "$9,800", "$11,000", "$1,200"], ["10 × 800 mm", "$7,200", "$8,100", "$900"]],
@@ -27,8 +25,7 @@ export const workflows = [
       {
         sap: "FB03", b1: "OJDT", task: "Invoice posting",
         outcome: "Trace a $100 price variance to account 5100.",
-        label: "Corrected invoice", status: "Invoice posted", title: "Why did $17,100 pass?",
-        text: "The supplier lowered the prices to $495 and $720. The extra $5 on each of the 20 smaller drums fell within tolerance. Bomcad posted $100 to price variance.",
+        label: "Corrected invoice", status: "Invoice posted", title: "$100 price variance",
         caption: "Invoice journal · Jan 24, 2026",
         columns: ["Account", "Debit", "Credit"],
         rows: [["2110 · GR/IR clearing", "$17,000", "—"], ["5100 · Price variance", "$100", "—"], ["2100 · Accounts payable", "—", "$17,100"]],
@@ -37,8 +34,7 @@ export const workflows = [
       {
         sap: "FBL1N", b1: "OVPM", task: "Vendor payment",
         outcome: "Follow the payment that cleared the payable.",
-        label: "Payment", status: "Paid in full", title: "How much did we pay?",
-        text: "The January 26 payment cleared the $17,100 payable. The supplier invoice has no outstanding balance.",
+        label: "Payment", status: "Paid in full", title: "$17,100 paid on January 26",
         caption: "Payment journal · VINV-HSS-2026-001",
         columns: ["Account", "Debit", "Credit"],
         rows: [["2100 · Accounts payable", "$17,100", "—"], ["1100 · Cash", "—", "$17,100"]],
@@ -52,8 +48,7 @@ export const workflows = [
       {
         sap: "VA01 · VL01N", b1: "ORDR · ODLN", task: "Sales order and delivery",
         outcome: "Check the discount and quantity shipped.",
-        label: "Order & delivery", status: "Shipped in full", title: "What did the customer order?",
-        text: "Midwest Intermodal ordered three cable reels at a 5% discount. The warehouse shipped all three on March 18 and recorded a serial number for each one.",
+        label: "Order & delivery", status: "Shipped in full", title: "Three reels at 5% off",
         caption: "Sales order · Mar 14, 2026",
         columns: ["Order line", "Per unit", "3 units"],
         rows: [["List price", "$9,850.00", "$29,550.00"], ["Discount", "−$492.50", "−$1,477.50"]],
@@ -62,8 +57,7 @@ export const workflows = [
       {
         sap: "VF01", b1: "OINV", task: "Customer billing",
         outcome: "Separate revenue from sales tax.",
-        label: "Billing", status: "Invoice posted", title: "How much does the customer owe?",
-        text: "Bomcad added $1,965.08 in sales tax and posted a receivable due April 18. Revenue and tax went to separate accounts.",
+        label: "Billing", status: "Invoice posted", title: "$30,037.58 due April 18",
         caption: "Customer invoice · US-INV-2026-0001",
         columns: ["Account", "Debit", "Credit"],
         rows: [["1200 · Receivables", "$30,037.58", "—"], ["4000 · Revenue", "—", "$28,072.50"], ["2200 · Sales tax", "—", "$1,965.08"]],
@@ -72,8 +66,7 @@ export const workflows = [
       {
         sap: "F-28", b1: "ORCT", task: "Incoming payment",
         outcome: "Match cash received to a customer invoice.",
-        label: "Cash receipt", status: "Paid in full", title: "Is the invoice still open?",
-        text: "The March 27 receipt cleared the entire invoice. The order, shipment, invoice and payment each have a reference you can trace.",
+        label: "Cash receipt", status: "Paid in full", title: "$0 outstanding",
         caption: "Customer account · March 2026",
         columns: ["Date", "Document", "Amount"],
         rows: [["Mar 19", "US-INV-2026-0001", "$30,037.58"], ["Mar 27", "RCPT-US-0001", "−$30,037.58"]],
@@ -87,8 +80,7 @@ export const workflows = [
       {
         sap: "MD04", b1: "ORCM", task: "Stock and requirements",
         outcome: "See how a shortage becomes a planned order.",
-        label: "Shortage", status: "Planned order", title: "How many should we make?",
-        text: "A customer needs 12 units by February 10. Five are in stock. Bomcad proposes making nine to fill the order and keep two in reserve.",
+        label: "Shortage", status: "Planned order", title: "9 to make, 2 in reserve",
         caption: "Stock and requirements · VT-MCR-600-ATEX",
         columns: ["Date", "Activity", "Change", "Available"],
         rows: [["Jan 5", "On hand", "—", "5"], ["Feb 10", "Sales order", "−12", "−7"], ["Feb 10", "Planned order", "+9", "2"]]
@@ -96,8 +88,7 @@ export const workflows = [
       {
         sap: "MD05", b1: "MRP scenario", task: "MRP exceptions",
         outcome: "Review a proposal to cancel a surplus order.",
-        label: "Surplus", status: "Cancellation proposed", title: "Do we still need this delivery?",
-        text: "The plan flags a 200 m order for copper busbar. Cancelling it would leave 248.40 m after planned use, well above the 40 m safety stock.",
+        label: "Surplus", status: "Cancellation proposed", title: "248.40 m left without the delivery",
         caption: "Purchase order · PO-OPEN-CU-Q1",
         columns: ["Stock in metres", "Keep order", "Cancel"],
         rows: [["On hand", "372.00", "372.00"], ["Jan 19 delivery", "+200.00", "—"], ["Feb 2 usage", "−123.60", "−123.60"]],
@@ -111,8 +102,7 @@ export const workflows = [
       {
         sap: "MBEW", b1: "OITM", task: "Inventory valuation",
         outcome: "Compare stock values with the general ledger.",
-        label: "Inventory", status: "Reconciled", title: "Does inventory agree with the ledger?",
-        text: "At year-end, the stock records match the general ledger in each company’s own currency. The three balances stay separate.",
+        label: "Inventory", status: "Reconciled", title: "No difference in any currency",
         caption: "Inventory reconciliation · Dec 31, 2026",
         columns: ["Company", "Stock", "Ledger", "Gap"],
         rows: [["US01 · USD", "89,907.54", "89,907.54", "0.00"], ["DE01 · EUR", "17,960.00", "17,960.00", "0.00"], ["MX01 · MXN", "408,805.66", "408,805.66", "0.00"]]
@@ -120,8 +110,7 @@ export const workflows = [
       {
         sap: "FAGLB03 · F.01", b1: "Trial balance", task: "Account balances",
         outcome: "Check debits and credits in three currencies.",
-        label: "Trial balance", status: "Balanced", title: "Do debits equal credits?",
-        text: "All twelve periods are closed. Each company’s trial balance nets to zero before the group translates the results into US dollars.",
+        label: "Trial balance", status: "Balanced", title: "Debits equal credits in all three companies",
         caption: "Trial balance · Dec 31, 2026",
         columns: ["Company", "Debits", "Credits"],
         rows: [["US01 · USD", "5,191,496.71", "5,191,496.71"], ["DE01 · EUR", "2,793,437.90", "2,793,437.90"], ["MX01 · MXN", "25,059,794.49", "25,059,794.49"]]
@@ -129,8 +118,7 @@ export const workflows = [
       {
         sap: "CXCD", b1: "", task: "Group consolidation",
         outcome: "Inspect the impact of intercompany eliminations.",
-        label: "Consolidation", status: "Balanced", title: "What did the group eliminate?",
-        text: "Nine intercompany eliminations removed $132,128.92 in internal revenue and $54,250 in reciprocal receivables and payables.",
+        label: "Consolidation", status: "Balanced", title: "9 intercompany eliminations",
         caption: "Consolidated balance sheet · Dec 31, 2026",
         columns: ["Group total", "USD"],
         rows: [["Assets", "$5,132,108.43"], ["Liabilities and equity", "$5,132,108.43"]],
@@ -140,14 +128,147 @@ export const workflows = [
   }
 ];
 
+export const screens = [
+  {
+    id: "plan", name: "Planning", code: "MD04",
+    caption: "5 on hand. 12 ordered. Make 9 to keep 2 in reserve.",
+    alt: "The stock timeline shows a seven-unit shortage and a planned order for nine beside the load at seven work centers.",
+    focus: [0.32, 0.42], icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
+  },
+  {
+    id: "promise", name: "Availability", code: "CO09",
+    caption: "4 motors from Mexico and 9 from the US fill the order on time.",
+    alt: "The availability check promises all 13 motors by January 12, ahead of the February 10 request.",
+    focus: [0.34, 0.54], icon: "M21 7l-9-5-9 5v10l9 5 9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"
+  },
+  {
+    id: "receiving", name: "Receiving", code: "MIGO 101",
+    caption: "10 of 20 brackets received. The final 10 are ready to post.",
+    alt: "The warehouse selects the open purchase order for 10 more brackets at $310 each. The order still shows Partially Received.",
+    focus: [0.61, 0.59], icon: "M3 14v6h18v-6M12 3v12m-5-5 5 5 5-5"
+  },
+  {
+    id: "posted", name: "Posting", code: "MIGO 101",
+    caption: "All 20 received. The $3,100 receipt posts to both accounts.",
+    alt: "The receipt confirmation shows a $3,100 inventory debit, a $3,100 goods receipt clearing credit and all 20 brackets received.",
+    focus: [0.33, 0.39], icon: "M6 3h14v18H6a3 3 0 0 1 0-6h14M3 18V6a3 3 0 0 1 3-3m3 6 2 2 4-4"
+  },
+  {
+    id: "inventory", name: "Inventory", code: "MSPR",
+    caption: "The $3,100 lot is in project stock. All three companies balance.",
+    alt: "The warehouse highlights 10 brackets worth $3,100. The stock and general ledger totals match in each of the three companies.",
+    focus: [0.78, 0.68], icon: "M3 21V8l9-5 9 5v13M7 21V11h10v10M7 15h10M7 19h10"
+  },
+  {
+    id: "periods", name: "Period close", code: "OB52",
+    caption: "December is closed in all three companies. January is open.",
+    alt: "The posting calendar shows the 2026 months closed for Germany, Mexico and the US, with January 2027 open for posting.",
+    focus: [0.81, 0.69], icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
+  }
+];
+
 const root = document.getElementById("erp-workflows");
+const params = new URLSearchParams(location.search);
+const search = document.getElementById("sample-search");
+const transaction = params.get("sap")?.trim().toUpperCase();
+const initialScreen = screens.find(s => s.id === params.get("screen") || s.code === transaction);
+const screenUrl = screen => new URL("./images/erp/" + screen.id + ".jpg", import.meta.url).href;
+const icon = path => `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+const shot = root.querySelector("img");
+const frame = document.createElement("div");
+frame.className = "wf-tour";
+frame.innerHTML = `
+  <div class="wf-screens" role="group" aria-label="ERP screens">
+    ${screens.map(s => `<button type="button">${icon(s.icon)}${s.name}</button>`).join("")}
+  </div>
+  <figure>
+    <button class="wf-image" type="button" aria-haspopup="dialog" aria-describedby="wf-caption"></button>
+    <figcaption id="wf-caption">
+      <span aria-live="polite" aria-atomic="true"><b></b><span></span></span>
+      <button class="wf-zoom" type="button" aria-haspopup="dialog" aria-label="Enlarge screenshot">
+        ${icon("M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5")}<span>Enlarge</span>
+      </button>
+    </figcaption>
+  </figure>
+  <dialog aria-labelledby="wf-full-title">
+    <div class="wf-tools">
+      <strong id="wf-full-title"></strong>
+      <button type="button" class="wf-scale" aria-pressed="false">Actual size</button>
+      <form method="dialog"><button aria-label="Close screenshot" autofocus>${icon("M5 5l14 14M5 19 19 5")}</button></form>
+    </div>
+    <div class="wf-pan"><img alt=""></div>
+  </dialog>`;
+root.replaceChildren(frame);
+const imageButton = frame.querySelector(".wf-image");
+imageButton.append(shot);
+const controls = [...frame.querySelectorAll(".wf-screens button")];
+const viewer = frame.querySelector("dialog");
+const scale = viewer.querySelector(".wf-scale");
+const pan = viewer.querySelector(".wf-pan");
+let selected;
+
+function chooseScreen(screen) {
+  selected = screen;
+  controls.forEach((button, i) => button.setAttribute("aria-pressed", screens[i] === screen));
+  if (shot.src !== screenUrl(screen)) shot.src = screenUrl(screen);
+  shot.alt = screen.alt;
+  imageButton.setAttribute("aria-label", "Enlarge " + screen.name + " screenshot");
+  frame.querySelector("figcaption b").textContent = screen.code;
+  frame.querySelector("figcaption span span").textContent = screen.caption;
+}
+
+function linkSelection(key, value, hash) {
+  if (!search) return;
+  const url = new URL(location.href);
+  url.searchParams.delete(key === "sap" ? "screen" : "sap");
+  url.searchParams.set(key, value);
+  url.hash = hash;
+  history.replaceState(history.state, "", url);
+}
+
+controls.forEach((button, i) => button.addEventListener("click", () => {
+  chooseScreen(screens[i]);
+  records.open = false;
+  linkSelection("screen", selected.id, root.id);
+}));
+chooseScreen(initialScreen || screens[0]);
+
+function sizeImage(actual) {
+  scale.setAttribute("aria-pressed", actual);
+  scale.textContent = actual ? "Fit screen" : "Actual size";
+  pan.classList.toggle("wf-actual", actual);
+  pan.scrollLeft = pan.scrollWidth * selected.focus[0] - pan.clientWidth / 2;
+  pan.scrollTop = pan.scrollHeight * selected.focus[1] - pan.clientHeight / 2;
+}
+
+function enlarge() {
+  viewer.querySelector("strong").textContent = selected.name + " · " + selected.code;
+  const full = pan.querySelector("img");
+  full.src = shot.src;
+  full.alt = shot.alt;
+  viewer.showModal();
+  const smaller = viewer.clientWidth < shot.naturalWidth || window.innerHeight * 0.94 - 64 < shot.naturalHeight;
+  scale.hidden = !smaller;
+  sizeImage(smaller && viewer.clientWidth < 700);
+}
+imageButton.addEventListener("click", enlarge);
+frame.querySelector(".wf-zoom").addEventListener("click", enlarge);
+scale.addEventListener("click", () => sizeImage(!pan.classList.contains("wf-actual")));
+viewer.addEventListener("click", event => {
+  if (event.target === viewer) viewer.close();
+});
+
+const records = document.createElement("details");
+records.id = "erp-records";
+root.append(records);
 const flowButtons = (items, active) => items.map((item, i) =>
   `<button type="button" aria-pressed="${i === active}">${item.label ?? item.name}${item.codes ? `<small>${item.codes}</small>` : ""}</button>`
 ).join("");
 const flowRow = ([label, ...values]) =>
   `<tr><th scope="row">${label}</th>${values.map(v => `<td>${v}</td>`).join("")}</tr>`;
 
-root.innerHTML = `
+records.innerHTML = `
+  <summary>Explore sample transactions</summary>
   <div class="wf-menu" role="group" aria-label="Workflow and related SAP transactions"></div>
   <div class="wf-browse">
     <span class="wf-record"></span>
@@ -159,13 +280,14 @@ const stages = root.querySelector(".wf-stages");
 const detail = root.querySelector(".wf-detail");
 const positions = workflows.map(flow => flow.initial ?? 0);
 let current = 0;
-const transaction = new URLSearchParams(location.search).get("sap")?.trim().toUpperCase();
 if (transaction) {
   for (const [i, flow] of workflows.entries()) {
     const j = flow.stages.findIndex(stage => [stage.sap, stage.b1].some(codes => codes.split(" · ").includes(transaction)));
     if (j >= 0) {
       current = i;
       positions[i] = j;
+      records.open = true;
+      records.querySelector("summary").textContent = "Sample transactions · " + flow.stages[j].sap;
       break;
     }
   }
@@ -175,13 +297,12 @@ menu.innerHTML = flowButtons(workflows, current);
 
 function showRecord() {
   const stage = workflows[current].stages[positions[current]];
-  const { status, title, text, caption, columns, rows, total } = stage;
+  const { status, title, caption, columns, rows, total } = stage;
   detail.classList.toggle("wf-blocked", Boolean(stage.blocked));
   detail.innerHTML = `
     <div class="wf-reason">
       <span class="wf-status">${status}</span>
       <h3>${title}</h3>
-      <p>${text}</p>
     </div>
     <table>
       <caption>${caption}</caption>
@@ -206,12 +327,9 @@ function listen(group, choose) {
     group.querySelector('[aria-pressed="true"]').setAttribute("aria-pressed", "false");
     button.setAttribute("aria-pressed", "true");
     choose(Array.from(group.children).indexOf(button));
-    if (document.getElementById("sample-search")) {
-      const url = new URL(location.href);
-      url.searchParams.set("sap", workflows[current].stages[positions[current]].sap.split(" ")[0]);
-      url.hash = root.id;
-      history.replaceState(history.state, "", url);
-    }
+    const code = workflows[current].stages[positions[current]].sap;
+    records.querySelector("summary").textContent = "Sample transactions · " + code;
+    linkSelection("sap", code.split(" ")[0], records.id);
   });
 }
 
@@ -224,3 +342,17 @@ listen(stages, index => {
   showRecord();
 });
 showWorkflow();
+
+function revealSection() {
+  if (location.hash === "#erp-run") {
+    const run = document.getElementById("erp-run");
+    if (run) run.open = true;
+  } else if (location.hash === "#crosswalk") {
+    search?.focus({ preventScroll: true });
+  } else if (location.hash === "#erp-records" || (records.open && location.hash === "#erp-workflows")) {
+    records.open = true;
+    records.scrollIntoView();
+  }
+}
+window.addEventListener("hashchange", revealSection);
+revealSection();
