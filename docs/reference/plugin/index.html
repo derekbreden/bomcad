@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent plugin · bomcad reference</title>
+<title>Bomcad Agent Plugin · bomcad reference</title>
 <meta name="description" content="First-party plugin: a 3D file viewer and side panel in Antigravity and Codex, and Bomcad&#x27;s tools in Claude Code.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,57 +19,98 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-it-adds">What it adds</a></li><li><a href="#inside-your-agent-vs-bomcad-for-mac">Inside your agent vs. Bomcad for Mac</a></li><li><a href="#install">Install</a></li><li><a href="#other-agent-apps">Other agent apps</a></li><li><a href="#rebuilding-the-viewer-bundle">Rebuilding the viewer bundle</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-it-adds-62-mcp-tools--3-skills">What it adds (62 MCP tools &amp; 3 skills)</a></li><li><a href="#two-ways-to-connect-local-workspace-vs-draft-only-agent-token-bca_">Two Ways to Connect: Local Workspace vs. Draft-Only Agent Token (<code>bca_...</code>)</a></li><li><a href="#setup-by-agent-harness">Setup by Agent Harness</a></li><li><a href="#rebuilding-the-embedded-3d-viewer-bundle">Rebuilding the embedded 3D viewer bundle</a></li></ol></nav>
 <article>
-<h1 id="agent-plugin">Agent plugin</h1>
-<p>The first-party Bomcad plugin puts <code>&lt;bomcad-viewer&gt;</code> directly inside <strong>Antigravity</strong> and <strong>Codex</strong>: click a CAD file to inspect it in a 3D tab, let your agent push updated views into a side panel as it edits geometry, click a face or edge to attach its exact pick to your next prompt, and jump to <strong>Bomcad for Mac</strong> in one click when you need native views.</p>
-<p>In <strong>Claude Code</strong> the same plugin connects Bomcad's tools and its <code>bomcad-3d</code> skill, with PNG pictures and links in place of the live viewer.</p>
-<h2 id="what-it-adds"><a class="anchor" href="#what-it-adds">What it adds</a></h2>
+<h1 id="bomcad-agent-plugin">Bomcad Agent Plugin</h1>
+<p>The first-party Bomcad plugin connects your external AI agent harness (<strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, <strong>OpenCode</strong>, and <strong>Claude Desktop</strong>) directly to Bomcad across all three areas: <strong>Engineering</strong> (3D CAD, CNC/G-code, Fit, Print, BOM, ECO), <strong>Operations</strong> (MRP II, Shop Floor Costing, Quality &amp; CoCs, Sales/CPQ, SAP HANA Read-Only Sandbox), and <strong>Books</strong> (Dual-Basis Cash &amp; Accrual Accounting).</p>
+<p>Your agent reads live Bomcad state through <strong>51 strictly read-only MCP tools</strong>, inspects screenshots of Bomcad's always-on right-side <strong>Properties Inspector</strong> alongside receipts, supplier PDFs, or bank CSVs natively inside your harness, stages deterministically verified drafts through <strong>11 <code>propose_*</code> tools</strong> into Bomcad's human <strong>Approvals</strong> (<code>Pending Review</code>) inbox, and hands you a clickable deep link (<code>web_route</code> / <code>bomcad_uri</code>) for 1-click sign-off — with zero in-app AI chat and zero silent ledger mutations.</p>
+<h2 id="what-it-adds-62-mcp-tools--3-skills"><a class="anchor" href="#what-it-adds-62-mcp-tools--3-skills">What it adds (62 MCP tools &amp; 3 skills)</a></h2>
 <div class="table"><table>
-<thead><tr><th scope="col">Surface</th><th scope="col">What it does</th></tr></thead>
+<thead><tr><th scope="col">Surface / Skill</th><th scope="col">Tools covered</th><th scope="col">What it does</th></tr></thead>
 <tbody>
-<tr><td><strong>Custom file viewer</strong></td><td>Claims <code>.mesh</code>, <code>.glb</code>, and <code>.stl</code> files so clicking a model opens an interactive 3D tab with Bomcad's icon. In Codex, editing the file reloads the view in place.</td></tr>
-<tr><td><strong>Side / thread panel (<code>Bomcad 3D</code>)</strong></td><td>Your agent calls <code>view_3d</code> to open or update a model beside the chat (<code>.mesh</code>, <code>.glb</code>, <code>.stl</code>, plus <code>.step</code>, <code>.3mf</code>, and <code>.obj</code> converted on the fly by <code>bomcad</code>). Opening the panel manually lets you drop a local model onto the stage.</td></tr>
-<tr><td><strong>Pick → Prompt</strong></td><td>Switch to <strong>Pick</strong>, click a face or edge, and click <strong>Attach to prompt</strong> to add a context pill or type a question in the inline <strong>Ask…</strong> bar.</td></tr>
-<tr><td><strong>Open in Bomcad ↗</strong></td><td>Hands the current view off to Bomcad for Mac via its <code>bomcad.com/open</code> link.</td></tr>
+<tr><td><strong>Engineering, 3D CAD &amp; CNC (<code>bomcad-3d</code>)</strong></td><td><code>project</code>, <code>parts</code>, <code>part</code>, <code>bom</code>, <code>link</code>, <code>picture</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>reference</code>, <code>view_3d</code>, <code>open_model_file</code>, <code>viewer_bytes</code>, <code>cnc_analyze_part</code>, <code>cnc_analyze_gcode</code>, <code>remnants_list</code>, <code>quote_matrix_evaluate</code>, <code>eco_blast_radius</code>, <code>propose_eco</code>, <code>propose_bom_substitute</code></td><td>Claims <code>.mesh</code>, <code>.glb</code>, and <code>.stl</code> files in Antigravity and Codex; updates the live <code>Bomcad 3D</code> side/thread panel via <code>view_3d</code>; resolves face/edge picks; checks clearances, prints, CNC billet/DFM/turning, Fanuc/Haas/Mazak/Siemens G-code staleness, bar-stock remnants, and ECO blast radius; stages 3D-verified ECO and BOM substitute proposals into Approvals.</td></tr>
+<tr><td><strong>Operations, MRP II, Quality &amp; HANA (<code>bomcad-ops</code>)</strong></td><td><code>master_search</code>, <code>books_stock</code>, <code>remnants_list</code>, <code>proposals_list</code>, <code>mrp_md04</code>, <code>mrp_md07</code>, <code>mrp_pegging</code>, <code>work_order_costing</code>, <code>quality_coc_status</code>, <code>quote_matrix_evaluate</code>, <code>eco_blast_radius</code>, <code>erp_overview</code>, <code>erp_configure</code>, <code>erp_what_if</code>, <code>erp_atp</code>, <code>erp_pick_spare</code>, <code>erp_reconcile_hsm</code>, <code>erp_copilot_shortage</code>, <code>erp_copilot_invoice_match</code>, <code>erp_copilot_sap_repair</code>, <code>erp_approval_queue</code>, <code>hana_coverage</code>, <code>hana_lineage</code>, <code>hana_search_extensions</code>, <code>hana_compare_source</code>, <code>propose_po</code>, <code>propose_build</code>, <code>propose_mrp_reschedule</code>, <code>propose_stock_transfer</code>, <code>propose_bom_substitute</code>, <code>propose_eco</code></td><td>Searches all 21 master entities; runs live multi-plant MRP II (<code>MD04</code>, <code>MD07</code>, upward pegging) and branchable what-if/ATP simulations; audits quoted-vs-actual job costing, fail-closed CoC readiness, and read-only SAP HANA sandboxes (<code>coverage</code>, <code>lineage</code>, <code>ZZ_*</code> extensions, live source parity); stages verified PO, Build, OMDU Reschedule, <code>SOBSL=40</code> Stock Transfer, BOM Substitute, and ECO drafts into Approvals.</td></tr>
+<tr><td><strong>Books &amp; Accounting (<code>bomcad-books</code>)</strong></td><td><code>books_summary</code>, <code>books_statements</code>, <code>books_dimension_pnl</code>, <code>books_stock</code>, <code>books_invoices</code>, <code>books_bills</code>, <code>books_bank_lines</code>, <code>books_1099</code>, <code>books_job_profitability</code>, <code>master_search</code>, <code>proposals_list</code>, <code>propose_bank_categorizations</code>, <code>propose_vendor_bill</code>, <code>propose_quote</code>, <code>propose_batch_invoices</code>, <code>propose_journal</code></td><td>Reads live dual-basis (<code>cash</code> / <code>accrual</code>) statements, dimension P&amp;L, cash/AR/AP, bank/card lines &amp; payee suggestions, 1099 thresholds, and job profitability; stages deterministically balanced bank categorizations, vendor bills, standard or Qty-Break quotes, recurring batch invoices, and manual/Period-13 adjusting journals into Approvals.</td></tr>
 </tbody>
 </table></div>
-<h2 id="inside-your-agent-vs-bomcad-for-mac"><a class="anchor" href="#inside-your-agent-vs-bomcad-for-mac">Inside your agent vs. Bomcad for Mac</a></h2>
-<ul><li><strong>Inside your coding agent</strong>: fast visual inspection without switching windows, agent-driven updates as geometry changes, and click-to-attach picks. Geometry payloads in the inline viewer are capped at <strong>10 MiB</strong> to match host limits.</li>
-<li><strong>Bomcad for Mac</strong>: multi-million-triangle assemblies, interactive Fit clearance sections and seated/apart views, Print toolpath playback and Bambu Studio re-slicing, Materials and stock planning, and PDF guides.</li></ul>
-<h2 id="install"><a class="anchor" href="#install">Install</a></h2>
-<p>First install the <code>bomcad</code> command (the plugin launcher looks in <code>~/.local/bin/bomcad</code>, <code>~/.cargo/bin/bomcad</code>, and <code>PATH</code>):</p>
+<h3 id="all-11-human-gated-propose_-write-staging-tools"><a class="anchor" href="#all-11-human-gated-propose_-write-staging-tools">All 11 Human-Gated <code>propose_*</code> Write-Staging Tools</a></h3>
+<p>Every <code>propose_*</code> tool (<code>readOnlyHint: false</code>, <code>destructiveHint: false</code>, <code>idempotentHint: true</code>) runs deterministic Rust pre-flight verification (balanced debits = credits, active Chart of Accounts, open fiscal period, acyclic BOMs, live FIFO/unrestricted stock checks excluding Project Q-Stock, or live 3D <code>bomcad-fit</code> clearance) and appends <strong>only</strong> a <code>proposal.created</code> record into <code>proj_proposals</code>:</p>
+<ul><li><strong>Books (5)</strong>: <code>propose_bank_categorizations</code>, <code>propose_vendor_bill</code>, <code>propose_quote</code>, <code>propose_batch_invoices</code>, <code>propose_journal</code></li>
+<li><strong>Operations &amp; MRP II (5)</strong>: <code>propose_po</code>, <code>propose_build</code>, <code>propose_mrp_reschedule</code>, <code>propose_stock_transfer</code>, <code>propose_bom_substitute</code></li>
+<li><strong>Engineering (1)</strong>: <code>propose_eco</code></li></ul>
+<p>They never directly post journals, invoices, vendor bills, purchase orders, work orders, or stock movements. Every reply returns clickable <code>deep_link.web_route</code> and <code>deep_link.bomcad_uri</code> links into Bomcad's <strong>Approvals</strong> (<code>Pending Review</code>) inbox.</p>
+<h2 id="two-ways-to-connect-local-workspace-vs-draft-only-agent-token-bca_"><a class="anchor" href="#two-ways-to-connect-local-workspace-vs-draft-only-agent-token-bca_">Two Ways to Connect: Local Workspace vs. Draft-Only Agent Token (<code>bca_...</code>)</a></h2>
+<ol><li><strong>Local open-file MCP (<code>bomcad mcp</code> via plugin or stdio)</strong> — Reads your local CAD project folders and open-file tenant SQLite vaults (<code>&lt;workspace&gt;/.bomcad/v2/tenants/&lt;slug&gt;/workspace.sqlite</code> or standalone <code>vault_path</code>) directly with no separate server required. When <code>bomcad serve</code> is running against the same workspace, its SQLite watcher picks up newly staged proposals and pushes live SSE updates to the open UI automatically.</li>
+<li><strong>In-app Agents button + Draft-Only Agent Token (<code>bca_...</code>)</strong> — Click <strong>Agents</strong> in the Bomcad web/desktop workbench (or <strong>Settings › Agents</strong> on Mac) to mint a tenant-scoped <code>bca_...</code> token (enforcing <code>Role::Agent</code>: read + draft proposals only, cannot approve or execute) and copy ready-to-use commands or environment variables:</li></ol>
+<pre><code class="language-sh">export BOMCAD_URL="http://127.0.0.1:3480"
+export BOMCAD_TENANT="acme"
+export BOMCAD_TOKEN="bca_..."</code></pre>
+<p>Pass <code>BOMCAD_URL</code>, <code>BOMCAD_TENANT</code>, and <code>BOMCAD_TOKEN</code> whenever your harness or scripts talk to <code>bomcad serve</code> over <code>/api/v2/tenants/$BOMCAD_TENANT/*</code>, or pass local <code>tenant_dir</code> (e.g. <code>/abs/path/to/workspace/.bomcad/v2/tenants/acme</code>) / <code>project</code> paths directly to <code>bomcad mcp</code> tools.</p>
+<h2 id="setup-by-agent-harness"><a class="anchor" href="#setup-by-agent-harness">Setup by Agent Harness</a></h2>
+<p>First install the <code>bomcad</code> binary (the plugin launcher checks <code>BOMCAD_BIN</code>, <code>~/.local/bin/bomcad</code>, <code>~/.cargo/bin/bomcad</code>, repo <code>target/</code>, Homebrew, and <code>PATH</code>):</p>
 <pre><code class="language-sh">cargo install --path crates/cli</code></pre>
-<h3 id="codex"><a class="anchor" href="#codex">Codex</a></h3>
-<p>Install straight from GitHub:</p>
-<pre><code class="language-sh">codex plugin marketplace add derekbreden/bomcad
-codex plugin add bomcad@bomcad-local</code></pre>
-<p>Start a new Codex session to activate the plugin.</p>
-<h3 id="antigravity"><a class="anchor" href="#antigravity">Antigravity</a></h3>
-<p>From a local checkout of the repository:</p>
-<pre><code class="language-sh">agy plugin install ./plugin</code></pre>
-<h3 id="claude-code"><a class="anchor" href="#claude-code">Claude Code</a></h3>
-<p>Install straight from GitHub:</p>
+<h3 id="1-claude-code"><a class="anchor" href="#1-claude-code">1. Claude Code</a></h3>
+<p>Install the first-party plugin directly from GitHub (adds all 62 tools plus <code>bomcad-3d</code>, <code>bomcad-books</code>, and <code>bomcad-ops</code>):</p>
 <pre><code class="language-sh">claude plugin marketplace add derekbreden/bomcad
 claude plugin install bomcad@bomcad-local</code></pre>
-<p>Start a new Claude Code session to activate the plugin. <code>claude mcp list</code> shows its server as <code>plugin:bomcad:bomcad</code>.</p>
-<p>Claude Code draws no 3D tab or side panel. Your agent gets every read-only tool (<code>project</code>, <code>parts</code>, <code>bom</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>picture</code>, and <code>link</code>) with plain-text and PNG replies, and the <code>bomcad-3d</code> skill tells it to answer a request to see a model with a <code>picture</code> and the link that opens the same view in Bomcad for Mac.</p>
-<h3 id="with-bomcad-for-mac"><a class="anchor" href="#with-bomcad-for-mac">With Bomcad for Mac</a></h3>
-<p>The plugin also works when connected to <strong>Bomcad for Mac</strong> over its local HTTP server (<strong>Settings › Agents</strong>), while installing the plugin adds the custom tab icon, the <code>bomcad-3d</code> skill, starter prompts, and standalone <code>bomcad mcp</code> access when the Mac app is closed.</p>
-<h2 id="other-agent-apps"><a class="anchor" href="#other-agent-apps">Other agent apps</a></h2>
-<p>In <strong>Claude Desktop</strong>'s chat, <code>bomcad mcp</code> renders standard MCP App inline and expandable views. Add the server to <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> with the full path to the command, then quit and reopen Claude:</p>
+<p>Start a new Claude Code session to activate (<code>claude mcp list</code> shows <code>plugin:bomcad:bomcad</code>). Claude Code does not render inline 3D tabs, so your agent uses <code>picture</code> PNG renders, structured JSON, and clickable deep links into Bomcad.</p>
+<p>Or register standalone stdio MCP (optionally passing your <code>BOMCAD_*</code> env vars for HTTP API calls alongside local SQLite access):</p>
+<pre><code class="language-sh">claude mcp add --scope user \
+  -e BOMCAD_URL="http://127.0.0.1:3480" \
+  -e BOMCAD_TENANT="acme" \
+  -e BOMCAD_TOKEN="bca_..." \
+  bomcad -- bomcad mcp</code></pre>
+<p>To connect to <strong>Bomcad for Mac</strong> over its local loopback HTTP MCP endpoint instead, copy the <code>claude mcp add --scope user --transport http bomcad ...</code> command from <strong>Settings › Agents</strong>.</p>
+<h3 id="2-codex"><a class="anchor" href="#2-codex">2. Codex</a></h3>
+<p>Install the first-party plugin directly from GitHub (adds 3D file tabs for <code>.mesh</code>/<code>.glb</code>/<code>.stl</code>, the live <code>Bomcad 3D</code> thread panel, all 62 tools, and all three skills):</p>
+<pre><code class="language-sh">codex plugin marketplace add derekbreden/bomcad
+codex plugin add bomcad@bomcad-local</code></pre>
+<p>Start a new Codex session to activate. For standalone stdio MCP without the plugin, or to pass <code>BOMCAD_URL</code> / <code>BOMCAD_TENANT</code> / <code>BOMCAD_TOKEN</code>:</p>
+<pre><code class="language-sh">codex mcp add bomcad \
+  --env BOMCAD_URL=http://127.0.0.1:3480 \
+  --env BOMCAD_TENANT=acme \
+  --env BOMCAD_TOKEN=bca_... \
+  -- bomcad mcp</code></pre>
+<p>To attach to <strong>Bomcad for Mac</strong> over loopback HTTP, paste the <code>codex mcp add bomcad --url http://127.0.0.1:&lt;port&gt;/&lt;token&gt;/mcp</code> snippet from <strong>Settings › Agents</strong>.</p>
+<h3 id="3-antigravity"><a class="anchor" href="#3-antigravity">3. Antigravity</a></h3>
+<p>Install the first-party plugin from a local checkout of the repository (adds 3D file tabs for <code>.mesh</code>/<code>.glb</code>/<code>.stl</code>, the live <code>Bomcad 3D</code> side panel, all 62 tools, and all three skills):</p>
+<pre><code class="language-sh">agy plugin install ./plugin</code></pre>
+<p>To connect to <strong>Bomcad for Mac</strong> over loopback HTTP, paste the <code>agy mcp add --header "Authorization: Bearer &lt;token&gt;" bomcad http://127.0.0.1:&lt;port&gt;/mcp</code> snippet from <strong>Settings › Agents</strong>. Export <code>BOMCAD_URL</code>, <code>BOMCAD_TENANT</code>, and <code>BOMCAD_TOKEN</code> in your shell or project <code>.env</code> if your agent also calls <code>/api/v2/*</code> directly with a <code>bca_...</code> token.</p>
+<h3 id="4-opencode"><a class="anchor" href="#4-opencode">4. OpenCode</a></h3>
+<p>Add <code>bomcad</code> as a local stdio MCP server (all 62 read-only and <code>propose_*</code> tools with structured JSON, PNG <code>picture</code> replies, and clickable deep links) — or connect to <strong>Bomcad for Mac</strong> via <code>opencode mcp add bomcad --global --url http://127.0.0.1:&lt;port&gt;/&lt;token&gt;/mcp</code> from <strong>Settings › Agents</strong>.</p>
+<p>In your OpenCode MCP configuration (<code>~/.config/opencode/opencode.json</code> or project <code>opencode.json</code>):</p>
 <pre><code class="language-json">{
-  "mcpServers": {
+  "mcp": {
     "bomcad": {
-      "command": "/Users/you/.local/bin/bomcad",
-      "args": ["mcp"]
+      "type": "local",
+      "command": ["bomcad", "mcp"],
+      "environment": {
+        "BOMCAD_URL": "http://127.0.0.1:3480",
+        "BOMCAD_TENANT": "acme",
+        "BOMCAD_TOKEN": "bca_..."
+      }
     }
   }
 }</code></pre>
-<p>In <strong>OpenCode</strong>, the exact same server provides all read-only MCP tools with plain-text and PNG replies.</p>
-<h2 id="rebuilding-the-viewer-bundle"><a class="anchor" href="#rebuilding-the-viewer-bundle">Rebuilding the viewer bundle</a></h2>
-<p>The single-file viewer HTML lives in <code>web/mcp-app/</code> and is embedded into the <code>bomcad</code> binary at compile time (override live with <code>BOMCAD_VIEWER_HTML=/path/to/viewer.html</code> while iterating):</p>
+<h3 id="claude-desktop"><a class="anchor" href="#claude-desktop">Claude Desktop</a></h3>
+<p>Add <code>bomcad mcp</code> to <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> with the full path to the <code>bomcad</code> binary, then quit and reopen Claude Desktop:</p>
+<pre><code class="language-json">{
+  "mcpServers": {
+    "bomcad": {
+      "command": "/Users/you/.cargo/bin/bomcad",
+      "args": ["mcp"],
+      "env": {
+        "BOMCAD_URL": "http://127.0.0.1:3480",
+        "BOMCAD_TENANT": "acme",
+        "BOMCAD_TOKEN": "bca_..."
+      }
+    }
+  }
+}</code></pre>
+<h2 id="rebuilding-the-embedded-3d-viewer-bundle"><a class="anchor" href="#rebuilding-the-embedded-3d-viewer-bundle">Rebuilding the embedded 3D viewer bundle</a></h2>
+<p>The single-file MCP App viewer HTML lives in <code>web/mcp-app/</code> and is embedded into <code>bomcad</code> at compile time (override live with <code>BOMCAD_VIEWER_HTML=/path/to/viewer.html</code> while iterating):</p>
 <pre><code class="language-sh">(cd web/mcp-app &amp;&amp; npm ci &amp;&amp; npm run build)</code></pre>
+<p>See the complete <a href="../agent-tools/">62-tool MCP reference</a> for every tool name, CLI vs. MCP distinction, and exact <code>tenant_dir</code> / <code>workspace.sqlite</code> discovery rules.</p>
 <p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/plugin/README.md"><code>plugin/README.md</code></a>, rendered.</p>
 </article>
 </main>

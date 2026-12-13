@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad ERP · Engineering, Operations, and Books in one workbench</title>
-<meta name="description" content="Explore Bomcad across Engineering, Operations, and Books on Web Desktop, 390px Phone, Paired Remote PWA, Native Mac, and Native iOS/iPadOS.">
+<title>bomcad ERP · Engineering, Operations, and Books in one open workspace</title>
+<meta name="description" content="Explore Bomcad across Engineering, Operations, and Books in database-per-tenant open SQLite files — with interactive 3D models, print &amp; CNC costing, Schedule F books, CM25 dispatch, and 62 draft-only AI agent tools.">
 <meta property="og:title" content="Operations, Books, and SAP workflows in bomcad">
-<meta property="og:description" content="Unified Engineering, Operations, and Books across 4 clients — from 3D clearances and signed agent revisions to multi-plant MRP, journal close, and 7-country tax compliance.">
-<meta property="og:image" content="https://bomcad.com/images/erp/overview-light-comfortable.webp">
-<meta property="og:image:alt" content="Bomcad Operations Overview reconciled across US, DE, and MX plants with 12 unified destinations">
+<meta property="og:description" content="Unified Engineering, Operations, and Books in open workspace.sqlite files — from WebGL2 3D assemblies and print costing to multi-plant MRP II, journal close, and 62 draft-only MCP tools.">
+<meta property="og:image" content="https://bomcad.com/images/erp/v2-ops-dense-dark-cm25.webp">
+<meta property="og:image:alt" content="Bomcad Studio Operations Planning in Dense Dark mode showing finite-capacity CM25 dispatch with non-overlapping job and PM breakdown swimlanes">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <script>
@@ -21,7 +21,7 @@
 </script>
 <link rel="stylesheet" href="../site.css">
 <link rel="stylesheet" href="./erp-site.css">
-<link rel="stylesheet" href="../erp-workflows.css?v=4">
+<link rel="stylesheet" href="../erp-workflows.css?v=5">
 </head>
 <body class="erp-page">
 <a class="skip" href="#content">Skip to content</a>
@@ -66,11 +66,11 @@
     <div class="erp-subnav-links">
       <a href="#ergonomics" aria-current="true">Sample screens</a>
       <a href="#sap-reference">SAP reference</a>
-      <a href="#modules">Workbench</a>
+      <a href="#modules">Studio &amp; modules</a>
       <a href="#compliance">Tax &amp; invoices</a>
-      <a href="#mac-app">4 Clients</a>
-      <a href="#beyond-sap">3D &amp; Revisions</a>
-      <a href="#benchmarks">Setup</a>
+      <a href="#mac-app">All clients</a>
+      <a href="#beyond-sap">3D &amp; AI Agents</a>
+      <a href="#benchmarks">Quick start</a>
     </div>
     <a class="erp-subnav-cta" href="#crosswalk">Find a transaction</a>
   </div>
@@ -84,7 +84,7 @@
         <a class="more" href="#crosswalk">Find an SAP transaction</a>
       </header>
       <div id="erp-workflows" role="region" aria-label="Operations and Books workbench preview with sample data">
-        <img src="../images/erp/ops-mrp.webp" width="1440" height="900" alt="Planning in Bomcad Operations showing time-phased MD04 netting, branchable What-If simulation, and seven finite-capacity APS work centers.">
+        <img src="../images/erp/v2-ops-dense-dark-cm25.webp" width="1440" height="900" alt="Planning in Bomcad Operations (Dense Dark mode) showing Midwest Hydraulic Controls CM25 finite-capacity work centers, scheduled jobs, and a persistent PM breakdown swimlane.">
       </div>
       <div class="erp-hero-actions">
         <a class="more" href="#sap-reference">More SAP transactions</a>
@@ -174,9 +174,9 @@
   <section class="erp-section" id="modules" aria-labelledby="modules-title">
     <div class="wrap">
       <header class="erp-section-head">
-        <div class="erp-kicker">Unified 3-Area Workbench</div>
+        <div class="erp-kicker">Company → Area → Destinations · Open SQLite</div>
         <h2 id="modules-title">See the records behind the numbers.</h2>
-        <p class="lead">One consistent navigation structure across Engineering (5 views), Operations (12 views), and Books (5 sections). Compare Comfortable and Dense layouts in Light and Dark mode on public sample workspaces.</p>
+        <p class="lead">Every screen shares one clean hierarchy — <strong>Company</strong> first, <strong>Area</strong> (<code>Engineering | Operations | Books</code>) second, <strong>Destinations</strong> third — with an always-on right-side Properties Inspector and first-class Comfortable | Dense and Light | Dark modes.</p>
       </header>
 
       <!-- Interactive 2x2 Ergonomic Studio Stage -->
@@ -202,6 +202,7 @@
               <div class="seg-group" role="group" aria-label="Workspace area or client">
                 <button type="button" data-studio-surface="overview" aria-pressed="true">Operations</button>
                 <button type="button" data-studio-surface="books" aria-pressed="false">Books</button>
+                <button type="button" data-studio-surface="engineering" aria-pressed="false">Engineering</button>
                 <button type="button" data-studio-surface="mac" aria-pressed="false">Native Mac</button>
               </div>
             </div>
@@ -230,7 +231,7 @@
               <span class="tcode teal" id="studio-badge">Comfortable · Light · Operations</span>
               <strong id="studio-headline">Unified Operations Overview with all 12 grouped destinations</strong>
             </div>
-            <p id="studio-note">Breathable spacing, 3-plant KPI summary, Needs Attention banners, and matched US/DE/MX inventory-to-GL status under one clean Area → Workspace → Destinations rail.</p>
+            <p id="studio-note">Breathable spacing, 3-plant KPI summary, Needs Attention banners, and matched US/DE/MX inventory-to-GL status under one clean Company → Area → Destinations rail.</p>
           </div>
           <div class="studio-specs">
             <div class="studio-spec">
@@ -239,7 +240,7 @@
             </div>
             <div class="studio-spec">
               <span>Navigation</span>
-              <strong id="studio-spec-side">3-Area · 12 Views</strong>
+              <strong id="studio-spec-side">Company → Area</strong>
             </div>
             <div class="studio-spec">
               <span>Shop-Floor Guard</span>
@@ -252,30 +253,30 @@
       <!-- Complete 12-Destination Operations Navigation Map Strip -->
       <div class="module-map-strip" aria-label="12 Public Operations destinations">
         <button type="button" class="module-chip" data-module-jump="#workbench-screens">Overview</button>
-        <button type="button" class="module-chip" data-module-jump="copilots">Approvals</button>
+        <button type="button" class="module-chip" data-module-jump="approvals">Approvals</button>
         <button type="button" class="module-chip" data-module-jump="#beyond-sap">Configurator</button>
         <button type="button" class="module-chip" data-module-jump="#beyond-sap">Engineering changes</button>
         <button type="button" class="module-chip" data-module-jump="mrp">Planning</button>
         <button type="button" class="module-chip active" data-module-jump="ledger">Inventory</button>
         <button type="button" class="module-chip" data-module-jump="#beyond-sap">Shop floor</button>
-        <button type="button" class="module-chip" data-module-jump="wms">Warehouse</button>
+        <button type="button" class="module-chip" data-module-jump="wms">Quality &amp; Warehouse</button>
         <button type="button" class="module-chip" data-module-jump="wire">Sales &amp; availability</button>
         <button type="button" class="module-chip" data-module-jump="#beyond-sap">Field service</button>
         <button type="button" class="module-chip" data-module-jump="finance">Journal</button>
         <button type="button" class="module-chip" data-module-jump="#compliance">Compliance</button>
       </div>
 
-      <!-- 8 Deep-Dive Application Tour Tabs (Operations + Books + Engineering Revisions) -->
+      <!-- 8 Deep-Dive Application Tour Tabs (Operations + Books + Engineering + AI Agents) -->
       <div id="tour-stage">
         <div class="tour-tabs" role="tablist" aria-label="Interactive platform application tour">
           <button type="button" class="tour-tab" role="tab" data-tour-tab="ledger" aria-selected="true">Inventory &amp; Part 360°</button>
-          <button type="button" class="tour-tab" role="tab" data-tour-tab="mrp" aria-selected="false">Planning &amp; ⌘K</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="mrp" aria-selected="false">Planning &amp; CM25</button>
           <button type="button" class="tour-tab" role="tab" data-tour-tab="finance" aria-selected="false">Journal</button>
           <button type="button" class="tour-tab" role="tab" data-tour-tab="books" aria-selected="false">Company Books</button>
           <button type="button" class="tour-tab" role="tab" data-tour-tab="wire" aria-selected="false">Sales &amp; SAP</button>
-          <button type="button" class="tour-tab" role="tab" data-tour-tab="wms" aria-selected="false">Warehouse &amp; Kiosk</button>
-          <button type="button" class="tour-tab" role="tab" data-tour-tab="copilots" aria-selected="false">Approvals</button>
-          <button type="button" class="tour-tab" role="tab" data-tour-tab="engineering" aria-selected="false">Engineering &amp; Revisions</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="wms" aria-selected="false">CNC Quality &amp; Warehouse</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="approvals" aria-selected="false">Approvals &amp; AI Agents</button>
+          <button type="button" class="tour-tab" role="tab" data-tour-tab="engineering" aria-selected="false">Engineering &amp; 3D Costing</button>
         </div>
 
         <!-- Tab 1: Inventory (MATDOC) & Part 360° -->
@@ -325,35 +326,35 @@
           </div>
         </article>
 
-        <!-- Tab 2: Planning (MD04), APS & Cmd-K Palette -->
+        <!-- Tab 2: Planning (MD04 / MD07 / CM25) & What-If -->
         <article class="tour-panel" role="tabpanel" data-tour-panel="mrp" hidden>
           <div class="tour-panel-head">
             <div>
-              <h3>Planning (<code>MD04</code>), Branchable What-If &amp; <code>⌘K</code> Command Palette</h3>
-              <p>A <code>rayon</code>-parallel Rust planner computes <strong>100,000 SKUs / 1,000,000 BOM lines in ~67 ms</strong> on an 8 GB Mac. Fork the live <code>EventStore</code> in memory to test rush orders or lead-time spikes without mutating production, or hit <kbd>⌘K</kbd> to jump across Engineering, Operations, Books, and 68 SAP T-code shortcuts.</p>
+              <h3>Planning (<code>MD04</code> / <code>MD07</code> / <code>CM25</code>) &amp; Branchable What-If</h3>
+              <p>A <code>rayon</code>-parallel Rust planner computes <strong>100,000 SKUs / 1,000,000 BOM lines in ~67 ms</strong> on an 8 GB Mac. Dispatch finite-capacity work centers in Dense + Dark mode with non-overlapping Job and PM Breakdown swimlanes, or fork your live state in memory to test rush orders without mutating production.</p>
             </div>
             <div class="tcode-strip">
               <span class="tcode teal">MD01N</span>
-              <span class="tcode teal">MD04</span>
+              <span class="tcode teal">MD04 / MD07</span>
               <span class="tcode teal">CM25</span>
-              <span class="tcode teal">⌘K</span>
+              <span class="tcode teal">Dense · Dark</span>
               <span class="tcode ok">~67 ms / 1M BOM</span>
             </div>
           </div>
           <div class="tour-shots two-up">
             <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="v2-ops-dense-dark-cm25" aria-label="Zoom Dense Dark CM25 Finite-Capacity Dispatch Board">
+                <img src="../images/erp/v2-ops-dense-dark-cm25.webp" width="1440" height="900" loading="lazy" alt="Midwest Hydraulic Controls Planning in Dense Dark mode showing CM25 work centers WC-ASM-01 at 100% bottleneck with separate Job and PM Breakdown swimlanes">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>CM25 Finite-Capacity Dispatch (Dense · Dark)</strong><span>Non-overlapping Job &amp; PM Breakdown swimlanes with 1-click Resolve</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
               <button type="button" class="shot-trigger" data-lightbox="ops-mrp" aria-label="Zoom Planning MD04 and What-If Simulator">
                 <img src="../images/erp/ops-mrp.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Planning view showing Branchable What-If Simulation, MD04 timeline, and 7 Finite-Capacity APS work centers">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Planning (<code>MD04</code>) &amp; What-If Branching</strong><span>12 planned SKUs · 10 planned orders · 7 finite-capacity APS work centers</span></figcaption>
-            </figure>
-            <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="ops-palette" aria-label="Zoom Cmd-K Command Palette">
-                <img src="../images/erp/ops-palette.webp" width="1440" height="900" loading="lazy" alt="Bomcad Cmd-K command palette searching Operations, Engineering, Books, and SAP shortcuts">
-                <span class="zoom-badge">Zoom</span>
-              </button>
-              <figcaption><strong><code>⌘K</code> Unified Command Palette</strong><span>Jump across Operations, Engineering, Books, SAP shortcuts &amp; density</span></figcaption>
+              <figcaption><strong>MD04 Pegging &amp; What-If Branching</strong><span>12 planned SKUs · 10 planned orders · 7 finite-capacity APS work centers</span></figcaption>
             </figure>
           </div>
           <div class="tour-highlights">
@@ -362,12 +363,12 @@
               <p>Supports Lot-for-Lot, Fixed Order Qty, Period of Supply, and Pack Multiple lot sizing with scrap-inflated dependent demand and multi-level pegging.</p>
             </div>
             <div class="tour-highlight">
-              <strong>Read-Only <code>fork_from()</code> What-If</strong>
+              <strong>Read-Only What-If Forks</strong>
               <p>Inject a rush order and supplier lead-time spike in milliseconds, diffing baseline vs. scenario delivery feasibility and planned spend.</p>
             </div>
             <div class="tour-highlight">
-              <strong>Finite-Capacity APS Leveling</strong>
-              <p>Visualizes peak vs. average work-center utilization across US, DE, and MX plants—and reacts live to Plant Maintenance breakdowns.</p>
+              <strong>Live PM Breakdown Swimlanes</strong>
+              <p>Logging an unplanned spindle outage zeros work-center capacity immediately on the CM25 board so planners never double-book a downed cell.</p>
             </div>
           </div>
         </article>
@@ -412,49 +413,49 @@
           </div>
         </article>
 
-        <!-- Tab 4: Company Books (Owner-Facing 5-Section Vault) -->
+        <!-- Tab 4: Company Books (Open SQLite · Cash & Accrual · Service Billing) -->
         <article class="tour-panel" role="tabpanel" data-tour-panel="books" hidden>
           <div class="tour-panel-head">
             <div>
-              <h3>Owner-Facing Company Books (5 Focused Sections)</h3>
-              <p>Small hardware companies do not need SAP jargon to keep accurate books. Bomcad’s <strong>Books</strong> area runs on the same double-entry ledger with five plain-English sections — <code>Review</code>, <code>Money out</code>, <code>Money in</code>, <code>Banking</code>, and <code>Builds &amp; close</code> — shown here on the Fictional Pump Shop LLC sample vault.</p>
+              <h3>Owner-Facing Company Books — Open SQLite, Zero QuickBooks Lock-In</h3>
+              <p>Farms, local trades, and hardware companies get clean, plain-English double-entry books in their own local <code>workspace.sqlite</code> file — with live Cash vs. Accrual P&amp;L, Schedule F crop enterprises, Equipment &amp; Loans, Friday batch billing, bank reconciliation, and 1-click CPA <code>.zip</code> exports.</p>
             </div>
             <div class="tcode-strip">
-              <span class="tcode teal">Review</span>
-              <span class="tcode teal">Money out / in</span>
-              <span class="tcode teal">Banking</span>
-              <span class="tcode teal">Builds &amp; close</span>
-              <span class="tcode ok">Ledger balanced</span>
+              <span class="tcode teal">Cash &amp; Accrual</span>
+              <span class="tcode teal">Schedule F</span>
+              <span class="tcode teal">Batch Billing</span>
+              <span class="tcode teal">CPA .zip</span>
+              <span class="tcode ok">Open SQLite</span>
             </div>
           </div>
           <div class="tour-shots two-up">
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="books-review-light" aria-label="Zoom Books Review Light">
-                <img src="../images/erp/books-review-light.webp" width="1440" height="900" loading="lazy" alt="Books Review Light showing $1,330.00 bank cash, $100.00 inventory, $600.00 sales revenue, and $382.00 net income">
+              <button type="button" class="shot-trigger" data-lightbox="v2-books-orchard" aria-label="Zoom Cash-Basis Farm Books">
+                <img src="../images/erp/v2-books-orchard.webp" width="1440" height="900" loading="lazy" alt="Cedar Ridge Orchard Books Reports &amp; CPA showing Cash-Basis P&amp;L ($12,800 sales, $3,450 seeds, $9,350 net cash income), Schedule F tax pack, and Download CPA .zip">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Review · Light</strong><span>P&amp;L, balanced balance sheet &amp; reconciled cash (no picker chevron for 1 company)</span></figcaption>
+              <figcaption><strong>Farm &amp; Ranch · Cash-Basis &amp; Schedule F</strong><span>$12,800 sales · $3,450 seeds · $9,350 net income · 1-click CPA .zip</span></figcaption>
             </figure>
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="books-review-dark" aria-label="Zoom Books Review Dark">
-                <img src="../images/erp/books-review-dark.webp" width="1440" height="900" loading="lazy" alt="Books Review Dark showing balanced company statements for Fictional Pump Shop LLC">
+              <button type="button" class="shot-trigger" data-lightbox="v2-books-service-batch" aria-label="Zoom Local Service Friday Batch Billing">
+                <img src="../images/erp/v2-books-service-batch.webp" width="1440" height="900" loading="lazy" alt="Sparkline Exterior Services Money In showing 4 completed field visits batched into customer invoices in 1 click ($720.00) and clean 6-column invoices table">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Review · Dark</strong><span>Full dark-mode parity across Web, Paired Remote, Mac &amp; iOS</span></figcaption>
+              <figcaption><strong>Local Service · Friday Batch Billing</strong><span>4 completed visits batched in 1 click ($720.00) · clean 6-column AR ledger</span></figcaption>
             </figure>
             <figure class="tour-shot-card" style="margin:0">
               <button type="button" class="shot-trigger" data-lightbox="books-banking" aria-label="Zoom Books Banking">
                 <img src="../images/erp/books-banking.webp" width="1440" height="900" loading="lazy" alt="Books Banking view showing checking reconciliation and bank statement matching">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Banking &amp; Statement Matching</strong><span>Import statements and clear bank vs. book differences cleanly</span></figcaption>
+              <figcaption><strong>Banking &amp; Statement Matching</strong><span>Import bank or QuickBooks CSVs and clear bank vs. book differences cleanly</span></figcaption>
             </figure>
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="books-builds-close" aria-label="Zoom Books Builds and Close">
-                <img src="../images/erp/books-builds-close.webp" width="1440" height="900" loading="lazy" alt="Books Builds and close showing build costing, inventory on hand, and supplier quote comparisons">
+              <button type="button" class="shot-trigger" data-lightbox="books-review-dark" aria-label="Zoom Books Review Dark">
+                <img src="../images/erp/books-review-dark.webp" width="1440" height="900" loading="lazy" alt="Books Review Dark showing balanced company statements in low-glare dark mode">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Builds &amp; Close</strong><span>Tie completed assemblies, COGS, and supplier quotes straight into period close</span></figcaption>
+              <figcaption><strong>Balanced Statements · Dark Mode</strong><span>First-class Light and Dark parity across Desktop, Phone, Mac &amp; Remote</span></figcaption>
             </figure>
           </div>
         </article>
@@ -499,22 +500,29 @@
           </div>
         </article>
 
-        <!-- Tab 6: Warehouse (WMS/PM) & Phone Shop Floor -->
+        <!-- Tab 6: CNC Quality, CoCs & Warehouse -->
         <article class="tour-panel" role="tabpanel" data-tour-panel="wms" hidden>
           <div class="tour-panel-head">
             <div>
-              <h3>Warehouse (EWM / Plant Maintenance) &amp; Mobile Shop-Floor Kiosk</h3>
-              <p>Run weighted directed putaway across 14 physical bins and 7 warehouse zones, generate FIFO/FEFO pick waves and GS1 SSCC-18 Handling Units conserved 100% against <code>MATDOC</code>, track equipment meters bridged to APS, and run touch-safe 3D shop-floor travelers on mobile screens.</p>
+              <h3>CNC Quality, ISO 17025 Gauges, Honest CoCs &amp; Warehouse</h3>
+              <p>Keep Certificates of Conformance and AS9102 FAI packets locked automatically until calibrated gauges, ballooned Final FAT plans, and real physical measurements are recorded — alongside weighted bin putaway, GS1 SSCC-18 Handling Units, and bar remnant tracking.</p>
             </div>
             <div class="tcode-strip">
+              <span class="tcode teal">ISO 17025</span>
+              <span class="tcode teal">AS9102 FAI</span>
               <span class="tcode teal">/SCWM/PRDI</span>
-              <span class="tcode teal">LT01</span>
               <span class="tcode teal">HU02</span>
-              <span class="tcode teal">IP01</span>
-              <span class="tcode teal">IW31</span>
+              <span class="tcode ok">Inspection Gated</span>
             </div>
           </div>
           <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="v2-ops-cnc-quality" aria-label="Zoom CNC Quality and CoCs view">
+                <img src="../images/erp/v2-ops-cnc-quality.webp" width="1440" height="900" loading="lazy" alt="Redstone Precision CNC Quality, CoC &amp; Cert Packets showing locked CoC pending inspection, calibrated ISO 17025 digital micrometer, ballooned Final FAT plan, and 3D bounds in the Properties Inspector">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>CNC Quality, Gauges &amp; Cert Packets</strong><span>ISO 17025 calibration registry · Final FAT balloons · Inspection-gated CoC</span></figcaption>
+            </figure>
             <figure class="tour-shot-card" style="margin:0">
               <button type="button" class="shot-trigger" data-lightbox="ops-wms-pm" aria-label="Zoom Warehouse Bin Heatmap">
                 <img src="../images/erp/ops-wms-pm.webp" width="1440" height="900" loading="lazy" alt="Warehouse zone and bin occupancy heatmap showing 14 physical bins, 7 occupied slots, 2 pick waves, and 2 SSCC-18 Handling Units">
@@ -522,111 +530,111 @@
               </button>
               <figcaption><strong>Warehouse Zone &amp; Bin Heatmap</strong><span>14 bins · 7 zones · 2 SSCC-18 HUs · 100% MATDOC conservation</span></figcaption>
             </figure>
-            <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger portrait-fit" data-lightbox="phone-ops-mes" aria-label="Zoom 390px Phone Shop-Floor Kiosk">
-                <img src="../images/erp/phone-ops-mes.webp" width="780" height="1688" loading="lazy" alt="390px Phone Operations Shop floor view showing station queue, QR Shop-Floor Traveler PDF button, and interactive 3D viewer">
-                <span class="zoom-badge">Zoom</span>
-              </button>
-              <figcaption><strong>Mobile Shop-Floor Kiosk (<code>390×844</code>)</strong><span>QR Traveler PDF + 3D assembly viewer with <code>Frame</code> control</span></figcaption>
-            </figure>
           </div>
           <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>Honest Inspection Gates</strong>
+              <p>CoCs cannot be issued until measurements logged against calibrated ISO 17025 instruments pass every ballooned dimension.</p>
+            </div>
             <div class="tour-highlight">
               <strong>Zero Bin-to-GL Drift</strong>
               <p>Every directed putaway, pick confirmation, cycle count (<code>701/702</code>), and SSCC-18 pack conserves exact quantities against <code>StockLedger</code>.</p>
             </div>
             <div class="tour-highlight">
-              <strong>Dual-Trigger PM Meters</strong>
-              <p>Monotonic runtime-hour and cycle-counter ingestion refuses backward tampering and flags overdue preventive maintenance automatically.</p>
-            </div>
-            <div class="tour-highlight">
-              <strong>PM Breakdown → APS CTP Coupling</strong>
-              <p>Logging an unplanned breakdown on <code>WC-DE-CNC</code> computes lost capacity minutes and simulates delivery impact across open WOs.</p>
+              <strong>PM Breakdown → Live CM25 Outage</strong>
+              <p>Logging an unplanned breakdown on a machining cell computes lost capacity minutes and shows the outage immediately on the dispatch board.</p>
             </div>
           </div>
         </article>
 
-        <!-- Tab 7: Approvals (Copilots & RBAC Queue) -->
-        <article class="tour-panel" role="tabpanel" data-tour-panel="copilots" hidden>
+        <!-- Tab 7: Approvals & Bring Your Own AI Agent (62 MCP Tools) -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="approvals" hidden>
           <div class="tour-panel-head">
             <div>
-              <h3>Approvals — Autonomous Copilots &amp; Event-Sourced RBAC Sign-Off</h3>
-              <p>Three Rust/MCP copilots analyze live shortages with 3D substitute fit checks, validate XML/EDI vendor invoices with 3-way match, and propose SAP S/4+B1 dirty-data repairs—while strict RBAC blocks <code>Role::Agent</code> from self-approving (<code>HTTP 403</code>) and guarantees idempotent execution (<code>HTTP 409</code>).</p>
+              <h3>Approvals &amp; Bring Your Own AI Agent (62 Draft-Only MCP Tools)</h3>
+              <p>Zero built-in AI chat boxes and zero pasted LLM keys. Connect <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, or <strong>OpenCode</strong> with a 1-click company-scoped draft token (<code>bca_...</code>) or drop any screenshot plus the Properties Inspector into chat. Agents inspect live data and stage verified drafts — nothing posts until you click Approve.</p>
             </div>
             <div class="tcode-strip">
-              <span class="tcode teal">SAP Joule</span>
-              <span class="tcode teal">10 erp_* MCP Tools</span>
-              <span class="tcode danger">Agent → HTTP 403</span>
-              <span class="tcode ok">Idempotent HTTP 409</span>
-            </div>
-          </div>
-          <div class="tour-shots one-up">
-            <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="ops-copilots" aria-label="Zoom Approvals Copilots and RBAC Queue">
-                <img src="../images/erp/ops-copilots.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Approvals view showing Shortage plus 3D Fit, XML/EDI Invoice 3-Way Match, and SAP S/4 plus B1 Repair copilots with RBAC human approval queue">
-                <span class="zoom-badge">Zoom</span>
-              </button>
-              <figcaption><strong>3 Live Copilots + Human Sign-Off Queue</strong><span>Full 3D clearance, MrpDiff, XML schema &amp; SAP anomaly evidence attached to every proposal</span></figcaption>
-            </figure>
-          </div>
-          <div class="tour-highlights">
-            <div class="tour-highlight">
-              <strong>Shortage + 3D Substitute Fit</strong>
-              <p>Runs What-If MRP shortage analysis AND real <code>bomcad-fit</code> 3D checks on candidate substitutes—disqualifying clashing alternatives automatically.</p>
-            </div>
-            <div class="tour-highlight">
-              <strong>XML / EDI Invoice 3-Way Match</strong>
-              <p>Validates XRechnung UBL, SAT CFDI 4.0, EDI X12 <code>810</code>, or IDoc <code>INVOIC02</code> schemas and runs PO↔GR↔Invoice tolerance matching.</p>
-            </div>
-            <div class="tour-highlight">
-              <strong>Hard RBAC &amp; Audit Guardrails</strong>
-              <p>Agents propose; human roles (<code>Buyer</code>, <code>Planner</code>, <code>Accountant</code>, <code>Engineer</code>, <code>Admin</code>) approve and execute once—double execution returns <code>409</code>.</p>
-            </div>
-          </div>
-        </article>
-
-        <!-- Tab 8: Engineering & Pump-Bracket 4 mm -> 6 mm Agent Revision Loop -->
-        <article class="tour-panel" role="tabpanel" data-tour-panel="engineering" hidden>
-          <div class="tour-panel-head">
-            <div>
-              <h3>Engineering &amp; the Pump-Bracket (4 mm → 6 mm) Agent Revision Loop</h3>
-              <p>Every Engineering project exposes five clean destinations (<code>Parts</code>, <code>Materials</code>, <code>Checks</code>, <code>Changes</code>, <code>Guides</code>) plus human-in-the-loop <strong>Revision requests</strong>. Local agents poll <code>bomcad-revisions pending</code>, rebuild and re-slice in an isolated temp directory without mutating operator files, and return SHA-256 digest-pinned Fit, Slice, and Cost proof.</p>
-            </div>
-            <div class="tcode-strip">
-              <span class="tcode teal">PM-0003</span>
-              <span class="tcode ok">Fit Pass · 0.20 mm</span>
-              <span class="tcode teal">BambuStudio · 9.43 g</span>
-              <span class="tcode">+$0.022 USD</span>
+              <span class="tcode teal">62 MCP Tools</span>
+              <span class="tcode teal">Draft-Only bca_...</span>
+              <span class="tcode ok">Human Sign-Off</span>
+              <span class="tcode">Zero LLM Keys</span>
             </div>
           </div>
           <div class="tour-shots two-up">
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="eng-parts-3d" aria-label="Zoom Engineering Parts 3D">
-                <img src="../images/erp/eng-parts-3d.webp" width="1440" height="900" loading="lazy" alt="Engineering Parts 3D showing Pump mount assembly with Frame camera control and Revisions section">
+              <button type="button" class="shot-trigger" data-lightbox="v2-ops-approvals" aria-label="Zoom Human-Gated Approvals Inbox">
+                <img src="../images/erp/v2-ops-approvals.webp" width="1440" height="900" loading="lazy" alt="Bomcad Operations Approvals inbox showing verified draft replenishment PO PROP-PO-PCBA-01 ($1,425.00, 2/2 checks) with explicit Approve and Reject buttons">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Engineering · Parts 3D</strong><span>Same selected part across 3D, Print &amp; Fit with single <code>Frame</code> control</span></figcaption>
+              <figcaption><strong>Human-Gated Approvals Inbox</strong><span>Automated verification checks (2/2 Verified) · explicit Approve or Reject</span></figcaption>
             </figure>
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="eng-materials-qty2" aria-label="Zoom Priced Pump Mount Materials">
-                <img src="../images/erp/eng-materials-qty2.webp" width="1440" height="900" loading="lazy" alt="Engineering Materials at build quantity 2 showing $105.23 total material cost and stock breakdown">
+              <button type="button" class="shot-trigger" data-lightbox="v2-connect-agent" aria-label="Zoom Connect Your AI Agent modal">
+                <img src="../images/erp/v2-connect-agent.webp" width="1440" height="900" loading="lazy" alt="Connect Your AI Agent modal with Screenshot plus Properties Inspector option and 1-click draft-only MCP setup for Claude Code, Codex, Antigravity, and OpenCode">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Engineering · Priced Materials</strong><span>$52.62/build · $105.23 for 2 builds · $26.20 to-buy shortage check</span></figcaption>
+              <figcaption><strong>Connect Your AI Agent (<code>Agents</code>)</strong><span>Screenshot + Inspector or 1-click <code>bca_...</code> token for 4 AI harnesses</span></figcaption>
+            </figure>
+          </div>
+          <div class="tour-highlights">
+            <div class="tour-highlight">
+              <strong>Screenshot + Always-On Inspector</strong>
+              <p>Click any 3D part, face, invoice, or order so exact IDs, dual inch/mm bounds, and balances appear cleanly on the right for instant visual handoff.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>62 Live MCP Tools Across All 3 Areas</strong>
+              <p>One open MCP server (<code>bomcad mcp</code>) gives your agent structured read access and draft staging across Engineering, Operations, and Books.</p>
+            </div>
+            <div class="tour-highlight">
+              <strong>Strict Draft-Only Guardrails</strong>
+              <p>Agent tokens can never post money, modify closed accounting periods, or self-approve — every posting requires an explicit human click.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Tab 8: Engineering — Interactive WebGL2 3D, Exact Print Costing & Start Workspace -->
+        <article class="tour-panel" role="tabpanel" data-tour-panel="engineering" hidden>
+          <div class="tour-panel-head">
+            <div>
+              <h3>Engineering — Interactive WebGL2 3D, Exact Print Costing &amp; Fit</h3>
+              <p>Inspect <code>.mesh</code>, <code>.glb</code>, <code>.stl</code>, <code>.step</code>, and <code>.3mf</code> assemblies in WebGL2 with dual inch/mm measurements in the always-on Properties Inspector, calculate exact ASA/PETG/PLA/PA12-CF print runs and CNC billet quotes, and verify clearances directly against your BOM.</p>
+            </div>
+            <div class="tcode-strip">
+              <span class="tcode teal">WebGL2 3D</span>
+              <span class="tcode teal">Dual in + mm</span>
+              <span class="tcode ok">ASA $6.67 / unit</span>
+              <span class="tcode ok">0.20 mm Fit</span>
+            </div>
+          </div>
+          <div class="tour-shots two-up">
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="v2-eng-3d-stage" aria-label="Zoom Parts and 3D Studio Stage">
+                <img src="../images/erp/v2-eng-3d-stage.webp" width="1440" height="900" loading="lazy" alt="Parts &amp; 3D Studio Stage displaying pump-mount.mesh (6 solids, 10,400 triangles) with dual inch and millimeter bounds in the always-on Properties Inspector">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Parts &amp; 3D Studio Stage</strong><span>6 solids · 10,400 tris · dual in/mm Properties Inspector &amp; Canonical Deep-Link</span></figcaption>
             </figure>
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="eng-revisions-drawer" aria-label="Zoom Revision Requests queue drawer">
-                <img src="../images/erp/eng-revisions-drawer.webp" width="1440" height="900" loading="lazy" alt="Revision requests drawer for PM-0003 showing Local .bomcad/ only disclaimer and queued 4 mm to 6 mm request">
+              <button type="button" class="shot-trigger" data-lightbox="v2-eng-print-costing" aria-label="Zoom Exact ASA 3D Print Costing">
+                <img src="../images/erp/v2-eng-print-costing.webp" width="1440" height="900" loading="lazy" alt="CNC &amp; 3D Print estimating pump-mount.mesh in ASA weatherproof filament: 52.0 g, 2h 0m, $1.66 material + $5.01 machine = $6.67 per unit">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Revision Queue · Local <code>.bomcad/</code></strong><span>Confined SQLite store (<code>0o700</code>/<code>0o600</code>) · <code>applies_changes: false</code></span></figcaption>
+              <figcaption><strong>Exact ASA Print Costing &amp; CNC Quotes</strong><span>$1.66 material + $5.01 machine = $6.67/unit (253 layers · 52.0 g ASA)</span></figcaption>
             </figure>
             <figure class="tour-shot-card" style="margin:0">
-              <button type="button" class="shot-trigger" data-lightbox="eng-revisions-proposal" aria-label="Zoom Verified 4 mm to 6 mm Proposal">
-                <img src="../images/erp/eng-revisions-proposal.webp" width="1440" height="900" loading="lazy" alt="Verified proposal from pump-bracket-worker showing Fit Pass 0.20 mm and fresh BambuStudio 02.08.02.61 slice data">
+              <button type="button" class="shot-trigger" data-lightbox="v2-start-workspace" aria-label="Zoom Start Your Workspace">
+                <img src="../images/erp/v2-start-workspace.webp" width="1440" height="900" loading="lazy" alt="Start Your Workspace showing clean-slate company creation and 5 1-click live SQLite samples">
                 <span class="zoom-badge">Zoom</span>
               </button>
-              <figcaption><strong>Verified Proposal · SHA-256 Pinned</strong><span>Fit Pass 0.20 mm · 156 layers · 9.43 g PETG · 17/17 source files untouched</span></figcaption>
+              <figcaption><strong>Start Your Workspace (5 Live Samples)</strong><span>Open a blank SQLite company or click any of 5 persisted industry workspaces</span></figcaption>
+            </figure>
+            <figure class="tour-shot-card" style="margin:0">
+              <button type="button" class="shot-trigger" data-lightbox="eng-parts-fit" aria-label="Zoom Engineering Parts Fit">
+                <img src="../images/erp/eng-parts-fit.webp" width="1440" height="900" loading="lazy" alt="Engineering Parts Fit showing Bracket PM-0003 with 0.20 mm clearance and declared fit checks">
+                <span class="zoom-badge">Zoom</span>
+              </button>
+              <figcaption><strong>Declared Fit &amp; 0.20 mm Clearance</strong><span>Verify seated gaps, travel paths, and interferences before slicing or machining</span></figcaption>
             </figure>
           </div>
         </article>
@@ -734,48 +742,48 @@
     <div class="wrap">
       <header class="erp-section-head split-head">
         <div>
-          <div class="erp-kicker"><span class="dot"></span>4 Clients · 1 Shared Rust Engine · 1 Unified 3-Area Hierarchy</div>
-          <h2 id="mac-app-title">Native Mac, Paired Remote PWA, Web &amp; iOS/iPadOS.</h2>
-          <p class="lead">Every client speaks the exact same Engineering, Operations, and Books contracts — switch seamlessly between the unified Native Mac app, end-to-end encrypted Paired Remote PWA, 390px mobile web, and the native SwiftUI iOS/iPadOS companion.</p>
+          <div class="erp-kicker"><span class="dot"></span>Browser · Desktop · Native Mac · Paired Remote · 390px Phone</div>
+          <h2 id="mac-app-title">One Studio across every screen you carry.</h2>
+          <p class="lead">Every device connects to the same open <code>workspace.sqlite</code> files with the same Company → Area → Destinations hierarchy — browse live desktop captures, 390px phone views, Native Mac <code>Bomcad.app</code>, and end-to-end encrypted Paired Remote below.</p>
         </div>
         <div class="tcode-strip">
-          <span class="tcode ok">Native Mac</span>
-          <span class="tcode teal">E2EE Paired Remote</span>
-          <span class="tcode teal">390px Phone &amp; iOS</span>
+          <span class="tcode ok">Open SQLite</span>
+          <span class="tcode teal">390px Phone</span>
+          <span class="tcode teal">Native Mac &amp; Remote</span>
         </div>
       </header>
 
-      <div class="mac-switcher-bar" role="tablist" aria-label="Bomcad 4-client captures">
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-engineering-light" aria-selected="true">Mac · Engineering (Light)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-engineering-dark" aria-selected="false">Mac · Engineering (Dark)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-revisions-light" aria-selected="false">Mac · Revisions (Light)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-revisions-dark" aria-selected="false">Mac · Revisions (Dark)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-operations-dark" aria-selected="false">Mac · Operations (Dark)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-books-light" aria-selected="false">Mac · Books (Light)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-books-dark" aria-selected="false">Mac · Books (Dark)</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-3d" aria-selected="false">Remote · 3D</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-fit" aria-selected="false">Remote · Fit</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-revisions" aria-selected="false">Remote · Revisions</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-phone-fit" aria-selected="false">Remote Phone · Fit</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="phone-eng-fit" aria-selected="false">Phone · Fit</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="phone-eng-revisions" aria-selected="false">Phone · Revisions</button>
-        <button type="button" class="mac-tab" role="tab" data-mac-shot="phone-books-review" aria-selected="false">Phone · Books</button>
+      <div class="mac-switcher-bar" role="tablist" aria-label="Bomcad cross-device captures">
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-start-workspace" aria-selected="true">Start Workspace</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-welcome-auth" aria-selected="false">Owner Setup</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-eng-3d-stage" aria-selected="false">3D &amp; Inspector</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-eng-print-costing" aria-selected="false">Print Costing</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-books-orchard" aria-selected="false">Farm Books</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-books-service-batch" aria-selected="false">Service Billing</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-ops-cnc-quality" aria-selected="false">CNC Quality</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-ops-dense-dark-cm25" aria-selected="false">Dense Dark CM25</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-phone-390px" aria-selected="false">Phone · 390px</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="v2-phone-drawer-390px" aria-selected="false">Phone · Drawer</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-engineering-light" aria-selected="false">Mac · Engineering</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-operations-dark" aria-selected="false">Mac · Operations</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="mac-books-light" aria-selected="false">Mac · Books</button>
+        <button type="button" class="mac-tab" role="tab" data-mac-shot="remote-desktop-3d" aria-selected="false">Paired Remote</button>
       </div>
 
       <div class="mac-stage">
-        <button type="button" class="studio-frame-btn" id="mac-stage-trigger" data-lightbox="mac-engineering-light" aria-label="Zoom full-resolution client screenshot">
-          <img id="mac-stage-img" src="../images/erp/mac-engineering-light.webp" width="1600" height="1000" loading="lazy" alt="Native macOS Bomcad.app Engineering Light">
+        <button type="button" class="studio-frame-btn" id="mac-stage-trigger" data-lightbox="v2-start-workspace" aria-label="Zoom full-resolution client screenshot">
+          <img id="mac-stage-img" src="../images/erp/v2-start-workspace.webp" width="1440" height="900" loading="lazy" alt="Bomcad Start Your Workspace with 5 1-click live SQLite samples">
           <span class="zoom-badge">Enlarge capture</span>
         </button>
         <div class="mac-stage-info">
           <div>
-            <h3 id="mac-stage-title">Native Mac · Engineering (Light · 1600×1000 Retina)</h3>
-            <p id="mac-stage-desc">Native SwiftUI + Metal viewport with the unified Area switcher (Engineering | Operations | Books), 5 Engineering destinations, [3D | Print | Fit], and Revision Requests.</p>
+            <h3 id="mac-stage-title">Start Your Workspace — 5 Live Interactive Samples in 1 Click</h3>
+            <p id="mac-stage-desc">Each company lives in its own open workspace.sqlite file on your computer. Create a clean-slate business or launch Hardware, Farm, CNC, Service, or Multi-Plant samples immediately.</p>
           </div>
           <div class="mac-pill-grid" id="mac-stage-pills">
-            <span class="tcode teal">SwiftUI + Metal</span>
-            <span class="tcode teal">3 Unified Areas</span>
-            <span class="tcode teal">Revision Requests</span>
+            <span class="tcode teal">Open SQLite</span>
+            <span class="tcode teal">5 Live Samples</span>
+            <span class="tcode teal">Zero Lock-In</span>
           </div>
         </div>
       </div>
@@ -785,9 +793,9 @@
   <section class="erp-section tinted" id="beyond-sap" aria-labelledby="beyond-sap-title">
     <div class="wrap">
       <header class="erp-section-head">
-        <div class="erp-kicker">Geometry-Coupled Operations &amp; Revisions</div>
+        <div class="erp-kicker">Geometry-Coupled Operations &amp; Safe AI Agents</div>
         <h2 id="beyond-sap-title">Check the fit of a configured product.</h2>
-        <p class="lead">For teams with 3D models and configuration rules, bomcad checks clearances before a quote goes out, prices engineering changes against live stock, guides shop-floor assembly, and verifies local-agent revision proposals.</p>
+        <p class="lead">For teams with 3D models and configuration rules, bomcad checks clearances before a quote goes out, prices engineering changes against live stock, guides shop-floor assembly, and connects safely to your own AI coding agent.</p>
       </header>
 
       <!-- Live Interactive 3D Stage -->
@@ -825,9 +833,9 @@
           <div class="pick-console">
             <div class="pick-console-head">
               <span>Live Geometry Pick Output</span>
-              <button type="button" id="erp-pick-copy" class="cw-quick-btn" hidden>Copy pick</button>
+              <button type="button" id="erp-pick-copy" class="cw-quick-btn" hidden>Copy coordinates</button>
             </div>
-            <pre aria-live="polite"><code id="erp-pick-line">Click "Explore 3D Motorized Cable Reel", switch to Pick mode, and select any face or edge to inspect live pick coordinates…</code></pre>
+            <pre aria-live="polite"><code id="erp-pick-line">Click "Explore 3D Motorized Cable Reel", switch to Pick mode, and select any face or edge to inspect live coordinates…</code></pre>
             <p class="viewer-error" id="erp-viewer-error" role="status"></p>
           </div>
         </aside>
@@ -935,19 +943,19 @@
         </article>
       </div>
 
-      <!-- Proof 5 Banner: Verified Pump-Bracket Agent Revision Loop -->
+      <!-- Proof 5 Banner: Bring Your Own AI Agent Safely -->
       <div class="fifth-proof-banner">
         <div>
           <div class="tcode-strip" style="margin-bottom:0.45rem">
-            <span class="proof-card-num">05 / AGENT REVISIONS</span>
-            <span class="tcode teal">bomcad-revisions CLI</span>
-            <span class="tcode ok">0.20 mm Fit · 9.43 g PETG · +$0.022</span>
-            <span class="tcode">applies_changes: false</span>
+            <span class="proof-card-num">05 / BRING YOUR OWN AI AGENT</span>
+            <span class="tcode teal">62 MCP Tools</span>
+            <span class="tcode ok">Draft-Only bca_...</span>
+            <span class="tcode">Human Approvals</span>
           </div>
-          <h3>Human-in-the-Loop Pump-Bracket Revision Loop (4 mm → 6 mm)</h3>
-          <p>Queue a revision request from Web, Mac, Paired Remote, or iOS. Local agents rebuild and re-slice in an isolated temp directory (<code>BambuStudio 02.08.02.61</code>, 156 layers, 36m 56s) and submit SHA-256 digest-pinned proposals into <code>.bomcad/revisions.sqlite</code> for explicit human sign-off — leaving 17/17 operator source files untouched.</p>
+          <h3>Connect Claude Code, Codex, Antigravity, or OpenCode — Safely</h3>
+          <p>Zero in-app AI chat drawers and zero LLM API keys. Drop any screenshot plus the always-on right-side Properties Inspector into your agent chat, or issue a 1-click company-scoped draft token (<code>bca_...</code>) from <strong>Agents</strong> in the top bar. Agents inspect live Engineering, Operations, and Books data and stage verified drafts in <strong>Approvals</strong> — nothing posts until you click Approve.</p>
         </div>
-        <button type="button" class="button quiet" data-lightbox="eng-revisions-proposal">Inspect verified proposal</button>
+        <button type="button" class="button quiet" data-lightbox="v2-connect-agent">Inspect Agent Setup</button>
       </div>
     </div>
   </section>
@@ -955,36 +963,41 @@
   <section class="erp-section" id="benchmarks" aria-labelledby="benchmarks-title">
     <div class="wrap">
       <header class="erp-section-head">
-        <div class="erp-kicker">Try the samples locally</div>
-        <h2 id="benchmarks-title">Run VoltTrack or Pump Mount on your computer.</h2>
-        <p class="lead">With Rust installed, open a terminal in the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. Start either the 3-plant VoltTrack workspace or the Pump Mount engineering project, then open <code>localhost:3480</code> in your browser.</p>
+        <div class="erp-kicker">60-Second Quick Start</div>
+        <h2 id="benchmarks-title">Launch Bomcad Studio locally in 60 seconds.</h2>
+        <p class="lead">With Git and Rust installed, run <code>bomcad serve</code>. It prints an automatic local sign-in link (<code>http://127.0.0.1:3480/?loopback_token=...</code>) and opens straight into <strong>Start Your Workspace</strong> with five 1-click live SQLite samples (<em>Hardware D2C</em>, <em>Farm &amp; Ranch</em>, <em>CNC Job Shop</em>, <em>Local Service</em>, <em>Multi-Plant</em>) or a blank company.</p>
       </header>
 
       <!-- Run-It-Yourself CLI Command Blocks -->
       <div class="cli-grid" aria-label="Run it yourself CLI commands">
         <div class="cli-card">
           <div class="cli-card-head">
-            <span>VoltTrack FY2026 (Operations + Books)</span>
+            <span>Bomcad Studio (5 Live Samples + Clean Slate)</span>
             <button type="button" class="cli-copy-btn" data-copy-cli>Copy</button>
           </div>
-          <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
-cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
+          <pre><code>git clone https://github.com/derekbreden/bomcad
+cd bomcad
+cargo install --path crates/cli
+bomcad serve</code></pre>
         </div>
         <div class="cli-card">
           <div class="cli-card-head">
-            <span>Pump Mount (Engineering + Revisions)</span>
+            <span>Connect Your AI Agent (62 MCP Tools)</span>
             <button type="button" class="cli-copy-btn" data-copy-cli>Copy</button>
           </div>
-          <pre><code>cargo run -p bomcad-server -- --workspace examples/pump-mount
-# Open http://127.0.0.1:3480/#engineering/parts</code></pre>
+          <pre><code>claude mcp add bomcad \
+  -e BOMCAD_API_URL="http://127.0.0.1:3480/api/v2" \
+  -e BOMCAD_TENANT="sunpulse-telemetry" \
+  -e BOMCAD_TOKEN="bca_your_draft_token" \
+  -- bomcad mcp</code></pre>
         </div>
         <div class="cli-card">
           <div class="cli-card-head">
-            <span>Pump-Bracket Agent Revision Worker</span>
+            <span>Run Local 3D CAD Fit &amp; Print Checks</span>
             <button type="button" class="cli-copy-btn" data-copy-cli>Copy</button>
           </div>
-          <pre><code>python3 examples/agents/pump-bracket/worker.py \
-  --project /path/to/pump-mount-copy --once</code></pre>
+          <pre><code>bomcad --root examples/pump-mount checks
+bomcad serve --workspace examples/pump-mount</code></pre>
         </div>
       </div>
 
@@ -993,7 +1006,7 @@ cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
         <a class="ref-doc-card" href="../reference/erp-architecture/">
           <span class="tcode teal" style="align-self:flex-start">Architecture</span>
           <strong>ERP Architecture →</strong>
-          <p>Progressive formality (Tier 0–4), all 22 Rust ERP crates, dual-SAP S/4 + B1 federation, 7-country packs, and verified benchmarks.</p>
+          <p>Progressive formality, database-per-tenant open SQLite files, dual-SAP read-only federation, 7-country packs, and verified benchmarks.</p>
         </a>
         <a class="ref-doc-card" href="../reference/sap-crosswalk/">
           <span class="tcode teal" style="align-self:flex-start">114 Entries</span>
@@ -1003,12 +1016,12 @@ cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
         <a class="ref-doc-card" href="../reference/erp-contracts/">
           <span class="tcode teal" style="align-self:flex-start">GL 1100–6110</span>
           <strong>ERP Data &amp; GL Contracts →</strong>
-          <p>Append-only EventStore persistence, canonical chart of accounts, RBAC permission matrix, and compliance boundaries.</p>
+          <p>Append-only ledger persistence, canonical chart of accounts, permission boundaries, and statutory compliance rules.</p>
         </a>
         <a class="ref-doc-card" href="../reference/server-api/">
-          <span class="tcode teal" style="align-self:flex-start">REST · SSE · OData v4</span>
-          <strong>Server &amp; Revisions API →</strong>
-          <p>Workspace bundle layout, Engineering Revisions, Books, REST + SSE + mounted S/4 OData v4 endpoints, and RBAC headers.</p>
+          <span class="tcode teal" style="align-self:flex-start">REST · MCP · OData v4</span>
+          <strong>Server, MCP &amp; OData API →</strong>
+          <p>Database-per-tenant <code>workspace.sqlite</code> layout, v2 REST endpoints, 62-tool MCP server, and optional read-only S/4 OData v4.</p>
         </a>
       </div>
     </div>
@@ -1036,14 +1049,14 @@ cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
         <h3 id="lb-title">Screenshot Preview</h3>
       </div>
       <div class="lb-actions">
-        <span class="soft num" id="lb-counter" style="font-size:0.8rem;margin-right:0.35rem">1 / 41</span>
+        <span class="soft num" id="lb-counter" style="font-size:0.8rem;margin-right:0.35rem">1 / 46</span>
         <button type="button" class="lb-btn" id="lb-prev" aria-label="Previous capture">← Prev</button>
         <button type="button" class="lb-btn" id="lb-next" aria-label="Next capture">Next →</button>
         <button type="button" class="lb-btn" id="lb-close" aria-label="Close lightbox">✕ Esc</button>
       </div>
     </header>
     <div class="lb-stage">
-      <img id="lb-img" src="../images/erp/overview-light-comfortable.webp" width="1440" height="900" alt="">
+      <img id="lb-img" src="../images/erp/v2-start-workspace.webp" width="1440" height="900" alt="">
     </div>
     <footer class="lb-footer">
       <p class="lb-caption" id="lb-caption"></p>
@@ -1052,6 +1065,6 @@ cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
   </div>
 </dialog>
 
-<script type="module" src="./erp-site.js?v=4"></script>
+<script type="module" src="./erp-site.js?v=5"></script>
 </body>
 </html>

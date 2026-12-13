@@ -1,11 +1,13 @@
 {
   "name": "bomcad-local",
+  "description": "Bomcad's first-party agent plugin across Engineering (3D CAD, CNC, BOM, ECO), Operations (MRP II, Quality/CoCs, SAP HANA sandbox), Books (dual-basis accounting), and Human-Gated Approvals.",
   "interface": {
     "displayName": "Bomcad"
   },
   "plugins": [
     {
       "name": "bomcad",
+      "description": "62-tool MCP server and skills (bomcad-3d, bomcad-books, bomcad-ops) for Bomcad Engineering, Operations, Books, and human-gated Approvals.",
       "source": {
         "source": "local",
         "path": "./plugin"

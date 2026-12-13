@@ -1,48 +1,63 @@
 ---
 name: bomcad-ops
 description: >-
-  Operate Bomcad Operations, MRP (MD04/MD07), inventory, purchasing, builds,
-  and ECOs from Claude Code, Antigravity, Codex, or OpenCode: query all 21
-  master entities, run branchable MRP what-if simulations and deterministic
-  analyzers, stage verified PO, Build, and ECO proposals into Pending Review,
-  and return clickable deep links.
+  Operate Bomcad Operations, multi-plant MRP II (MD04/MD07/pegging), CNC job
+  costing and remnants, fail-closed Quality/CoCs, ECO blast radius, SAP HANA
+  read-only sandboxes, inventory, purchasing, and builds from Claude Code,
+  Codex, Antigravity, or OpenCode: query live state, stage verified operational
+  proposals into Approvals, and return clickable deep links.
 ---
 
 # Bomcad Operations
 
-Use the `bomcad` MCP server to inspect master data, live FIFO stock, MRP requirements (`MD04` Stock/Requirements List and `MD07` Collective MRP Overview workflows), multi-plant ATP/CTP, and deterministic analyzers — then stage verified operational drafts into Bomcad's human **Pending Review** inbox.
+Use the `bomcad` MCP server to inspect master data, live FIFO stock and bar-stock remnants, multi-plant MRP II (`MD04` Stock/Requirements, `MD07` Controller Exception Cockpit, multi-level upward pegging), Shop Floor job costing, fail-closed Quality/CoC readiness, ECO blast radius, and read-only SAP HANA sandboxes — then stage deterministically verified drafts into Bomcad's human **Approvals** (`Pending Review`) inbox. There is no in-app AI chat and no direct operational posting by agents.
 
-## 1. Inspect master data, stock, and MRP state (strictly read-only)
+## 1. Read Properties Inspector screenshots & locate `tenant_dir`
 
-- `master_search` — search any or all 21 master entity kinds in a tenant's `TenantDb` (`company`, `plant`, `warehouse_bin`, `customer`, `vendor`, `item`, `service_item`, `bom`, `routing`, `work_center`, `sales_order`, `quote_estimate`, `work_order`, `purchase_order`, `purchase_requisition`, `planned_order`, `fixed_asset`, `loan`, `tax_profile`, `recurring_schedule`, `bank_connection`).
-- `books_stock` — inspect live FIFO inventory balances, lot valuation, WIP value, GL inventory reconciliation, and bar-stock remnants (e.g. `6061` bar stock).
-- `erp_overview` — executive KPIs replayed live from an Enterprise Workspace (multi-plant stock valuation, exact `0.00` GL reconciliation, MRP exceptions, ETO Earned Value, ECOs).
-- `erp_what_if` — run an isolated branchable MRP + Finite-Capacity APS What-If simulation (`InMemoryEventStore::fork_from`) for rush orders, supplier lead-time spikes, or work-center outages without mutating workspace state.
-- `erp_atp` — evaluate live Multi-Plant Available-to-Promise and Finite-Capacity Capable-to-Promise across plants and intercompany STO lanes.
-- `erp_configure` — run the live 3D geometry-coupled CPQ configurator (`VT-MCR`, `HSM-CFG`) with real `bomcad-fit` clearance verification.
-- `erp_pick_spare` — resolve a 3D solid pick on a shipped serialized field asset through ECO supersession chains and retrofit adapter kits.
-- `erp_reconcile_hsm` — verify acyclic BOM integrity and exact-cent spend reconciliation on a hardware-studio ledger in an isolated temporary store.
-- `proposals_list` — review existing staged proposals in `proj_proposals` before creating new ones.
+- **Properties Inspector screenshots**: When the user shares a screenshot of Bomcad's always-on right-side **Properties Inspector** showing a part, work order, purchase order, MRP exception, remnant, CoC, or SAP HANA record, read exact IDs, plant codes, dates, quantities, and company codes directly from the image.
+- **Tenant database path**: Pass `tenant_dir` as the absolute path to `<workspace>/.bomcad/v2/tenants/<slug>` (containing `workspace.sqlite`) — or `$BOMCAD_DATA_DIR/v2/tenants/<slug>`. Legacy v1 ERP tools also accept `workspace` when inspecting older `server.sqlite` / `state/erp_state.json` folders.
 
-## 2. Run isolated deterministic analyzers
+## 2. Inspect Master Data, Inventory & Live Multi-Plant MRP II (strictly read-only)
 
-All `erp_copilot_*` tools run inside isolated in-memory forks and never mutate live workspaces:
+- `master_search` — search any or all 21 master entity kinds in `TenantDb` (`company`, `plant`, `warehouse_bin`, `customer`, `vendor`, `item`, `service_item`, `bom`, `routing`, `work_center`, `sales_order`, `quote_estimate`, `work_order`, `purchase_order`, `purchase_requisition`, `planned_order`, `fixed_asset`, `loan`, `tax_profile`, `recurring_schedule`, `bank_connection`).
+- `books_stock` — live FIFO stock positions, lot valuation, WIP balance, GL inventory reconciliation, and bar-stock remnants summary.
+- `remnants_list` — detailed bar-stock remnants from `RemnantLedger` and `StockLedger` with remaining usable length, saw kerf, valuation, rack location, heat number, MTR attachment, and DFARS melt-country compliance.
+- `mrp_md04` — live SAP-grade multi-plant MRP II (`run_mrp_v2`) Stock/Requirements (`MD04`) lists, planned orders, and OMDU exceptions hydrated directly from `TenantDb` (preserving Q/E/O/InTransit stock isolation, FEFO `vfdat`, EORD source lists, EQUK quotas, and firmed PLOs).
+- `mrp_md07` — live `MD07` Collective MRP Controller Exception Cockpit (`build_md07_cockpit`) and persisted exception triage records, filterable by plant and `mrp_controller` (`DISPO`).
+- `mrp_pegging` — multi-level upward pegging (`trace_supply_to_root_demands`) tracing any `PO-*-L*`, `WO-*`, `PLO-*`, or `STO-*` up to its exact root Sales Orders, ETO WBS projects, or PIR forecasts.
+- `proposals_list` — review existing staged proposals in `proj_proposals` before proposing duplicates.
 
-- `erp_copilot_shortage` — analyze MRP shortages, cross-plant STO transfers, vendor expedites, and real `bomcad-fit` 3D substitute candidates.
-- `erp_copilot_invoice_match` — validate and 3-way-match incoming XRechnung XML, CFDI 4.0 XML, EDI X12 `810`, or SAP IDoc `INVOIC02` invoices against Purchase Orders and Goods Receipts.
-- `erp_copilot_sap_repair` — audit SAP S/4HANA and Business One CSV extracts for UoM defects, BOM cycles, intercompany price breaks, and blind stockouts.
-- `erp_approval_queue` — inspect workspace copilot proposals with RBAC metadata and structured evidence.
+## 3. CNC Job Costing, Quality/CoC, ECO Blast Radius & ERP Simulations (strictly read-only)
 
-## 3. Stage verified operational proposals with `propose_*`
+- `work_order_costing` — live Quoted-vs-Actual `JobCostingSheet` for a Work Order (net material less remnant credits, setup vs. run labor, machine overhead, lights-out spindle hours, outside processing, scrap, tooling, effective shop rate, and variances).
+- `quality_coc_status` — fail-closed Certificate of Conformance (CoC) readiness validator (`QualityEngine::validate_coc_readiness`) reporting `COC_EVIDENCE_MISSING` / `COC_INSPECTION_FAILED` or full inspection, calibrated-gauge, and NCR readiness.
+- `eco_blast_radius` — live 3D CAD + ERP ECO Blast-Radius Analyzer quantifying subtractive-CNC rework impossibility, per-op WIP splits, scrap write-offs, Customer Change Order quote deltas, and disposition actions.
+- `quote_matrix_evaluate` — mutually exclusive multi-quantity CNC RFQ pricing matrix (`JobQuoteCostModelV2`) across tiers (never summed).
+- `cnc_analyze_part` & `cnc_analyze_gcode` — 3D CNC billet/DFM/turning analysis and Fanuc/Haas/Mazak/Siemens NC G-code parsing + CAD SHA-256 staleness verification.
+- `erp_overview`, `erp_what_if` (isolated branchable MRP II + finite-capacity APS simulation via `InMemoryEventStore::fork_from`), `erp_atp` (multi-plant ATP/CTP across STO transfer lanes), `erp_configure` (3D geometry-coupled CPQ with `bomcad-fit`), `erp_pick_spare` (serialized field twin ECO supersession), and `erp_reconcile_hsm`.
+- Isolated deterministic analyzers (in-memory forks, never mutating live workspaces): `erp_copilot_shortage`, `erp_copilot_invoice_match` (XRechnung / CFDI 4.0 / EDI X12 `810` / SAP IDoc `INVOIC02` 3-way match), `erp_copilot_sap_repair`, and `erp_approval_queue`.
 
-Never assume an operational write happened automatically. Stage verified drafts through deterministic Rust pre-flight checks into `TenantDb` (`proj_proposals`):
+## 4. Inspect Read-Only SAP HANA Sandboxes (strictly read-only)
 
-- `propose_po` — stage a Purchase Order with exact **6-decimal-place** unit costs (`unit_cost_6dp`, e.g. `"1.333333"` per inch of bar stock) and optional `landed_cost_estimate` (freight, duty, handling allocated by `value` or `quantity`).
-- `propose_build` — stage a multi-component BOM build with direct labor, overhead, outside processing, scrap, optional serial validation (exact count + uniqueness), acyclic BOM validation, and live FIFO stock coverage checks (set `require_stock_available: true` to fail closed on any shortage).
-- `propose_eco` — stage an Engineering Change Order with revision progression, acyclic BOM redlines, and optional live 3D `bomcad-fit` clearance verification (fails closed on clash) and `bomcad-compare` geometry diff evidence.
+- `hana_coverage` — SAP HANA Sandbox import coverage scorecard, GDPR/policy exclusions, `0L`/`2L`/`MBEW`/`TCURX`/`MANDT` tie-outs, and bounded inline previews (<= 100 rows) of preserved `Z*` custom tables.
+- `hana_lineage` — lossless SAP source column lineage and `ZZ_*` append extension fields per Bomcad entity or SAP table.
+- `hana_search_extensions` — full-text search across every preserved SAP `ZZ_*` append column and `Z*` custom table row.
+- `hana_compare_source` — live `TenantDb` GL (`ACDOCA`), open PO, open SO, and stock bucket reconciliation against the baseline SAP HANA snapshot or a live read-only SQLite/CSV HANA mirror.
 
-## 4. Return clickable deep links for human sign-off
+## 5. Stage verified operational proposals with `propose_*`
 
-Every `propose_*` call returns the verified `ProposalRecord` plus `deep_link` (`web_route` and `bomcad_uri`, e.g. `/operations/US01/proposals/PROP-...` and `bomcad://operations/US01/proposals/PROP-...`, or `/engineering/...` for ECOs). Always include:
-1. Key deterministic numbers verified (6-dp unit costs, landed allocations, BOM requirements, FIFO coverage, or 3D clearance mm).
-2. The clickable `deep_link` so the buyer, planner, or engineer can open Bomcad's **Pending Review** inbox and approve with one click.
+Never assume an operational change was posted automatically. Stage verified drafts through deterministic Rust pre-flight checks into `TenantDb` (`proj_proposals`) — 6 operational/engineering tools below (alongside the 5 Books tools = 11 `propose_*` tools platform-wide):
+
+- `propose_po` — Purchase Order with exact **6-decimal-place** unit costs (`unit_cost_6dp`, e.g. `"1.333333"` per inch of bar stock) and optional `landed_cost_estimate` (freight, duty, handling allocated by `value` or `quantity`).
+- `propose_build` — multi-component BOM build with direct labor, overhead, outside processing, scrap, optional serial validation, acyclic BOM check, and live FIFO stock coverage (`require_stock_available: true` fails closed on shortage).
+- `propose_mrp_reschedule` — OMDU `reschedule_po`, `cancel_po`, or `reschedule_wo` proposal verified against live documents and dates.
+- `propose_stock_transfer` — `SOBSL=40` cross-plant Stock Transfer Order verifying live source plant unrestricted stock (**strictly excluding Project Q-Stock**) and failing closed on shortage.
+- `propose_bom_substitute` — BOM substitute swap gated by live 3D `bomcad-fit` clearance verification (`cad_project` + `fit_id`/`fit_a`+`fit_b`) or verified gap/interference measurements, failing closed on any clash.
+- `propose_eco` — Engineering Change Order with revision progression, acyclic BOM redlines, and optional live 3D `bomcad-fit` clearance + `bomcad-compare` geometry diff evidence.
+- (Use `propose_quote` when staging an RFQ customer quote or mutually exclusive CNC Qty-Break matrix into Approvals.)
+
+## 6. Return clickable deep links for 1-click human sign-off
+
+Every `propose_*` call returns the verified `ProposalRecord` plus `deep_link` (`web_route` and `bomcad_uri`, e.g. `/operations/US01/proposals/PROP-...` and `bomcad://operations/US01/proposals/PROP-...`). Always include:
+1. The exact deterministic figures verified (6-dp costs, landed allocations, FIFO/unrestricted coverage, OMDU dates, job variances, or 3D clearance mm).
+2. The clickable `deep_link` so the buyer, planner, or engineer opens Bomcad's **Approvals** (`Pending Review`) inbox and approves with one click.

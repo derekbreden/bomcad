@@ -1,6 +1,6 @@
 {
   "name": "bomcad-local",
-  "description": "Bomcad's first-party agent plugin for hardware projects and 3D CAD models.",
+  "description": "Bomcad's first-party agent plugin across Engineering (3D CAD, CNC, BOM, ECO), Operations (MRP II, Quality/CoCs, SAP HANA sandbox), Books (dual-basis accounting), and Human-Gated Approvals.",
   "owner": {
     "name": "Derek Bredensteiner",
     "url": "https://bomcad.com"
@@ -9,7 +9,7 @@
     {
       "name": "bomcad",
       "source": "./plugin",
-      "description": "Measure and check hardware projects with Bomcad: parts, BOM, clearances, fits, prints, pictures of 3D CAD models, and links into Bomcad for Mac.",
+      "description": "62-tool MCP server and skills (bomcad-3d, bomcad-books, bomcad-ops) for Bomcad Engineering (3D CAD, CNC/G-code, fits, prints, BOM, ECO blast radius), Operations (MRP II MD04/MD07/pegging, job costing, Quality/CoCs, SAP HANA read-only sandbox), Books (dual-basis Cash & Accrual accounting, bank recon, 1099s), and 11 human-gated propose_* write-staging tools into Approvals.",
       "category": "development"
     }
   ]

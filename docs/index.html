@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad · Build hardware with your coding agent</title>
-<meta name="description" content="One workspace for Engineering, Operations, and Books across Mac, web, paired remote, and iOS. Share 3D models, print files, clearances, and company records with your agent.">
-<meta property="og:title" content="bomcad · Build hardware with your coding agent">
-<meta property="og:description" content="Engineering, Operations, and Books in one platform across Mac, web, paired remote, and iOS — with verified agent design revisions.">
-<meta property="og:image" content="https://bomcad.com/images/hero-3d-1600.webp">
-<meta property="og:image:alt" content="The pump mount assembly open in bomcad on Mac with Engineering, Parts, and Revision Requests">
+<title>bomcad · Engineering, Operations, and Books in one open workspace</title>
+<meta name="description" content="One local-first workspace for Engineering, Operations, and Books — backed by open SQLite files on your computer, live 3D models, print &amp; CNC costing, double-entry books, and 62 draft-only AI agent tools.">
+<meta property="og:title" content="bomcad · Engineering, Operations, and Books in one open workspace">
+<meta property="og:description" content="Database-per-tenant open SQLite files for hardware founders, CNC job shops, farms &amp; local trades, and multi-plant teams — bring your own AI agent safely.">
+<meta property="og:image" content="https://bomcad.com/images/erp/v2-eng-3d-stage.webp">
+<meta property="og:image:alt" content="Bomcad Studio showing the pump mount 3D assembly in Engineering with dual inch/mm Properties Inspector and Company to Area to Destinations navigation">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="brand/favicon-180.png">
 <link rel="stylesheet" href="site.css">
-<link rel="stylesheet" href="erp-workflows.css?v=4">
-<script type="module" src="erp-workflows.js?v=4"></script>
+<link rel="stylesheet" href="erp-workflows.css?v=5">
+<script type="module" src="erp-workflows.js?v=5"></script>
 </head>
 <body class="home">
 <a class="skip" href="#content">Skip to content</a>
@@ -34,8 +34,8 @@
   <section class="hero" aria-labelledby="top">
     <div class="wrap">
       <div>
-        <h1 id="top">Build your product <span>with your agent.</span></h1>
-        <p class="lead">One workspace for Engineering, Operations, and Books — on Mac, web, paired remote, and iOS. Share the same 3D models, print files, materials, and ledger from the first prototype to the next batch.</p>
+        <h1 id="top">Build products, run operations, <span>own your books.</span></h1>
+        <p class="lead">One local-first workspace for Engineering, Operations, and Books — stored in open SQLite files on your own computer. Inspect 3D assemblies, quote prints and CNC jobs, close your books, and bring your own AI agent safely.</p>
         <div class="actions">
           <a class="button" href="#site" id="try-model">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
@@ -43,14 +43,137 @@
             </svg>
             Try the 3D model
           </a>
-          <a class="more" href="#get">Build from source</a>
+          <a class="more" href="#get">Try in 60 seconds</a>
+          <a class="more" href="erp/">Explore ERP</a>
         </div>
       </div>
-      <a class="shot" href="images/hero-3d-1600.webp" title="View the assembly at full size">
-        <img src="images/hero-3d-1600.webp" srcset="images/hero-3d-960.webp 960w, images/hero-3d-1600.webp 1600w"
-             sizes="(max-width: 48rem) 92vw, (max-width: 79rem) 48vw, 38rem" width="1600" height="1000" fetchpriority="high"
-             alt="The pump mount open in Bomcad for Mac, showing the unified Engineering sidebar, 3D assembly, and Revision Requests button.">
+      <a class="shot" href="images/erp/v2-eng-3d-stage.webp" title="View Bomcad Studio Parts &amp; 3D Stage at full size">
+        <img src="images/erp/v2-eng-3d-stage.webp" width="1440" height="900" fetchpriority="high"
+             alt="Bomcad Studio Parts &amp; 3D Stage showing the 6-solid pump mount assembly in WebGL2 with Company, Area, and Destinations on the left and the always-on Properties Inspector showing dual inch and millimeter bounds on the right.">
       </a>
+    </div>
+  </section>
+
+  <section class="worlds-band" id="worlds" aria-labelledby="worlds-title">
+    <div class="wrap">
+      <header class="worlds-head">
+        <p class="erp-eyebrow">Database-per-tenant · Open SQLite · MIT Licensed</p>
+        <h2 id="worlds-title">Start from your world.</h2>
+        <p class="lead">Every business lives in its own open <code>workspace.sqlite</code> file on your computer — zero vendor lock-in. Start from a clean slate or explore five live interactive samples in one click.</p>
+      </header>
+
+      <div id="worlds-showcase">
+        <div class="worlds-tabs" role="tablist" aria-label="Choose your business workflow">
+          <button type="button" class="erp-tab" role="tab" id="world-tab-hardware" aria-controls="world-panel-hardware" aria-selected="true">
+            <span class="erp-tab-code">3D + BOM + Books</span>
+            <span class="erp-tab-name">Hardware &amp; 3D Products</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="world-tab-cnc" aria-controls="world-panel-cnc" aria-selected="false" tabindex="-1">
+            <span class="erp-tab-code">STEP + Gauges + CoCs</span>
+            <span class="erp-tab-name">CNC &amp; Job Shops</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="world-tab-books" aria-controls="world-panel-books" aria-selected="false" tabindex="-1">
+            <span class="erp-tab-code">Open SQLite · Zero Lock-In</span>
+            <span class="erp-tab-name">Farms, Trades &amp; Small Business</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="world-tab-enterprise" aria-controls="world-panel-enterprise" aria-selected="false" tabindex="-1">
+            <span class="erp-tab-code">Dense Dark · MD04 · CM25</span>
+            <span class="erp-tab-name">Multi-Plant &amp; SAP Alternative</span>
+          </button>
+        </div>
+
+        <div class="world-card" id="world-panel-hardware" role="tabpanel" aria-labelledby="world-tab-hardware">
+          <div class="world-copy">
+            <h3>Hardware &amp; 3D Products</h3>
+            <p class="world-lead">Go from live 3D assemblies and exact print costing to shortage-checked builds and landed-cost books in one window.</p>
+            <ul class="world-list">
+              <li>Inspect <code>.mesh</code>, <code>.glb</code>, <code>.stl</code>, <code>.step</code>, and <code>.3mf</code> assemblies in WebGL2 with dual inch/mm measurements in the always-on Properties Inspector.</li>
+              <li>Calculate real ASA, PETG, PLA, and PA12-CF print runs (material + machine time) and catch BOM shortages before placing supplier POs.</li>
+              <li>Drop any screenshot straight into Claude Code, Codex, Antigravity, or OpenCode — or connect live via 62 draft-only MCP tools.</li>
+            </ul>
+            <div class="world-actions">
+              <a class="button" href="#get">Try in 60 seconds</a>
+              <a class="more" href="#site">Try the live 3D model</a>
+            </div>
+          </div>
+          <figure class="world-media">
+            <a class="shot" href="images/erp/v2-eng-3d-stage.webp" title="View Parts &amp; 3D Studio Stage at full size">
+              <img src="images/erp/v2-eng-3d-stage.webp" width="1440" height="900" loading="lazy"
+                   alt="Sunpulse Telemetry Parts &amp; 3D stage displaying the 6-solid pump-mount.mesh assembly with dual inch/mm dimensions in the right-hand Properties Inspector.">
+            </a>
+            <figcaption><strong>Sunpulse Telemetry sample</strong>Parts &amp; 3D Stage with WebGL2 viewer, dual inch/mm Properties Inspector, and live stock coverage.</figcaption>
+          </figure>
+        </div>
+
+        <div class="world-card" id="world-panel-cnc" role="tabpanel" aria-labelledby="world-tab-cnc" hidden>
+          <div class="world-copy">
+            <h3>CNC &amp; Job Shops</h3>
+            <p class="world-lead">Quote billets from STEP and 3MF models, track bar remnants and machining time, and ship honest quality packets.</p>
+            <ul class="world-list">
+              <li>Estimate billet sizing, CNC milling and turning toolpaths (<code>.nc</code>), and reusable bar remnants right alongside the 3D solid.</li>
+              <li>Maintain an ISO 17025 gauge calibration registry, ballooned Final FAT inspection plans, and non-conformance logs per work order.</li>
+              <li>Keep Certificates of Conformance and AS9102 FAI packets locked automatically until calibrated physical measurements are recorded.</li>
+            </ul>
+            <div class="world-actions">
+              <a class="button" href="#get">Try in 60 seconds</a>
+              <a class="more" href="erp/#modules">Explore Operations &amp; Quality</a>
+            </div>
+          </div>
+          <figure class="world-media">
+            <a class="shot" href="images/erp/v2-ops-cnc-quality.webp" title="View CNC Quality &amp; CoCs screen at full size">
+              <img src="images/erp/v2-ops-cnc-quality.webp" width="1440" height="900" loading="lazy"
+                   alt="Redstone Precision CNC Quality, CoC &amp; Cert Packets showing locked CoC pending inspection, calibrated ISO 17025 micrometer, ballooned Final FAT plan, and 3D bounds in the Properties Inspector.">
+            </a>
+            <figcaption><strong>Redstone Precision CNC sample</strong>ISO 17025 calibrated gauges, ballooned Final FAT plans, and inspection-gated Certificates of Conformance.</figcaption>
+          </figure>
+        </div>
+
+        <div class="world-card" id="world-panel-books" role="tabpanel" aria-labelledby="world-tab-books" hidden>
+          <div class="world-copy">
+            <h3>Farms, Trades &amp; Small Business</h3>
+            <p class="world-lead">Leave QuickBooks subscription lock-in behind with plain-English double-entry books you own outright in SQLite.</p>
+            <ul class="world-list">
+              <li>Switch live between Cash and Accrual Profit &amp; Loss, Schedule F farm enterprises, equipment &amp; loans, and 1-click CPA <code>.zip</code> exports.</li>
+              <li>Manage recurring service routes, log field visits on a 390px phone, and post Friday batch invoices in a single click.</li>
+              <li>Import QuickBooks or bank CSV statements into a local <code>workspace.sqlite</code> file that stays readable and exportable forever.</li>
+            </ul>
+            <div class="world-actions">
+              <a class="button" href="#get">Try in 60 seconds</a>
+              <a class="more" href="erp/#modules">Explore Company Books</a>
+            </div>
+          </div>
+          <figure class="world-media">
+            <a class="shot" href="images/erp/v2-books-orchard.webp" title="View Cash-Basis Farm Books at full size">
+              <img src="images/erp/v2-books-orchard.webp" width="1440" height="900" loading="lazy"
+                   alt="Cedar Ridge Orchard &amp; Cider Mill LLC Books Reports &amp; CPA view showing Cash-Basis Profit &amp; Loss with $12,800 grain and crop sales, $3,450 seeds and plants, $9,350 net income, Schedule F tax pack, and Download CPA .zip.">
+            </a>
+            <figcaption><strong>Cedar Ridge Orchard sample</strong>Cash-Basis Profit &amp; Loss ($12,800 sales, $3,450 seeds, $9,350 net cash income) with Schedule F &amp; 1-click CPA handoff.</figcaption>
+          </figure>
+        </div>
+
+        <div class="world-card" id="world-panel-enterprise" role="tabpanel" aria-labelledby="world-tab-enterprise" hidden>
+          <div class="world-copy">
+            <h3>Multi-Plant &amp; SAP Alternative</h3>
+            <p class="world-lead">Plan multi-plant MRP II, finite-capacity dispatch, and multi-currency consolidation at native Rust speed.</p>
+            <ul class="world-list">
+              <li>Work in Dense + Dark mode across <code>MD04</code> pegging, <code>MD07</code> exceptions, What-If forks, and non-overlapping <code>CM25</code> job &amp; PM breakdown swimlanes.</li>
+              <li>Consolidate multi-entity books across USD, EUR, and MXN with exact <code>0.00</code> balance proof, 7-country tax packs, and pure-Rust PDF/A-3b invoices.</li>
+              <li>Optionally shadow-audit SAP S/4HANA and SAP Business One exports read-only without touching production SAP servers.</li>
+            </ul>
+            <div class="world-actions">
+              <a class="button" href="erp/">Open ERP &amp; SAP Crosswalk</a>
+              <a class="more" href="#get">Try in 60 seconds</a>
+            </div>
+          </div>
+          <figure class="world-media">
+            <a class="shot" href="images/erp/v2-ops-dense-dark-cm25.webp" title="View Dense Dark CM25 Dispatch Board at full size">
+              <img src="images/erp/v2-ops-dense-dark-cm25.webp" width="1440" height="900" loading="lazy"
+                   alt="Midwest Hydraulic Controls Corp. Operations Planning in Dense Dark mode showing CM25 finite-capacity dispatch board with non-overlapping Job and PM Breakdown swimlanes.">
+            </a>
+            <figcaption><strong>Midwest Hydraulic Controls sample</strong>Dense + Dark finite-capacity CM25 dispatch board with non-overlapping Job and PM Breakdown swimlanes.</figcaption>
+          </figure>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -79,7 +202,7 @@
       <tbody>
         <tr>
           <td>Point to a bracket. “Thicken the foot from 4 mm to 6 mm.”</td>
-          <td>Rebuilds in an isolated copy, verifies 0.20 mm fit, re-slices in Bambu Studio, and submits a <a href="#revisions">signed revision proposal</a> — or inspect the <button class="compare" popovertarget="bracket-change">3 mm vs 4 mm side-by-side</button>.</td>
+          <td>Measures the clearance (0.20 mm), re-estimates the print cost, and stages the update in <a href="#agents">Approvals</a> — or inspect the <button class="compare" popovertarget="bracket-change">3 mm vs 4 mm side-by-side</button>.</td>
         </tr>
         <tr>
           <td>Try a connector in three openings. “This one fits.”</td>
@@ -103,7 +226,7 @@
         </tr>
       </tbody>
     </table>
-    <p class="handoff">Pick a face or edge on your Mac and choose <strong>Ask your agent…</strong>. Click <strong>Copy for Agent</strong> and paste the question into your chat. Your agent gets the exact spot you meant and can send back a <a href="reference/links/">link to the result</a>. <a class="more" href="#connect">Connect your agent</a></p>
+    <p class="handoff">Zero built-in AI chat boxes and zero LLM API keys inside Bomcad. Click any 3D part, face, invoice, or order so its exact IDs, dimensions, and balances appear in the always-on <strong>Properties Inspector</strong> — screenshot straight into Claude Code, Codex, Antigravity, or OpenCode, or connect live through our <strong>62-tool draft-only MCP plugin</strong>. <a class="more" href="#agents">See how AI agents connect safely</a></p>
     <div id="bracket-change" popover role="dialog" aria-labelledby="change-title">
       <header>
         <h3 id="change-title">A thicker foot for the bracket</h3>
@@ -130,7 +253,7 @@
       <div class="explain">
         <h2 id="site-title">Take a closer look.</h2>
         <p>Drag to rotate the pump mount. Select the bracket to see it through the other parts.</p>
-        <p>Switch to <strong>Pick</strong> and choose a face or edge. Paste the selection into your agent’s chat and ask, “What does this touch? Show me the clearance.”</p>
+        <p>Switch to <strong>Pick</strong> and select any face or edge to reveal its exact coordinates and part ID — screenshot the stage with the Properties Inspector or paste the coordinates into your coding agent.</p>
         <p><a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
       </div>
       <div id="viewer-box">
@@ -174,55 +297,80 @@
   <section id="platform" class="platform-band" aria-labelledby="platform-title">
     <div class="wrap">
       <header class="platform-head">
-        <p class="erp-eyebrow">One platform · 3 areas · 4 clients</p>
+        <p class="erp-eyebrow">Company → Area → Destinations · Open SQLite</p>
         <h2 id="platform-title">Engineering, Operations, and Books in one place.</h2>
-        <p class="lead">Every client — Web Desktop, 390px Phone, Paired Remote PWA, and Native Mac &amp; iOS/iPadOS — follows the same clear hierarchy: pick an Area, stay inside your Project, Workspace, or Company, and switch cleanly between destinations.</p>
+        <p class="lead">Every screen follows one calm hierarchy — choose your <strong>Company</strong> first, switch <strong>Area</strong> (<code>Engineering | Operations | Books</code>) second, and open <strong>Destinations</strong> third — paired with an always-on right-side Properties Inspector and first-class Light, Dark, Comfortable, and Dense modes across Desktop, Phone, Mac, and Paired Remote.</p>
         <div class="area-pills" aria-label="Three platform areas">
-          <span class="area-pill">Engineering <small>Parts · Materials · Checks · Changes · Guides</small></span>
-          <span class="area-pill">Operations <small>12 manufacturing, inventory, MES &amp; compliance views</small></span>
-          <span class="area-pill">Books <small>Review · Money out · Money in · Banking · Builds &amp; close</small></span>
+          <span class="area-pill">Engineering <small>Parts &amp; 3D · CNC &amp; 3D Print · Materials &amp; BOM · Fit &amp; Checks · Changes &amp; ECO</small></span>
+          <span class="area-pill">Operations <small>Overview · Approvals · Planning (MD04/CM25) · Inventory · Shop Floor · Quality &amp; CoCs</small></span>
+          <span class="area-pill">Books <small>Overview · Money In · Money Out · Banking &amp; Recon · Reports &amp; CPA · Equipment, Loans &amp; Tax</small></span>
         </div>
       </header>
 
       <div class="client-stage" id="client-showcase">
-        <div class="client-tabs" role="tablist" aria-label="Bomcad clients">
-          <button type="button" class="erp-tab" role="tab" id="client-tab-web" aria-controls="client-panel-web" aria-selected="true">
+        <div class="client-tabs" role="tablist" aria-label="Bomcad screens across devices">
+          <button type="button" class="erp-tab" role="tab" id="client-tab-start" aria-controls="client-panel-start" aria-selected="true">
+            <span class="erp-tab-code">Open SQLite · 5 Samples</span>
+            <span class="erp-tab-name">Start Your Workspace</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="client-tab-web" aria-controls="client-panel-web" aria-selected="false" tabindex="-1">
             <span class="erp-tab-code">Browser · 1440×900</span>
             <span class="erp-tab-name">Web Desktop</span>
           </button>
           <button type="button" class="erp-tab" role="tab" id="client-tab-phone" aria-controls="client-panel-phone" aria-selected="false" tabindex="-1">
             <span class="erp-tab-code">Mobile · 390×844</span>
-            <span class="erp-tab-name">Phone Web &amp; iOS</span>
+            <span class="erp-tab-name">390px Phone</span>
           </button>
           <button type="button" class="erp-tab" role="tab" id="client-tab-remote" aria-controls="client-panel-remote" aria-selected="false" tabindex="-1">
-            <span class="erp-tab-code">E2EE PWA · QR Pair</span>
-            <span class="erp-tab-name">Paired Remote</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="client-tab-mac" aria-controls="client-panel-mac" aria-selected="false" tabindex="-1">
-            <span class="erp-tab-code">SwiftUI + Metal</span>
-            <span class="erp-tab-name">Native Mac</span>
+            <span class="erp-tab-code">E2EE PWA · Bomcad.app</span>
+            <span class="erp-tab-name">Paired Remote &amp; Mac</span>
           </button>
         </div>
 
-        <figure class="erp-panel" id="client-panel-web" role="tabpanel" aria-labelledby="client-tab-web">
+        <figure class="erp-panel" id="client-panel-start" role="tabpanel" aria-labelledby="client-tab-start">
           <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
             <div class="erp-chrome" aria-hidden="true">
               <span class="erp-dots"><i></i><i></i><i></i></span>
-              <span class="erp-url">localhost:3480/#engineering/parts?part=PM-0003&amp;mode=fit</span>
-              <span class="erp-chrome-badge">Engineering · Fit</span>
+              <span class="erp-url">127.0.0.1:3480 · Start Your Workspace</span>
+              <span class="erp-chrome-badge">Database-per-tenant</span>
             </div>
-            <a class="erp-shot-link" href="images/erp/eng-parts-fit.webp" title="Open Web Desktop Engineering Fit screenshot">
-              <img src="images/erp/eng-parts-fit.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Web Desktop in Engineering Parts Fit mode showing Bracket PM-0003 with 0.20 mm clearance, Frame viewer button, Declared fit selector, and Revision requests.">
+            <a class="erp-shot-link" href="images/erp/v2-start-workspace.webp" title="Open Start Your Workspace screenshot at full size">
+              <img src="images/erp/v2-start-workspace.webp" width="1440" height="900" loading="lazy"
+                   alt="Bomcad Start Your Workspace showing Create Your Own Business with QuickBooks/Bank CSV and 3D CAD options alongside 5 1-click live interactive SQLite samples.">
             </a>
           </div>
           <figcaption class="erp-caption">
             <div class="erp-caption-copy">
-              <strong>Web Desktop Workbench</strong>
-              <span>Switch between <code>3D</code>, <code>Print</code>, and <code>Fit</code> on the same selected part with a single <code>Frame</code> camera control, declared clearances, priced materials, and an inline Revision requests drawer.</span>
+              <strong>Start Your Workspace in 60 Seconds</strong>
+              <span>Run <code>bomcad serve</code> to sign in automatically on your machine, then launch a clean-slate company or click any of five persisted SQLite samples (<em>Sunpulse Telemetry</em>, <em>Cedar Ridge Orchard</em>, <em>Redstone Precision</em>, <em>Sparkline Exterior</em>, <em>Midwest Hydraulic Controls</em>).</span>
             </div>
             <div class="erp-caption-meta">
-              <a class="erp-full-link" href="images/erp/eng-parts-fit.webp">Full size ↗</a>
+              <a class="erp-full-link" href="images/erp/v2-welcome-auth.webp">Local owner setup ↗</a>
+              <a class="erp-full-link" href="images/erp/v2-start-workspace.webp">Full size ↗</a>
+            </div>
+          </figcaption>
+        </figure>
+
+        <figure class="erp-panel" id="client-panel-web" role="tabpanel" aria-labelledby="client-tab-web" hidden>
+          <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
+            <div class="erp-chrome" aria-hidden="true">
+              <span class="erp-dots"><i></i><i></i><i></i></span>
+              <span class="erp-url">127.0.0.1:3480 · Sunpulse Telemetry · Engineering › CNC &amp; 3D Print</span>
+              <span class="erp-chrome-badge">ASA · $6.67 / unit</span>
+            </div>
+            <a class="erp-shot-link" href="images/erp/v2-eng-print-costing.webp" title="Open Exact 3D Print Costing screenshot at full size">
+              <img src="images/erp/v2-eng-print-costing.webp" width="1440" height="900" loading="lazy"
+                   alt="Bomcad Engineering CNC &amp; 3D Print estimating pump-mount.mesh in ASA weatherproof filament: 52.0 g, 2h 0m per unit, $1.66 material plus $5.01 machine cost totaling $6.67 per unit, with full breakdown in the right-side Properties Inspector.">
+            </a>
+          </div>
+          <figcaption class="erp-caption">
+            <div class="erp-caption-copy">
+              <strong>Web Desktop Studio — Exact Print Costing &amp; Billing</strong>
+              <span>Estimate ASA, PETG, PLA, and PA12-CF print runs (<code>$1.66</code> material + <code>$5.01</code> machine = <code>$6.67</code>/unit) or CNC billets directly from uploaded 3D files — or switch cleanly to Books for 1-click Friday batch billing.</span>
+            </div>
+            <div class="erp-caption-meta">
+              <a class="erp-full-link" href="images/erp/v2-books-service-batch.webp">Friday Batch Billing ↗</a>
+              <a class="erp-full-link" href="images/erp/v2-eng-print-costing.webp">Full size ↗</a>
             </div>
           </figcaption>
         </figure>
@@ -230,24 +378,24 @@
         <figure class="erp-panel" id="client-panel-phone" role="tabpanel" aria-labelledby="client-tab-phone" hidden>
           <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
             <div class="phone-pair">
-              <a class="phone-frame" href="images/erp/phone-eng-fit.webp" title="Open 390px phone Engineering Fit screenshot">
-                <img src="images/erp/phone-eng-fit.webp" width="780" height="1688" loading="lazy"
-                     alt="Bomcad on a 390px phone showing Bracket PM-0003 in Fit mode with the 0.20 mm clearance verdict directly above Measure fit and above the fold.">
+              <a class="phone-frame" href="images/erp/v2-phone-390px.webp" title="Open 390px Phone Money In &amp; Field Visits screenshot">
+                <img src="images/erp/v2-phone-390px.webp" width="390" height="844" loading="lazy"
+                     alt="Bomcad on a 390px phone showing Sparkline Exterior Services Money In with 4 completed field visits batched into customer invoices in 1 click ($720.00) and zero horizontal overflow.">
               </a>
-              <a class="phone-frame" href="images/erp/phone-books-review.webp" title="Open 390px phone Books Review screenshot">
-                <img src="images/erp/phone-books-review.webp" width="780" height="1688" loading="lazy"
-                     alt="Bomcad on a 390px phone in Books Review mode showing bank cash, inventory value, sales revenue, and accrual income statement for Fictional Pump Shop LLC.">
+              <a class="phone-frame" href="images/erp/v2-phone-drawer-390px.webp" title="Open 390px Phone Navigation Drawer screenshot">
+                <img src="images/erp/v2-phone-drawer-390px.webp" width="390" height="844" loading="lazy"
+                     alt="Bomcad 390px mobile drawer showing Company switcher, Engineering/Operations/Books areas, Books destinations, Search, Agents, Light/Dark theme, and Comfy/Dense density controls.">
               </a>
             </div>
           </div>
           <figcaption class="erp-caption">
             <div class="erp-caption-copy">
-              <strong>390px Phone &amp; Native iOS/iPadOS</strong>
-              <span>Part title, <code>[3D | Print | Fit]</code>, interactive 3D stage, and the <code>0.20 mm</code> clearance verdict all sit above the fold with zero horizontal overflow — paired with a native SwiftUI iOS/iPadOS client sharing the same capability-gated 3-Area sidebar and Revision Requests API.</span>
+              <strong>390px Phone Field View &amp; Navigation Drawer</strong>
+              <span>Every field workflow fits a 390px phone screen with zero horizontal overflow — batch-invoice routes in one tap, log offline visits, or slide open the drawer for Company switching, <code>⌘K</code> Search, <strong>Agents</strong>, Theme, and Density.</span>
             </div>
             <div class="erp-caption-meta">
-              <a class="erp-full-link" href="images/erp/phone-eng-fit.webp">Fit ↗</a>
-              <a class="erp-full-link" href="images/erp/phone-books-review.webp">Books ↗</a>
+              <a class="erp-full-link" href="images/erp/v2-phone-390px.webp">Field view ↗</a>
+              <a class="erp-full-link" href="images/erp/v2-phone-drawer-390px.webp">Mobile drawer ↗</a>
             </div>
           </figcaption>
         </figure>
@@ -261,84 +409,67 @@
             </div>
             <a class="erp-shot-link" href="images/erp/remote-desktop-3d.webp" title="Open Paired Remote PWA screenshot">
               <img src="images/erp/remote-desktop-3d.webp" width="1280" height="800" loading="lazy"
-                   alt="Bomcad Paired Remote PWA connected end-to-end encrypted to Studio Mac showing Pump mount Bracket PM-0003 in 3D with Frame control and Revision Requests.">
+                   alt="Bomcad Paired Remote PWA connected end-to-end encrypted to Studio Mac showing the Pump mount Bracket PM-0003 in interactive 3D with Frame control.">
             </a>
           </div>
           <figcaption class="erp-caption">
             <div class="erp-caption-copy">
-              <strong>Paired Remote PWA</strong>
-              <span>Scan a one-time QR code from Bomcad for Mac to inspect open projects, clearances, materials, Operations, Books, and Revision Requests over an end-to-end encrypted tunnel with per-device scopes.</span>
+              <strong>Paired Remote PWA &amp; Native Mac (<code>Bomcad.app</code>)</strong>
+              <span>Scan a one-time QR code from Bomcad for Mac to inspect live 3D assemblies, clearances, Operations, and Books over an end-to-end encrypted tunnel — or work natively in SwiftUI + Metal on macOS and iOS/Android.</span>
             </div>
             <div class="erp-caption-meta">
               <a class="more" href="reference/remote/">How remote pairing works</a>
+              <a class="erp-full-link" href="images/erp/mac-books-light.webp">Native Mac ↗</a>
               <a class="erp-full-link" href="images/erp/remote-desktop-3d.webp">Full size ↗</a>
-            </div>
-          </figcaption>
-        </figure>
-
-        <figure class="erp-panel" id="client-panel-mac" role="tabpanel" aria-labelledby="client-tab-mac" hidden>
-          <div class="erp-window" data-chrome="native" data-chrome-tone="light">
-            <a class="erp-shot-link" href="images/erp/mac-books-light.webp" title="Open Native Mac Books screenshot">
-              <img src="images/erp/mac-books-light.webp" width="1600" height="1000" loading="lazy"
-                   alt="Bomcad for Mac in the native Books area showing Review, Money out, Money in, Banking, and Builds & close for June Pump Workshop.">
-            </a>
-          </div>
-          <figcaption class="erp-caption">
-            <div class="erp-caption-copy">
-              <strong>Native Mac Unified Window (<code>Bomcad.app</code>)</strong>
-              <span>Switch one native SwiftUI + Metal window cleanly across Engineering (3D/Print/Fit + Revision Requests sheet), all 12 Operations views, and owner-facing Books.</span>
-            </div>
-            <div class="erp-caption-meta">
-              <a class="erp-full-link" href="images/erp/mac-books-light.webp">Full size ↗</a>
             </div>
           </figcaption>
         </figure>
       </div>
 
-      <div class="revisions-block" id="revisions" aria-labelledby="revisions-title">
+      <div class="revisions-block" id="agents" aria-labelledby="agents-title">
         <header class="revisions-head">
-          <p class="erp-eyebrow">Human-in-the-loop agent revisions</p>
-          <h3 id="revisions-title">Queue a change, inspect real Fit, Slice, and Cost proof, then decide.</h3>
-          <p>Queue a revision request on any part from Web, Mac, Paired Remote, or iOS. A local agent worker polls <code>bomcad-revisions pending</code>, rebuilds CAD and re-slices in an isolated temporary directory without touching your files, and proposes SHA-256 digest-pinned evidence for explicit human sign-off.</p>
+          <p class="erp-eyebrow">Bring Your Own AI Agent — Safely</p>
+          <h3 id="agents-title">Zero in-app AI chat drawers. Zero pasted LLM keys. 62 draft-only MCP tools.</h3>
+          <p>Use the AI coding harness you already trust — <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, or <strong>OpenCode</strong>. Hand off any screen via screenshot plus the always-on Properties Inspector, or issue a 1-click company-scoped draft token (<code>bca_...</code>) so your agent stages verified drafts while every posting waits in <strong>Approvals</strong> for your click.</p>
         </header>
 
         <div class="revisions-grid">
           <figure class="revision-card">
-            <a href="images/erp/eng-revisions-drawer.webp" title="Open Revision Requests queue screenshot">
-              <img src="images/erp/eng-revisions-drawer.webp" width="1440" height="900" loading="lazy"
-                   alt="Revision requests drawer for Bracket PM-0003 showing the Local .bomcad/ only disclaimer, new request form, and queued 4 mm to 6 mm bracket foot request.">
+            <a href="images/erp/v2-connect-agent.webp" title="Open Connect Your AI Agent modal screenshot">
+              <img src="images/erp/v2-connect-agent.webp" width="1440" height="900" loading="lazy"
+                   alt="Bomcad Connect Your AI Agent modal showing Option 1 Screenshot plus Properties Inspector and Option 2 Live MCP Tools with a draft-only bca_ token generator and one-line setup tabs for Claude Code, Codex, Antigravity, and OpenCode.">
             </a>
-            <figcaption><strong>1. Request &amp; Local Boundary</strong>Decisions live strictly in <code>.bomcad/revisions.sqlite</code> (<code>applies_changes: false</code>) so your source CAD and print files stay untouched.</figcaption>
+            <figcaption><strong>1. Screenshot + Inspector, or 1-Click MCP Token</strong>Click <strong>Agents</strong> in the top bar to generate a company-scoped draft-only token (<code>bca_...</code>) and copy the setup line for Claude Code, Codex, Antigravity, or OpenCode.</figcaption>
           </figure>
           <figure class="revision-card">
-            <a href="images/erp/eng-revisions-proposal.webp" title="Open Pump-Bracket 4 mm to 6 mm verified proposal screenshot">
-              <img src="images/erp/eng-revisions-proposal.webp" width="1440" height="900" loading="lazy"
-                   alt="Verified proposal from pump-bracket-worker showing Fit Pass 0.20 mm clearance and 0.0 mm³ interference alongside fresh BambuStudio 02.08.02.61 slice data: 156 layers, 36m 56s, 9.43 g PETG.">
+            <a href="images/erp/v2-ops-approvals.webp" title="Open Human-Gated Approvals Inbox screenshot">
+              <img src="images/erp/v2-ops-approvals.webp" width="1440" height="900" loading="lazy"
+                   alt="Bomcad Operations Approvals inbox showing verified draft PO PROP-PO-PCBA-01 for 50 LoRaWAN Mainboards ($1,425.00) with 2/2 checks passed and explicit Approve and Reject buttons.">
             </a>
-            <figcaption><strong>2. Verified Fit, Slice &amp; Cost Evidence</strong><code>pump-bracket-worker</code> rebuilt <code>PM-0003</code> from 4 mm → 6 mm and measured real geometry, Bambu Studio slicing, and BOM cost deltas.</figcaption>
+            <figcaption><strong>2. Every Draft Waits in Approvals for Your Click</strong>Agents inspect live Engineering, Operations, and Books data and stage verified drafts (such as replenishing <code>SP-PCBA-01</code> for <code>$1,425.00</code>), but can never post money or touch closed periods without your approval.</figcaption>
           </figure>
         </div>
 
-        <div class="evidence-strip" aria-label="Verified 4 mm to 6 mm pump-bracket revision evidence">
+        <div class="evidence-strip" aria-label="How Bomcad keeps AI agents safe and useful">
           <div class="evidence-item">
-            <span>Fit Check · Pass</span>
-            <strong>0.20 mm / 0.0 mm³</strong>
-            <p>Pump-on-bracket holds 0.20 mm; cover-over-pump holds 1.50 mm with zero interference.</p>
+            <span>Option 1 · Zero Setup</span>
+            <strong>Screenshot + Inspector</strong>
+            <p>The always-on right-side Properties Inspector keeps exact IDs, dual in/mm bounds, and balances legible in every screenshot.</p>
           </div>
           <div class="evidence-item">
-            <span>Bambu Studio · Fresh</span>
-            <strong>156 layers · 9.43 g</strong>
-            <p>BambuStudio 02.08.02.61 on A1 mini PETG: +0.62 g filament, 36.85 → 36.93 min (+0.08 min).</p>
+            <span>Option 2 · Live Plugin</span>
+            <strong>62 MCP Tools</strong>
+            <p>One open MCP server (<code>bomcad mcp</code>) spanning Engineering, Operations, and Books across Claude Code, Codex, Antigravity, and OpenCode.</p>
           </div>
           <div class="evidence-item">
-            <span>Unit Cost · Within Budget</span>
-            <strong>$52.616 → $52.638</strong>
-            <p>+$0.022 USD for 9 g → 10 g PETG BOM allowance; assembly labor unchanged at 22 min.</p>
+            <span>Least Privilege</span>
+            <strong>Draft-Only <code>bca_...</code></strong>
+            <p>Tokens are scoped to one company with an expiry date — revoke in one click anytime from the <strong>Agents</strong> dialog.</p>
           </div>
           <div class="evidence-item">
-            <span>Fail-Closed Integrity</span>
-            <strong>SHA-256 · 17/17 Untouched</strong>
-            <p>Digest verified before commit, CAS <code>expected_version</code>, explicit <code>confirm: true</code>, zero source edits.</p>
+            <span>Human Sign-Off</span>
+            <strong>Explicit Approvals</strong>
+            <p>Automated checks attach verification proof before anything reaches your queue; nothing posts until you click Approve.</p>
           </div>
         </div>
       </div>
@@ -352,30 +483,42 @@
         <a class="more" href="erp/#crosswalk">Find an SAP transaction</a>
       </header>
       <div id="erp-workflows" role="region" aria-label="Operations and Books workbench preview with sample data">
-        <img src="images/erp/ops-mrp.webp" width="1440" height="900" alt="Planning in Bomcad Operations showing time-phased MD04 netting, branchable What-If simulation, and seven finite-capacity APS work centers." loading="lazy">
+        <img src="images/erp/v2-ops-dense-dark-cm25.webp" width="1440" height="900" alt="Planning in Bomcad Operations (Dense Dark mode) showing Midwest Hydraulic Controls CM25 finite-capacity work centers, scheduled jobs, and a persistent PM breakdown swimlane." loading="lazy">
       </div>
 
       <header class="erp-head">
         <h3>Inside Operations &amp; Books</h3>
         <p class="erp-links">
           <a class="more" href="erp/#crosswalk">Find a sample by SAP code</a>
-          <a class="more" href="erp/#modules">Explore all 12 Operations views</a>
+          <a class="more" href="erp/#modules">Explore the full Studio tour</a>
         </p>
       </header>
 
       <div class="erp-showcase" id="erp-showcase">
         <div class="erp-tabs" role="tablist" aria-label="Operations and Books screenshots">
           <button type="button" class="erp-tab" role="tab" id="erp-tab-overview" aria-controls="erp-panel-overview" aria-selected="true" data-panel="overview">
-            <span class="erp-tab-code">F.01 · MB52</span>
+            <span class="erp-tab-code">2×2 Theme &amp; Density</span>
             <span class="erp-tab-name">Overview</span>
           </button>
           <button type="button" class="erp-tab" role="tab" id="erp-tab-books" aria-controls="erp-panel-books" aria-selected="false" tabindex="-1" data-panel="books">
-            <span class="erp-tab-code">Books · 5 views</span>
-            <span class="erp-tab-name">Company books</span>
+            <span class="erp-tab-code">Schedule F · CPA .zip</span>
+            <span class="erp-tab-name">Farm &amp; Cash Books</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="erp-tab-service" aria-controls="erp-panel-service" aria-selected="false" tabindex="-1" data-panel="service">
+            <span class="erp-tab-code">Routes · Batch Bill</span>
+            <span class="erp-tab-name">Service Billing</span>
           </button>
           <button type="button" class="erp-tab" role="tab" id="erp-tab-mrp" aria-controls="erp-panel-mrp" aria-selected="false" tabindex="-1" data-panel="mrp">
-            <span class="erp-tab-code">MD04 · CM25</span>
-            <span class="erp-tab-name">Planning</span>
+            <span class="erp-tab-code">Dense Dark · CM25</span>
+            <span class="erp-tab-name">Planning &amp; MRP</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="erp-tab-cnc" aria-controls="erp-panel-cnc" aria-selected="false" tabindex="-1" data-panel="cnc">
+            <span class="erp-tab-code">ISO 17025 · AS9102</span>
+            <span class="erp-tab-name">CNC Quality &amp; CoCs</span>
+          </button>
+          <button type="button" class="erp-tab" role="tab" id="erp-tab-approvals" aria-controls="erp-panel-approvals" aria-selected="false" tabindex="-1" data-panel="approvals">
+            <span class="erp-tab-code">62 MCP · Draft Gate</span>
+            <span class="erp-tab-name">Approvals</span>
           </button>
           <button type="button" class="erp-tab" role="tab" id="erp-tab-acdoca" aria-controls="erp-panel-acdoca" aria-selected="false" tabindex="-1" data-panel="acdoca">
             <span class="erp-tab-code">ACDOCA · CXCD</span>
@@ -385,18 +528,6 @@
             <span class="erp-tab-code">DRC · PDF/A-3b</span>
             <span class="erp-tab-name">Compliance</span>
           </button>
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-part360" aria-controls="erp-panel-part360" aria-selected="false" tabindex="-1" data-panel="part360">
-            <span class="erp-tab-code">MM03 · CK11N</span>
-            <span class="erp-tab-name">Part 360°</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-mes" aria-controls="erp-panel-mes" aria-selected="false" tabindex="-1" data-panel="mes">
-            <span class="erp-tab-code">CO11N · 3D MES</span>
-            <span class="erp-tab-name">Shop floor</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-mac" aria-controls="erp-panel-mac" aria-selected="false" tabindex="-1" data-panel="mac">
-            <span class="erp-tab-code">macOS · SwiftUI</span>
-            <span class="erp-tab-name">Native Mac</span>
-          </button>
         </div>
 
         <div class="erp-panels">
@@ -405,7 +536,7 @@
               <div class="erp-variant-title">
                 <span class="erp-live-dot" aria-hidden="true"></span>
                 <span>Operations Overview</span>
-                <small>VoltTrack FY2026 sample</small>
+                <small>Comfortable | Dense · Light | Dark</small>
               </div>
               <div class="erp-seg-group">
                 <div class="erp-seg" role="group" aria-label="Layout density">
@@ -422,7 +553,7 @@
               <div class="erp-chrome" aria-hidden="true">
                 <span class="erp-dots"><i></i><i></i><i></i></span>
                 <span class="erp-url" id="erp-overview-url">localhost:3480/#overview · Operations · Light · Comfortable</span>
-                <span class="erp-chrome-badge">VoltTrack FY2026</span>
+                <span class="erp-chrome-badge">Multi-Plant Sample</span>
               </div>
               <a class="erp-shot-link" id="erp-overview-link" href="images/erp/overview-light-comfortable.webp" title="Open full-size Operations Overview screenshot">
                 <img id="erp-overview-img" src="images/erp/overview-light-comfortable.webp" width="1440" height="900"
@@ -432,7 +563,7 @@
             <figcaption class="erp-caption">
               <div class="erp-caption-copy">
                 <strong>Operations Overview &amp; 2×2 Density</strong>
-                <span>Consolidated 3-plant summary across US and German S/4HANA plants plus Mexico SAP Business One — toggle Comfortable/Dense and Light/Dark live above.</span>
+                <span>Consolidated 3-plant summary across US, Germany, and Mexico — toggle Comfortable/Dense and Light/Dark live above.</span>
               </div>
               <div class="erp-caption-meta">
                 <span class="erp-tcodes" aria-label="Related SAP transactions and objects">
@@ -450,55 +581,139 @@
             <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
               <div class="erp-chrome" aria-hidden="true">
                 <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">localhost:3480/#books/review · Fictional Pump Shop LLC (Sample)</span>
-                <span class="erp-chrome-badge">Ledger balanced</span>
+                <span class="erp-url">127.0.0.1:3480 · Cedar Ridge Orchard &amp; Cider Mill LLC · Books › Reports &amp; CPA</span>
+                <span class="erp-chrome-badge">Cash Basis · Schedule F</span>
               </div>
-              <a class="erp-shot-link" href="images/erp/books-review-light.webp" title="Open full-size Books Review screenshot">
-                <img src="images/erp/books-review-light.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Books Review showing bank cash $1,330.00, inventory value $100.00, sales revenue $600.00, accrual net income $382.00, balanced balance sheet, and reconciled bank balances.">
+              <a class="erp-shot-link" href="images/erp/v2-books-orchard.webp" title="Open full-size Farm Books screenshot">
+                <img src="images/erp/v2-books-orchard.webp" width="1440" height="900" loading="lazy"
+                     alt="Bomcad Books Reports &amp; CPA for Cedar Ridge Orchard showing Cash-Basis P&amp;L ($12,800 crop sales, $3,450 seeds, $9,350 net income), Schedule F tax pack, and Download CPA .zip.">
               </a>
             </div>
             <figcaption class="erp-caption">
               <div class="erp-caption-copy">
-                <strong>Owner-Facing Company Books</strong>
-                <span>Built on the same double-entry journal for small hardware shops: five focused sections (<code>Review</code>, <code>Money out</code>, <code>Money in</code>, <code>Banking</code>, <code>Builds &amp; close</code>) with live reconciliation.</span>
+                <strong>Cash-Basis &amp; Accrual Books (Zero QuickBooks Lock-In)</strong>
+                <span>Flip live between Cash and Accrual statements, track crop enterprises, equipment, and loans, and hand your accountant a clean 1-click CPA <code>.zip</code> pack.</span>
               </div>
               <div class="erp-caption-meta">
                 <span class="erp-tcodes" aria-label="Books capabilities">
-                  <span class="erp-tcode">P&amp;L</span>
-                  <span class="erp-tcode">Balance Sheet</span>
-                  <span class="erp-tcode">Bank Rec</span>
+                  <span class="erp-tcode">Cash P&amp;L</span>
+                  <span class="erp-tcode">Schedule F</span>
+                  <span class="erp-tcode">CPA .zip</span>
                 </span>
-                <a class="erp-full-link" href="images/erp/books-review-light.webp">Full size ↗</a>
+                <a class="erp-full-link" href="images/erp/v2-books-orchard.webp">Full size ↗</a>
+              </div>
+            </figcaption>
+          </figure>
+
+          <figure class="erp-panel" id="erp-panel-service" role="tabpanel" aria-labelledby="erp-tab-service" hidden>
+            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
+              <div class="erp-chrome" aria-hidden="true">
+                <span class="erp-dots"><i></i><i></i><i></i></span>
+                <span class="erp-url">127.0.0.1:3480 · Sparkline Exterior Services LLC · Books › Money In</span>
+                <span class="erp-chrome-badge">4 Visits → $720.00</span>
+              </div>
+              <a class="erp-shot-link" href="images/erp/v2-books-service-batch.webp" title="Open full-size Friday Batch Billing screenshot">
+                <img src="images/erp/v2-books-service-batch.webp" width="1440" height="900" loading="lazy"
+                     alt="Bomcad Books Money In for Sparkline Exterior Services LLC showing 4 completed field visits batched into customer invoices in 1 click ($720.00) and a clean 6-column Invoices table.">
+              </a>
+            </div>
+            <figcaption class="erp-caption">
+              <div class="erp-caption-copy">
+                <strong>Local Service Routes &amp; Friday Batch Billing</strong>
+                <span>Turn completed weekly service routes into customer invoices in one click, manage deposits and credit memos, and inspect every balance cleanly on desktop or a 390px phone.</span>
+              </div>
+              <div class="erp-caption-meta">
+                <span class="erp-tcodes" aria-label="Service billing capabilities">
+                  <span class="erp-tcode">Batch Billing</span>
+                  <span class="erp-tcode">GL 1200 AR</span>
+                  <span class="erp-tcode">2400 Deposits</span>
+                </span>
+                <a class="erp-full-link" href="images/erp/v2-books-service-batch.webp">Full size ↗</a>
               </div>
             </figcaption>
           </figure>
 
           <figure class="erp-panel" id="erp-panel-mrp" role="tabpanel" aria-labelledby="erp-tab-mrp" hidden>
-            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
+            <div class="erp-window" data-chrome="browser" data-chrome-tone="dark">
               <div class="erp-chrome" aria-hidden="true">
                 <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">localhost:3480/#mrp · Planning (MD04) &amp; What-If</span>
-                <span class="erp-chrome-badge">Read-Only Fork</span>
+                <span class="erp-url">127.0.0.1:3480 · Midwest Hydraulic Controls · Planning (MD04 / MD07 / CM25)</span>
+                <span class="erp-chrome-badge">Dense · Dark</span>
               </div>
-              <a class="erp-shot-link" href="images/erp/ops-mrp.webp" title="Open full-size Planning and What-If screenshot">
-                <img src="images/erp/ops-mrp.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Operations Planning view showing 12 planned SKUs, 10 planned orders, branchable What-If simulator, MD04 timeline, and 7 finite-capacity APS work centers.">
+              <a class="erp-shot-link" href="images/erp/v2-ops-dense-dark-cm25.webp" title="Open full-size Dense Dark CM25 Dispatch Board screenshot">
+                <img src="images/erp/v2-ops-dense-dark-cm25.webp" width="1440" height="900" loading="lazy"
+                     alt="Bomcad Operations Planning in Dense Dark mode showing CM25 finite-capacity work centers WC-ASM-01 (100% bottleneck with scheduled jobs and persistent PM breakdown swimlane) and WC-CNC-5X (53%).">
               </a>
             </div>
             <figcaption class="erp-caption">
               <div class="erp-caption-copy">
-                <strong>Sub-100 ms MRP &amp; Branchable What-If</strong>
-                <span>Low-level code net requirements, multi-level demand pegging, finite-capacity APS work-center loads, and non-mutating what-if forks for rush orders and supplier spikes.</span>
+                <strong>Finite-Capacity CM25 Dispatch &amp; Sub-100 ms MRP</strong>
+                <span>Non-overlapping job and PM breakdown swimlanes, multi-level <code>MD04</code> pegging, <code>MD07</code> exception queues, and non-mutating What-If forks in first-class Dense + Dark mode.</span>
               </div>
               <div class="erp-caption-meta">
-                <span class="erp-tcodes" aria-label="Related SAP transactions and objects">
+                <span class="erp-tcodes" aria-label="Related SAP transactions">
                   <span class="erp-tcode">MD04</span>
-                  <span class="erp-tcode">MD01N</span>
+                  <span class="erp-tcode">MD07</span>
                   <span class="erp-tcode">CM25</span>
-                  <span class="erp-tcode">CO01</span>
+                  <span class="erp-tcode">What-If</span>
                 </span>
-                <a class="erp-full-link" href="images/erp/ops-mrp.webp">Full size ↗</a>
+                <a class="erp-full-link" href="images/erp/v2-ops-dense-dark-cm25.webp">Full size ↗</a>
+              </div>
+            </figcaption>
+          </figure>
+
+          <figure class="erp-panel" id="erp-panel-cnc" role="tabpanel" aria-labelledby="erp-tab-cnc" hidden>
+            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
+              <div class="erp-chrome" aria-hidden="true">
+                <span class="erp-dots"><i></i><i></i><i></i></span>
+                <span class="erp-url">127.0.0.1:3480 · Redstone Precision CNC · Operations › Quality &amp; Certs</span>
+                <span class="erp-chrome-badge">ISO 17025 · Gated CoC</span>
+              </div>
+              <a class="erp-shot-link" href="images/erp/v2-ops-cnc-quality.webp" title="Open full-size CNC Quality and CoCs screenshot">
+                <img src="images/erp/v2-ops-cnc-quality.webp" width="1440" height="900" loading="lazy"
+                     alt="Bomcad Operations Quality &amp; Certs for Redstone Precision CNC showing locked CoC awaiting physical measurements, ISO 17025 calibrated digital micrometer, Final FAT ballooned inspection plan, and 3D model bounds in the inspector.">
+              </a>
+            </div>
+            <figcaption class="erp-caption">
+              <div class="erp-caption-copy">
+                <strong>Honest CNC Quality, ISO 17025 Gauges &amp; CoC Packets</strong>
+                <span>Certificates of Conformance and AS9102 FAI packets stay locked until calibrated gauges, ballooned Final FAT plans, and real physical measurements are logged.</span>
+              </div>
+              <div class="erp-caption-meta">
+                <span class="erp-tcodes" aria-label="Quality standards">
+                  <span class="erp-tcode">ISO 17025</span>
+                  <span class="erp-tcode">AS9102 FAI</span>
+                  <span class="erp-tcode">CoC Packet</span>
+                </span>
+                <a class="erp-full-link" href="images/erp/v2-ops-cnc-quality.webp">Full size ↗</a>
+              </div>
+            </figcaption>
+          </figure>
+
+          <figure class="erp-panel" id="erp-panel-approvals" role="tabpanel" aria-labelledby="erp-tab-approvals" hidden>
+            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
+              <div class="erp-chrome" aria-hidden="true">
+                <span class="erp-dots"><i></i><i></i><i></i></span>
+                <span class="erp-url">127.0.0.1:3480 · Sunpulse Telemetry · Operations › Pending Review</span>
+                <span class="erp-chrome-badge">Human-Gated</span>
+              </div>
+              <a class="erp-shot-link" href="images/erp/v2-ops-approvals.webp" title="Open full-size Approvals Inbox screenshot">
+                <img src="images/erp/v2-ops-approvals.webp" width="1440" height="900" loading="lazy"
+                     alt="Bomcad Approvals inbox showing verified draft replenishment PO PROP-PO-PCBA-01 ($1,425.00, 2/2 checks) staged for human Approve or Reject.">
+              </a>
+            </div>
+            <figcaption class="erp-caption">
+              <div class="erp-caption-copy">
+                <strong>Human-Gated Approvals &amp; Automated Verification</strong>
+                <span>AI agents and automated shortage, 3-way invoice, and SAP shadow checks stage drafts here with attached verification checks — nothing posts until you click Approve.</span>
+              </div>
+              <div class="erp-caption-meta">
+                <span class="erp-tcodes" aria-label="Approval controls">
+                  <span class="erp-tcode">62 MCP Tools</span>
+                  <span class="erp-tcode">bca_...</span>
+                  <span class="erp-tcode">2/2 Verified</span>
+                </span>
+                <a class="erp-full-link" href="images/erp/v2-ops-approvals.webp">Full size ↗</a>
               </div>
             </figcaption>
           </figure>
@@ -559,103 +774,23 @@
               </div>
             </figcaption>
           </figure>
-
-          <figure class="erp-panel" id="erp-panel-part360" role="tabpanel" aria-labelledby="erp-tab-part360" hidden>
-            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-              <div class="erp-chrome" aria-hidden="true">
-                <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">localhost:3480/#ledger · Part 360° Inspector</span>
-                <span class="erp-chrome-badge">MM03 · CK11N</span>
-              </div>
-              <a class="erp-shot-link" href="images/erp/ops-part360-drawer.webp" title="Open full-size Material Master 360° screenshot">
-                <img src="images/erp/ops-part360-drawer.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Part 360° slide-over drawer inside Inventory showing CK11N live cost rollup, MATDOC stock positions, FIFO layers, and BOM / Where-Used tabs.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>Material Master Part 360°</strong>
-                <span>Click any part ID anywhere in Operations to slide open <code>MM03 · CS03 · CS15 · CK11N · MD04</code> cost rollups, <code>MATDOC</code> FIFO layers, and SAP anomaly status.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <span class="erp-tcodes" aria-label="Related SAP transactions and objects">
-                  <span class="erp-tcode">MM03</span>
-                  <span class="erp-tcode">CS15</span>
-                  <span class="erp-tcode">CK11N</span>
-                  <span class="erp-tcode">MATDOC</span>
-                </span>
-                <a class="erp-full-link" href="images/erp/ops-part360-drawer.webp">Full size ↗</a>
-              </div>
-            </figcaption>
-          </figure>
-
-          <figure class="erp-panel" id="erp-panel-mes" role="tabpanel" aria-labelledby="erp-tab-mes" hidden>
-            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-              <div class="erp-chrome" aria-hidden="true">
-                <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">localhost:3480/#mes · STN-US-ASSY-01 3D Shop-Floor Kiosk</span>
-                <span class="erp-chrome-badge">Touch ≥48px</span>
-              </div>
-              <a class="erp-shot-link" href="images/erp/ops-mes.webp" title="Open full-size 3D Shop-Floor Kiosk screenshot">
-                <img src="images/erp/ops-mes.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Operations Shop floor kiosk displaying the 6-solid cable reel assembly, Frame viewer button, green bomcad-fit clearances (+2.42 mm and +20.00 mm), labor timer, and QR traveler PDF.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>3D Shop-Floor Kiosk</strong>
-                <span>Glove-friendly touch controls (<code>≥48px</code>) uniting live <code>bomcad-fit</code> clearances (+2.42 mm / +20.00 mm), serialized genealogy, labor timers, and QR Shop-Floor Traveler PDFs.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <span class="erp-tcodes" aria-label="Related SAP transactions and objects">
-                  <span class="erp-tcode">CO11N</span>
-                  <span class="erp-tcode">CO03</span>
-                  <span class="erp-tcode">QM01</span>
-                  <span class="erp-tcode">IQ03</span>
-                </span>
-                <a class="erp-full-link" href="images/erp/ops-mes.webp">Full size ↗</a>
-              </div>
-            </figcaption>
-          </figure>
-
-          <figure class="erp-panel" id="erp-panel-mac" role="tabpanel" aria-labelledby="erp-tab-mac" hidden>
-            <div class="erp-window" data-chrome="native" data-chrome-tone="dark">
-              <a class="erp-shot-link" href="images/erp/mac-operations-dark.webp" title="Open full-size Native Mac Operations screenshot">
-                <img src="images/erp/mac-operations-dark.webp" width="1600" height="1000" loading="lazy"
-                     alt="Native macOS Bomcad.app Operations area in Dark mode showing the unified 12-destination sidebar from Overview and Approvals through Journal and Compliance.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>Native Mac <code>Bomcad.app</code> Operations</strong>
-                <span>One unified SwiftUI window switches seamlessly between Engineering, all 12 Operations destinations, and Books over the shared Rust FFI engine.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <span class="erp-tcodes" aria-label="Unified native areas">
-                  <span class="erp-tcode">Engineering</span>
-                  <span class="erp-tcode">Operations</span>
-                  <span class="erp-tcode">Books</span>
-                </span>
-                <a class="erp-full-link" href="images/erp/mac-operations-dark.webp">Full size ↗</a>
-              </div>
-            </figcaption>
-          </figure>
         </div>
 
         <noscript>
           <style>
-            .erp-tabs, .client-tabs, .erp-variant-bar { display: none !important; }
-            .erp-panels { display: grid; gap: 1.75rem; }
-            .erp-panels [hidden], .client-stage [hidden] { display: block !important; }
+            .erp-tabs, .client-tabs, .worlds-tabs, .erp-variant-bar { display: none !important; }
+            .erp-panels, #worlds-showcase { display: grid; gap: 1.75rem; }
+            .erp-panels [hidden], .client-stage [hidden], #worlds-showcase [hidden] { display: block !important; }
+            #worlds-showcase .world-card[hidden] { display: grid !important; }
           </style>
         </noscript>
       </div>
 
       <details id="erp-run">
-        <summary>Run the sample on your computer</summary>
+        <summary>Try the 5 live sample workspaces on your computer</summary>
         <div class="erp-try">
           <div>
-            <p>With Rust installed, open a terminal in the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. Run these commands to create VoltTrack’s records, then open <code>localhost:3480</code> in your browser.</p>
+            <p>With Git and Rust installed, run <code>bomcad serve</code> from the <a href="https://github.com/derekbreden/bomcad">bomcad source folder</a>. It prints an automatic local sign-in link (<code>http://127.0.0.1:3480/?loopback_token=...</code>) and opens straight into <strong>Start Your Workspace</strong> with five 1-click persisted SQLite samples or a blank company.</p>
             <nav class="erp-links" aria-label="Enterprise ERP deep dives">
               <a class="more" href="erp/">ERP visual tour</a>
               <a class="more" href="reference/sap-crosswalk/">SAP T-Code Crosswalk</a>
@@ -664,9 +799,9 @@
             </nav>
           </div>
           <div class="commands">
-            <div><span>Terminal · VoltTrack FY2026</span><button type="button" hidden>Copy commands</button></div>
-            <pre><code>cargo run -p bomcad-volttrack-sim -- --out ./volttrack
-cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
+            <div><span>Terminal · 60-Second Quick Start</span><button type="button" hidden>Copy commands</button></div>
+            <pre><code>cargo install --path crates/cli
+bomcad serve</code></pre>
           </div>
         </div>
       </details>
@@ -676,26 +811,63 @@ cargo run -p bomcad-server -- --workspace ./volttrack</code></pre>
   <section class="wrap install" id="get" aria-labelledby="get-title">
     <header>
       <img src="brand/icon-128.png" width="64" height="64" alt="" loading="lazy">
-      <h2 id="get-title">Get started with bomcad</h2>
+      <h2 id="get-title">Try Bomcad in 60 seconds</h2>
     </header>
     <div class="setup">
       <nav aria-label="Get started">
-        <a href="#mac">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
-          <span>Mac app<small>Explore a project in 3D</small></span>
+        <a href="#terminal">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M6.5 8.5l3.5 3.5-3.5 3.5m6 0h5"/></svg>
+          <span>Quick Start<small>Run locally in 60 seconds</small></span>
         </a>
         <a href="#connect">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-7l-6 4zM7 8l3 2.5L7 13m6 0h4"/></svg>
-          <span>Coding agent<small>Ask about an open project</small></span>
+          <span>AI Agent (MCP)<small>62 draft-only tools</small></span>
         </a>
-        <a href="#terminal">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M6.5 8.5l3.5 3.5-3.5 3.5m6 0h5"/></svg>
-          <span>Terminal<small>Run checks &amp; server</small></span>
+        <a href="#mac">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
+          <span>Mac app<small>Native SwiftUI + Metal</small></span>
         </a>
       </nav>
+      <article id="terminal" aria-labelledby="terminal-title">
+        <h3 id="terminal-title">Start Bomcad Studio locally</h3>
+        <p>Install Git and Rust, then run these commands in Terminal. <code>bomcad serve</code> prints an automatic local sign-in link (<code>http://127.0.0.1:3480/?loopback_token=...</code>) and opens straight into <strong>Start Your Workspace</strong> with five 1-click live SQLite samples (<em>Hardware D2C</em>, <em>Farm &amp; Ranch</em>, <em>CNC Job Shop</em>, <em>Local Service &amp; Trades</em>, <em>Multi-Plant Manufacturing</em>) or a blank company.</p>
+        <div class="commands">
+          <div><span>Download &amp; launch in 60 seconds</span><button type="button" hidden>Copy commands</button></div>
+          <pre><code>git clone https://github.com/<wbr>derekbreden/<wbr>bomcad
+cd bomcad
+cargo install --path crates/cli
+bomcad serve</code></pre>
+        </div>
+        <div class="setup-result">
+          <a href="images/erp/v2-start-workspace.webp"><img src="images/erp/v2-start-workspace.webp" width="1440" height="900" loading="lazy" alt="Enlarge Start Your Workspace with 5 1-click live SQLite sample businesses"></a>
+          <p>Each company lives in its own open <code>workspace.sqlite</code> file (MIT licensed, zero lock-in) and runs across Browser, Desktop, Mac <code>Bomcad.app</code>, Paired Remote PWA, and iOS/Android.</p>
+        </div>
+        <div class="setup-links" style="margin-top:1.1rem"><a class="more" href="reference/commands/">Command reference</a><a class="more" href="reference/projects/">Set up a project</a></div>
+      </article>
+      <article id="connect" aria-labelledby="agent-title">
+        <h3 id="agent-title">Bring your own AI agent — safely</h3>
+        <p>Bomcad never embeds a paid AI chat drawer or asks for your LLM API key. Connect <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, or <strong>OpenCode</strong> through two clean paths:</p>
+        <ol>
+          <li><strong>Screenshot + Inspector (zero setup):</strong> Click any 3D face, invoice, or order so exact IDs, dual inch/mm dimensions, and balances appear in the always-on right-side Properties Inspector, then drop a screenshot straight into your agent chat.</li>
+          <li><strong>Live 62-tool MCP plugin:</strong> Click <strong>Agents</strong> in the top bar of Bomcad Studio to generate a company-scoped, draft-only token (<code>bca_...</code>) and copy the setup command for your agent.</li>
+          <li><strong>Approve every posting:</strong> Your agent can query Engineering, Operations, and Books and stage drafts — every posting waits in <strong>Approvals</strong> for your explicit click to approve or reject.</li>
+        </ol>
+        <div class="commands">
+          <div><span>Claude Code · 62-tool MCP setup (tabs for Codex, Antigravity &amp; OpenCode inside Agents)</span><button type="button" hidden>Copy commands</button></div>
+          <pre><code>claude mcp add bomcad \
+  -e BOMCAD_API_URL="http://127.0.0.1:3480/api/v2" \
+  -e BOMCAD_TENANT="sunpulse-telemetry" \
+  -e BOMCAD_TOKEN="bca_your_draft_token" \
+  -- bomcad mcp</code></pre>
+        </div>
+        <div class="setup-result">
+          <a href="images/erp/v2-connect-agent.webp"><img src="images/erp/v2-connect-agent.webp" width="1440" height="900" loading="lazy" alt="Enlarge Connect Your AI Agent dialog with Screenshot plus Inspector and 62-tool MCP setup"></a>
+          <p>Agents stay draft-only by design and can never post money or alter closed periods.<br><a class="more" href="reference/agent-tools/">Explore all 62 MCP tools</a></p>
+        </div>
+      </article>
       <article id="mac" aria-labelledby="mac-title">
-        <h3 id="mac-title">Build the Mac app</h3>
-        <p>On an Apple silicon Mac with macOS 26 or later, install Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.js. Run these commands in Terminal to download, build and open bomcad.</p>
+        <h3 id="mac-title">Build the native Mac app</h3>
+        <p>On an Apple silicon Mac with macOS 26 or later, install Xcode, <a href="https://github.com/yonaskolb/XcodeGen">XcodeGen</a>, Rust and Node.js. Run these commands in Terminal to download, build and open <code>Bomcad.app</code>.</p>
         <div class="commands">
           <div><span>Terminal</span><button type="button" hidden>Copy commands</button></div>
           <pre><code>git clone https://github.com/<wbr>derekbreden/<wbr>bomcad
@@ -705,39 +877,9 @@ scripts/build-app.sh --release
 open app/build/DerivedData/<wbr>Build/Products/<wbr>Release/Bomcad.app</code></pre>
         </div>
         <div class="setup-result">
-          <a href="images/hero-3d-1600.webp"><img src="images/hero-3d-960.webp" width="960" height="600" loading="lazy" alt="Enlarge the pump mount in the Mac app"></a>
+          <a href="images/hero-3d-1600.webp"><img src="images/hero-3d-960.webp" width="960" height="600" loading="lazy" alt="Enlarge the pump mount 3D assembly in Bomcad for Mac"></a>
           <p>Choose <strong>File › Open the Sample</strong> to <a href="open/#fit/pump-on-bracket?project=pump-mount">inspect the pump’s fit</a>. Press <kbd>⌘O</kbd> to open your own <a href="reference/formats/">project files</a>.</p>
         </div>
-      </article>
-      <article id="connect" aria-labelledby="agent-title">
-        <h3 id="agent-title">Connect your coding agent</h3>
-        <p>Open a project in <a href="#mac">bomcad for Mac</a>. The built-in connection gives your agent read-only access to projects you’ve opened, while local revision workers propose changes strictly via <code>bomcad-revisions</code> without editing your source files.</p>
-        <ol>
-          <li>In <strong>Settings › Agents</strong>, turn on <strong>Let agents connect</strong>.</li>
-          <li>Choose your agent app. Settings tells you where to paste its setup line.</li>
-          <li>Choose <strong>File › Open the Sample</strong> in bomcad and ask your agent about the pump mount — or queue a revision request on <code>PM-0003</code>.</li>
-        </ol>
-        <div class="setup-result">
-          <a href="images/fit-1600.webp"><img src="images/fit-960.webp" width="960" height="600" loading="lazy" alt="Enlarge the 0.20 mm clearance between the pump and the bracket"></a>
-          <p>“How much space is there between the pump and the bracket? Show me the gap.”<br><a class="more" href="reference/agent-tools/">Explore the agent tools</a></p>
-        </div>
-      </article>
-      <article id="terminal" aria-labelledby="terminal-title">
-        <h3 id="terminal-title">Install the command-line tools</h3>
-        <p>Install Git and Rust, then run both blocks in Terminal. If you already have the source, open Terminal in the <code>bomcad</code> folder and run just the second block.</p>
-        <div class="commands">
-          <div><span>Download the source</span><button type="button" hidden>Copy commands</button></div>
-          <pre><code>git clone https://github.com/<wbr>derekbreden/<wbr>bomcad
-cd bomcad</code></pre>
-        </div>
-        <div class="commands">
-          <div><span>Install and check the sample</span><button type="button" hidden>Copy commands</button></div>
-          <pre><code>cargo install --path crates/cli
-bomcad --root examples/pump-mount checks
-bomcad serve --workspace examples/pump-mount</code></pre>
-        </div>
-        <p>Look for a <strong>0.200 mm</strong> gap between the pump and the bracket, or open <code>localhost:3480</code> to inspect the web workbench. To start a standalone MCP server, run <code>bomcad mcp</code>.</p>
-        <div class="setup-links"><a class="more" href="reference/commands/">Command reference</a><a class="more" href="reference/projects/">Set up a project</a></div>
       </article>
     </div>
   </section>
@@ -909,6 +1051,7 @@ function wireTablist(container) {
   }
 }
 
+wireTablist(document.querySelector("#worlds-showcase"));
 wireTablist(document.querySelector("#client-showcase"));
 
 const showcase = document.querySelector("#erp-showcase");

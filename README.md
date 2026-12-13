@@ -1,64 +1,64 @@
 # Bomcad
 
-**Build your product with your agent.** [Bomcad](https://bomcad.com) unites **Engineering**, **Operations**, and **Books** in one workspace across **Mac, Web (Desktop & Phone), Paired Remote PWA, and iOS/iPadOS**. Choose a part, check how it fits, preview a print, queue verified agent design revisions, and run your materials, manufacturing, and company ledger from the same project folder.
+**The open-file operating system you run with your agent.** [Bomcad](https://bomcad.com) unites **Engineering**, **Operations**, and **Books** on one open-file SQLite database (`workspace.sqlite`) across **Web**, **Mac (`Bomcad.app`)**, **Cross-Platform Desktop (`desktop/tauri/`)**, **Paired Remote E2EE PWA**, **iOS/iPadOS**, and **Android**.
 
-![Bomcad showing the pump mount in the unified Engineering sidebar on Mac](docs/images/hero-3d-1600.webp)
+- **Engineering** — 3D CAD viewer & exact measurements, Fit clearance/interference checks, Print & CNC manufacturability and G-code analysis, BOM & build planning, and ECO blast radius.
+- **Operations** — Multi-plant MRP II (`MD04`/`MD07`), finite-capacity scheduling (`CM25`), Shop Floor MES & job costing, Quality & fail-closed CoCs/AS9102 FAI, Sales & CPQ (qty-break matrices and 3D variant configurator), SAP HANA Read-Only Sandbox, and Human Approvals (`Pending Review`).
+- **Books** — Double-entry Cash & Accrual accounting, Bank/Card reconciliation, Schedule F / Schedule C / Form 1120-S CPA year-end packs, 1099s, job profitability, and QuickBooks (`.IIF` / CSV / QBO JSON) migration.
 
-## Try the pump mount
+Every surface treats **Comfortable | Dense** and **Light | Dark** as first-class modes and keeps a screenshot-legible right-side **Properties Inspector** always available. Each area works standalone out of the box — run Books alone for a farm or service business, Engineering alone on a CAD folder, or all three together on one shared database — with zero in-app AI chat drawers, zero in-app LLM API keys, and zero silent ledger mutations.
 
-Choose **File → Open the Sample**. The [sample project](examples/pump-mount) includes the assembly,
-the priced parts catalog, the sliced bracket, eight checks, and a one-page assembly guide.
-
-- Pick the bracket (`PM-0003`) in **3D**, then switch to **Fit** or **Print** on the same selected part (use **Frame** or `F` to re-center).
-- In **Materials**, adjust build quantity to inspect unit pricing (`$52.62`/build) and stock shortages.
-- Select a face and choose **Ask your agent…**, or open **Revision Requests…** to queue a bounded local agent proposal (such as thickening the bracket foot from 4 mm to 6 mm via `examples/agents/pump-bracket/`) with real Fit, Bambu Studio Slice, and Cost proof stored strictly inside `.bomcad/revisions.sqlite` (`applies_changes: false`).
-- Switch the top-left Area menu cleanly across **Engineering** (5 destinations: Parts, Materials, Checks, Changes, Guides), **Operations** (12 public destinations), and **Books** (5 sections: Review, Money out, Money in, Banking, Builds & close).
+![Bomcad showing the pump mount in the Engineering view on Mac](docs/images/hero-3d-1600.webp)
 
 [See the fit](docs/images/fit-1600.webp) · [Inspect a print](docs/images/print-1600.webp) · [Plan a build](docs/images/materials-1600.webp) · [Mac interface](app/DESIGN.md)
 
-A [project](crates/project/PROJECT.md) can start as a folder of models, prints and PDFs.
-Add a parts catalog and a `bomcad.toml` to describe assemblies and the fits that matter.
-[Links](crates/link/LINKS.md) let you and your agent open the same view.
+## 60-Second Quick Start
 
-## Build the Mac app
-
-Apple silicon, macOS 26, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen), Rust and Node.
-
-```sh
-(cd step && npm ci)              # the STEP reader the app ships
-scripts/build-app.sh --release   # prints the path of Bomcad.app
-open app/build/DerivedData/Build/Products/Release/Bomcad.app
-```
-
-## Install the command
+Install the `bomcad` binary and start a local workspace:
 
 ```sh
 cargo install --path crates/cli
+bomcad serve --workspace ./my-workspace
+```
+
+`bomcad serve` binds on `127.0.0.1:3480` and prints a clickable local sign-in URL (`http://127.0.0.1:3480/?loopback_token=...`). Opening that URL signs you in via an `HttpOnly` session cookie and launches the guided **Welcome & Setup** flow:
+
+- Load any of 5 live **sample companies** in one click: **Hardware D2C**, **Orchard/Farm**, **CNC Job Shop**, **Field Service**, or **Multi-Plant Mfg**.
+- Or create your own company vault immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
+
+Every company tenant lives in its own isolated open-file SQLite WAL database (`<workspace>/.bomcad/v2/tenants/<slug>/workspace.sqlite`, with optional Postgres scale-out). Zero financial or PII data is ever written into tracked CAD Git repositories.
+
+### Try the 3D CAD sample
+
+In **Bomcad for Mac**, choose **File → Open the Sample** — or run the CLI directly against [`examples/pump-mount`](examples/pump-mount), which includes the assembly, priced parts catalog, sliced bracket, eight automated checks, and a one-page assembly guide:
+
+```sh
 bomcad project examples/pump-mount
 bomcad --root examples/pump-mount checks
 bomcad -s examples/pump-mount/cad/pump-mount.mesh gap pump cover
 ```
 
-Reading STEP from the command needs Node and [`step/`](step) ([how it is found](crates/io/FORMATS.md#step-step-stp)).
+A [CAD project](crates/project/PROJECT.md) can start as any folder of models, prints, and PDFs. Add a `parts.json` catalog and a `bomcad.toml` to describe assemblies, fits, and costs; [Links](crates/link/LINKS.md) let you and your agent open the exact same view. Reading STEP files from the CLI uses Node and [`step/`](step) ([how it is found](crates/io/FORMATS.md#step-step-stp)).
 
-## Connect an agent
+## Run Bomcad with your own AI agent
 
-In the app, open **Settings › Agents** and turn on **Let agents connect**. It shows the line to
-paste into Claude Code, Codex, Antigravity, OpenCode, VS Code, Cursor or Claude Desktop. The
-connection listens only on 127.0.0.1, only while switched on, and only answers requests that
-carry its token.
+Bomcad does not compete with your AI agent or trap you in an in-app chat box. Use **Claude Code**, **Codex**, **Antigravity**, or **OpenCode** directly in two complementary ways:
 
-Without the app, run the command as the agent app's MCP server over stdio:
+### 1. Visual Screenshot + Always-On Properties Inspector (zero setup)
+
+Select any part, work order, quote, vendor bill, invoice, bank line, or MRP exception in Bomcad. The always-on right-side **Properties Inspector** displays stable IDs, company codes, dates, quantities, units, and GL accounts cleanly at a glance. Take a screenshot — or drop supplier invoice PDFs, receipts, or bank CSVs straight into your native agent harness — so your agent reads the exact context without setup.
+
+### 2. 62-Tool MCP Server + Draft-Only Agent Token (`bca_...`) → Human Approvals
+
+Click the in-app **Agents** button (or **Settings › Agents** on Mac) to mint a tenant-scoped, draft-only agent token (`bca_...` — strictly read + draft proposals, never approves or posts to ledgers) and copy ready-to-paste setup snippets for **Claude Code**, **Codex**, **Antigravity**, and **OpenCode**.
+
+Or install the first-party [Bomcad Agent Plugin](plugin/README.md) (or run `bomcad mcp` over stdio) to expose all **62 MCP tools** directly to your harness:
+
+- **51 strictly read-only tools** across Engineering/3D CAD, CNC & G-code analysis, Multi-Plant MRP II (`MD04`/`MD07`/pegging), Quality/CoCs, ECO blast radius, Books dual-basis accounting, 21-entity Master Data, and SAP HANA Sandbox introspection.
+- **11 human-gated `propose_*` write-staging tools** that run deterministic Rust pre-flight checks (balanced debits = credits, active accounts, open periods, live FIFO stock coverage, acyclic BOMs, live 3D `bomcad-fit` clearance) and stage drafts into your **Approvals** (`Pending Review`) inbox with clickable deep links for 1-click human sign-off.
 
 ```sh
-claude mcp add bomcad -- bomcad mcp
-```
-
-### First-party plugin (Antigravity, Codex & Claude Code)
-
-Install the [agent plugin](plugin/README.md) to open `.mesh`, `.glb` and `.stl` files directly in 3D tabs, let your agent update a live `Bomcad 3D` side panel, and attach picked faces straight to your prompt. In Claude Code the same plugin connects Bomcad's tools and its `bomcad-3d` skill, and answers with text, PNG pictures and links into Bomcad for Mac:
-
-```sh
+# Install the bomcad binary first
 cargo install --path crates/cli
 
 # Codex (directly from GitHub)
@@ -71,39 +71,77 @@ agy plugin install ./plugin
 # Claude Code (directly from GitHub)
 claude plugin marketplace add derekbreden/bomcad
 claude plugin install bomcad@bomcad-local
+
+# Or register standalone stdio MCP directly
+claude mcp add bomcad -- bomcad mcp
 ```
 
-## Phone and tablet remote access
+See the [Agent plugin guide](plugin/README.md) for full Claude Code, Codex, Antigravity, OpenCode, and Claude Desktop setup (including `BOMCAD_URL`, `BOMCAD_TENANT`, `BOMCAD_TOKEN`, and local `workspace.sqlite` discovery) and the [62-tool MCP reference](crates/tools/TOOLS.md).
 
-Open **Settings › Remote**, turn on **Allow remote access**, and choose **Pair New Device…** to generate a one-time QR code and link. Scan it on a phone or tablet to open `bomcad.com/remote` and add it to your Home Screen as a PWA.
+## Clients & Platforms
 
-- Everything — the remote UI, `<bomcad-viewer>`, models, thumbnails, print/fit renders, and guides — is served straight from your Mac and encrypted end-to-end (`P-256 ECDH` + `AES-256-GCM`).
-- `bomcad.com` only coordinates the connection; the pairing secret stays in the URL `#` fragment, is shown once during creation, burns on first scan, and each paired device can be revoked individually at any time.
+### Web Workbench (`web/app/`)
 
-## On your project's own site
+Served automatically by `bomcad serve --workspace <dir>`. Unified offline-first PWA with `IndexedDB` field-mutation queuing, live Server-Sent Events (`/api/v2/tenants/{tenant}/stream`), embedded `<bomcad-viewer>` 3D stages, always-on Properties Inspector, and 2×2 display switches (**Comfortable | Dense** × **Light | Dark**).
 
-[`web/viewer`](web/viewer) is `<bomcad-viewer>`, an element that shows a scene in a web page.
-Its pick mode writes the same pick text the app copies, so a visitor can point at a part and
-hand it to an agent. Copy the folder (not `tests/`, `demo.html` or the README) beside a scene file:
+### Native Mac App (`Bomcad.app`)
+
+Requires Apple silicon, macOS 26, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen), Rust, and Node:
+
+```sh
+(cd step && npm ci)              # the STEP reader the app ships
+scripts/build-app.sh --release   # prints the path of Bomcad.app
+open app/build/DerivedData/Build/Products/Release/Bomcad.app
+```
+
+### Cross-Platform Desktop (`desktop/tauri/`)
+
+Windows, Linux, and macOS desktop wrapper built with Tauri v2 (`nsis`/`msi`, `appimage`/`deb`, `dmg`/`app`). Manages an owner-private local `bomcad serve` process automatically with loopback-token session exchange; see [`desktop/tauri/README.md`](desktop/tauri/README.md).
+
+### iOS / iPadOS & Android (`mobile/ios/`, `mobile/android/`)
+
+- **iOS & iPadOS** ([`mobile/ios/README.md`](mobile/ios/README.md)) — Native SwiftUI app with persistent offline `WKWebView` storage, device Keychain token storage, explicit workshop LAN trust policy, `AVFoundation` barcode/QR scanner, and receipt photo capture.
+- **Android** ([`mobile/android/README.md`](mobile/android/README.md)) — Capacitor v6 offline-first shell with `IndexedDB`/Service Worker persistence, ML Kit barcode/QR scanner, camera receipt capture, and `window.bomcadNative` API parity with iOS.
+
+### Phone & Tablet Paired Remote PWA (`bomcad.com/remote`)
+
+Open **Settings › Remote**, turn on **Allow remote access**, and choose **Pair New Device…** to generate a one-time QR code. Scan it on a phone or tablet to open `bomcad.com/remote` and add it to your Home Screen as a PWA.
+
+- Models, thumbnails, print/fit renders, guides, and workspace views are served straight from your machine and encrypted end-to-end (`P-256 ECDH` + `AES-256-GCM`).
+- `bomcad.com` acts solely as a blind coordinator; the pairing secret stays in the URL `#` fragment, burns on first scan, and each paired device can be revoked individually at any time.
+
+### Embed `<bomcad-viewer>` on your own site
+
+[`web/viewer`](web/viewer) is `<bomcad-viewer>`, a standalone web component that displays a 3D scene on any web page and copies exact pick text matching the desktop app ([viewer reference](web/viewer/README.md)):
 
 ```html
 <script type="module" src="/viewer/bomcad-viewer.js"></script>
 <bomcad-viewer src="/scenes/pump-mount.mesh"></bomcad-viewer>
 ```
 
-It runs on [bomcad.com](https://bomcad.com/#site); [its reference](web/viewer/README.md).
+## Migrations, SAP HANA Sandbox & Multi-Plant CLI
 
-## From folder to global ERP (Horizon 4)
-
-The same project folder scales from a solo bench to a multi-plant enterprise without splitting CAD from operations. Engineering masters stay in Git while operational events flow through one append-only `EventStore` — conflict-free sharded JSONL + SQLite WAL index at Tier 1 (`JsonlSqliteStore`, verified via read-only multi-year hardware ledger reconciliation: 0 discrepancies, `$0.00` spend delta, plus a 25-unit batch build plan), graduating via one command (`bomcad erp graduate`) to an ACID SQLite WAL or Postgres server at Tiers 2–4.
-
-### Unified 3-Area Workbench & Live Server (`bomcad serve`)
+Every server, migration, sandbox, and manufacturing engine is also scriptable from the CLI:
 
 ```sh
-bomcad serve --workspace <dir> --port 3480
-```
+# QuickBooks Desktop (.IIF), CSV, or QBO JSON migration with Trial Balance tie-out (omit --commit for dry-run)
+bomcad migrate quickbooks ./exports/company.iif --tenant acme --commit
 
-Serves the zero-build unified 3-Area **Browser Workbench** (`web/erp/`) across **Engineering** (5 views: Parts, Materials, Checks, Changes, Guides + shared Revision Requests drawer), **Operations** (12 public views: Overview, Approvals, Configurator, Engineering changes, Planning, Inventory, Shop floor, Warehouse, Sales & availability, Field service, Journal, Compliance), and **Books** (5 owner-facing sections: Review, Money out, Money in, Banking, Builds & close) on desktop and 390px phone screens. Includes embedded `<bomcad-viewer>` 3D stages, live Server-Sent Events (`/api/stream`), header-enforced RBAC (`X-Bomcad-Role`), mounted S/4HANA OData v4 endpoints (`/sap/opu/odata4/bomcad/*`), fail-closed `/api/engineering/revisions` + `bomcad-revisions` CLI, and live Rust engines for Stock Ledger (`MATDOC`), Universal Journal (`ACDOCA`), time-phased `MD04` MRP + what-if branching, 3D Variant Configurator, ETO/ECO blast radius, multi-plant ATP/CTP, Dual-SAP S/4 + B1 shadow audits, 7-country statutory compliance + 6 pure-Rust printable PDF / hybrid PDF/A-3b templates, 3D field digital twins, touch-safe 3D shop-floor kiosk, WMS + Plant Maintenance, EDI X12 / SAP IDoc wire adapters, and Agentic Copilots with an event-sourced Human Approval Queue. Open the same workspace natively in **Bomcad for Mac**, over the end-to-end encrypted **Paired Remote PWA**, or in the native **iOS/iPadOS** companion (`mobile/ios/`).
+# SAP S/4HANA & Business One LTMC cutover migration
+bomcad migrate sap ./sap-ltmc-dir --tenant acme --commit
+
+# SAP HANA Read-Only Sandbox (import, coverage scorecard, source parity, lineage, ZZ_* extension search)
+bomcad sandbox hana-import bkq-demo --tenant hana-sandbox --mandt 100 --commit
+bomcad sandbox hana-coverage --tenant hana-sandbox
+bomcad sandbox hana-compare --tenant hana-sandbox
+
+# 3D Variant CPQ, statutory compliance validation, and Tier 1 -> Server SQLite graduation
+bomcad erp families
+bomcad erp configure VT-MCR drum_diameter_mm=600 motor_frame=IEC100 bracket_profile=Standard \
+  travel_length_m=60 voltage=400V slip_ring_poles=8 atex_zone=Zone1 --mesh-out reel.mesh
+bomcad erp validate-compliance ./volttrack/compliance/mx-cfdi-domestic-2026-001.xml
+bomcad erp graduate ./solo-project --out ./factory/server.sqlite
+```
 
 ### Run the 3-plant VoltTrack FY2026 digital twin
 
@@ -112,60 +150,48 @@ cargo run -p bomcad-volttrack-sim -- --out ./volttrack
 bomcad serve --workspace ./volttrack
 ```
 
-Generates a complete, reconciled 12-month enterprise workspace spanning three legal entities — `US01` (Omaha, S/4HANA, USD), `DE01` (Weil am Rhein, S/4HANA, EUR), and `MX01` (Monterrey, SAP Business One, MXN) — with 650 events, 12/12 closed periods, 7 watertight `.mesh` assemblies, `0.00` trial-balance / balance-sheet / stock-GL / USD group-consolidation variance (`$5,132,108.43` assets == L+E) across 9 automatic intercompany eliminations, **17/17** offline `xmllint` + OpenSSL + JSON Schema statutory validations across **7 countries** (US sales tax, DE XRechnung 3.0 / Peppol BIS 3.0 / GoBD, MX SAT CFDI 4.0 + Pagos 2.0 + Cancellation, FR Factur-X 1.07 CII + 18-col DGFiP FEC, IT FatturaPA v1.2.2, BR SEFAZ NF-e 4.00, IN NIC GST e-Invoice v1.1), 6 real printable PDF / hybrid PDF/A-3b documents, 8 EDI X12 & SAP IDoc wire payloads, 14 WMS bins, 3 3D MES stations, 3 PM assets, 26 SAP S/4+B1 anomalies across all 6 failure categories, live `bomcad-fit` CPQ clash blocking, 3D ECO blast radius, ETO port-crane EVM, and 12.5-year 3D spare-part resolution.
-
-### `bomcad erp` commands & `erp_*` MCP agent tools
-
-Every Horizon 4 workflow is scriptable from the CLI and exposed over MCP (`bomcad mcp`):
-
-```sh
-bomcad erp families                                            # list configurable 3D product families (e.g. VT-MCR)
-bomcad erp configure VT-MCR drum_diameter_mm=600 motor_frame=IEC100 bracket_profile=Standard \
-  travel_length_m=60 voltage=400V slip_ring_poles=8 atex_zone=Zone1 --mesh-out reel.mesh
-bomcad erp reconcile-hsm /path/to/hardware-ledger              # read-only Tier 1 ledger reconciliation
-bomcad erp validate-compliance ./volttrack/compliance/mx-cfdi-domestic-2026-001.xml
-bomcad erp graduate ./solo-project --out ./factory/server.sqlite
-bomcad-revisions pending --project /path/to/project --part PM-0003
-```
-
-Connected agents receive ten ERP operator & copilot tools alongside the geometry tools: six read-only tools (`erp_overview`, `erp_configure`, `erp_what_if`, `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`) plus four human-gated Agentic Copilot tools (`erp_copilot_shortage`, `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`) ([agent tools reference](crates/tools/TOOLS.md)).
+Generates a complete, reconciled 12-month multi-entity workspace across `US01` (Omaha, USD), `DE01` (Weil am Rhein, EUR), and `MX01` (Monterrey, MXN) with closed periods, watertight `.mesh` assemblies, `0.00` trial-balance / stock-GL / group-consolidation variance across automatic intercompany eliminations, 7-country statutory compliance (US, DE, MX, FR, IT, BR, IN), pure-Rust PDF / hybrid PDF/A-3b documents, EDI X12 & SAP IDoc payloads, WMS bins, 3D MES stations, PM assets, and live `bomcad-fit` CPQ clash blocking.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `crates/scene` `io` `query` `manifold` `pick` `render` `wasm` | Geometry: read files, measure, name what was pointed at, draw. |
-| `crates/print` `fit` `compare` `project` `link` `stage-*` | Sliced prints, fits, 3D diffs, project folders, links and staged renderers. |
-| `crates/service` `tools` `mcp` `cli` `ffi` | One set of requests, answered to agents (MCP, command line) and to the app. |
-| `crates/erp-core` `ledger` `finance` `procure` `ops` `mrp` `quality` | Horizon 1 ERP spine: event stores (`JsonlSqliteStore`, `SqliteWalServerStore`, Postgres spec), `MATDOC` stock ledger, Universal Journal & IAS 21 consolidation, procurement/3-way match, shop floor, sub-100 ms `MD04` MRP + APS, and unified digital+physical QM/NCR/CAPA. |
-| `crates/compliance` `compliance-global` `docs-pdf` | 7-country official-schema statutory compliance (US, DE, MX + Pagos/Cancel, FR Factur-X/FEC, IT FatturaPA, BR NF-e 4.00, IN GST e-Invoice) and pure-Rust PDF 1.7 / hybrid PDF/A-3b document engine (PO, packing slip, commercial invoice, CoC, hybrid Factur-X, QR traveler). |
-| `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | Horizon 2–4 differentiators: 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, 20-year as-built 3D field digital twins, and SAP S/4HANA + Business One shadow-diff federation. |
-| `crates/wms` `mes` `maintenance` `wire` `copilots` | Warehouse Management (directed putaway, waves, SSCC-18, barcode), 3D Shop-Floor MES kiosk, Plant Maintenance bridged to APS, ANSI EDI X12 / SAP IDoc / S/4 OData v4 wire adapters, and 3 RBAC human-gated Agentic ERP Copilots. |
-| `crates/volttrack-sim` `crates/server` `web/erp` | 3-plant US/DE/MX FY2026 digital twin generator, `bomcad serve` Axum HTTP + SSE + OData v4 + RBAC + Revisions server (`bomcad-revisions`), and the zero-build unified 3-Area Browser Workbench. |
-| `app/` | Native macOS app (`Bomcad.app`) uniting Engineering (Metal 3D), Operations (12 views), Books (5 sections), and live Revision Requests sheets. |
-| `mobile/ios/` | Native SwiftUI iOS & iPadOS companion (`BomcadMobileCore` + `BomcadMobile`) with capability-gated 3-Area navigation, Books sync, and Revision Requests. |
-| `web/viewer` | A web component that shows a scene in a page (`Frame` camera button, `Pick` text parity). |
-| `web/mcp-app` `plugin/` | The first-party plugin: the MCP App 3D file viewer and side panel for Antigravity and Codex, and the tools and skill for Claude Code. |
-| `crates/remote` `web/remote` `relay/` | End-to-end encrypted Paired Remote PWA: laptop asset server, mobile/desktop PWA bundle (including paired Operations, Books, and Revisions), and blind coordinator relay (`relay.bomcad.com`). |
-| `step/` | Reads STEP files through OpenCascade. |
-| `examples/` | The pump-mount sample, test scenes, and bounded pure-Python reference agent worker (`examples/agents/pump-bracket/`). |
-| `docs/` | bomcad.com and architecture specs (`docs/architecture/`). `python3 scripts/build-site.py` builds its reference pages and copies the viewer into `docs/viewer/`. |
+| `crates/scene` `io` `query` `manifold` `pick` `render` `wasm` | 3D geometry & CNC analysis: load CAD formats, measure, pick faces/edges, analyze billet/DFM/turning, render. |
+| `crates/print` `fit` `compare` `project` `link` `stage-*` | Sliced prints & NC G-code analysis, fits, 3D diffs, project folders, links, and staged renderers. |
+| `crates/service` `tools` `mcp` `cli` `ffi` | Unified engine requests, 62-tool MCP server (`bomcad mcp`), CLI (`bomcad`), and native Swift/macOS FFI bridge. |
+| `crates/platform-db` `auth` `master` `cad-bridge` `integrations` | Database-per-tenant SQLite WAL (`workspace.sqlite`), fail-closed sessions & `bct_`/`bca_` tokens, 21-entity `MasterStore`, CAD/CNC bridge, QuickBooks/SAP migrations, and encrypted credential vault. |
+| `crates/erp-core` `ledger` `finance` `books` `procure` `ops` `mrp` `quality` | Append-only event store, FIFO/remnant `MATDOC` stock ledger, Universal Journal & consolidation, dual-basis Cash & Accrual Books (Schedule F/C/1120-S, bank recon, 1099s), procurement, Shop Floor job costing, multi-plant MRP II (`MD04`/`MD07`/APS), and fail-closed Quality/CoC/AS9102 FAI. |
+| `crates/compliance` `compliance-global` `docs-pdf` | 7-country statutory compliance (US, DE, MX, FR, IT, BR, IN) and pure-Rust PDF 1.7 / hybrid PDF/A-3b document generator (invoices, quotes, checks, POs, travelers, CoCs, FAI packets). |
+| `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ & qty-break matrices, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, serialized field twins, and read-only SAP HANA SQL sandbox + S/4HANA & B1 shadow audits. |
+| `crates/wms` `mes` `maintenance` `wire` `copilots` | Warehouse Management, 3D Shop-Floor MES, Plant Maintenance bridged to APS, EDI X12 / SAP IDoc / S/4 OData v4 wire adapters, deterministic `ProposalBus` approval inbox, and isolated read-only analyzers. |
+| `crates/volttrack-sim` `crates/server` | 3-plant US/DE/MX FY2026 digital twin generator and `bomcad serve` Axum `/api/v2/*` HTTP + SSE + OData v4 server. |
+| `contracts/` | Frozen OpenAPI 3.1.0 (`openapi_v2.yaml`), canonical event catalog (`events_v2.json`), and error envelope (`error_envelope.json`). |
+| `web/app` `web/viewer` `web/remote` `web/mcp-app` | Unified offline-first web workbench (`web/app/`), embeddable `<bomcad-viewer>`, E2EE paired remote PWA, and embedded MCP App 3D viewer. |
+| `app/` | Native macOS app (`Bomcad.app`) uniting Engineering (Metal 3D), Operations, and Books. |
+| `desktop/tauri/` | Cross-platform Tauri v2 desktop app for Windows, Linux, and macOS. |
+| `mobile/ios/` `mobile/android/` | Native SwiftUI iOS/iPadOS app and Capacitor v6 Android offline PWA shell with barcode/QR scanning and receipt photo capture. |
+| `plugin/` | First-party agent plugin and skills (`bomcad-3d`, `bomcad-books`, `bomcad-ops`) for Claude Code, Codex, Antigravity, and OpenCode. |
+| `crates/remote` `relay/` | End-to-end encrypted paired remote server and blind coordinator relay (`relay.bomcad.com`). |
+| `step/` | STEP reader powered by OpenCascade (`occt-import-js`). |
+| `examples/` | The `pump-mount` sample project, test scenes, and bounded reference worker examples. |
+| `docs/` | `bomcad.com` site sources and architecture specifications (`docs/architecture/`). `python3 scripts/build-site.py` builds its reference pages. |
 
 ## Reference
 
 [Links](crates/link/LINKS.md) · [Picks](crates/pick/GRAMMAR.md) ·
-[Projects](crates/project/PROJECT.md) · [Agent tools](crates/tools/TOOLS.md) ·
+[Projects](crates/project/PROJECT.md) · [Agent tools (62 MCP tools)](crates/tools/TOOLS.md) ·
 [Commands](crates/cli/COMMANDS.md) · [File formats](crates/io/FORMATS.md) ·
 [Fit](crates/fit/FIT.md) · [Print](crates/print/PRINT.md) · [Agent plugin](plugin/README.md)
 
-Architecture & Horizon 4 ERP:
+Platform & Architecture Contracts:
+[v2 Platform Contracts](contracts/README.md) ·
 [SAP to BOMCAD](docs/architecture/SAP-TO-BOMCAD.md) ·
 [ERP Crate Contracts](docs/architecture/ERP-CONTRACTS.md) ·
 [Server & Workspace API Contract](docs/architecture/SERVER-API-CONTRACT.md)
 
-The same reference pages, rendered: [bomcad.com/reference](https://bomcad.com/reference/).
+Rendered reference pages: [bomcad.com/reference](https://bomcad.com/reference/).
 
 ## Licence
 
-MIT ([`LICENSE`](LICENSE)). Other people's work shipped with bomcad, including occt-import-js
-and OpenCascade under the LGPL 2.1, is listed in [`THIRD-PARTY.md`](THIRD-PARTY.md).
+MIT ([`LICENSE`](LICENSE)). Third-party components shipped with Bomcad, including `occt-import-js`
+and OpenCascade under the LGPL 2.1, are listed in [`THIRD-PARTY.md`](THIRD-PARTY.md).

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>The agent tools · bomcad reference</title>
-<meta name="description" content="The MCP tools an agent is offered, by the command and by the app.">
+<title>The agent tools (62 MCP tools) · bomcad reference</title>
+<meta name="description" content="The 62 MCP tools (51 read-only + 11 human-gated write-staging) offered by bomcad mcp and Bomcad for Mac.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
 <link rel="stylesheet" href="../../site.css">
@@ -19,54 +19,144 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#cli-commands-vs-bomcad-mcp-json-rpc-tools">CLI commands vs. <code>bomcad mcp</code> JSON-RPC tools</a></li><li><a href="#path--workspace-discovery-never-guess-paths">Path &amp; workspace discovery (never guess paths)</a></li><li><a href="#engineering--3d-cad-tools-13-cli--mcp-tools">Engineering &amp; 3D CAD tools (13 CLI + MCP tools)</a></li><li><a href="#mcp-app-3d-viewer-tools-3-mcp-only-tools">MCP App 3D Viewer tools (3 MCP-only tools)</a></li><li><a href="#cnc-job-costing-quality--eco-blast-radius-tools-7-read-only-mcp-tools">CNC, Job Costing, Quality &amp; ECO Blast-Radius tools (7 read-only MCP tools)</a></li><li><a href="#multi-plant-mrp-ii--erp-operator-tools-13-read-only-mcp-tools">Multi-Plant MRP II &amp; ERP Operator tools (13 read-only MCP tools)</a></li><li><a href="#books-master-data--pending-review-read-tools-11-read-only-mcp-tools">Books, Master Data &amp; Pending Review Read tools (11 read-only MCP tools)</a></li><li><a href="#sap-hana-read-only-sandbox-tools-4-read-only-mcp-tools">SAP HANA Read-Only Sandbox tools (4 read-only MCP tools)</a></li><li><a href="#human-gated-write-staging-tools-11-propose_-mcp-tools">Human-Gated Write-Staging tools (11 <code>propose_*</code> MCP tools)</a></li><li><a href="#errors--agent-instructions">Errors &amp; agent instructions</a></li></ol></nav>
 <article>
-<h1 id="the-agent-tools">The agent tools</h1>
-<p>What an agent is offered over MCP, by <code>bomcad mcp</code> (stdio, any folder on the Mac) and by the
-Mac app's connection (loopback HTTP, only the folders the person has opened in the app). Every
-tool only reads; none changes a file or what the app shows. Every tool is also a command of the
-<code>bomcad</code> command line, asked through the same checks and code (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/src/lib.rs"><code>listing</code></a> is what
-the command line makes its commands from), so the two never answer differently.</p>
-<p>Each tool takes <code>project</code>, the project folder as an absolute path, opened when needed; the
-engine reads again whatever changed in it before each answer. <code>link</code> and <code>picture</code> take a <code>3d</code> view's <code>compare</code>, <code>was</code> and <code>wipe</code>
-(<a href="../links/">links</a>), so an agent can show a person, or see for itself, what its own change did. <code>measure</code>, <code>link</code>, <code>picture</code> and <code>pick</code> take <code>scene</code>, one model
-file, instead. Paths in replies are from the project root; lengths are millimetres, volumes
-mm³, in the world frame with +Z up. Every reply that shows something carries the <code>link</code> to it
-(<a href="../links/">links</a>), which the person opens when they choose.</p>
+<h1 id="the-agent-tools-62-mcp-tools">The agent tools (62 MCP tools)</h1>
+<p>Bomcad exposes <strong>62 tools</strong> over MCP — via <code>bomcad mcp</code> (JSON-RPC over stdio against local CAD project folders and open-file tenant databases) and via <strong>Bomcad for Mac</strong>'s local loopback HTTP endpoint (<strong>Settings › Agents</strong>, restricted to folders opened in the app):</p>
+<ul><li><strong>51 strictly read-only tools</strong> (<code>readOnlyHint: true</code>, <code>destructiveHint: false</code>, <code>idempotentHint: true</code>) that change nothing on disk.</li>
+<li><strong>11 human-gated write-staging <code>propose_*</code> tools</strong> (<code>readOnlyHint: false</code>, <code>destructiveHint: false</code>, <code>idempotentHint: true</code>) that run deterministic Rust pre-flight verification and append <strong>only</strong> a <code>proposal.created</code> record into the tenant's <strong>Approvals</strong> (<code>Pending Review</code>, <code>proj_proposals</code>) inbox — never posting directly to ledgers, invoices, bills, POs, work orders, or stock movements.</li></ul>
+<h2 id="cli-commands-vs-bomcad-mcp-json-rpc-tools"><a class="anchor" href="#cli-commands-vs-bomcad-mcp-json-rpc-tools">CLI commands vs. <code>bomcad mcp</code> JSON-RPC tools</a></h2>
+<p>Do not assume every MCP tool is a bare <code>bomcad &lt;tool&gt;</code> CLI subcommand:</p>
+<ul><li><strong>Direct <code>bomcad</code> CLI scene &amp; project commands</strong>:
+<ul><li>The <strong>13 Engineering/CAD tools</strong> in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/src/lib.rs"><code>listing()</code></a> (<code>project</code>, <code>parts</code>, <code>part</code>, <code>bom</code>, <code>link</code>, <code>picture</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>reference</code>) are exposed <strong>both</strong> as MCP tools and as <code>bomcad &lt;tool&gt;</code> CLI subcommands backed by the exact same Rust checks and schemas, so CLI and MCP answers never diverge.</li>
+<li>Direct scene commands (<code>info</code>, <code>where</code>, <code>around</code>, <code>features</code>, <code>gap</code>, <code>overlap</code>, <code>move</code>, <code>section</code>, <code>ray</code>, <code>convert</code>, <code>check</code>, <code>render</code>) operate on a CAD scene directly (<a href="../commands/"><code>COMMANDS.md</code></a>).</li>
+<li>Dedicated workspace/server/migration/sandbox CLI subcommands: <code>bomcad serve</code>, <code>bomcad mcp</code>, <code>bomcad erp &lt;families|configure|reconcile-hsm|validate-compliance|graduate&gt;</code>, <code>bomcad migrate &lt;quickbooks|sap&gt;</code>, and <code>bomcad sandbox &lt;hana-import|hana-coverage|hana-compare|hana-reset|hana-lineage|hana-search&gt;</code>.</li></ul></li>
+<li><strong><code>bomcad mcp</code> JSON-RPC tools (all 62 tools)</strong>:
+<ul><li>The remaining <strong>49 tools</strong> — the 3 MCP App 3D viewer tools, 10 <code>erp_*</code> tools, 11 Books/Master/Proposals read tools, 7 CNC/Costing/Quality/ECO tools, 3 MRP II tools, 4 SAP HANA Sandbox tools, and all 11 <code>propose_*</code> write-staging tools — are invoked over MCP JSON-RPC (<code>bomcad mcp</code> or Mac loopback HTTP), not as bare <code>bomcad &lt;tool_name&gt;</code> CLI subcommands.</li></ul></li></ul>
+<h2 id="path--workspace-discovery-never-guess-paths"><a class="anchor" href="#path--workspace-discovery-never-guess-paths">Path &amp; workspace discovery (never guess paths)</a></h2>
+<p>Different tool groups take different location arguments — every path argument must be <strong>absolute</strong>:</p>
+<ol><li><strong>CAD project &amp; model tools</strong> (<code>project</code>, <code>parts</code>, <code>part</code>, <code>bom</code>, <code>link</code>, <code>picture</code>, <code>measure</code>, <code>compare</code>, <code>fit</code>, <code>print</code>, <code>checks</code>, <code>pick</code>, <code>view_3d</code>, <code>open_model_file</code>, <code>viewer_bytes</code>, <code>cnc_analyze_part</code>):
+<ul><li>Pass <code>project</code> (absolute folder holding <code>bomcad.toml</code> or model files; the engine re-reads any changed file before answering) or <code>scene</code> (one model file: <code>.mesh</code>, <code>.step</code>, <code>.stp</code>, <code>.glb</code>, <code>.gltf</code>, <code>.stl</code>, <code>.3mf</code>, <code>.obj</code>). <code>cnc_analyze_gcode</code> takes <code>path</code> (an NC file) or inline <code>gcode</code>.</li>
+<li>Paths in replies are relative to the project root; lengths are millimetres and volumes are mm³ in the world frame (+Z up). <code>link</code> and <code>picture</code> support <code>compare</code>, <code>was</code>, and <code>wipe</code> (<a href="../links/">links</a>) and every visual reply includes a clickable <code>link</code>.</li></ul></li>
+<li><strong>Open-file tenant database tools (<code>tenant_dir</code>)</strong> — all <code>books_*</code>, <code>master_search</code>, <code>proposals_list</code>, all 11 <code>propose_*</code>, <code>remnants_list</code>, <code>work_order_costing</code>, <code>quality_coc_status</code>, <code>eco_blast_radius</code>, <code>mrp_*</code>, <code>hana_*</code>, and live v2 <code>erp_*</code>:
+<ul><li>Pass <code>tenant_dir</code> as the absolute path to the tenant directory containing <code>workspace.sqlite</code> (and optional <code>company</code> code when a tenant holds multiple companies):
+<ul><li><strong>Standard <code>bomcad serve --workspace &lt;workspace&gt;</code> layout</strong>: <code>&lt;workspace&gt;/.bomcad/v2/tenants/&lt;slug&gt;</code> (database file is <code>&lt;workspace&gt;/.bomcad/v2/tenants/&lt;slug&gt;/workspace.sqlite</code>).</li>
+<li><strong>Custom data root (<code>BOMCAD_DATA_DIR</code>)</strong>: <code>$BOMCAD_DATA_DIR/v2/tenants/&lt;slug&gt;</code> (database file is <code>$BOMCAD_DATA_DIR/v2/tenants/&lt;slug&gt;/workspace.sqlite</code>).</li>
+<li><strong>Read-only bare CAD Git checkouts</strong> (where Bomcad writes zero files inside the CAD repo): <code>$HOME/.local/share/bomcad/v2-workspaces/&lt;hash&gt;/v2/tenants/&lt;slug&gt;</code>.</li></ul></li></ul></li>
+<li><strong>Standalone Books vaults (<code>vault_path</code>)</strong>:
+<ul><li>Books read tools (<code>books_*</code>) also accept <code>vault_path</code> pointing to a standalone Books company directory containing <code>vault.json</code> + <code>server.sqlite</code> (or a legacy <code>&lt;tenant_dir&gt;/books_vaults/&lt;company&gt;/</code> directory when <code>workspace.sqlite</code> has no domain events).</li></ul></li>
+<li><strong>Legacy v1 workspaces (<code>workspace</code>)</strong>:
+<ul><li><code>erp_*</code> tools prefer a v2 <code>tenant_dir</code> (<code>workspace.sqlite</code>) and fall back cleanly to legacy v1 ERP workspaces (<code>server.sqlite</code>, <code>ledger/events/</code>, or <code>state/erp_state.json</code>) when passed <code>workspace</code>.</li></ul></li>
+<li><strong>Stateless calculation &amp; reference tools</strong>:
+<ul><li><code>quote_matrix_evaluate</code>, <code>erp_configure</code>, and <code>reference</code> require no database directory.</li></ul></li></ol>
+<h2 id="engineering--3d-cad-tools-13-cli--mcp-tools"><a class="anchor" href="#engineering--3d-cad-tools-13-cli--mcp-tools">Engineering &amp; 3D CAD tools (13 CLI + MCP tools)</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
 <tbody>
 <tr><td><code>project</code></td><td>What the folder holds: name, id, places, counts, the default scene, every problem with its file and line, and where the checks stand as the engine knows them.</td></tr>
-<tr><td><code>parts</code></td><td>The parts in the sidebar's sections, kept to those that hold <code>query</code>, each with its link.</td></tr>
+<tr><td><code>parts</code></td><td>The parts in the sidebar's sections, filtered to those matching <code>query</code>, each with its link.</td></tr>
 <tr><td><code>part</code></td><td>One part's details (identity, model, contains and used in, print, fits, documents), with a link per view.</td></tr>
-<tr><td><code>bom</code></td><td>Quantities to make and buy for an assembly, with the link to Materials for that build. Use <code>quantity</code> for the build size and <code>tree</code> for a nested list. With <code>plan: true</code> it answers what a build costs, what stock covers and what to buy: line costs, labor, stock and shortages, the order lines by seller and how many builds the stock on hand makes (<code>build.plan</code> in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>).</td></tr>
-<tr><td><code>link</code></td><td>The link to any view: <code>3d</code>, <code>print</code>, <code>fit</code>, <code>check</code>, <code>change</code>, <code>guide</code> or <code>parts</code>, with the camera and how each solid is drawn.</td></tr>
-<tr><td><code>picture</code></td><td>A PNG of a <code>3d</code>, <code>print</code> or <code>fit</code> view, drawn as the app draws it (a print's toolpaths, a fit's clearance colours, two versions compared), with its link in the caption.</td></tr>
-<tr><td><code>measure</code></td><td><code>info</code>, <code>where</code>, <code>around</code>, <code>features</code>, <code>gap</code>, <code>overlap</code>, <code>move</code>, <code>section</code> and <code>ray</code> on a model (<a href="../commands/"><code>COMMANDS.md</code></a>). <code>gap</code> and <code>overlap</code> take globs as rules files do: <code>overlap</code> of <code>*</code> and <code>*</code> lists every pair that cuts in, worst first.</td></tr>
-<tr><td><code>compare</code></td><td>What changed in a model since an earlier version the engine keeps (by default the one before its last change): solids that changed shape, were added or removed, or were only re-meshed, whether the shape changed at all (<code>shape_changed</code>), volume added and removed to the precision the meshes allow, how far surfaces moved beyond what tessellation explains, the size before and after, in numbers and words, with the link to the compare view; <code>picture: true</code> draws that view instead (Difference unless <code>mode</code> says Wipe or Flip).</td></tr>
-<tr><td><code>fit</code></td><td>Check a declared fit against its target, or pass <code>model</code> with two solid names in <code>a</code> and <code>b</code> to measure a pair in that assembly. The reply links to the same pair in Fit.</td></tr>
-<tr><td><code>print</code></td><td>Layers, time, filament and evidence about whether the slice matches the model. Choose an assembly's <code>component</code> by ID or use <code>solid</code> to prefer a matching component. A recorded preview has no filament weight.</td></tr>
-<tr><td><code>checks</code></td><td>Every check (rules, fits, the catalog, prints, solids a bom accounts for) as bomcad measured it in the background, at once, with evidence; <code>measure: true</code> measures now and waits.</td></tr>
-<tr><td><code>pick</code></td><td>What a pasted pick names: the solid, the face, how far, the geometry measured there, and what made it.</td></tr>
-<tr><td><code>reference</code></td><td>The full text of a format: <code>project</code> (<a href="../projects/"><code>PROJECT.md</code></a>), <code>costs</code> (its costs, labor and stock section), <code>rules</code>, <code>links</code>, <code>picks</code>, <code>requests</code> (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>).</td></tr>
-<tr><td><code>view_3d</code></td><td>Opens or updates the interactive 3D MCP App side panel (<code>ui://bomcad/viewer.html</code>) for a project model or scene file, with pick mode and a link to Bomcad for Mac.</td></tr>
-<tr><td><code>open_model_file</code></td><td>Host-invoked custom file viewer (<code>ui://bomcad/file-viewer.html</code>) for <code>.mesh</code>, <code>.glb</code>, and <code>.stl</code> files in MCP App hosts (Antigravity, Codex).</td></tr>
-<tr><td><code>viewer_bytes</code></td><td>App-only helper (<code>visibility: ["app"]</code>) that streams base64 geometry bytes to the interactive 3D viewer iframe without storing large payloads in the chat transcript.</td></tr>
-<tr><td><code>erp_overview</code></td><td>Executive KPIs replayed live from an Enterprise Workspace's <code>EventStore</code> and <code>state/erp_state.json</code>: stock valuation &amp; 0.00 GL reconciliation, multi-entity consolidated financials, MRP exceptions, ETO earned value, ECOs, SAP anomalies, and statutory compliance pass rate.</td></tr>
-<tr><td><code>erp_configure</code></td><td>Live 3D geometry-coupled CPQ configurator (for example <code>VT-MCR</code> motorized cable reel and other workspace product families): runs declarative constraint solving, Super-BOM / Super-Routing explosion, parametric 3D assembly generation, and real <code>bomcad-fit</code> clearance verification.</td></tr>
-<tr><td><code>erp_what_if</code></td><td>Live isolated branchable MRP + finite-capacity APS what-if simulation (<code>InMemoryEventStore::fork_from</code>) returning exact <code>MrpDiff</code> shortages, delayed root orders, spend delta, and work-center capacity bottlenecks.</td></tr>
-<tr><td><code>erp_atp</code></td><td>Live multi-plant Available-to-Promise / Capable-to-Promise (<code>evaluate_atp_ctp</code>) across all plants, live StockLedger unrestricted stock, scheduled receipts, and intercompany STO transfer lanes.</td></tr>
-<tr><td><code>erp_pick_spare</code></td><td>Read-only 3D-solid-pick spare-parts resolver walking multi-hop ECO supersession chains and required retrofit adapter kits on a shipped <code>InstalledAsset</code> to build a priced spare-parts quote (<code>4200</code>).</td></tr>
-<tr><td><code>erp_reconcile_hsm</code></td><td>Live strictly read-only reconciliation of a Tier 1 hardware-studio ledger checkout into an isolated temporary event store verifying acyclic BOM integrity and exact-cent spend reconciliation.</td></tr>
-<tr><td><code>erp_copilot_shortage</code></td><td>Live read-only Shortage / Reschedule + 3D Substitute Fit Copilot running branchable MRP What-If simulations and real <code>bomcad-fit</code> 3D clearance/interference checks in an isolated fork to return draft proposals and 3D fit evidence.</td></tr>
-<tr><td><code>erp_copilot_invoice_match</code></td><td>Live read-only XML / EDI / IDoc Supplier Invoice 3-Way Match Copilot validating XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 <code>810</code>, or SAP IDoc <code>INVOIC02</code> payloads against workspace Purchase Orders and Goods Receipts in an isolated fork.</td></tr>
-<tr><td><code>erp_copilot_sap_repair</code></td><td>Live read-only SAP S/4HANA + Business One Dirty-Data Repair Copilot auditing workspace SAP extracts and synthesizing human-approval-gated repair proposals in an isolated fork.</td></tr>
-<tr><td><code>erp_approval_queue</code></td><td>Inspects all <code>pending_approval</code>, <code>approved</code>, <code>executed</code>, and <code>rejected</code> autonomous ERP copilot proposals replayed live from a workspace's <code>EventStore</code> with RBAC metadata and evidence.</td></tr>
+<tr><td><code>bom</code></td><td>Quantities to make and buy for an assembly, with the link to Materials for that build. Use <code>quantity</code> for the build size and <code>tree</code> for a nested list. With <code>plan: true</code>, answers build cost, labor, stock coverage, shortages, order lines by seller, and buildable quantity (<code>build.plan</code> in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>).</td></tr>
+<tr><td><code>link</code></td><td>The link to any view: <code>3d</code>, <code>print</code>, <code>fit</code>, <code>check</code>, <code>change</code>, <code>guide</code>, or <code>parts</code>, with camera and solid styling options.</td></tr>
+<tr><td><code>picture</code></td><td>A PNG of a <code>3d</code>, <code>print</code>, or <code>fit</code> view drawn as the app draws it (toolpaths, clearance colours, two versions compared), with its link in the caption.</td></tr>
+<tr><td><code>measure</code></td><td><code>info</code>, <code>where</code>, <code>around</code>, <code>features</code>, <code>gap</code>, <code>overlap</code>, <code>move</code>, <code>section</code>, and <code>ray</code> on a model (<a href="../commands/"><code>COMMANDS.md</code></a>). <code>gap</code> and <code>overlap</code> accept globs (<code>*</code>, <code>?</code>): <code>overlap</code> of <code>*</code> and <code>*</code> lists every colliding pair, worst first.</td></tr>
+<tr><td><code>compare</code></td><td>What changed in a model since an earlier version the engine keeps (default: previous): solids changed, added, removed, or only re-meshed, <code>shape_changed</code>, volume added/removed, surface displacement beyond tessellation, and before/after bounds, with a compare link; <code>picture: true</code> draws Difference, Wipe, or Flip.</td></tr>
+<tr><td><code>fit</code></td><td>Check a declared fit against its target, or pass <code>model</code> with solids <code>a</code> and <code>b</code> to measure a pair in that assembly. Links to the same pair in Fit.</td></tr>
+<tr><td><code>print</code></td><td>Layers, time, filament, and evidence about whether the slice matches the model. Choose an assembly's <code>component</code> by ID or use <code>solid</code> to prefer a matching component.</td></tr>
+<tr><td><code>checks</code></td><td>Every check (rules, fits, catalog, prints, solids accounted for by a BOM) as measured in the background, with evidence; <code>measure: true</code> measures now and waits.</td></tr>
+<tr><td><code>pick</code></td><td>What a pasted pick names: solid, face, distance, measured geometry, and CAD source record.</td></tr>
+<tr><td><code>reference</code></td><td>The full text of a format: <code>project</code> (<a href="../projects/"><code>PROJECT.md</code></a>), <code>costs</code>, <code>rules</code>, <code>links</code>, <code>picks</code>, or <code>requests</code> (<a href="https://github.com/derekbreden/bomcad/blob/main/crates/service/API.md"><code>API.md</code></a>).</td></tr>
 </tbody>
 </table></div>
-<p>A failed call is a tool error whose first line says what happened and whose second says what to
-do, with the nearest names when a name found nothing. An argument a tool does not take, or of
-the wrong type, is refused by name before the tool runs.</p>
-<p>The text an agent reads when it connects is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/src/lib.rs"><code>INSTRUCTIONS</code></a>.</p>
+<h2 id="mcp-app-3d-viewer-tools-3-mcp-only-tools"><a class="anchor" href="#mcp-app-3d-viewer-tools-3-mcp-only-tools">MCP App 3D Viewer tools (3 MCP-only tools)</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
+<tbody>
+<tr><td><code>view_3d</code></td><td>Opens or updates the interactive 3D MCP App side/thread panel (<code>ui://bomcad/viewer.html</code>) for a project model or scene file, with pick mode and a link to Bomcad for Mac.</td></tr>
+<tr><td><code>open_model_file</code></td><td>Host-invoked custom file viewer (<code>ui://bomcad/file-viewer.html</code>) for <code>.mesh</code>, <code>.glb</code>, and <code>.stl</code> files in MCP App hosts (Antigravity, Codex).</td></tr>
+<tr><td><code>viewer_bytes</code></td><td>App-only helper (<code>visibility: ["app"]</code>) streaming base64 geometry bytes to the interactive 3D viewer iframe without storing large payloads in the chat transcript.</td></tr>
+</tbody>
+</table></div>
+<h2 id="cnc-job-costing-quality--eco-blast-radius-tools-7-read-only-mcp-tools"><a class="anchor" href="#cnc-job-costing-quality--eco-blast-radius-tools-7-read-only-mcp-tools">CNC, Job Costing, Quality &amp; ECO Blast-Radius tools (7 read-only MCP tools)</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
+<tbody>
+<tr><td><code>cnc_analyze_part</code></td><td>3D CNC manufacturability, OBB billet sizing, standard bar-stock recommendation, hole/pocket/DFM extraction, alloy machinability (<code>6061-T6</code>, <code>7075-T6</code>, <code>316L</code>, <code>17-4PH</code>, <code>4140</code>, <code>Ti-6Al-4V</code>, <code>Inconel 718</code>, etc.), and lathe turning cycle-time analysis (<code>bomcad-query::cnc_analysis</code>).</td></tr>
+<tr><td><code>cnc_analyze_gcode</code></td><td>Fanuc/Haas/Mazak/Siemens NC G-code parser (<code>bomcad-print::nc_gcode</code>) extracting tools, RPMs, feeds, Z-depths, rapid/cutting distances, estimated cycle time, and CAD SHA-256 staleness verification.</td></tr>
+<tr><td><code>remnants_list</code></td><td>Live bar-stock remnants projected from <code>RemnantLedger</code> and <code>StockLedger::unified_stock_positions</code> in <code>TenantDb</code> with remaining usable length, saw kerf, valuation, heat number, rack location, MTR attachment, and DFARS compliance.</td></tr>
+<tr><td><code>quote_matrix_evaluate</code></td><td>Multi-quantity CNC job-shop RFQ pricing matrix (<code>JobQuoteCostModelV2</code>) across mutually exclusive quantity tiers (never summed) with setup/CAM/FAI NRE amortization, attended vs. lights-out spindle rates, carbide tooling, outside-processing min-lot floors, scrap, and target margin.</td></tr>
+<tr><td><code>work_order_costing</code></td><td>Live Quoted-vs-Actual <code>JobCostingSheet</code> for a Work Order from <code>TenantDb</code> aggregating net material (less remnant credits), setup vs. run labor, machine overhead, lights-out hours, outside processing, scrap, tooling, effective shop rate, and element variances.</td></tr>
+<tr><td><code>quality_coc_status</code></td><td>Fail-closed Certificate of Conformance (CoC) readiness validator (<code>QualityEngine::validate_coc_readiness</code>) reporting <code>COC_EVIDENCE_MISSING</code> / <code>COC_INSPECTION_FAILED</code> or full inspection, calibrated-gauge, and NCR readiness.</td></tr>
+<tr><td><code>eco_blast_radius</code></td><td>3D CAD + live ERP ECO Blast-Radius Analyzer (<code>bomcad-ecm::compute_blast_radius</code>) quantifying subtractive-CNC rework impossibility, per-op WIP splits, scrap write-offs, Customer Change Order quote delta, and concrete disposition actions.</td></tr>
+</tbody>
+</table></div>
+<h2 id="multi-plant-mrp-ii--erp-operator-tools-13-read-only-mcp-tools"><a class="anchor" href="#multi-plant-mrp-ii--erp-operator-tools-13-read-only-mcp-tools">Multi-Plant MRP II &amp; ERP Operator tools (13 read-only MCP tools)</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
+<tbody>
+<tr><td><code>mrp_md04</code></td><td>Live SAP-grade multi-plant MRP II (<code>run_mrp_v2</code>) Stock/Requirements (<code>MD04</code>) lists, planned orders, and OMDU exceptions hydrated directly from <code>TenantDb</code>.</td></tr>
+<tr><td><code>mrp_md07</code></td><td>Live <code>MD07</code> Collective MRP Controller Exception Cockpit (<code>build_md07_cockpit</code>) and persisted exception triage records from <code>TenantDb</code>, filterable by plant and <code>mrp_controller</code>.</td></tr>
+<tr><td><code>mrp_pegging</code></td><td>Multi-level upward pegging (<code>trace_supply_to_root_demands</code>) tracing any PO, WO, STO, or planned order document up to its root Sales Orders, WBS projects, or PIR forecasts.</td></tr>
+<tr><td><code>erp_overview</code></td><td>Executive KPIs replayed live from a v2 <code>TenantDb</code> (<code>workspace.sqlite</code>) or legacy Enterprise Workspace: stock valuation &amp; <code>0.00</code> GL reconciliation, multi-entity financials, MRP exceptions, ETO earned value, ECOs, SAP anomalies, and compliance pass rate.</td></tr>
+<tr><td><code>erp_configure</code></td><td>Live 3D geometry-coupled CPQ configurator (<code>VT-MCR</code>, <code>HSM-CFG</code>): declarative constraint solving, Super-BOM/Super-Routing explosion, parametric 3D assembly generation, and live <code>bomcad-fit</code> clearance verification.</td></tr>
+<tr><td><code>erp_what_if</code></td><td>Isolated branchable MRP II + finite-capacity APS what-if simulation (<code>InMemoryEventStore::fork_from</code>) returning exact <code>MrpDiff</code> shortages, delayed root orders, spend delta, and work-center bottlenecks.</td></tr>
+<tr><td><code>erp_atp</code></td><td>Live multi-plant Available-to-Promise / Capable-to-Promise (<code>evaluate_atp_ctp</code>) across plants, live unrestricted stock, scheduled receipts, and intercompany STO transfer lanes.</td></tr>
+<tr><td><code>erp_pick_spare</code></td><td>Read-only 3D-solid-pick spare-parts resolver walking multi-hop ECO supersession chains and required retrofit adapter kits on a shipped <code>InstalledAsset</code>.</td></tr>
+<tr><td><code>erp_reconcile_hsm</code></td><td>Strictly read-only reconciliation of a hardware-studio ledger checkout into an isolated temporary event store verifying acyclic BOM integrity and exact-cent spend reconciliation.</td></tr>
+<tr><td><code>erp_copilot_shortage</code></td><td>Isolated read-only Shortage / Reschedule + 3D Substitute Fit analyzer running branchable MRP What-If simulations and <code>bomcad-fit</code> clearance checks in an in-memory fork.</td></tr>
+<tr><td><code>erp_copilot_invoice_match</code></td><td>Isolated read-only XML / EDI / IDoc Supplier Invoice 3-Way Match analyzer validating XRechnung UBL 2.1, SAT CFDI 4.0, ANSI X12 <code>810</code>, or SAP IDoc <code>INVOIC02</code> payloads against workspace POs and Goods Receipts.</td></tr>
+<tr><td><code>erp_copilot_sap_repair</code></td><td>Isolated read-only SAP S/4HANA + Business One Dirty-Data Repair analyzer auditing workspace SAP extracts and synthesizing human-gated repair drafts.</td></tr>
+<tr><td><code>erp_approval_queue</code></td><td>Inspects <code>pending_approval</code>, <code>approved</code>, <code>executed</code>, and <code>rejected</code> proposals replayed live from a tenant or workspace event store with RBAC metadata and evidence.</td></tr>
+</tbody>
+</table></div>
+<h2 id="books-master-data--pending-review-read-tools-11-read-only-mcp-tools"><a class="anchor" href="#books-master-data--pending-review-read-tools-11-read-only-mcp-tools">Books, Master Data &amp; Pending Review Read tools (11 read-only MCP tools)</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
+<tbody>
+<tr><td><code>books_summary</code></td><td>Books company summary: company profile, cash &amp; credit-card balances, AR/AP aging reconciled to GL, uncategorized bank lines, receipts inbox count, and open fiscal period status. Accepts <code>tenant_dir</code> or standalone <code>vault_path</code>.</td></tr>
+<tr><td><code>books_statements</code></td><td>Dual-basis (<code>cash</code> or <code>accrual</code>) Profit &amp; Loss, full expanded Balance Sheet, Multi-Bank Cash Flow reconciled to GL, and Trial Balance for any date range.</td></tr>
+<tr><td><code>books_dimension_pnl</code></td><td>Profit &amp; Loss grouped by analytical dimension (<code>enterprise</code>, <code>job_id</code>, <code>property_id</code>, <code>cost_center</code>, <code>class</code>, <code>field_tract</code>, <code>crew_id</code>, or <code>wbs</code>) under Cash or Accrual basis.</td></tr>
+<tr><td><code>books_stock</code></td><td>Live FIFO stock positions, lot valuation, WIP balance, GL inventory reconciliation, and bar-stock remnants summary.</td></tr>
+<tr><td><code>books_invoices</code></td><td>Customer invoices and estimates/quotes (including Qty-Break quotes) with open/overdue balances and GL AR (<code>1200</code>) reconciliation.</td></tr>
+<tr><td><code>books_bills</code></td><td>Multi-line vendor bills and open/overdue Accounts Payable balances verified against GL <code>2100</code>.</td></tr>
+<tr><td><code>books_bank_lines</code></td><td>Imported bank and credit-card statement lines (matched &amp; unmatched) with deterministic payee-rule categorization suggestions.</td></tr>
+<tr><td><code>books_1099</code></td><td>IRS 1099-NEC / 1099-MISC vendor threshold summary for a tax year, excluding card / 1099-K payments and exempt corporate entities.</td></tr>
+<tr><td><code>books_job_profitability</code></td><td>Recurring service routes and job profitability P&amp;L (revenue, crew labor, mileage, materials, and margin).</td></tr>
+<tr><td><code>master_search</code></td><td>Search any or all 21 master entity kinds in a tenant's <code>TenantDb</code> (<code>MasterStore</code>: <code>company</code>, <code>plant</code>, <code>warehouse_bin</code>, <code>customer</code>, <code>vendor</code>, <code>item</code>, <code>service_item</code>, <code>bom</code>, <code>routing</code>, <code>work_center</code>, <code>sales_order</code>, <code>quote_estimate</code>, <code>work_order</code>, <code>purchase_order</code>, <code>purchase_requisition</code>, <code>planned_order</code>, <code>fixed_asset</code>, <code>loan</code>, <code>tax_profile</code>, <code>recurring_schedule</code>, <code>bank_connection</code>).</td></tr>
+<tr><td><code>proposals_list</code></td><td>Query pending, verified, approved, rejected, and executed proposals from a tenant's <code>TenantDb</code> (<code>proj_proposals</code>) Approvals inbox.</td></tr>
+</tbody>
+</table></div>
+<h2 id="sap-hana-read-only-sandbox-tools-4-read-only-mcp-tools"><a class="anchor" href="#sap-hana-read-only-sandbox-tools-4-read-only-mcp-tools">SAP HANA Read-Only Sandbox tools (4 read-only MCP tools)</a></h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it answers</th></tr></thead>
+<tbody>
+<tr><td><code>hana_coverage</code></td><td>SAP HANA Sandbox coverage scorecard (<code>HanaSandboxStore::latest_coverage</code>), GDPR/policy exclusions, <code>0L</code>/<code>2L</code>/<code>MBEW</code>/<code>TCURX</code>/<code>MANDT</code> tie-outs, and bounded inline <code>Z*</code> custom table previews (&lt;= 100 rows).</td></tr>
+<tr><td><code>hana_lineage</code></td><td>Lossless SAP source column lineage and <code>ZZ_*</code> append extension fields (<code>HanaSandboxStore::get_lineage</code> / <code>list_lineage_for_table</code>) per entity or SAP table.</td></tr>
+<tr><td><code>hana_search_extensions</code></td><td>Full-text search across every preserved SAP <code>ZZ_*</code> append column and <code>Z*</code> custom table row (<code>HanaSandboxStore::search_extensions</code>).</td></tr>
+<tr><td><code>hana_compare_source</code></td><td>Live HANA Sandbox vs. source parity reconciliation (<code>HanaSandboxStore::compare_vs_source</code> / <code>compare_vs_source_live</code>) comparing live <code>TenantDb</code> GL, PO, SO, and stock balances against the SAP snapshot or live SQLite/CSV mirror.</td></tr>
+</tbody>
+</table></div>
+<h2 id="human-gated-write-staging-tools-11-propose_-mcp-tools"><a class="anchor" href="#human-gated-write-staging-tools-11-propose_-mcp-tools">Human-Gated Write-Staging tools (11 <code>propose_*</code> MCP tools)</a></h2>
+<p>Every <code>propose_*</code> tool runs deterministic Rust pre-flight checks, aborts with 0 events if any check fails, appends <strong>only</strong> a <code>proposal.created</code> record to <code>proj_proposals</code> (<code>ProposalBus::propose</code>), and returns clickable <code>deep_link.web_route</code> and <code>deep_link.bomcad_uri</code> links for 1-click human sign-off:</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it stages into Approvals (<code>Pending Review</code>)</th></tr></thead>
+<tbody>
+<tr><td><code>propose_bank_categorizations</code></td><td>Batch bank/credit-card categorizations (single-line or split), validating active accounts, unmatched statement lines, and exact cent split totals.</td></tr>
+<tr><td><code>propose_vendor_bill</code></td><td>Multi-line vendor bill (e.g. from harness OCR of a supplier invoice or receipt), validating positive totals, active GL accounts, open period, and duplicate guards.</td></tr>
+<tr><td><code>propose_quote</code></td><td>Standard or mutually exclusive CNC Qty-Break customer quote, validating distinct tiers, non-negative rates, and active revenue accounts.</td></tr>
+<tr><td><code>propose_batch_invoices</code></td><td>Recurring-route batch invoicing run across customer properties, validating positive rates, open period, and duplicate visit/property billing guards.</td></tr>
+<tr><td><code>propose_journal</code></td><td>Manual or Period-13 CPA adjusting General Journal entry; fails closed if <code>total_debits != total_credits</code>, targeting inventory control (<code>1300..1390</code>), inactive accounts, or closed periods.</td></tr>
+<tr><td><code>propose_po</code></td><td>Purchase Order with exact 6-decimal-place unit costs (<code>unit_cost_6dp</code>) and optional allocated landed-cost estimates (freight, duty, handling).</td></tr>
+<tr><td><code>propose_build</code></td><td>Multi-component acyclic BOM build with direct labor, overhead, outside processing, scrap, optional serial validation, and optional FIFO stock coverage check.</td></tr>
+<tr><td><code>propose_eco</code></td><td>Engineering Change Order with revision progression, acyclic BOM redlines, and optional live 3D <code>bomcad-fit</code> clearance / <code>bomcad-compare</code> geometry diffs (failing closed on clash).</td></tr>
+<tr><td><code>propose_mrp_reschedule</code></td><td>MRP II OMDU <code>reschedule_po</code>, <code>cancel_po</code>, or <code>reschedule_wo</code> proposal verified against live workspace documents.</td></tr>
+<tr><td><code>propose_stock_transfer</code></td><td><code>SOBSL=40</code> cross-plant Stock Transfer Order (<code>StockTransferPayload</code>), verifying live source plant unrestricted stock (excluding Project Q-Stock) and failing closed on shortage.</td></tr>
+<tr><td><code>propose_bom_substitute</code></td><td>BOM substitute swap (<code>BomSubstitutePayload</code>), gated by live 3D <code>bomcad-fit</code> clearance verification or verified gap/interference measurements, failing closed on clash.</td></tr>
+</tbody>
+</table></div>
+<h2 id="errors--agent-instructions"><a class="anchor" href="#errors--agent-instructions">Errors &amp; agent instructions</a></h2>
+<p>A failed call returns a tool error whose first line states what happened and whose second line states what to do next (including nearest names when a name found nothing). Any unknown or mistyped argument is refused before the tool runs.</p>
+<p>The exact instruction text an agent receives on MCP initialize lives in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/src/lib.rs"><code>INSTRUCTIONS</code></a>.</p>
 <p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/tools/TOOLS.md"><code>crates/tools/TOOLS.md</code></a>, rendered.</p>
 </article>
 </main>

@@ -1,15 +1,16 @@
-# BOMCAD Horizon 4 — Shared ERP Crate Contracts
+# BOMCAD Shared ERP Crate Contracts
 
-Every ERP crate in this workspace builds on `bomcad-erp-core` (`crates/erp-core/src/`) with zero circular dependencies.
+Every ERP and platform crate in this workspace builds on `bomcad-erp-core` (`crates/erp-core/src/`) with zero circular dependencies.
 
 ## 1. Persistence & Event Architecture
 
 - **Engineering Master** (CAD, fits, BOMs, routings, variant rules, ECO definitions, QA specs): plain Git files at every tier, releasing immutable commit-pinned snapshots (`EventEnvelope.git_commit`).
-- **Engineering Agent Revisions (`.bomcad/revisions.sqlite`)**: project-confined, gitignored SQLite WAL queue (`0o700` `.bomcad/`, `0o600` DB and `-wal`/`-shm`/`-journal` sidecars, fail-closed on symlinks) storing operator revision requests, local-agent proposals with SHA-256 `content_digest` integrity verification, and human approval/rejection/withdrawal records (`applies_changes: false` — never mutates operator source files automatically).
-- **Commercial/Operational Master** (customers, vendors, price breaks, bins, GL accounts, cost centers, FX & tax tables): Git files in Tier 1; event-sourced in `EventStore` in Tier 2–4 (`aggregate_type = "master"`).
+- **Database-Per-Tenant Open-File Architecture (`bomcad-platform-db`, `bomcad-auth`)**: Under `bomcad serve`, authentication, Argon2id-hashed users, `HttpOnly; SameSite=Lax` sessions (`bcs_...`), scoped API tokens (`bct_...`), per-launch local loopback tokens (`bcl_...`), strictly draft-only agent tokens (`bca_...`), and tenant role memberships live in a hardened control-plane SQLite database (`auth.sqlite`, `0o700` directory / `0o600` DB and `-wal`/`-shm`/`-journal` sidecars, fail-closed on symlinks). Each company/workspace lives in its own portable open SQLite WAL database (`v2/tenants/<slug>/workspace.sqlite`) storing both the append-only `events` log and atomic in-transaction CQRS materialized projections (`proj_*`), exportable as SHA-256-verified `VACUUM INTO` `.tar.gz` backups with zero vendor lock-in.
+- **Human-Gated AI Proposals (`ProposalBus` / `proj_proposals`)**: External agent harnesses (Claude Code, Codex, Antigravity, OpenCode) connect via the **62-tool MCP server** (`bomcad mcp` or `Bomcad.app` loopback HTTP MCP; see [`crates/tools/TOOLS.md`](../../crates/tools/TOOLS.md)) or authenticated draft-only `bca_...` bearer tokens. Write-staging calls (`propose_*` MCP tools or `POST /api/v2/tenants/{tenant}/proposals`) run domain pre-flight verification checks and append sequential human-readable proposals (`PROP-0001`, `PROP-0002`, ...) into the tenant's **Approvals** (`Pending Review`) inbox inside `workspace.sqlite`. Draft-only agent tokens can stage proposals and can never self-approve, reject, or execute (`HTTP 403 FORBIDDEN`); every ledger, procurement, shop-floor, or ECO commit requires explicit human approval.
+- **Commercial/Operational Master** (21 transactional entity kinds via `bomcad-master` — companies, plants, warehouse bins, customers, vendors, items, service items, BOMs, routings, work centers, sales/purchase/work/planned orders, quotes, requisitions, fixed assets, loans, tax profiles, recurring schedules, bank connections — plus Chart of Accounts, FX, and tax tables): Git files in Tier 1; transactional SQLite WAL tables (`MasterStore`) with `ETag`/`If-Match` optimistic concurrency and event-sourced history in Tier 2–4.
 - **Posted Operational Events**: append-only `EventEnvelope` (`v: 1`, UUIDv7 `EventId`, deterministic `UpcasterRegistry`). Posted corrections are reversals (`reverses: Some(orig_id)`). Unsent drafts remain editable.
 - **Tier 1 (`JsonlSqliteStore`)**: sharded `ledger/events/YYYY-MM/<writer_id>.jsonl` in Git + gitignored `.bomcad/ledger.sqlite` WAL index + `ledger/checkpoints/<company>-YYYY-MM.checkpoint.json`.
-- **Tier 2–4 (`SqliteWalServerStore` / `PostgresEventStoreSpec`)**: ACID server store backing `bomcad serve`. One-way solo → server graduation via `graduate_from_jsonl()`. Branchable what-if simulations fork read-only snapshots via `InMemoryEventStore::fork_from()`.
+- **Tier 2–4 (`TenantDb` / `SqliteWalServerStore` / `PostgresTenantDb`)**: ACID per-tenant SQLite WAL vaults (`workspace.sqlite`) served by `bomcad serve`, with optional PostgreSQL (`PostgresTenantDb` / `PostgresEventStoreSpec`) for multi-node deployments. One-way solo → server graduation via `graduate_from_jsonl()`. Branchable what-if simulations fork read-only snapshots via `InMemoryEventStore::fork_from()`.
 
 ## 2. Standard Account Codes (`bomcad_erp_core::accounts`)
 
@@ -34,6 +35,7 @@ Every `JournalEntry` MUST pass `validate_balanced()` in both transaction currenc
 | `bomcad-ecm` | `"eco"` | `eco.drafted`, `eco.analyzed`, `eco.approved`, `eco.implemented` |
 | `bomcad-eto` | `"wbs"` | `wbs.created`, `wbs.provisional_bom_released`, `wbs.milestone_billed`, `wbs.closed` |
 | `bomcad-sales` | `"quote"`, `"so"` | `quote.configured`, `so.created`, `so.allocated`, `so.shipped`, `so.invoiced` |
+| `bomcad-copilots` | `"proposal"` | `proposal.created`, `proposal.approved`, `proposal.rejected`, `proposal.execution_claimed`, `proposal.execution_failed`, `proposal.executed` |
 
 ## 4. Compliance & E-Invoice Boundary
 

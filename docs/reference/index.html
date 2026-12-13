@@ -26,7 +26,7 @@
 <li><a href="links/">Links</a><p>Every view a link opens, its options, and how a link is written and read.</p></li>
 <li><a href="picks/">Picks</a><p>The text the app copies when you point at geometry, and how it is read back.</p></li>
 <li><a href="projects/">Projects</a><p>What bomcad reads in a folder: bomcad.toml, the parts catalog, prints, fits, checks, changes and guides.</p></li>
-<li><a href="agent-tools/">Agent tools</a><p>The MCP tools an agent is offered, by the command and by the app.</p></li>
+<li><a href="agent-tools/">Agent tools</a><p>The 62 MCP tools (51 read-only + 11 human-gated write-staging) offered by bomcad mcp and Bomcad for Mac.</p></li>
 <li><a href="commands/">Commands</a><p>Every bomcad command, with real output.</p></li>
 <li><a href="formats/">File formats</a><p>STEP, 3MF, glTF, STL, OBJ and bomcad&#x27;s own scene file: what is read and what is refused.</p></li>
 <li><a href="fit/">Fit</a><p>How two parts that meet are measured: clearance, interference, the pull, travel and the verdict.</p></li>
@@ -40,10 +40,10 @@
 <h2 id="enterprise-erp-sap-parity"><a class="anchor" href="#enterprise-erp-sap-parity">Enterprise ERP &amp; SAP Parity</a></h2>
 <p class="soft">Geometry-coupled, event-sourced manufacturing ERP scaling from a plain Git folder to multi-plant SAP S/4HANA &amp; Business One federation. See the <a href="../erp/">ERP overview</a>.</p>
 <ul class="index" style="margin-top:1rem">
-<li><a href="erp-architecture/">ERP Architecture</a><p>Progressive formality (Tier 0–4), 22 ERP crates, dual-SAP federation, 7-country compliance, and verified benchmarks.</p></li>
-<li><a href="sap-crosswalk/">SAP T-Code Crosswalk</a><p>85+ SAP S/4HANA T-codes &amp; tables and SAP Business One tables mapped 1:1 to BOMCAD.</p></li>
-<li><a href="erp-contracts/">ERP Data &amp; GL Contracts</a><p>Append-only EventStore persistence, canonical GL accounts (1100–6110), RBAC matrix, and compliance boundaries.</p></li>
-<li><a href="server-api/">ERP Server &amp; OData API</a><p>Workspace bundle layout, REST/SSE/OData v4 endpoints, RBAC headers, and Browser ERP Workbench contract.</p></li>
+<li><a href="erp-architecture/">ERP Architecture</a><p>Progressive formality (Tier 0–4), database-per-tenant SQLite WAL architecture, dual-SAP federation, 7-country compliance, and verified benchmarks.</p></li>
+<li><a href="sap-crosswalk/">SAP T-Code Crosswalk</a><p>114 crosswalk entries mapping 150+ SAP S/4HANA T-codes &amp; tables and SAP Business One tables 1:1 to BOMCAD.</p></li>
+<li><a href="erp-contracts/">ERP Data &amp; GL Contracts</a><p>Database-per-tenant SQLite WAL persistence, append-only EventStore, canonical GL accounts (1100–6110), ProposalBus approvals, and compliance boundaries.</p></li>
+<li><a href="server-api/">ERP Server &amp; OData API</a><p>Database-per-tenant open-file layout, v2 REST/SSE/OData v4 endpoints, session &amp; draft-only agent token auth, ProposalBus approvals, and unified Studio contract.</p></li>
 </ul>
 </section>
 </main>

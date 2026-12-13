@@ -1,4 +1,4 @@
-import { screens, workflows } from "../erp-workflows.js?v=4";
+import { screens, workflows } from "../erp-workflows.js?v=5";
 
 const examples = [
   ...screens.map(({ id, name, code }) => ({
@@ -64,9 +64,119 @@ if (browse && finder) {
 const THEME_STORAGE_KEY = "bomcad-erp-site-theme";
 
 /* --------------------------------------------------------------------------
- * Complete 41-Capture Verified Unified Platform Catalog (../images/erp/*.webp)
+ * Complete 46-Capture Verified Bomcad Studio Catalog (../images/erp/*.webp)
  * -------------------------------------------------------------------------- */
 const GALLERY = [
+  // Rebuilt Bomcad Studio Live Captures (v2)
+  {
+    id: "v2-start-workspace",
+    src: "../images/erp/v2-start-workspace.webp",
+    w: 1440,
+    h: 900,
+    title: "Start Your Workspace — 5 Live SQLite Samples in 1 Click",
+    caption: "Each company lives in its own open workspace.sqlite file on your computer. Create a clean-slate business with QuickBooks/Bank CSV or 3D CAD import, or click any of 5 persisted live samples.",
+    tcodes: ["workspace.sqlite", "5 Live Samples", "Zero Lock-In"],
+  },
+  {
+    id: "v2-welcome-auth",
+    src: "../images/erp/v2-welcome-auth.webp",
+    w: 1440,
+    h: 900,
+    title: "Minute-0 Local Owner Account Setup",
+    caption: "Clean local owner onboarding after running bomcad serve — your data stays on your own computer in open SQLite files, exportable anytime with Comfortable/Dense and Light/Dark controls.",
+    tcodes: ["Local-First", "Open SQLite", "Zero Lock-In"],
+  },
+  {
+    id: "v2-eng-3d-stage",
+    src: "../images/erp/v2-eng-3d-stage.webp",
+    w: 1440,
+    h: 900,
+    title: "Engineering · Parts & 3D Studio Stage (WebGL2 + Dual in/mm Inspector)",
+    caption: "Interactive WebGL2 3D stage (pump-mount.mesh, 6 solids, 10,400 tris) under the Company → Area → Destinations hierarchy, paired with the always-on right-side Properties Inspector showing dual inch/mm bounds and SHA-256.",
+    tcodes: ["WebGL2 3D", "Dual in + mm", "Inspector", "6 Solids"],
+  },
+  {
+    id: "v2-eng-print-costing",
+    src: "../images/erp/v2-eng-print-costing.webp",
+    w: 1440,
+    h: 900,
+    title: "Engineering · Exact ASA 3D Print Costing ($1.66 + $5.01 = $6.67) & CNC Quotes",
+    caption: "Calculate weatherproof ASA, PETG, PLA, and PA12-CF print runs (52.0 g, 2h 0m/unit, 253 layers, $1.66 material + $5.01 machine = $6.67/unit) or CNC milling/turning toolpaths directly from uploaded 3D files.",
+    tcodes: ["ASA $6.67", "253 Layers", "CNC + 3D Print"],
+  },
+  {
+    id: "v2-books-orchard",
+    src: "../images/erp/v2-books-orchard.webp",
+    w: 1440,
+    h: 900,
+    title: "Books · Cash-Basis Farm P&L, Schedule F & 1-Click CPA .zip",
+    caption: "Cedar Ridge Orchard & Cider Mill LLC showing live Cash-Basis Profit & Loss ($12,800 crop sales, $3,450 seeds & plants, $9,350 net income), Accrual toggle, Schedule F tax pack, Equipment & Loans, and 1-click CPA .zip export.",
+    tcodes: ["Cash & Accrual", "Schedule F", "CPA .zip", "Open SQLite"],
+  },
+  {
+    id: "v2-books-service-batch",
+    src: "../images/erp/v2-books-service-batch.webp",
+    w: 1440,
+    h: 900,
+    title: "Books · Local Service Friday Batch Billing & Clean 6-Column Invoices",
+    caption: "Sparkline Exterior Services LLC Money In batching 4 completed field visits into customer invoices in 1 click ($720.00), with GL 1200 AR, 2400 Deposits, Offline Field Visits, and Service CRM.",
+    tcodes: ["Batch Billing", "GL 1200 AR", "2400 Deposits"],
+  },
+  {
+    id: "v2-ops-cnc-quality",
+    src: "../images/erp/v2-ops-cnc-quality.webp",
+    w: 1440,
+    h: 900,
+    title: "Operations · CNC Quality, ISO 17025 Calibrated Gauges & Honest CoCs",
+    caption: "Redstone Precision CNC Quality & Certs keeping Certificates of Conformance and AS9102 FAI packets locked until calibrated ISO 17025 gauges, Final FAT ballooned plans, and physical measurements are logged.",
+    tcodes: ["ISO 17025", "AS9102 FAI", "Gated CoC"],
+  },
+  {
+    id: "v2-ops-dense-dark-cm25",
+    src: "../images/erp/v2-ops-dense-dark-cm25.webp",
+    w: 1440,
+    h: 900,
+    title: "Operations · Dense + Dark Finite-Capacity CM25 Dispatch Board",
+    caption: "Midwest Hydraulic Controls Planning (MD04 / MD07 / CM25) in Dense Dark mode showing WC-ASM-01 at 100% bottleneck with clean non-overlapping Job and persistent PM Breakdown swimlanes.",
+    tcodes: ["CM25", "MD04 / MD07", "Dense · Dark", "PM Outage"],
+  },
+  {
+    id: "v2-ops-approvals",
+    src: "../images/erp/v2-ops-approvals.webp",
+    w: 1440,
+    h: 900,
+    title: "Operations · Human-Gated Approvals Inbox & Automated Verification",
+    caption: "Drafts staged by your AI agents and automated shortage, 3-way invoice, and SAP shadow checks wait here with 2/2 verification checks (e.g. PROP-PO-PCBA-01 for $1,425.00) until you click Approve or Reject.",
+    tcodes: ["Approvals", "62 MCP Tools", "2/2 Verified"],
+  },
+  {
+    id: "v2-connect-agent",
+    src: "../images/erp/v2-connect-agent.webp",
+    w: 1440,
+    h: 900,
+    title: "Connect Your AI Agent — Screenshot + Inspector or 62-Tool MCP",
+    caption: "Zero in-app AI chat drawers or pasted LLM keys. Use Option 1 Screenshot + Properties Inspector, or Option 2 1-click draft-only token (bca_...) with setup commands for Claude Code, Codex, Antigravity, and OpenCode.",
+    tcodes: ["62 MCP Tools", "Draft-Only bca_...", "4 Harnesses"],
+  },
+  {
+    id: "v2-phone-390px",
+    src: "../images/erp/v2-phone-390px.webp",
+    w: 390,
+    h: 844,
+    title: "390px Phone · Field Service Billing & Zero Horizontal Overflow",
+    caption: "Full Money In, Friday Batch Billing ($720.00 in 1 tap), estimates, deposits, and customer invoices laid out cleanly on a 390px mobile screen with zero horizontal overflow.",
+    tcodes: ["390×844", "Field View", "Zero Overflow"],
+  },
+  {
+    id: "v2-phone-drawer-390px",
+    src: "../images/erp/v2-phone-drawer-390px.webp",
+    w: 390,
+    h: 844,
+    title: "390px Phone · Mobile Drawer (Company, Area, Search, Agents, Theme & Density)",
+    caption: "Slide-out mobile drawer giving field operators one-tap access to Company switching, Engineering/Operations/Books areas, ⌘K Search, Agents, Light/Dark, and Comfy/Dense modes.",
+    tcodes: ["390×844", "Company → Area", "Agents", "Theme/Density"],
+  },
+
   // Operations Overview 2x2 Studio
   {
     id: "overview-light-comfortable",
@@ -92,8 +202,8 @@ const GALLERY = [
     w: 1440,
     h: 900,
     title: "Operations Overview · Comfortable · Dark",
-    caption: "Low-glare dark mode across all 12 Operations views keeping tabular financial figures and plant health crisp on engineering monitors.",
-    tcodes: ["T001", "T001W", "CXCD", "SSE"],
+    caption: "Low-glare dark mode across all Operations views keeping tabular financial figures and plant health crisp on engineering monitors.",
+    tcodes: ["T001", "T001W", "CXCD", "Dark"],
   },
   {
     id: "overview-dark-dense",
@@ -130,7 +240,7 @@ const GALLERY = [
     w: 1440,
     h: 900,
     title: "⌘K Command Palette (Operations, Engineering, Books & SAP Shortcuts)",
-    caption: "Jump across all 12 Operations destinations, Engineering, Books, 68 SAP T-code shortcuts, density toggle (D), and rail collapse ([) without touching the mouse.",
+    caption: "Jump across Operations, Engineering, Books, 68 SAP T-code shortcuts, density toggle, and sidebar controls without touching the mouse.",
     tcodes: ["⌘K", "MD04", "CU50", "MIRO", "OB52"],
   },
   {
@@ -139,7 +249,7 @@ const GALLERY = [
     w: 1440,
     h: 900,
     title: "Planning — Time-Phased MRP (MD04), What-If & APS Loads",
-    caption: "12 planned SKUs, 10 planned orders, non-mutating EventStore what-if branching for rush orders or supplier spikes, and 7 finite-capacity APS work centers.",
+    caption: "12 planned SKUs, 10 planned orders, non-mutating what-if branching for rush orders or supplier spikes, and 7 finite-capacity APS work centers.",
     tcodes: ["MD01N", "MD04", "MD09", "CM25", "MS01"],
   },
   {
@@ -166,7 +276,7 @@ const GALLERY = [
     w: 1440,
     h: 900,
     title: "Sales & Availability — Dual-SAP S/4HANA + Business One Audit & Global ATP",
-    caption: "Federates DE01 (S/4), US01 (S/4), and MX01 (SAP B1) into one graph: detects 26 discrepancies and computes cross-plant MIGO 641/101 STO rescues for MX-01.",
+    caption: "Federates DE01 (S/4), US01 (S/4), and MX01 (SAP B1) read-only into one graph: detects 26 discrepancies and computes cross-plant MIGO 641/101 STO rescues for MX-01.",
     tcodes: ["LTMC", "B1if", "CO09", "MIGO 641", "OData v4"],
   },
   {
@@ -177,15 +287,6 @@ const GALLERY = [
     title: "Warehouse — Zone & Bin Occupancy Heatmap + Plant Maintenance",
     caption: "14 physical bins across 7 zones, 2 pick waves, 2 GS1 SSCC-18 Handling Units verified 100% against MATDOC, and Plant Maintenance equipment meters.",
     tcodes: ["/SCWM/PRDI", "LT01", "HU02", "IE01", "IW31"],
-  },
-  {
-    id: "ops-copilots",
-    src: "../images/erp/ops-copilots.webp",
-    w: 1440,
-    h: 900,
-    title: "Approvals — Autonomous Copilots & Human Sign-Off Queue",
-    caption: "Three MCP-powered copilots (Shortage + 3D Fit, XML/EDI Invoice 3-Way Match, SAP S/4+B1 Repair) feed an RBAC-guarded human approval queue blocking Role::Agent (HTTP 403).",
-    tcodes: ["SAP Joule", "MCP", "PFCG", "HTTP 403"],
   },
   {
     id: "ops-configurator",
@@ -230,7 +331,7 @@ const GALLERY = [
     src: "../images/erp/books-review-light.webp",
     w: 1440,
     h: 900,
-    title: "Books · Review (Light) — Fictional Pump Shop LLC (Sample)",
+    title: "Books · Review (Light) — Balanced Statements & Cash",
     caption: "Owner-facing P&L and balance sheet built on the same balanced double-entry journal: $1,330.00 reconciled bank cash, $100.00 inventory, $600.00 revenue, $382.00 net income.",
     tcodes: ["Books", "P&L", "Balance Sheet", "Reconciled"],
   },
@@ -239,8 +340,8 @@ const GALLERY = [
     src: "../images/erp/books-review-dark.webp",
     w: 1440,
     h: 900,
-    title: "Books · Review (Dark) — Fictional Pump Shop LLC (Sample)",
-    caption: "Dark-mode owner review across the 5 Books sections (Review, Money out, Money in, Banking, Builds & close) with zero unnecessary company-picker chrome for single-company vaults.",
+    title: "Books · Review (Dark) — Balanced Statements in Dark Mode",
+    caption: "Dark-mode owner review across Books with calibrated contrast and exact-cent balance sheet verification.",
     tcodes: ["Books", "Dark", "Ledger Balanced"],
   },
   {
@@ -262,14 +363,14 @@ const GALLERY = [
     tcodes: ["Books", "Builds", "COGS", "Close"],
   },
 
-  // Engineering & Pump-Bracket 4 mm -> 6 mm Agent Revision Loop (Desktop & Phone)
+  // Engineering & Mobile Captures
   {
     id: "eng-parts-3d",
     src: "../images/erp/eng-parts-3d.webp",
     w: 1440,
     h: 900,
     title: "Engineering · Parts 3D (Pump Mount Assembly)",
-    caption: "Unified Engineering sidebar (Parts, Materials, Checks, Changes, Guides), interactive 3D stage with Frame camera button, component breakdown, and Revisions entry point.",
+    caption: "Interactive 3D assembly stage with Frame camera control, component breakdown, and linked materials.",
     tcodes: ["Engineering", "3D", "Frame", "PM-0001"],
   },
   {
@@ -278,7 +379,7 @@ const GALLERY = [
     w: 1440,
     h: 900,
     title: "Engineering · Parts Fit (Bracket PM-0003 · 0.20 mm Clearance)",
-    caption: "Switch between 3D, Print, and Fit on the same selected part with single Fit tab, Frame viewer control, Declared fit preset selector, and 0.20 mm clearance readout.",
+    caption: "Switch between 3D, Print, and Fit on the same selected part with Frame viewer control, Declared fit preset selector, and 0.20 mm clearance readout.",
     tcodes: ["Engineering", "Fit", "0.20 mm", "PM-0003"],
   },
   {
@@ -291,24 +392,6 @@ const GALLERY = [
     tcodes: ["Engineering", "Materials", "BOM", "PM-0001"],
   },
   {
-    id: "eng-revisions-drawer",
-    src: "../images/erp/eng-revisions-drawer.webp",
-    w: 1440,
-    h: 900,
-    title: "Engineering · Revision Requests Drawer (PM-0003 Bracket)",
-    caption: "Queue local agent instructions with explicit constraints; decisions are confined to .bomcad/revisions.sqlite (applies_changes: false) so source files stay untouched.",
-    tcodes: ["Revisions", ".bomcad/", "applies_changes: false"],
-  },
-  {
-    id: "eng-revisions-proposal",
-    src: "../images/erp/eng-revisions-proposal.webp",
-    w: 1440,
-    h: 900,
-    title: "Engineering · Verified 4 mm → 6 mm Pump-Bracket Proposal",
-    caption: "pump-bracket-worker rebuilt PM-0003 in an isolated temp copy and submitted SHA-256 digest-pinned Fit (Pass · 0.20 mm / 0.0 mm³), Slice (BambuStudio 02.08.02.61 · 156 layers · 9.43 g PETG · 36m 56s), and Cost (+$0.022 USD) proof.",
-    tcodes: ["PM-0003", "Fit Pass", "BambuStudio", "SHA-256"],
-  },
-  {
     id: "phone-eng-fit",
     src: "../images/erp/phone-eng-fit.webp",
     w: 780,
@@ -316,15 +399,6 @@ const GALLERY = [
     title: "390px Phone · Engineering Fit (0.20 mm Clearance Above the Fold)",
     caption: "Part title, [3D | Print | Fit], 3D stage with Frame control, and the 0.20 mm clearance verdict all render above the fold with zero horizontal overflow.",
     tcodes: ["390×844", "Fit", "0.20 mm", "Zero Overflow"],
-  },
-  {
-    id: "phone-eng-revisions",
-    src: "../images/erp/phone-eng-revisions.webp",
-    w: 780,
-    h: 1688,
-    title: "390px Phone · Engineering Revision Requests",
-    caption: "Review queued proposals, Fit/Slice/Cost evidence, and local .bomcad/ guardrails cleanly from a phone viewport.",
-    tcodes: ["390×844", "Revisions", "PM-0003"],
   },
   {
     id: "phone-ops-mes",
@@ -352,8 +426,8 @@ const GALLERY = [
     w: 1280,
     h: 800,
     title: "Paired Remote PWA · Engineering 3D (Connected · Studio Mac)",
-    caption: "End-to-end encrypted (P-256 + AES-256-GCM) browser client paired to a live Mac session with Frame camera button, single-project zero-chevron header, and Revision Requests.",
-    tcodes: ["Paired Remote", "E2EE", "Frame", "Revisions"],
+    caption: "End-to-end encrypted (P-256 + AES-256-GCM) browser client paired to a live Mac session with Frame camera button and per-device grants.",
+    tcodes: ["Paired Remote", "E2EE", "Frame"],
   },
   {
     id: "remote-desktop-fit",
@@ -361,17 +435,8 @@ const GALLERY = [
     w: 1280,
     h: 800,
     title: "Paired Remote PWA · Fit Clearance View (0.2 mm · 0 mm³ · 100 mm)",
-    caption: "Inspect declared clearances, Seated/Apart/Heatmap views, pull travel, and jump straight to Open on Mac or Revision Requests.",
+    caption: "Inspect declared clearances, Seated/Apart/Heatmap views, pull travel, and jump straight to Open on Mac.",
     tcodes: ["Paired Remote", "Fit", "0.20 mm"],
-  },
-  {
-    id: "remote-desktop-revisions",
-    src: "../images/erp/remote-desktop-revisions.webp",
-    w: 1280,
-    h: 800,
-    title: "Paired Remote PWA · Revision Requests Over E2EE Tunnel",
-    caption: "Shared revisions UI mounted over the encrypted Paired Remote tunnel (authorized strictly by full-scope engineer grants) for the Pump-Bracket 4 mm → 6 mm request.",
-    tcodes: ["Paired Remote", "Revisions", "E2EE", "CAS"],
   },
   {
     id: "remote-phone-fit",
@@ -379,7 +444,7 @@ const GALLERY = [
     w: 780,
     h: 1688,
     title: "Paired Remote PWA (Phone) · Fit Clearance",
-    caption: "Single-project zero-chevron mobile PWA layout showing the 0.2 mm pump-vs-bracket clearance verdict, tolerance range, and 100 mm pull travel.",
+    caption: "Install bomcad.com/remote to a phone Home Screen to review parts, checks, clearances, and guides directly from your Mac without cloud file storage.",
     tcodes: ["Remote PWA", "390×844", "Fit"],
   },
 
@@ -390,7 +455,7 @@ const GALLERY = [
     w: 1600,
     h: 1000,
     title: "Native Mac (Bomcad.app) · Engineering (Light)",
-    caption: "Native SwiftUI + Metal stage with the unified Area switcher (Engineering | Operations | Books), 5 Engineering destinations, [3D | Print | Fit], and Revision Requests.",
+    caption: "Native SwiftUI + Metal stage with the unified Area switcher (Engineering | Operations | Books), parts catalog, and [3D | Print | Fit] inspection.",
     tcodes: ["Bomcad.app", "SwiftUI", "Metal", "Engineering"],
   },
   {
@@ -399,26 +464,8 @@ const GALLERY = [
     w: 1600,
     h: 1000,
     title: "Native Mac (Bomcad.app) · Engineering (Dark)",
-    caption: "Dark-mode Metal 3D assembly viewport on Apple silicon with parts catalog, documents, containment tree, and direct agent/remote controls.",
+    caption: "Dark-mode Metal 3D assembly viewport on Apple silicon with parts catalog, documents, containment tree, and encrypted remote pairing.",
     tcodes: ["Bomcad.app", "Dark", "Metal", "Engineering"],
-  },
-  {
-    id: "mac-revisions-light",
-    src: "../images/erp/mac-revisions-light.webp",
-    w: 1600,
-    h: 1000,
-    title: "Native Mac (Bomcad.app) · Revision Requests Sheet (Light)",
-    caption: "Live WKWebView Revision Requests sheet inside Bomcad for Mac running the identical shared revisions UI over the Rust FFI workbench bridge.",
-    tcodes: ["Bomcad.app", "Revisions", "Local .bomcad/"],
-  },
-  {
-    id: "mac-revisions-dark",
-    src: "../images/erp/mac-revisions-dark.webp",
-    w: 1600,
-    h: 1000,
-    title: "Native Mac (Bomcad.app) · Revision Requests Sheet (Dark)",
-    caption: "Dark-mode native Revision Requests sheet enforcing explicit Engineer confirmation and local .bomcad/ storage confinement.",
-    tcodes: ["Bomcad.app", "Revisions", "Dark"],
   },
   {
     id: "mac-operations-dark",
@@ -434,8 +481,8 @@ const GALLERY = [
     src: "../images/erp/mac-books-light.webp",
     w: 1600,
     h: 1000,
-    title: "Native Mac (Bomcad.app) · Books (Light · 5 Sections)",
-    caption: "Owner-facing native SwiftUI Books area showing Review, Money out, Money in, Banking, and Builds & close for the sample workshop company.",
+    title: "Native Mac (Bomcad.app) · Books (Light)",
+    caption: "Owner-facing native SwiftUI Books area showing cash, inventory, revenue, banking, and builds on the shared Rust double-entry engine.",
     tcodes: ["Bomcad.app", "Books", "SwiftUI", "Light"],
   },
   {
@@ -443,7 +490,7 @@ const GALLERY = [
     src: "../images/erp/mac-books-dark.webp",
     w: 1600,
     h: 1000,
-    title: "Native Mac (Bomcad.app) · Books (Dark · 5 Sections)",
+    title: "Native Mac (Bomcad.app) · Books (Dark)",
     caption: "Dark-mode native Books area with cash, inventory, sales tax, opening balance, and account setup on the shared Rust double-entry engine.",
     tcodes: ["Bomcad.app", "Books", "SwiftUI", "Dark"],
   },
@@ -542,25 +589,25 @@ function initSubnavSpy() {
 }
 
 /* --------------------------------------------------------------------------
- * 3. Interactive 2x2 Ergonomic Studio Switcher (Operations | Books | Native Mac)
+ * 3. Interactive 2x2 Ergonomic Studio Switcher (Operations | Books | Engineering | Mac)
  * -------------------------------------------------------------------------- */
 const STUDIO_MATRIX = {
   "overview|comfortable|light": {
     galleryId: "overview-light-comfortable",
     badge: "Comfortable · Light · Operations",
     headline: "Unified Operations Overview with all 12 grouped destinations",
-    note: "Breathable spacing, 3-plant KPI summary, Needs Attention banners, and matched US/DE/MX inventory-to-GL status under one clean Area → Workspace → Destinations rail.",
+    note: "Breathable spacing, 3-plant KPI summary, Needs Attention banners, and matched US/DE/MX inventory-to-GL status under one clean Company → Area → Destinations rail.",
     rowHeight: "Comfortable rows",
-    sidebar: "3-Area · 12 Views",
+    sidebar: "Company → Area",
     kioskRule: "MES ≥48px locked",
   },
   "overview|dense|light": {
     galleryId: "overview-light-dense",
     badge: "Dense · Light · Operations",
     headline: "High-density analyst layout — Plants & Event History together",
-    note: "Compact KPI cards and tight table rows bring the full Plants table and the live append-only Event History feed above the fold in one 1440×900 viewport.",
+    note: "Compact KPI cards and tight table rows bring the full Plants table and the append-only Event History feed above the fold in one 1440×900 viewport.",
     rowHeight: "Compact dense rows",
-    sidebar: "3-Area · [ Collapse",
+    sidebar: "Company → Area",
     kioskRule: "MES ≥48px locked",
   },
   "overview|comfortable|dark": {
@@ -569,35 +616,35 @@ const STUDIO_MATRIX = {
     headline: "Low-glare dark surface for engineering bays and control rooms",
     note: "Calibrated dark slate elevation keeps tabular financial figures and plant health badges legible without harsh glare.",
     rowHeight: "Comfortable rows",
-    sidebar: "3-Area · 12 Views",
+    sidebar: "Company → Area",
     kioskRule: "MES ≥48px locked",
   },
   "overview|dense|dark": {
-    galleryId: "overview-dark-dense",
-    badge: "Dense · Dark · Operations",
-    headline: "Power-user dark density built for planners and controllers",
-    note: "Compact dark KPIs, multi-entity reconciliation, and the append-only Event History stream on screen simultaneously with ⌘K keyboard navigation.",
+    galleryId: "v2-ops-dense-dark-cm25",
+    badge: "Dense · Dark · CM25 Dispatch",
+    headline: "Power-user Dense + Dark finite-capacity CM25 dispatch board",
+    note: "Non-overlapping Job and persistent PM Breakdown swimlanes, MD04 pegging, and MD07 exception queues in calibrated dark mode with the always-on Properties Inspector.",
     rowHeight: "Compact dense rows",
-    sidebar: "3-Area · [ Collapse",
+    sidebar: "Company → Area",
     kioskRule: "MES ≥48px locked",
   },
   "books|comfortable|light": {
-    galleryId: "books-review-light",
-    badge: "Books · Light · Review",
-    headline: "Owner-facing Books on the same double-entry journal",
-    note: "Five focused sections (Review, Money out, Money in, Banking, Builds & close) show P&L, balanced balance sheet, and reconciled cash — with no switching chevron for single-company vaults.",
+    galleryId: "v2-books-orchard",
+    badge: "Books · Light · Cash & Schedule F",
+    headline: "Cash-Basis Farm Books & 1-click CPA .zip export",
+    note: "Flip live between Cash and Accrual P&L ($12,800 sales, $3,450 seeds, $9,350 net income), Schedule F crop enterprises, equipment & loans — zero QuickBooks lock-in.",
     rowHeight: "Owner-friendly view",
-    sidebar: "5 Books sections",
-    kioskRule: "Ledger balanced",
+    sidebar: "Open SQLite Books",
+    kioskRule: "Schedule F ready",
   },
   "books|dense|light": {
-    galleryId: "books-banking",
-    badge: "Books · Light · Banking",
-    headline: "Statement imports and bank reconciliation without spreadsheet drift",
-    note: "Reconcile checking cash, card clearing, and incoming/outgoing payments directly against the balanced company ledger.",
-    rowHeight: "Statement register",
-    sidebar: "5 Books sections",
-    kioskRule: "Reconciled cash",
+    galleryId: "v2-books-service-batch",
+    badge: "Books · Light · Batch Billing",
+    headline: "Local service routes & 1-click Friday batch invoicing",
+    note: "Turn 4 completed weekly service visits into customer invoices in one click ($720.00) with a clean 6-column Invoices table and deposit tracking.",
+    rowHeight: "6-column AR ledger",
+    sidebar: "Open SQLite Books",
+    kioskRule: "GL 1200 · 2400",
   },
   "books|comfortable|dark": {
     galleryId: "books-review-dark",
@@ -605,7 +652,7 @@ const STUDIO_MATRIX = {
     headline: "Company Books Review in calibrated Dark mode",
     note: "Inspect cash, inventory value, revenue, accrual net income, and reconciled bank balances in low-glare dark mode.",
     rowHeight: "Owner-friendly view",
-    sidebar: "5 Books sections",
+    sidebar: "Open SQLite Books",
     kioskRule: "Ledger balanced",
   },
   "books|dense|dark": {
@@ -614,14 +661,50 @@ const STUDIO_MATRIX = {
     headline: "Tie hardware builds and supplier quotes straight into COGS",
     note: "Record completed builds, track inventory on hand, and compare supplier pricing before closing each month.",
     rowHeight: "Build cost ledger",
-    sidebar: "5 Books sections",
+    sidebar: "Open SQLite Books",
     kioskRule: "Exact-cent COGS",
+  },
+  "engineering|comfortable|light": {
+    galleryId: "v2-eng-3d-stage",
+    badge: "Engineering · Light · WebGL2 3D",
+    headline: "Interactive 3D Studio Stage + always-on dual in/mm Properties Inspector",
+    note: "Inspect 6-solid pump-mount.mesh assemblies with Select, Pick Face/Edge, X-Ray, Frame, and SHA-256 bounds always legible on the right for instant agent screenshots.",
+    rowHeight: "WebGL2 3D Stage",
+    sidebar: "Company → Area",
+    kioskRule: "Dual in + mm",
+  },
+  "engineering|dense|light": {
+    galleryId: "v2-eng-print-costing",
+    badge: "Engineering · Light · Exact Costing",
+    headline: "Exact ASA 3D print costing ($1.66 + $5.01 = $6.67) & CNC quotes",
+    note: "Estimate weatherproof ASA, PETG, PLA, and PA12-CF print runs (52.0 g, 2h 0m, 253 layers) or CNC toolpaths directly from uploaded 3D geometry.",
+    rowHeight: "Parametric costing",
+    sidebar: "Company → Area",
+    kioskRule: "Exact-cent quote",
+  },
+  "engineering|comfortable|dark": {
+    galleryId: "mac-engineering-dark",
+    badge: "Engineering · Dark · Metal 3D",
+    headline: "Dark-mode 3D assembly viewport on Apple silicon",
+    note: "Inspect multi-solid assemblies, containment trees, clearances, and linked documents in calibrated dark mode.",
+    rowHeight: "Native Metal 3D",
+    sidebar: "Company → Area",
+    kioskRule: "1600×1000 Retina",
+  },
+  "engineering|dense|dark": {
+    galleryId: "v2-ops-cnc-quality",
+    badge: "Quality · ISO 17025 · AS9102 FAI",
+    headline: "Honest CNC quality gates, calibrated gauges & CoC packets",
+    note: "Certificates of Conformance stay locked until ISO 17025 calibrated gauge measurements and ballooned Final FAT inspection plans are recorded.",
+    rowHeight: "Quality registry",
+    sidebar: "Company → Area",
+    kioskRule: "CoC gated",
   },
   "mac|comfortable|light": {
     galleryId: "mac-engineering-light",
     badge: "Native Mac · Light · Engineering",
     headline: "Unified SwiftUI + Metal window across Engineering, Operations & Books",
-    note: "Inspect 3D assemblies, sliced prints, clearances, and Revision Requests natively on Apple silicon — then switch the same window into Operations or Books.",
+    note: "Inspect 3D assemblies, sliced prints, and clearances natively on Apple silicon — then switch the same window into Operations or Books.",
     rowHeight: "Native SwiftUI",
     sidebar: "3 Unified Areas",
     kioskRule: "1600×1000 Retina",
@@ -632,14 +715,14 @@ const STUDIO_MATRIX = {
     headline: "Native Mac Books area for workshop accounting",
     note: "Review cash, inventory, sales tax, opening balances, and accounts directly inside Bomcad for Mac over the shared Rust engine.",
     rowHeight: "Native SwiftUI",
-    sidebar: "5 Books sections",
+    sidebar: "Open SQLite Books",
     kioskRule: "1600×1000 Retina",
   },
   "mac|comfortable|dark": {
     galleryId: "mac-engineering-dark",
     badge: "Native Mac · Dark · Engineering",
-    headline: "Dark-mode Metal 3D viewport with Revision Requests & Agent controls",
-    note: "Inspect assemblies, open live Revision Requests sheets, and pair remote devices over an end-to-end encrypted tunnel.",
+    headline: "Dark-mode Metal 3D viewport with encrypted remote pairing",
+    note: "Inspect assemblies, measure clearances, and pair remote devices over an end-to-end encrypted tunnel.",
     rowHeight: "Native SwiftUI",
     sidebar: "3 Unified Areas",
     kioskRule: "1600×1000 Retina",
@@ -813,7 +896,7 @@ function init3DStage() {
         pickCopy.textContent = "Select text";
       }
       setTimeout(() => {
-        pickCopy.textContent = "Copy pick";
+        pickCopy.textContent = "Copy coordinates";
       }, 2000);
     });
   }
@@ -1020,82 +1103,80 @@ function initCountryTabs() {
 }
 
 /* --------------------------------------------------------------------------
- * 8. All-Clients Showcase (Native Mac, Paired Remote PWA, 390px Phone & iOS)
+ * 8. All-Clients Showcase (Web Studio, 390px Phone, Native Mac & Paired Remote)
  * -------------------------------------------------------------------------- */
 const CLIENT_SHOWCASE = {
+  "v2-start-workspace": {
+    title: "Start Your Workspace — 5 Live Interactive Samples in 1 Click",
+    desc: "Each company lives in its own open workspace.sqlite file on your computer. Create a clean-slate business or launch Hardware, Farm, CNC, Service, or Multi-Plant samples immediately.",
+    pills: ["Open SQLite", "5 Live Samples", "Zero Lock-In"],
+  },
+  "v2-welcome-auth": {
+    title: "Minute-0 Local Owner Account Setup",
+    desc: "Clean local owner onboarding right after running bomcad serve — your data stays on your computer in open SQLite files, exportable anytime.",
+    pills: ["Local-First", "Open SQLite", "Theme & Density"],
+  },
+  "v2-eng-3d-stage": {
+    title: "Web Studio · Parts & 3D Stage + Always-On Properties Inspector",
+    desc: "Interactive WebGL2 3D stage (pump-mount.mesh, 6 solids, 10,400 tris) under the Company → Area → Destinations rail, with dual inch/mm bounds and SHA-256 legible on the right.",
+    pills: ["WebGL2 3D", "Dual in + mm", "Properties Inspector"],
+  },
+  "v2-eng-print-costing": {
+    title: "Web Studio · Exact ASA 3D Print Costing & CNC Quoting",
+    desc: "Calculate real ASA, PETG, PLA, and PA12-CF print runs ($1.66 material + $5.01 machine = $6.67/unit) or CNC toolpaths directly from uploaded 3D files.",
+    pills: ["ASA $6.67 / unit", "253 Layers", "CNC + 3D Print"],
+  },
+  "v2-books-orchard": {
+    title: "Web Studio · Cash-Basis Farm Books & Schedule F",
+    desc: "Cedar Ridge Orchard Books Reports & CPA showing Cash-Basis Profit & Loss ($12,800 sales, $3,450 seeds, $9,350 net income), Accrual toggle, Schedule F pack, and 1-click CPA .zip export.",
+    pills: ["Cash & Accrual", "Schedule F", "CPA .zip"],
+  },
+  "v2-books-service-batch": {
+    title: "Web Studio · Local Service Friday Batch Billing",
+    desc: "Sparkline Exterior Services Money In batching 4 completed field visits into customer invoices in 1 click ($720.00) with a clean 6-column invoices table.",
+    pills: ["1-Click Batch Bill", "GL 1200 AR", "2400 Deposits"],
+  },
+  "v2-ops-cnc-quality": {
+    title: "Web Studio · CNC Quality, ISO 17025 Gauges & Honest CoCs",
+    desc: "Redstone Precision Quality & Certs keeping Certificates of Conformance and AS9102 FAI packets locked until calibrated ISO 17025 gauge measurements and Final FAT plans are recorded.",
+    pills: ["ISO 17025", "AS9102 FAI", "Locked CoC"],
+  },
+  "v2-ops-dense-dark-cm25": {
+    title: "Web Studio · Dense + Dark Finite-Capacity CM25 Dispatch Board",
+    desc: "Midwest Hydraulic Controls Planning in Dense Dark mode showing WC-ASM-01 (100% bottleneck) with clean non-overlapping Job and persistent PM Breakdown swimlanes.",
+    pills: ["Dense · Dark", "CM25 Dispatch", "MD04 / MD07"],
+  },
+  "v2-phone-390px": {
+    title: "390px Phone · Field Service Billing & Zero Horizontal Overflow",
+    desc: "Batch-invoice completed field routes ($720.00 in 1 tap), record deposits, and search customer balances cleanly on a 390px mobile screen.",
+    pills: ["390×844 Phone", "Zero Overflow", "Field Ready"],
+    portrait: true,
+  },
+  "v2-phone-drawer-390px": {
+    title: "390px Phone · Mobile Drawer (Company, Area, Search, Agents, Theme & Density)",
+    desc: "Slide-out mobile drawer giving field operators one-tap access to Company switching, Engineering/Operations/Books, ⌘K Search, Agents, Light/Dark, and Comfy/Dense.",
+    pills: ["390×844 Drawer", "Company → Area", "Agents"],
+    portrait: true,
+  },
   "mac-engineering-light": {
-    title: "Native Mac · Engineering (Light · 1600×1000 Retina)",
-    desc: "Native SwiftUI + Metal viewport with the unified Area switcher (Engineering | Operations | Books), 5 Engineering destinations, [3D | Print | Fit], and Revision Requests.",
-    pills: ["SwiftUI + Metal", "3 Unified Areas", "Revision Requests"],
-  },
-  "mac-engineering-dark": {
-    title: "Native Mac · Engineering (Dark · 1600×1000 Retina)",
-    desc: "Dark-mode Metal 3D assembly viewport with full parts catalog, containment list, agent connection toggle, and encrypted remote pairing.",
-    pills: ["Dark Metal 3D", "Agent MCP", "Remote Pairing"],
-  },
-  "mac-revisions-light": {
-    title: "Native Mac · Live Revision Requests Sheet (Light)",
-    desc: "Opens the identical shared revisions UI inside a native macOS sheet over the Rust FFI workbench bridge, keeping all decisions confined to .bomcad/revisions.sqlite.",
-    pills: ["Shared Revisions UI", "Local .bomcad/ Only", "Engineer Role"],
-  },
-  "mac-revisions-dark": {
-    title: "Native Mac · Live Revision Requests Sheet (Dark)",
-    desc: "Dark-mode Revision Requests sheet displaying constraints, local boundary disclaimers, and explicit confirmation guards before any approval.",
-    pills: ["Dark Sheet", "SHA-256 Digest", "applies_changes: false"],
+    title: "Native Mac (Bomcad.app) · Engineering (Light · 1600×1000 Retina)",
+    desc: "Native SwiftUI + Metal viewport with the unified Area switcher (Engineering | Operations | Books), parts catalog, and [3D | Print | Fit] inspection.",
+    pills: ["SwiftUI + Metal", "3 Unified Areas", "Retina"],
   },
   "mac-operations-dark": {
-    title: "Native Mac · Operations Area (Dark · 12 Destinations)",
-    desc: "Switch the same Mac window into Operations to access Overview, Approvals, Configurator, Engineering changes, Planning, Inventory, Shop floor, Warehouse, Sales & availability, Field service, Journal, and Compliance.",
+    title: "Native Mac (Bomcad.app) · Operations (Dark · 12 Destinations)",
+    desc: "Switch the same Mac window into Operations to browse Overview, Approvals, Configurator, Engineering changes, Planning, Inventory, Shop floor, Warehouse, Sales, Field service, Journal, and Compliance.",
     pills: ["12 Operations Views", "Open in Browser", "Shared Rust Engine"],
   },
   "mac-books-light": {
-    title: "Native Mac · Books Area (Light · 5 Sections)",
-    desc: "Owner-facing native Books view for hardware workshops: Review, Money out, Money in, Banking, and Builds & close with live cash, inventory, and sales tax.",
-    pills: ["5 Books Sections", "Double-Entry Engine", "Light Theme"],
-  },
-  "mac-books-dark": {
-    title: "Native Mac · Books Area (Dark · 5 Sections)",
-    desc: "Dark-mode native SwiftUI Books view showing checking cash, stock on hand, sales tax payable, opening balances, and account creation.",
-    pills: ["5 Books Sections", "Native SwiftUI", "Dark Theme"],
+    title: "Native Mac (Bomcad.app) · Books (Light)",
+    desc: "Owner-facing native Books view for hardware workshops with live cash, inventory, revenue, banking, and builds over the shared Rust double-entry engine.",
+    pills: ["Double-Entry Engine", "Native SwiftUI", "Light Theme"],
   },
   "remote-desktop-3d": {
-    title: "Paired Remote PWA · Engineering 3D (Desktop)",
-    desc: "End-to-end encrypted (P-256 + AES-256-GCM) web client paired to a live Mac session with Frame camera button, zero-chevron single project header, and Revision Requests.",
-    pills: ["E2EE Tunnel", "Frame Control", "Per-Device Grants"],
-  },
-  "remote-desktop-fit": {
-    title: "Paired Remote PWA · Fit Clearance Inspection",
-    desc: "Inspect seated/apart clearances (0.2 mm minimum gap, 0 mm³ interference, 100 mm pull travel) and jump to Open on Mac or Revision Requests.",
-    pills: ["0.20 mm Clearance", "Seated / Apart", "Open on Mac"],
-  },
-  "remote-desktop-revisions": {
-    title: "Paired Remote PWA · Revision Requests Over Tunnel",
-    desc: "Mount the shared revisions UI directly over Paired Remote when the Mac operator grants full-scope engineer access — preserving CAS versioning and digest pinning.",
-    pills: ["Shared Revisions UI", "Engineer Scope", "CAS 409 Safe"],
-  },
-  "remote-phone-fit": {
-    title: "Paired Remote PWA · Phone Fit View (390×844)",
-    desc: "Install bomcad.com/remote to a phone Home Screen to review parts, checks, clearances, and guides directly from your Mac without cloud file storage.",
-    pills: ["390×844 PWA", "Zero Chevron", "E2EE"],
-    portrait: true,
-  },
-  "phone-eng-fit": {
-    title: "390px Phone Web & Native iOS/iPadOS · Fit Above the Fold",
-    desc: "Part header, [3D | Print | Fit], 3D stage with Frame control, and the 0.20 mm clearance verdict all appear above the fold with zero overflow — mirrored by the native SwiftUI iOS/iPadOS companion app.",
-    pills: ["0.20 mm Above Fold", "Zero Overflow", "Native iOS Companion"],
-    portrait: true,
-  },
-  "phone-eng-revisions": {
-    title: "390px Phone Web & Native iOS/iPadOS · Revision Requests",
-    desc: "Queue requests and inspect verified Fit, Slice, and Cost proposals from mobile viewports or the native iOS Revision Requests sheet without silently forging privileged headers.",
-    pills: ["Mobile Revisions", "Explicit Operator Role", "Local .bomcad/"],
-    portrait: true,
-  },
-  "phone-books-review": {
-    title: "390px Phone Web & Native iOS/iPadOS · Company Books",
-    desc: "Check bank cash, inventory value, sales revenue, and accrual P&L on any phone with capability-gated 3-Area navigation.",
-    pills: ["Mobile Books", "Capability-Gated", "Balanced Ledger"],
-    portrait: true,
+    title: "Paired Remote PWA · Engineering 3D (Connected · Studio Mac)",
+    desc: "End-to-end encrypted (P-256 + AES-256-GCM) web client paired to a live Mac session via one-time QR code with per-device scopes and zero cloud file storage.",
+    pills: ["E2EE Tunnel", "QR Pair", "Per-Device Grants"],
   },
 };
 
@@ -1126,7 +1207,7 @@ function initMacShowcase() {
   }
 
   buttons.forEach((b) => b.addEventListener("click", () => select(b.dataset.macShot)));
-  select("mac-engineering-light");
+  select("v2-start-workspace");
 }
 
 /* --------------------------------------------------------------------------
@@ -1158,7 +1239,7 @@ const CROSSWALK_ROWS = [
   { mod: "MM/Pur", sap: "MIGO 641 / 101-STO", desc: "Two-Step Stock Transport Order", b1: "OWTR + Transit Whs", bomcad: "⌘K → MIGO · Sales & availability (#sap-atp) · POST /api/sales/sto-rescue", upgrade: "Cross-plant / intercompany STO through In-Transit (1390) with exact lane lead times; rescues blind B1 stockouts." },
   { mod: "MM/Pur", sap: "MIGO 322 / 321 / 551", desc: "Quarantine, QA Release & Scrap", b1: "Manual Transfer / OIGE", bomcad: "⌘K → QA32 · Inventory (#ledger) · Shop floor (#mes) · bomcad-ledger", upgrade: "First-class Quarantine (1340) triggered automatically by CAD or physical QA fails; blocks MRP until 321 release." },
   { mod: "MM/Pur", sap: "ME21N / EKKO / EKPO", desc: "Purchase Orders", b1: "OPOR / POR1 Purchase Order", bomcad: "⌘K → ME21N · Inventory (#ledger) · OData API_PURCHASEORDER_PROCESS_SRV", upgrade: "RBAC-gated PO approval, partial GRs, WBS Q-stock assignment, and pure-Rust PDF PO output." },
-  { mod: "MM/Pur", sap: "MIRO", desc: "Logistics Invoice Verification (3-Way Match)", b1: "OPCH matched to OPDN", bomcad: "⌘K → MIRO · Inventory (#ledger) · Approvals (#copilots) · bomcad-procure", upgrade: "PO ↔ GR ↔ Invoice 3-way match with MatchTolerance blocks, GR/IR (2110) clearing, and automatic PPV (5100)." },
+  { mod: "MM/Pur", sap: "MIRO", desc: "Logistics Invoice Verification (3-Way Match)", b1: "OPCH matched to OPDN", bomcad: "⌘K → MIRO · Inventory (#ledger) · Approvals (Pending Review) · bomcad-procure", upgrade: "PO ↔ GR ↔ Invoice 3-way match with MatchTolerance blocks, GR/IR (2110) clearing, and automatic PPV (5100)." },
   { mod: "MM/Pur", sap: "ME11 / ME41 / EINA", desc: "Purchasing Info Records & RFQs", b1: "OPQT / Special Prices", bomcad: "⌘K → ME11 · Inventory (#ledger) · bomcad-procure (PriceBreak, rfq.created)", upgrade: "Tiered quantity PriceBreak ranking and lead-time vendor scoring feeding deterministic MRP conversion." },
   { mod: "MM/Pur", sap: "MIGO / MIRO Landed Cost", desc: "Freight, Duty & Brokerage Allocation", b1: "OIPF Landed Costs", bomcad: "⌘K → MIRO · Inventory (#ledger) · bomcad-procure (allocate_landed_cost)", upgrade: "Deterministic allocation across receipt lines by value, weight, or quantity directly into inventory valuation layers." },
 
@@ -1177,7 +1258,7 @@ const CROSSWALK_ROWS = [
   { mod: "3D CPQ/PLM", sap: "CS12 / CS15", desc: "Multi-Level Explosion & Where-Used", b1: "BOM / Where-Used Report", bomcad: "⌘K → CS15 · Part 360° · Engineering changes (#eto-ecm) · bomcad-ecm", upgrade: "Instant reverse-explosion joined to 3D geometry diffs, live inventory buckets, open POs, and active WIP." },
   { mod: "3D CPQ/PLM", sap: "CU41 / CT04 / CL02", desc: "Variant Config Profile & Characteristics", b1: "External CPQ / UDFs", bomcad: "⌘K → CU41 · Configurator (#configurator) · GET /api/configurator/families", upgrade: "Declarative product-family models (such as VT-MCR) binding characteristic domains directly to parametric 3D solid builders." },
   { mod: "3D CPQ/PLM", sap: "CU50 / AVC", desc: "Variant Configuration & Quote-Time 3D Fit", b1: "No Native Simulator", bomcad: "⌘K → CU50 · Configurator (#configurator) · POST /api/configurator/configure", upgrade: "Builds live watertight .mesh + runs bomcad-fit clash checks — blocks interfering quotes before quoting.", beyond: true },
-  { mod: "3D CPQ/PLM", sap: "CC01 / AENR", desc: "Engineering Change Master & Revision Requests", b1: "No Native ECO", bomcad: "⌘K → CC01 · Engineering changes (#eto-ecm) · POST /api/engineering/revisions", upgrade: "Pairs volumetric bomcad-compare 3D ECO blast radius with local-agent SHA-256 revision proposals (Fit, Slice, Cost) under human sign-off.", beyond: true },
+  { mod: "3D CPQ/PLM", sap: "CC01 / AENR", desc: "Engineering Change Master (ECO) & Impact Analysis", b1: "No Native ECO", bomcad: "⌘K → CC01 · Changes & ECO · Engineering (#eto-ecm) · bomcad-ecm", upgrade: "Pairs volumetric 3D ECO blast-radius diffs with stock, open PO, and WIP exposure before release under explicit human approval.", beyond: true },
   { mod: "3D CPQ/PLM", sap: "QA32 / QE51N / QALS", desc: "Unified Digital CAD + Physical Quality", b1: "Manual QC / Add-on", bomcad: "⌘K → QA32 · Shop floor (#mes) · POST /api/mes/qa · bomcad-quality", upgrade: "Unifies bomcad-fit/rule/print digital CAD evidence with CMM/coupon tolerances in one inspection lot + 322 quarantine.", beyond: true },
   { mod: "3D CPQ/PLM", sap: "QM01 / QM02 / CAPA", desc: "Non-Conformance (NCR) & CAPA", b1: "Manual Issue Log", bomcad: "⌘K → QM01 · Shop floor (#mes) · ncr.opened / capa.closed · bomcad-quality", upgrade: "Failed MES or receiving checks auto-lock operations, open NCRs, and enforce effectiveness-verified CAPA closure." },
 
@@ -1210,8 +1291,8 @@ const CROSSWALK_ROWS = [
   { mod: "Wire/B1/AI", sap: "LTMC / B1if Shadow Hub", desc: "Dual-SAP S/4HANA + Business One Audit", b1: "DTW / B1if Sync", bomcad: "⌘K → LTMC · Sales & availability (#sap-atp) · GET /api/sap/audit", upgrade: "Ingests 12+ S/4 & 13 B1 tables read-only; detects all 6 failure classes (26 anomalies) + computes RescueTransferPlan." },
   { mod: "Wire/B1/AI", sap: "WE02 / BD87 / EDI VAN", desc: "SAP IDoc & ANSI X12 EDI Wire", b1: "B1if / External VAN", bomcad: "⌘K → WE02 · Sales & availability (#sap-atp) · POST /api/wire/parse", upgrade: "Native pure-Rust ANSI X12 (850/855/856/810) and SAP IDoc (MATMAS05/BOMMAT04/ORDERS05/INVOIC02) codecs." },
   { mod: "Wire/B1/AI", sap: "/IWFND/V4_ADMIN (OData)", desc: "SAP S/4HANA OData v4 Gateway", b1: "B1 Service Layer", bomcad: "⌘K → ODATA · GET /sap/opu/odata4/bomcad/$metadata · bomcad-wire", upgrade: "Drop-in S/4 OData v4 router (5 API entity sets) with EDMX $metadata, $filter/$orderby/$top/$expand, and RBAC." },
-  { mod: "Wire/B1/AI", sap: "SAP Joule / BTP RPA", desc: "Autonomous Copilots & RBAC Approval Queue", b1: "External RPA Scripts", bomcad: "⌘K → JOULE · Approvals (#copilots) · POST /api/copilots/run/*", upgrade: "3 MCP Copilots (Shortage+3D Fit, Invoice 3-Way Match, SAP Dirty-Data Repair) with HTTP 403 Agent self-approval block." },
-  { mod: "Wire/B1/AI", sap: "PFCG / SU01 / CDHDR", desc: "RBAC Roles, Areas & Audit Event Stream", b1: "OUSR / ADOC History", bomcad: "⌘K → PFCG · Topbar Role Switcher · GET /api/stream · bomcad-erp-core", upgrade: "11 Roles, 13 Permissions, unified 3-Area shell (Engineering | Operations | Books), and append-only UUIDv7 EventStore streamed live over SSE." },
+  { mod: "Wire/B1/AI", sap: "AI Agents & Approvals", desc: "Bring-Your-Own AI Agent & Human-Gated Approvals", b1: "External RPA Scripts", bomcad: "Top bar → Agents · Pending Review (Approvals) · 62 MCP tools (bomcad mcp)", upgrade: "Connect Claude Code, Codex, Antigravity, or OpenCode with company-scoped draft-only bca_ tokens; agents stage verified drafts and can never self-approve or post money." },
+  { mod: "Wire/B1/AI", sap: "PFCG / SU01 / CDHDR", desc: "Workspace Isolation, Roles & Audit Trail", b1: "OUSR / ADOC History", bomcad: "Company → Area → Destinations · Agents · workspace.sqlite", upgrade: "Database-per-tenant open SQLite files with role permissions, revocable draft-only agent tokens, and append-only audit logs." },
 ];
 
 function initCrosswalk() {

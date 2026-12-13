@@ -1,5 +1,5 @@
-// Replays of VoltTrack FY2026 & Books sample records, with SAP transaction codes for orientation.
-// Source: crates/volttrack-sim/src/sim.rs, server.sqlite journal entries and the MD04 report.
+// Replays of sample Operations & Books records, with SAP transaction codes for orientation.
+// Source: open workspace.sqlite journal entries and time-phased MD04 reports.
 export const workflows = [
   {
     name: "Purchasing", codes: "ME21N · MIGO · MIRO", record: "PO-US-2026-001", initial: 1,
@@ -130,10 +130,10 @@ export const workflows = [
 
 export const screens = [
   {
-    id: "planning", file: "ops-mrp.webp", name: "Planning", code: "MD04",
-    caption: "12 planned SKUs, branchable What-If simulation, and 7 finite-capacity APS work centers.",
-    alt: "Planning in Bomcad Operations showing time-phased MD04 netting, branchable What-If simulation, and seven finite-capacity APS work centers.",
-    focus: [0.46, 0.72], icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
+    id: "planning", file: "v2-ops-dense-dark-cm25.webp", name: "Planning", code: "MD04 · CM25",
+    caption: "Dense Dark finite-capacity CM25 dispatch board with non-overlapping Job and PM Breakdown swimlanes, MD04 pegging, and What-If forks.",
+    alt: "Planning in Bomcad Operations (Dense Dark mode) showing Midwest Hydraulic Controls CM25 finite-capacity work centers, scheduled jobs, and a persistent PM breakdown swimlane.",
+    focus: [0.5, 0.5], icon: "M3 4v16h18M7 15h5m-5-5h10M7 5h14"
   },
   {
     id: "availability", file: "ops-sap-atp.webp", name: "Sales & ATP", code: "CO09",
@@ -160,10 +160,10 @@ export const screens = [
     focus: [0.56, 0.54], icon: "M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4zm-2.5 9.5 2 2 4-4"
   },
   {
-    id: "books", file: "books-review-light.webp", name: "Books", code: "Owner view",
-    caption: "Owner-facing company books with P&L, balanced balance sheet, and reconciled bank cash on the same ledger.",
-    alt: "Books Review showing Fictional Pump Shop LLC sample company records with $1,330.00 reconciled bank cash, $600.00 sales revenue, $382.00 net income, and a balanced balance sheet.",
-    focus: [0.56, 0.48], icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
+    id: "books", file: "v2-books-orchard.webp", name: "Books", code: "Cash & Accrual",
+    caption: "Cash-basis and accrual P&L, Schedule F crop enterprises ($12,800 sales, $9,350 net income), equipment & loans, and 1-click CPA .zip export.",
+    alt: "Books Reports & CPA for Cedar Ridge Orchard & Cider Mill LLC showing Cash-Basis Profit & Loss ($12,800 grain and crop sales, $3,450 seeds and plants, $9,350 net income), Schedule F tax pack, and Download CPA .zip.",
+    focus: [0.5, 0.52], icon: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"
   }
 ];
 
@@ -171,7 +171,7 @@ const root = document.getElementById("erp-workflows");
 const params = new URLSearchParams(location.search);
 const search = document.getElementById("sample-search");
 const transaction = params.get("sap")?.trim().toUpperCase();
-const initialScreen = screens.find(s => s.id === params.get("screen") || s.code.toUpperCase() === transaction);
+const initialScreen = screens.find(s => s.id === params.get("screen") || (transaction && s.code.toUpperCase().split(" · ").includes(transaction)));
 const screenUrl = screen => new URL("./images/erp/" + screen.file, import.meta.url).href;
 const icon = path => `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
 const shot = root.querySelector("img");
